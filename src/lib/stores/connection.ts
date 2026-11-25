@@ -2,13 +2,13 @@ import { writable } from 'svelte/store';
 import { recoveryNotice, type RecoveryCategory } from '$lib/recovery';
 
 export type ConnectionState =
-  | 'connected'
-  | 'connecting'
-  | 'reconnecting'
-  | 'offline'
-  | 'error';
+	| 'connected'
+	| 'connecting'
+	| 'reconnecting'
+	| 'offline'
+	| 'error';
 
-interface ConnectionStore {
+export interface ConnectionStore {
 	state: ConnectionState;
 	retryCount: number;
 	lastError: string | null;
@@ -21,152 +21,237 @@ const MAX_DELAY_MS = 30000;
 const JITTER_FACTOR = 0.2;
 
 function backoffDelay(retryCount: number): number {
-  const base = Math.min(BASE_DELAY_MS * Math.pow(2, retryCount), MAX_DELAY_MS);
-  const jitter = base * JITTER_FACTOR * (Math.random() * 2 - 1);
-  return Math.round(base + jitter);
+	const base = Math.min(BASE_DELAY_MS * Math.pow(2, retryCount), MAX_DELAY_MS);
+	const jitter = base * JITTER_FACTOR * (Math.random() * 2 - 1);
+	return Math.max(0, Math.round(base + jitter));
 }
 
 function createConnectionStore() {
-  const { subscribe, set, update } = writable<ConnectionStore>({
+	const initial: ConnectionStore = {
 		state: 'connecting',
 		retryCount: 0,
 		lastError: null,
 		category: null
-  });
+	};
 
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let onReconnectCallback: (() => Promise<void>) | null = null;
-  let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+	const { subscribe, set: rawSet, update: rawUpdate } = writable<ConnectionStore>(initial);
 
-  function clearTimer() {
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-  }
+	let currentState: ConnectionStore = initial;
+	const set = (next: ConnectionStore) => {
+		currentState = next;
+		rawSet(next);
+	};
+	const update = (fn: (s: ConnectionStore) => ConnectionStore) => {
+		rawUpdate((prev) => {
+			const next = fn(prev);
+			currentState = next;
+			return next;
+		});
+	};
 
-  function handleOnline() {
-    isOnline = true;
-    // Immediately attempt reconnect when network returns
-    update((s) => {
-      if (s.state === 'offline') {
-        scheduleReconnect(s.retryCount);
-        return { ...s, state: 'reconnecting' };
-      }
-      return s;
-    });
-  }
+	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	let reconnectInFlight = false;
+	let disconnectObservedDuringAttempt = false;
+	let lifecycleEpoch = 0;
+	let onReconnectCallback: (() => Promise<void>) | null = null;
+	let isOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+		? navigator.onLine
+		: true;
 
-  function handleOffline() {
-    isOnline = false;
-    clearTimer();
-    update((s) => ({ ...s, state: 'offline' }));
-  }
+	function clearTimer() {
+		if (reconnectTimer !== null) {
+			clearTimeout(reconnectTimer);
+			reconnectTimer = null;
+		}
+	}
 
-  function scheduleReconnect(retryCount: number) {
-    clearTimer();
-    if (retryCount >= MAX_RETRIES) {
-      update((s) => ({
-        ...s,
-        state: 'error',
-        lastError: 'Max reconnection attempts reached',
-        category: 'retry'
-      }));
-      return;
-    }
-    const delay = backoffDelay(retryCount);
-    reconnectTimer = setTimeout(async () => {
-      if (!isOnline) {
-        update((s) => ({ ...s, state: 'offline' }));
-        return;
-      }
-      update((s) => ({ ...s, state: 'reconnecting', retryCount: retryCount + 1 }));
-      try {
-        if (onReconnectCallback) {
-          await onReconnectCallback();
-        }
-        set({ state: 'connected', retryCount: 0, lastError: null, category: null });
-      } catch (e) {
-        const notice = recoveryNotice(e);
-        if (notice.category !== 'retry') {
-          set({ state: 'error', retryCount: retryCount + 1, lastError: notice.message, category: notice.category });
-          return;
-        }
-        const nextRetry = retryCount + 1;
-        update((s) => ({
-          ...s,
-          state: 'reconnecting',
-          retryCount: nextRetry,
-          lastError: notice.message,
-          category: notice.category
-        }));
-        scheduleReconnect(nextRetry);
-      }
-    }, delay);
-  }
+	function handleOnline() {
+		isOnline = true;
+		if (currentState.state === 'offline') {
+			update((s) => ({ ...s, state: 'reconnecting' }));
+			scheduleReconnect(currentState.retryCount);
+		}
+	}
 
-  // Set up browser online/offline listeners
-  if (typeof window !== 'undefined') {
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    if (!navigator.onLine) {
-      isOnline = false;
-      set({ state: 'offline', retryCount: 0, lastError: null, category: null });
-    }
-  }
+	function handleOffline() {
+		isOnline = false;
+		clearTimer();
+		reconnectInFlight = false;
+		update((s) => ({ ...s, state: 'offline' }));
+	}
 
-  return {
-    subscribe,
+	function scheduleReconnect(retryCount: number) {
+		clearTimer();
+		if (retryCount >= MAX_RETRIES) {
+			set({
+				state: 'error',
+				retryCount,
+				lastError: 'Max reconnection attempts reached',
+				category: 'retry'
+			});
+			return;
+		}
+		const scheduledEpoch = lifecycleEpoch;
+		const delay = backoffDelay(retryCount);
+		reconnectTimer = setTimeout(async () => {
+			reconnectTimer = null;
+			if (scheduledEpoch !== lifecycleEpoch) return;
+			if (!isOnline) {
+				update((s) => ({ ...s, state: 'offline' }));
+				return;
+			}
 
-    /** Register a callback invoked on each reconnect attempt. */
-    onReconnect(cb: () => Promise<void>) {
-      onReconnectCallback = cb;
-    },
+			const attemptRetry = retryCount + 1;
+			reconnectInFlight = true;
+			disconnectObservedDuringAttempt = false;
+			update((s) => ({ ...s, state: 'reconnecting', retryCount: attemptRetry }));
 
-    /** Mark the connection as successfully established. Resets backoff. */
-    setConnected() {
-      clearTimer();
-      set({ state: 'connected', retryCount: 0, lastError: null, category: null });
-    },
+			try {
+				if (onReconnectCallback) {
+					await onReconnectCallback();
+				}
+				if (scheduledEpoch !== lifecycleEpoch) return;
+				reconnectInFlight = false;
 
-    /** Signal that the connection was lost. Starts reconnect cycle. */
-    setDisconnected(reason?: string) {
-      const notice = recoveryNotice(reason ?? 'Connection lost');
-      if (notice.category !== 'retry') {
-        clearTimer();
-        set({ state: 'error', retryCount: 0, lastError: notice.message, category: notice.category });
-        return;
-      }
-      if (!isOnline) {
-        set({ state: 'offline', retryCount: 0, lastError: notice.message, category: notice.category });
-        return;
-      }
-      update((s) => ({
-        ...s,
-        state: 'reconnecting',
-        lastError: notice.message,
-        category: notice.category
-      }));
-      // Read current retryCount after update
-      let current: ConnectionStore | undefined;
-      const unsub = subscribe((s) => { current = s; });
-      unsub();
-      scheduleReconnect(current?.retryCount ?? 0);
-    },
+				// If the callback itself observed a failure and signalled disconnect
+				// without throwing, do not falsely flip to connected.
+				if (disconnectObservedDuringAttempt || currentState.state === 'error' || currentState.state === 'offline') {
+					if (currentState.state === 'reconnecting') {
+						scheduleReconnect(attemptRetry);
+					}
+					return;
+				}
+				set({ state: 'connected', retryCount: 0, lastError: null, category: null });
+			} catch (e) {
+				if (scheduledEpoch !== lifecycleEpoch) return;
+				reconnectInFlight = false;
+				const notice = recoveryNotice(e);
+				if (notice.category !== 'retry') {
+					set({
+						state: 'error',
+						retryCount: attemptRetry,
+						lastError: notice.message,
+						category: notice.category
+					});
+					return;
+				}
+				update((s) => ({
+					...s,
+					state: 'reconnecting',
+					retryCount: attemptRetry,
+					lastError: notice.message,
+					category: notice.category
+				}));
+				scheduleReconnect(attemptRetry);
+			}
+		}, delay);
+	}
 
-    /** User-requested retry; keeps credentials and starts one clean attempt. */
-    retryNow() {
-      clearTimer();
-      update((s) => ({ ...s, state: 'reconnecting', retryCount: 0, category: 'retry' }));
-      scheduleReconnect(0);
-    },
+	// Set up browser online/offline listeners safely
+	if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+		window.addEventListener('online', handleOnline);
+		window.addEventListener('offline', handleOffline);
+		if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+			isOnline = false;
+			set({ state: 'offline', retryCount: 0, lastError: null, category: null });
+		}
+	}
 
-    /** Reset to initial connecting state. */
-    reset() {
-      clearTimer();
-      set({ state: 'connecting', retryCount: 0, lastError: null, category: null });
-    }
-  };
+	return {
+		subscribe,
+
+		/** Register a callback invoked on each reconnect attempt. */
+		onReconnect(cb: (() => Promise<void>) | null) {
+			onReconnectCallback = cb;
+		},
+
+		/** Mark the connection as successfully established and reset backoff. */
+		setConnected() {
+			lifecycleEpoch += 1;
+			clearTimer();
+			reconnectInFlight = false;
+			disconnectObservedDuringAttempt = false;
+			set({ state: 'connected', retryCount: 0, lastError: null, category: null });
+		},
+
+		/** Signal that the connection was lost. Starts reconnect cycle without resetting an active backoff timer. */
+		setDisconnected(reason?: string) {
+			const notice = recoveryNotice(reason ?? 'Connection lost');
+			if (notice.category !== 'retry') {
+				lifecycleEpoch += 1;
+				clearTimer();
+				reconnectInFlight = false;
+				set({
+					state: 'error',
+					retryCount: currentState.retryCount,
+					lastError: notice.message,
+					category: notice.category
+				});
+				return;
+			}
+			if (!isOnline) {
+				clearTimer();
+				reconnectInFlight = false;
+				set({
+					state: 'offline',
+					retryCount: currentState.retryCount,
+					lastError: notice.message,
+					category: notice.category
+				});
+				return;
+			}
+			if (reconnectInFlight) {
+				disconnectObservedDuringAttempt = true;
+				update((s) => ({
+					...s,
+					state: 'reconnecting',
+					lastError: notice.message,
+					category: notice.category
+				}));
+				return;
+			}
+			if (currentState.state === 'reconnecting' && reconnectTimer !== null) {
+				// Keep the existing exponential backoff timer intact.
+				update((s) => ({
+					...s,
+					lastError: notice.message,
+					category: notice.category
+				}));
+				return;
+			}
+			update((s) => ({
+				...s,
+				state: 'reconnecting',
+				lastError: notice.message,
+				category: notice.category
+			}));
+			scheduleReconnect(currentState.retryCount);
+		},
+
+		/** User-requested retry; keeps credentials and starts one clean attempt. */
+		retryNow() {
+			lifecycleEpoch += 1;
+			clearTimer();
+			reconnectInFlight = false;
+			disconnectObservedDuringAttempt = false;
+			update((s) => ({ ...s, state: 'reconnecting', retryCount: 0, category: 'retry' }));
+			scheduleReconnect(0);
+		},
+
+		/** Reset to initial connecting state and cancel pending timers. */
+		reset() {
+			lifecycleEpoch += 1;
+			clearTimer();
+			reconnectInFlight = false;
+			disconnectObservedDuringAttempt = false;
+			set({
+				state: isOnline ? 'connecting' : 'offline',
+				retryCount: 0,
+				lastError: null,
+				category: null
+			});
+		}
+	};
 }
 
 export const connection = createConnectionStore();

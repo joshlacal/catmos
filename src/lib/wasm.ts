@@ -1,30 +1,56 @@
 /**
- * catmos WASM bridge — Unified API surface for Tauri desktop and browser WASM.
+ * catmos WASM bridge: unified API surface for Tauri desktop and browser WASM.
  *
  * Detects runtime environment via `__TAURI_INTERNALS__` on window.
- * - Tauri desktop: routes calls through `@tauri-apps/api/core` invoke()
- * - Browser: routes calls through a Web Worker (comlink) so that WASM gets
- *   OPFS Synchronous Access Handle for MLS SQLite crypto.
- *
- * Session credentials (did, token) live in sessionStorage
- * on the main thread (cleared on tab close to limit XSS exposure).
- * MLS DB encryption key and content root key live exclusively in durable localStorage
- * and are bound to the DID-scoped CleanStorageRecord.
- * Credential keys are namespaced by DID to prevent data leakage when multiple
- * users log in on the same browser. The Worker receives them via explicit
- * setAuth / init calls.
+ * - Tauri desktop: routes calls through lazy `@tauri-apps/api/core` invoke()
+ * - Browser: routes calls through a Web Worker (comlink) so WASM gets OPFS
+ *   Synchronous Access Handle for MLS SQLite crypto.
+ * - Dev mode (`import.meta.env.DEV` only): optionally delegates to a registered
+ *   in-memory DevTransport so UI verification runs interactively without OAuth
+ *   or OPFS. All dev hooks are dead-code-eliminated in production builds.
  */
 
-// Re-export all types from tauri.ts (canonical type definitions)
 export type {
 	Conversation,
+	ConversationView,
+	ConversationMember,
 	Message,
+	MessageView,
+	MessageStatus,
 	ImageAttachment,
 	AudioAttachment,
 	PreparedImageUpload,
+	ReplyReference,
+	ReactionView,
 	ReactionEvent,
 	TypingEvent,
 	GroupResetEvent,
+	AuthState,
+	UserInfo,
+	GroupMember,
+	MemberView,
+	ProfileView,
+	SearchResult,
+	SearchHit,
+	OptInStatus,
+	GroupMetadataView,
+	BootstrappedGroupMetadata,
+	PreparedGatewayRequest,
+	GatewayResponse,
+	CleanStorageRecord,
+	QuarantineReasonTag,
+	QuarantineExitTag,
+	QuarantineEnteredEvent,
+	QuarantineClearedEvent,
+	QuarantineState,
+	NormalizedWsStatus,
+	RawWsStatus
+} from './types';
+
+import type {
+	Conversation,
+	Message,
+	ImageAttachment,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -32,27 +58,13 @@ export type {
 	SearchHit,
 	OptInStatus,
 	GroupMetadataView,
-	QuarantineReasonTag,
-	QuarantineExitTag,
-	QuarantineEnteredEvent,
-	QuarantineClearedEvent,
-	QuarantineState
-} from './tauri';
-
-import type {
-	Conversation,
-	Message,
-	ImageAttachment,
-	AudioAttachment,
-	PreparedImageUpload,
-	AuthState,
-	GroupMember,
-	ProfileView,
-	SearchResult,
-	SearchHit,
-	OptInStatus,
-	GroupMetadataView
-} from './tauri';
+	BootstrappedGroupMetadata,
+	PreparedGatewayRequest,
+	GatewayResponse,
+	CleanStorageRecord,
+	QuarantineState,
+	NormalizedWsStatus
+} from './types';
 
 import { wrap, proxy, type Remote } from 'comlink';
 import type { WorkerApi } from './mls-worker';
@@ -76,16 +88,241 @@ declare global {
 
 /**
  * True when running inside Tauri desktop shell.
- * Evaluated once at module load — safe because SSR is disabled (`ssr = false`).
+ * Evaluated once at module load (SSR is disabled).
  */
 export const isTauri: boolean =
 	typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 // ---------------------------------------------------------------------------
+// Nest BFF URL (configurable via VITE_NEST_URL)
+// ---------------------------------------------------------------------------
+
+export const NEST_URL: string = (() => {
+	const configured =
+		typeof import.meta !== 'undefined' && import.meta.env
+			? (import.meta.env.VITE_NEST_URL as string | undefined)
+			: undefined;
+	if (typeof configured === 'string' && configured.trim().length > 0) {
+		return configured.trim().replace(/\/+$/, '');
+	}
+	return 'https://api.catbird.blue';
+})();
+
+// ---------------------------------------------------------------------------
+// WS status normalization
+// ---------------------------------------------------------------------------
+
+export function normalizeWsStatus(raw: unknown): NormalizedWsStatus {
+	if (typeof raw === 'string') {
+		const lower = raw.toLowerCase();
+		if (lower === 'connected' || lower === 'open') {
+			return { type: 'connected' };
+		}
+		if (lower === 'disconnected' || lower === 'closed') {
+			return { type: 'disconnected', reason: raw };
+		}
+		return { type: 'error', reason: raw };
+	}
+	if (raw && typeof raw === 'object') {
+		const obj = raw as { type?: unknown; reason?: unknown };
+		const typeStr = typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
+		const reasonStr = typeof obj.reason === 'string' ? obj.reason : undefined;
+		if (typeStr === 'connected' || typeStr === 'open') {
+			return { type: 'connected' };
+		}
+		if (typeStr === 'disconnected' || typeStr === 'closed') {
+			return {
+				type: 'disconnected',
+				reason: reasonStr ?? (typeof obj.type === 'string' ? obj.type : undefined)
+			};
+		}
+		return {
+			type: 'error',
+			reason: reasonStr ?? (typeof obj.type === 'string' ? obj.type : 'Connection error')
+		};
+	}
+	return { type: 'error', reason: 'Unknown connection status' };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-prod-leak DEV transport hook
+// ---------------------------------------------------------------------------
+
+export interface CatmosApi {
+	initWasm: (did?: string) => Promise<void>;
+	startLogin: (identifier: string) => Promise<void>;
+	completeLogin: (sessionId: string) => Promise<AuthState>;
+	setAuth: (did: string, token: string) => Promise<void>;
+	clearAuth: () => Promise<void>;
+	tryRestoreSession: () => Promise<AuthState | null>;
+	logout: () => Promise<void>;
+	resetCleanStorage: (did?: string) => Promise<void>;
+	replenishKeyPackages: () => Promise<void>;
+	runDeferredRecovery: () => Promise<unknown>;
+	stopBackgroundTasks: () => Promise<void>;
+	getConversations: () => Promise<Conversation[]>;
+	createGroup: (name: string, memberDids: string[], description?: string) => Promise<Conversation>;
+	subscribeConversation: (
+		conversationId: string,
+		onMessage?: (msg: unknown) => void,
+		onEvent?: (event: unknown) => void,
+		onStatus?: (status: NormalizedWsStatus) => void,
+		cursor?: string
+	) => Promise<void>;
+	unsubscribeConversation: (conversationId: string) => Promise<void>;
+	subscribeAllEvents: () => Promise<void>;
+	unsubscribeAllEvents: () => Promise<void>;
+	sendMessage: (conversationId: string, content: string) => Promise<Message>;
+	sendImage: (
+		conversationId: string,
+		content: string,
+		data: Uint8Array,
+		contentType: string,
+		width: number,
+		height: number,
+		altText?: string
+	) => Promise<Message>;
+	getMessages: (conversationId: string, before?: string) => Promise<Message[]>;
+	getImageAttachment: (image: ImageAttachment) => Promise<string>;
+	fetchNewMessages: (conversationId: string) => Promise<Message[]>;
+	sendReaction: (
+		conversationId: string,
+		messageId: string,
+		emoji: string,
+		action: 'add' | 'remove'
+	) => Promise<void>;
+	sendTyping: (conversationId: string, isTyping: boolean) => Promise<void>;
+	updateCursor: (conversationId: string, cursor: string) => Promise<void>;
+	addGroupMembers: (conversationId: string, memberDids: string[]) => Promise<void>;
+	getGroupMembers: (conversationId: string) => Promise<GroupMember[]>;
+	promoteMember: (conversationId: string, targetDid: string) => Promise<void>;
+	demoteMember: (conversationId: string, targetDid: string) => Promise<void>;
+	removeGroupMember: (conversationId: string, targetDid: string) => Promise<void>;
+	getProfiles: (dids: string[]) => Promise<ProfileView[]>;
+	searchUsers: (query: string) => Promise<SearchResult[]>;
+	searchMessages: (query: string) => Promise<SearchHit[]>;
+	checkOptInStatus: (dids: string[]) => Promise<OptInStatus[]>;
+	getGroupMetadata: (conversationId: string) => Promise<GroupMetadataView | null>;
+	bootstrapGroupMetadata: (groupIdHex: string) => Promise<BootstrappedGroupMetadata | null>;
+	republishMetadataAfterReset: (
+		newGroupIdHex: string,
+		resetGeneration?: number,
+		conversationId?: string
+	) => Promise<unknown>;
+	leaveConversation: (conversationId: string) => Promise<void>;
+	updateGroupMetadata: (
+		conversationId: string,
+		name?: string,
+		description?: string,
+		avatarHash?: string,
+		avatarBlobLocator?: string,
+		avatarContentType?: string,
+		avatarBytes?: Uint8Array
+	) => Promise<void>;
+	resetGroup: (conversationId: string, reason?: string) => Promise<Record<string, unknown>>;
+	reportSpam: (conversationId: string, reportedDid: string, reason?: string) => Promise<void>;
+	createBlock: (targetDid: string) => Promise<void>;
+	listOwnBlocks: () => Promise<Set<string>>;
+	isVoiceSupported: () => Promise<boolean>;
+	sendVoice: (
+		conversationId: string,
+		audioData: Uint8Array,
+		contentType: string,
+		durationMs: number,
+		waveform: number[],
+		transcript?: string
+	) => Promise<Message>;
+	fetchAndDecryptBlob: (
+		blobId: string,
+		key: Uint8Array,
+		iv: Uint8Array,
+		sha256: string
+	) => Promise<Uint8Array>;
+	getQuarantineState: (conversationId: string) => Promise<QuarantineState | null>;
+	confirmManualReset: (conversationId: string) => Promise<void>;
+}
+
+export type DevTransport = Partial<CatmosApi>;
+
+type DevEventHandler = (payload: unknown) => void;
+interface DevSubCallbacks {
+	onMessage?: (msg: unknown) => void;
+	onEvent?: (event: unknown) => void;
+	onStatus?: (status: NormalizedWsStatus) => void;
+}
+
+let _devTransport: DevTransport | null = null;
+const _devEventListeners = new Map<string, Set<DevEventHandler>>();
+const _devSubCallbacks = new Map<string, DevSubCallbacks>();
+
+/**
+ * Register a DEV-only transport override.
+ * In production builds (`!import.meta.env.DEV`), this is a dead no-op so
+ * Rollup tree-shakes 100% of dev harness code.
+ */
+export function registerDevTransport(transport: DevTransport | null): void {
+	if (import.meta.env.DEV) {
+		_devTransport = transport;
+		if (!transport) {
+			_devSubCallbacks.clear();
+		}
+	}
+}
+
+/** Return the active DEV transport override, or `null` in production. */
+export function getActiveDevTransport(): DevTransport | null {
+	if (import.meta.env.DEV) {
+		return _devTransport;
+	}
+	return null;
+}
+
+/**
+ * Emit a simulated live event to `listenForEvent` subscribers and active
+ * per-conversation subscription callbacks (DEV-only no-op in production).
+ */
+export function emitDevEvent(name: string, payload: unknown): void {
+	if (import.meta.env.DEV) {
+		const listeners = _devEventListeners.get(name);
+		if (listeners) {
+			for (const handler of Array.from(listeners)) {
+				try {
+					handler(payload);
+				} catch (err) {
+					console.error(`[catmos:dev] event listener error for "${name}":`, err);
+				}
+			}
+		}
+
+		if (name === 'mls-incoming-message' && payload && typeof payload === 'object') {
+			const msg = payload as { conversationId?: string };
+			if (msg.conversationId) {
+				_devSubCallbacks.get(msg.conversationId)?.onMessage?.(payload);
+			}
+		} else if (name === 'mls-reaction-event' && payload && typeof payload === 'object') {
+			const ev = payload as { conversationId?: string };
+			if (ev.conversationId) {
+				_devSubCallbacks.get(ev.conversationId)?.onEvent?.({ type: 'reaction', data: payload });
+			}
+		} else if (name === 'mls-typing-event' && payload && typeof payload === 'object') {
+			const ev = payload as { conversationId?: string };
+			if (ev.conversationId) {
+				_devSubCallbacks.get(ev.conversationId)?.onEvent?.({ type: 'typing', data: payload });
+			}
+		} else if (name === 'mls-ws-status') {
+			const normalized = normalizeWsStatus(payload);
+			for (const callbacks of _devSubCallbacks.values()) {
+				callbacks.onStatus?.(normalized);
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Backend loaders (lazy, cached)
 // ---------------------------------------------------------------------------
 
-/** Lazily import Tauri invoke — only pulled in when running in Tauri. */
+/** Lazily import Tauri invoke only when running inside Tauri desktop. */
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 	const { invoke } = await import('@tauri-apps/api/core');
 	return invoke<T>(cmd, args);
@@ -113,13 +350,20 @@ function terminateWorker(): void {
 	_worker = null;
 }
 
+/**
+ * Terminate the browser MLS worker immediately (used on tab-lock eviction to
+ * prevent split-brain OPFS/MLS writes across tabs).
+ */
+export function terminateMlsWorker(): void {
+	stopKeyPackageReplenishment();
+	terminateWorker();
+	_activeDid = null;
+}
+
 // ---------------------------------------------------------------------------
 // Clean storage constants & generation derivation
 // ---------------------------------------------------------------------------
 
-// The generation pin itself lives in ./stores/cursors (a leaf module with no
-// imports) so cursor keys, the tab lock name, and MLS storage coordinates can
-// never drift onto different generations.
 export { CLEAN_STORAGE_SUFFIX, SS_ACTIVE_DID };
 export const CLEAN_STORAGE_GENERATION_TOKEN = `mls-state${CLEAN_STORAGE_SUFFIX}`;
 export const CONTENT_ROOT_PREFIX = 'mls.content.root.';
@@ -127,11 +371,6 @@ const LEGACY_CLEAN_STORAGE_SUFFIX = '-clean-v2-openmls-v09';
 
 /**
  * One-shot removal of the previous storage generation's keys.
- *
- * Two guards keep this off the live generation, whose keys end in
- * `-device-identity-v1`: the `endsWith` test for suffixed keys, and the trailing
- * `:` on the cursor prefix, since a cursor key carries its suffix mid-key.
- * Reverse order: removing index i only shifts down already-visited indices.
  */
 function purgeLegacyCleanStorage(storage: Storage): void {
 	for (let index = storage.length - 1; index >= 0; index -= 1) {
@@ -154,29 +393,11 @@ if (!isTauri && typeof window !== 'undefined') {
 	purgeLegacyCleanStorage(sessionStorage);
 }
 
-export interface CleanStorageRecord {
-	generation: string;
-	normalizedDid: string;
-	didDigest: string;
-	storagePrefix: string;
-	dbPrefix: string;
-	dbIdentity: string;
-	mlsDbKeyLabel: string;
-	mlsDbKeyVerifier: string;
-	contentRootKeyLabel: string;
-	contentRootKeyVerifier: string;
-	creatorToken: string;
-	state: 'creating' | 'complete';
-	createdAt: number;
-	completedAt?: number;
-}
-
 /** Return a per-DID namespaced key for browser storage. */
 export function didKey(did: string, suffix: string): string {
 	return `catbird_mls:${did}:${suffix}${CLEAN_STORAGE_SUFFIX}`;
 }
 
-/** localStorage read that yields null when there is no window (SSR). */
 function localGet(key: string): string | null {
 	return typeof window === 'undefined' ? null : localStorage.getItem(key);
 }
@@ -253,6 +474,7 @@ let _activeDid: string | null = null;
 let _lastAttemptedDid: string | null = null;
 
 export async function ensureMlsInitialized(did: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport) return;
 	if (isTauri) return;
 	const {
 		normalizedDid,
@@ -443,26 +665,15 @@ export async function ensureMlsInitialized(did: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Nest BFF URL
-// ---------------------------------------------------------------------------
-
-/** Nest BFF gateway URL — resolve from current hostname. */
-const NEST_URL = (() => {
-	if (typeof window === 'undefined') return 'https://api.catbird.blue';
-	const { hostname } = window.location;
-	if (hostname === 'catmos.catbird.blue') return 'https://api.catbird.blue';
-	// Cloudflare Pages previews and localhost use dev API
-	return 'https://api.catbird.blue';
-})();
-
-// ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
 
-/**
- * Initialize the WASM Worker with MLS config and verify clean storage.
- */
+/** Initialize the WASM Worker with MLS config and verify clean storage. */
 export async function initWasm(did?: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.initWasm) {
+		return _devTransport.initWasm(did);
+	}
+	if (import.meta.env.DEV && _devTransport) return;
 	if (isTauri) return;
 	if (did) {
 		await ensureMlsInitialized(did);
@@ -475,36 +686,56 @@ export async function initWasm(did?: string): Promise<void> {
 	}
 	getWorker();
 }
+
 // ---------------------------------------------------------------------------
-// Event listeners (Tauri IPC events on desktop, no-op in browser)
+// Event listeners (Tauri IPC events on desktop, DEV event bus in dev mode)
 // ---------------------------------------------------------------------------
 
 export async function listenForEvent<T>(
 	event: string,
 	handler: (payload: T) => void
 ): Promise<() => void> {
+	const cleanups: Array<() => void> = [];
+
+	if (import.meta.env.DEV) {
+		const wrapped = handler as DevEventHandler;
+		let set = _devEventListeners.get(event);
+		if (!set) {
+			set = new Set();
+			_devEventListeners.set(event, set);
+		}
+		set.add(wrapped);
+		cleanups.push(() => {
+			const listeners = _devEventListeners.get(event);
+			listeners?.delete(wrapped);
+			if (listeners && listeners.size === 0) {
+				_devEventListeners.delete(event);
+			}
+		});
+	}
+
 	if (isTauri) {
 		const { listen } = await import('@tauri-apps/api/event');
-		return listen<T>(event, (e) => handler(e.payload));
+		const unlisten = await listen<T>(event, (e) => handler(e.payload));
+		cleanups.push(unlisten);
 	}
-	return () => {};
-}
 
-// ---------------------------------------------------------------------------
-// Auth
-// ---------------------------------------------------------------------------
+	return () => {
+		for (const cleanup of cleanups) {
+			cleanup();
+		}
+	};
+}
 
 // ---------------------------------------------------------------------------
 // Browser session storage helpers (per-DID namespace isolation)
 // ---------------------------------------------------------------------------
 
-/** Persist auth credentials in sessionStorage, namespaced by DID. */
 function persistBrowserAuth(did: string, sessionId: string): void {
 	sessionStorage.setItem(SS_ACTIVE_DID, did);
 	sessionStorage.setItem(didKey(did, 'session_id'), sessionId);
 }
 
-/** Read stored session for the active DID. Returns null if nothing saved. */
 function readBrowserAuth(): { did: string; sessionId: string } | null {
 	const did = sessionStorage.getItem(SS_ACTIVE_DID);
 	if (!did) return null;
@@ -513,7 +744,6 @@ function readBrowserAuth(): { did: string; sessionId: string } | null {
 	return { did, sessionId };
 }
 
-/** Clear the active DID's credentials from sessionStorage. */
 function clearBrowserAuth(): void {
 	const did = sessionStorage.getItem(SS_ACTIVE_DID);
 	if (did) {
@@ -522,7 +752,14 @@ function clearBrowserAuth(): void {
 	sessionStorage.removeItem(SS_ACTIVE_DID);
 }
 
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
 export async function startLogin(identifier: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.startLogin) {
+		return _devTransport.startLogin(identifier);
+	}
 	if (isTauri) {
 		return tauriInvoke('start_login', { identifier });
 	}
@@ -543,6 +780,11 @@ export async function startLogin(identifier: string): Promise<void> {
 }
 
 export async function completeLogin(sessionId: string): Promise<AuthState> {
+	if (import.meta.env.DEV && _devTransport?.completeLogin) {
+		const state = await _devTransport.completeLogin(sessionId);
+		setAuthoritativeActiveDid(state.did);
+		return state;
+	}
 	if (isTauri) {
 		const state = await tauriInvoke<AuthState>('complete_login', { sessionId });
 		setAuthoritativeActiveDid(state.did);
@@ -556,15 +798,12 @@ export async function completeLogin(sessionId: string): Promise<AuthState> {
 	const did: string = info.did;
 	const handle: string = info.handle ?? did;
 
-	// Ensure MLS DB is initialized under Web Lock for this DID
 	await ensureMlsInitialized(did);
 
-	// Push credentials to Worker and run MLS setup
 	const w = getWorker();
 	await w.setAuth(did, sessionId);
 	await w.setup();
 
-	// Persist session on main thread only after clean init & setup succeed
 	persistBrowserAuth(did, sessionId);
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
@@ -572,23 +811,17 @@ export async function completeLogin(sessionId: string): Promise<AuthState> {
 	return { did, handle };
 }
 
-/**
- * Set auth credentials for the WASM MLS module.
- * Called by catmos's auth store after completing OAuth.
- */
 export async function setAuth(did: string, token: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.setAuth) {
+		return _devTransport.setAuth(did, token);
+	}
 	if (isTauri) return;
 	await ensureMlsInitialized(did);
 	const w = getWorker();
 	await w.setAuth(did, token);
 	persistBrowserAuth(did, token);
 }
-/**
- * Install a browser-owned non-exporting Ed25519 signer for canonical chat
- * preparation. The CryptoKey is passed to the worker as a structured-clone
- * handle and never converted to private key bytes. WASM receives only the
- * public binding and a callback that returns a 64-byte signature.
- */
+
 export async function installBrowserSigner(params: {
 	actorDid: string;
 	deviceId: string;
@@ -611,7 +844,6 @@ export async function installBrowserSigner(params: {
 	);
 }
 
-/** Prepare an unsigned generated clean-chat request without returning auth. */
 export async function prepareUnsignedRequest(
 	operation: string,
 	requestJson: string
@@ -620,20 +852,6 @@ export async function prepareUnsignedRequest(
 	return getWorker().prepareUnsignedRequest(operation, requestJson);
 }
 
-export interface PreparedGatewayRequest {
-	operation: string;
-	method: string;
-	path: string;
-	body?: string;
-}
-
-export interface GatewayResponse {
-	status: number;
-	contentType?: string | null;
-	body: string;
-}
-
-/** Prepare a signed generated clean-chat request through the worker WASM. */
 export async function prepareSignedRequest(
 	operation: string,
 	requestJson: string
@@ -642,10 +860,6 @@ export async function prepareSignedRequest(
 	return getWorker().prepareSignedRequest(operation, requestJson);
 }
 
-/**
- * Submit an exact WASM-prepared request over the opaque session transport.
- * Fenced to the active session DID; verifies that session has not switched.
- */
 export async function submitPreparedRequest(
 	prepared: PreparedGatewayRequest,
 	expectedDid?: string
@@ -676,7 +890,6 @@ export async function submitPreparedRequest(
 		body: prepared.body
 	});
 
-	// Re-verify session has not changed while request was in-flight
 	const current = readBrowserAuth();
 	if (!current || current.did !== saved.did || current.sessionId !== saved.sessionId) {
 		throw new Error('Session changed during request execution');
@@ -692,16 +905,25 @@ export async function submitPreparedRequest(
 	};
 }
 
-/**
- * Clear auth credentials from the WASM MLS module.
- */
 export async function clearAuth(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.clearAuth) {
+		return _devTransport.clearAuth();
+	}
 	if (isTauri) return;
 	await getWorker().clearAuth();
 	clearBrowserAuth();
 }
 
 export async function tryRestoreSession(): Promise<AuthState | null> {
+	if (import.meta.env.DEV && _devTransport?.tryRestoreSession) {
+		const state = await _devTransport.tryRestoreSession();
+		if (state?.did) {
+			setAuthoritativeActiveDid(state.did);
+		} else {
+			clearAuthoritativeActiveDid();
+		}
+		return state;
+	}
 	if (isTauri) {
 		const state = await tauriInvoke<AuthState | null>('try_restore_session');
 		if (state?.did) {
@@ -727,15 +949,12 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 	}
 	const info = await resp.json();
 
-	// Ensure MLS DB is initialized under Web Lock for this DID
 	await ensureMlsInitialized(info.did);
 
-	// Push restored credentials to Worker
 	const w = getWorker();
 	await w.setAuth(info.did, sessionId);
 	await w.setup();
 
-	// Replenish key packages (setup skips upload on returning sessions)
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
 
@@ -743,6 +962,11 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 }
 
 export async function logout(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.logout) {
+		clearBrowserAuth();
+		clearAuthoritativeActiveDid();
+		return _devTransport.logout();
+	}
 	if (isTauri) {
 		clearAuthoritativeActiveDid();
 		return tauriInvoke('logout');
@@ -750,7 +974,10 @@ export async function logout(): Promise<void> {
 
 	stopKeyPackageReplenishment();
 	try {
-		if (_worker) await _worker.clearAuth();
+		if (_worker) {
+			await _worker.stopBackgroundTasks().catch(() => {});
+			await _worker.clearAuth();
+		}
 	} finally {
 		// clearBrowserAuth() looks the credential key up via SS_ACTIVE_DID, so the
 		// credential must be cleared before the active DID is dropped.
@@ -761,12 +988,10 @@ export async function logout(): Promise<void> {
 	}
 }
 
-/**
- * Explicit reset of Clean Chat / OpenMLS 0.9 browser storage.
- * Awaits worker reset & OPFS database unlink, terminates the worker,
- * clears exact clean keys for the bound DID, and deletes the initialization record marker last.
- */
 export async function resetCleanStorage(did?: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.resetCleanStorage) {
+		return _devTransport.resetCleanStorage(did);
+	}
 	if (isTauri) return;
 
 	const restartReplenishmentOnFailure = stopKeyPackageReplenishment();
@@ -794,11 +1019,10 @@ export async function resetCleanStorage(did?: string): Promise<void> {
 	} = await deriveDidStorageCoordinates(targetDid);
 
 	await withMlsLock(async () => {
-		// Reset is the gate: a busy Rust database lease rejects before auth,
-		// content-key, signer, or OPFS state is changed.
 		const w = getWorker();
 		try {
 			await w.resetCleanStorage({
+				baseUrl: NEST_URL,
 				storagePrefix,
 				dbPrefix,
 				boundDid: normalizedDid
@@ -812,7 +1036,6 @@ export async function resetCleanStorage(did?: string): Promise<void> {
 		_activeDid = null;
 		_lastAttemptedDid = null;
 
-		// Delete exact keys for this DID ONLY
 		if (typeof window !== 'undefined') {
 			localStorage.removeItem(contentRootKeyLabel);
 			localStorage.removeItem(mlsDbKeyLabel);
@@ -820,7 +1043,6 @@ export async function resetCleanStorage(did?: string): Promise<void> {
 			sessionStorage.removeItem(didKey(normalizedDid, 'session_id'));
 			sessionStorage.removeItem(didKey(normalizedDid, 'mls_db_key'));
 
-			// Exact cursor cleanup via cursor registry (no Storage enumeration)
 			clearAllCursorsForDid(normalizedDid);
 
 			if (sessionStorage.getItem(SS_ACTIVE_DID) === normalizedDid) {
@@ -834,13 +1056,16 @@ export async function resetCleanStorage(did?: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Key package replenishment (browser only)
+// Background tasks, deferred recovery & key package replenishment
 // ---------------------------------------------------------------------------
 
 let _replenishInterval: ReturnType<typeof setInterval> | null = null;
 
-/** Replenish MLS key packages if running low. No-op in Tauri (desktop has its own monitor). */
 export async function replenishKeyPackages(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.replenishKeyPackages) {
+		return _devTransport.replenishKeyPackages();
+	}
+	if (import.meta.env.DEV && _devTransport) return;
 	if (isTauri) return;
 	const w = getWorker();
 	try {
@@ -850,7 +1075,6 @@ export async function replenishKeyPackages(): Promise<void> {
 	}
 }
 
-/** Start periodic key package replenishment (every 5 minutes). */
 function startKeyPackageReplenishment(): void {
 	if (_replenishInterval) return;
 	_replenishInterval = setInterval(() => {
@@ -858,7 +1082,6 @@ function startKeyPackageReplenishment(): void {
 	}, 5 * 60 * 1000);
 }
 
-/** Stop periodic replenishment; returns whether it had been running. */
 function stopKeyPackageReplenishment(): boolean {
 	if (!_replenishInterval) return false;
 	clearInterval(_replenishInterval);
@@ -866,11 +1089,41 @@ function stopKeyPackageReplenishment(): boolean {
 	return true;
 }
 
+/**
+ * Run an on-demand deferred-recovery pass (e.g. on `visibilitychange === 'visible'`).
+ */
+export async function runDeferredRecovery(): Promise<unknown> {
+	if (import.meta.env.DEV && _devTransport?.runDeferredRecovery) {
+		return _devTransport.runDeferredRecovery();
+	}
+	if (import.meta.env.DEV && _devTransport) {
+		return { touched: 0 };
+	}
+	if (isTauri) {
+		return { touched: 0 };
+	}
+	if (!_worker) return { touched: 0 };
+	return _worker.runDeferredRecovery();
+}
+
+/** Stop crate-owned background tasks in the browser worker (no-op in Tauri). */
+export async function stopBackgroundTasks(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.stopBackgroundTasks) {
+		return _devTransport.stopBackgroundTasks();
+	}
+	if (isTauri) return;
+	if (!_worker) return;
+	await _worker.stopBackgroundTasks();
+}
+
 // ---------------------------------------------------------------------------
 // Conversations
 // ---------------------------------------------------------------------------
 
 export async function getConversations(): Promise<Conversation[]> {
+	if (import.meta.env.DEV && _devTransport?.getConversations) {
+		return _devTransport.getConversations();
+	}
 	if (isTauri) {
 		return tauriInvoke('get_conversations');
 	}
@@ -883,22 +1136,56 @@ export async function createGroup(
 	memberDids: string[],
 	description?: string
 ): Promise<Conversation> {
+	if (import.meta.env.DEV && _devTransport?.createGroup) {
+		return _devTransport.createGroup(name, memberDids, description);
+	}
 	if (isTauri) {
 		return tauriInvoke('create_group', { name, memberDids, description });
 	}
-	// Ensure fresh key packages before group creation
 	await replenishKeyPackages();
 	const w = getWorker();
-	return w.createConversation(name, memberDids) as Promise<Conversation>;
+	const created = (await w.createConversation(name, memberDids)) as Conversation;
+	const trimmedDesc = description?.trim();
+	if (trimmedDesc && created?.id) {
+		try {
+			await w.updateGroupMetadata(created.id, name, trimmedDesc, null, null, null);
+		} catch (err) {
+			console.warn('[catmos] Failed to persist initial group description:', err);
+		}
+		return { ...created, description: created.description ?? trimmedDesc };
+	}
+	return created;
 }
 
 export async function subscribeConversation(
 	conversationId: string,
 	onMessage?: (msg: unknown) => void,
 	onEvent?: (event: unknown) => void,
-	onStatus?: (status: unknown) => void,
+	onStatus?: (status: NormalizedWsStatus) => void,
 	cursor?: string
 ): Promise<void> {
+	const wrappedStatus = onStatus
+		? (raw: unknown) => onStatus(normalizeWsStatus(raw))
+		: undefined;
+
+	if (import.meta.env.DEV && _devTransport) {
+		_devSubCallbacks.set(conversationId, {
+			onMessage,
+			onEvent,
+			onStatus: wrappedStatus
+		});
+		if (_devTransport.subscribeConversation) {
+			return _devTransport.subscribeConversation(
+				conversationId,
+				onMessage,
+				onEvent,
+				wrappedStatus,
+				cursor
+			);
+		}
+		wrappedStatus?.({ type: 'connected' });
+		return;
+	}
 	if (isTauri) {
 		return tauriInvoke('subscribe_conversation', { conversationId, cursor });
 	}
@@ -907,33 +1194,44 @@ export async function subscribeConversation(
 		conversationId,
 		proxy(onMessage ?? (() => {})),
 		proxy(onEvent ?? (() => {})),
-		proxy(onStatus ?? (() => {})),
+		proxy(wrappedStatus ?? (() => {})),
 		cursor
 	);
 }
 
 export async function unsubscribeConversation(conversationId: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport) {
+		_devSubCallbacks.delete(conversationId);
+		if (_devTransport.unsubscribeConversation) {
+			return _devTransport.unsubscribeConversation(conversationId);
+		}
+		return;
+	}
 	if (isTauri) {
 		return tauriInvoke('unsubscribe_conversation', { conversationId });
 	}
-	const w = getWorker();
-	await w.unsubscribe(conversationId);
+	if (!_worker) return;
+	await _worker.unsubscribe(conversationId);
 }
 
-/**
- * Open a global WebSocket that receives events for every conversation the
- * signed-in user belongs to. Only supported on Tauri — the WASM target still
- * relies on per-convo subscriptions. Call once after login.
- */
 export async function subscribeAllEvents(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.subscribeAllEvents) {
+		return _devTransport.subscribeAllEvents();
+	}
+	if (import.meta.env.DEV && _devTransport) return;
 	if (isTauri) {
 		return tauriInvoke('subscribe_all_events');
 	}
-	// Browser/WASM: no-op for now. Per-convo subscribe still works; full
-	// parity is tracked separately.
 }
 
 export async function unsubscribeAllEvents(): Promise<void> {
+	if (import.meta.env.DEV && _devTransport) {
+		_devSubCallbacks.clear();
+		if (_devTransport.unsubscribeAllEvents) {
+			return _devTransport.unsubscribeAllEvents();
+		}
+		return;
+	}
 	if (isTauri) {
 		return tauriInvoke('unsubscribe_all_events');
 	}
@@ -944,6 +1242,9 @@ export async function unsubscribeAllEvents(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export async function sendMessage(conversationId: string, content: string): Promise<Message> {
+	if (import.meta.env.DEV && _devTransport?.sendMessage) {
+		return _devTransport.sendMessage(conversationId, content);
+	}
 	if (isTauri) {
 		return tauriInvoke('send_message', { conversationId, content });
 	}
@@ -960,6 +1261,17 @@ export async function sendImage(
 	height: number,
 	altText?: string
 ): Promise<Message> {
+	if (import.meta.env.DEV && _devTransport?.sendImage) {
+		return _devTransport.sendImage(
+			conversationId,
+			content,
+			data,
+			contentType,
+			width,
+			height,
+			altText
+		);
+	}
 	if (isTauri) {
 		return tauriInvoke('send_image', {
 			conversationId,
@@ -972,10 +1284,21 @@ export async function sendImage(
 		});
 	}
 	const w = getWorker();
-	return w.sendImage(conversationId, content, data, contentType, width, height, altText) as Promise<Message>;
+	return w.sendImage(
+		conversationId,
+		content,
+		data,
+		contentType,
+		width,
+		height,
+		altText
+	) as Promise<Message>;
 }
 
 export async function getMessages(conversationId: string, before?: string): Promise<Message[]> {
+	if (import.meta.env.DEV && _devTransport?.getMessages) {
+		return _devTransport.getMessages(conversationId, before);
+	}
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before });
 	}
@@ -983,9 +1306,13 @@ export async function getMessages(conversationId: string, before?: string): Prom
 	return w.getMessages(conversationId, before) as Promise<Message[]>;
 }
 
-export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment
-): Promise<string> {
+export async function getImageAttachment(image: ImageAttachment): Promise<string> {
+	if (import.meta.env.DEV && _devTransport?.getImageAttachment) {
+		return _devTransport.getImageAttachment(image);
+	}
+	if (image.localUrl) {
+		return image.localUrl;
+	}
 	if (isTauri) {
 		return tauriInvoke('get_image_attachment', {
 			blobId: image.blobId,
@@ -1006,6 +1333,9 @@ export async function getImageAttachment(
 }
 
 export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+	if (import.meta.env.DEV && _devTransport?.fetchNewMessages) {
+		return _devTransport.fetchNewMessages(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
@@ -1019,6 +1349,9 @@ export async function sendReaction(
 	emoji: string,
 	action: 'add' | 'remove'
 ): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.sendReaction) {
+		return _devTransport.sendReaction(conversationId, messageId, emoji, action);
+	}
 	if (isTauri) {
 		return tauriInvoke('send_reaction', { conversationId, messageId, emoji, action });
 	}
@@ -1027,6 +1360,9 @@ export async function sendReaction(
 }
 
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.sendTyping) {
+		return _devTransport.sendTyping(conversationId, isTyping);
+	}
 	if (isTauri) {
 		return tauriInvoke('send_typing', { conversationId, isTyping });
 	}
@@ -1035,6 +1371,9 @@ export async function sendTyping(conversationId: string, isTyping: boolean): Pro
 }
 
 export async function updateCursor(conversationId: string, cursor: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.updateCursor) {
+		return _devTransport.updateCursor(conversationId, cursor);
+	}
 	if (isTauri) {
 		return tauriInvoke('update_cursor', { conversationId, cursor });
 	}
@@ -1047,6 +1386,9 @@ export async function updateCursor(conversationId: string, cursor: string): Prom
 // ---------------------------------------------------------------------------
 
 export async function addGroupMembers(conversationId: string, memberDids: string[]): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.addGroupMembers) {
+		return _devTransport.addGroupMembers(conversationId, memberDids);
+	}
 	if (isTauri) {
 		return tauriInvoke('add_group_members', { conversationId, memberDids });
 	}
@@ -1055,6 +1397,9 @@ export async function addGroupMembers(conversationId: string, memberDids: string
 }
 
 export async function getGroupMembers(conversationId: string): Promise<GroupMember[]> {
+	if (import.meta.env.DEV && _devTransport?.getGroupMembers) {
+		return _devTransport.getGroupMembers(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('get_group_members', { conversationId });
 	}
@@ -1063,6 +1408,9 @@ export async function getGroupMembers(conversationId: string): Promise<GroupMemb
 }
 
 export async function promoteMember(conversationId: string, targetDid: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.promoteMember) {
+		return _devTransport.promoteMember(conversationId, targetDid);
+	}
 	if (isTauri) {
 		return tauriInvoke('promote_member', { conversationId, targetDid });
 	}
@@ -1071,6 +1419,9 @@ export async function promoteMember(conversationId: string, targetDid: string): 
 }
 
 export async function demoteMember(conversationId: string, targetDid: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.demoteMember) {
+		return _devTransport.demoteMember(conversationId, targetDid);
+	}
 	if (isTauri) {
 		return tauriInvoke('demote_member', { conversationId, targetDid });
 	}
@@ -1082,6 +1433,9 @@ export async function removeGroupMember(
 	conversationId: string,
 	targetDid: string
 ): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.removeGroupMember) {
+		return _devTransport.removeGroupMember(conversationId, targetDid);
+	}
 	if (isTauri) {
 		return tauriInvoke('remove_group_member', { conversationId, targetDid });
 	}
@@ -1094,6 +1448,9 @@ export async function removeGroupMember(
 // ---------------------------------------------------------------------------
 
 export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
+	if (import.meta.env.DEV && _devTransport?.getProfiles) {
+		return _devTransport.getProfiles(dids);
+	}
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
@@ -1102,6 +1459,9 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
+	if (import.meta.env.DEV && _devTransport?.searchUsers) {
+		return _devTransport.searchUsers(query);
+	}
 	if (isTauri) {
 		return tauriInvoke('search_users', { query });
 	}
@@ -1109,30 +1469,48 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return w.searchUsers(query) as Promise<SearchResult[]>;
 }
 
+function extractPlainSearchText(raw: string): string {
+	if (!raw) return '';
+	const trimmed = raw.trim();
+	if (trimmed.startsWith('{')) {
+		try {
+			const parsed = JSON.parse(trimmed) as { text?: unknown };
+			if (typeof parsed.text === 'string') return parsed.text;
+		} catch {
+			// Not JSON
+		}
+	}
+	return raw;
+}
+
 export async function searchMessages(query: string): Promise<SearchHit[]> {
+	if (import.meta.env.DEV && _devTransport?.searchMessages) {
+		return _devTransport.searchMessages(query);
+	}
 	if (isTauri) {
 		return tauriInvoke('search_messages', { query });
 	}
-	// Web fallback: client-side search through loaded messages
 	const { get } = await import('svelte/store');
 	const { messages } = await import('$lib/stores/messages');
 	const { conversations } = await import('$lib/stores/conversations');
 	const state = get(messages);
 	const convoState = get(conversations);
-	const lowerQuery = query.toLowerCase();
+	const lowerQuery = query.trim().toLowerCase();
+	if (!lowerQuery) return [];
 	const hits: SearchHit[] = [];
 
 	for (const [conversationId, msgs] of state.byConversation) {
 		const convo = convoState.items.find((c) => c.id === conversationId);
 		const conversationName = convo?.displayName ?? conversationId;
 		for (const msg of msgs) {
-			if (msg.content.toLowerCase().includes(lowerQuery)) {
+			const plainContent = extractPlainSearchText(msg.content);
+			if (plainContent.toLowerCase().includes(lowerQuery)) {
 				hits.push({
 					messageId: msg.id,
 					conversationId,
 					conversationName,
 					senderDid: msg.senderDid,
-					content: msg.content,
+					content: plainContent,
 					timestamp: msg.timestamp
 				});
 			}
@@ -1145,6 +1523,9 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
+	if (import.meta.env.DEV && _devTransport?.checkOptInStatus) {
+		return _devTransport.checkOptInStatus(dids);
+	}
 	if (isTauri) {
 		return tauriInvoke('check_opt_in_status', { dids });
 	}
@@ -1159,6 +1540,9 @@ export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
 export async function getGroupMetadata(
 	conversationId: string
 ): Promise<GroupMetadataView | null> {
+	if (import.meta.env.DEV && _devTransport?.getGroupMetadata) {
+		return _devTransport.getGroupMetadata(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('get_group_metadata', { conversationId });
 	}
@@ -1166,8 +1550,6 @@ export async function getGroupMetadata(
 	const result = await w.getGroupMetadata(conversationId);
 	if (!result) return null;
 	const parsed = typeof result === 'string' ? JSON.parse(result) : result;
-	// MLS metadata cutover: WASM now returns `title` / `avatarBytesBase64`;
-	// remap to the legacy `GroupMetadataView` shape for shared UI compat.
 	if (parsed && typeof parsed === 'object') {
 		return {
 			name: parsed.title ?? parsed.name,
@@ -1178,47 +1560,47 @@ export async function getGroupMetadata(
 	return parsed;
 }
 
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
 export async function bootstrapGroupMetadata(
 	groupIdHex: string
-): Promise<{ title: string; description: string; avatarBytesBase64: string | null; avatarContentType: string | null; metadataVersion: number; epoch: number } | null> {
+): Promise<BootstrappedGroupMetadata | null> {
+	if (import.meta.env.DEV && _devTransport?.bootstrapGroupMetadata) {
+		return _devTransport.bootstrapGroupMetadata(groupIdHex);
+	}
 	if (isTauri) {
-		// Desktop already bootstraps inline via Rust. JS no-op.
 		return null;
 	}
 	const w = getWorker();
-	const result = await (w as unknown as {
-		bootstrapGroupMetadata: (g: string) => Promise<unknown>;
-	}).bootstrapGroupMetadata(groupIdHex);
-	return result as never;
+	return (await w.bootstrapGroupMetadata(groupIdHex)) as BootstrappedGroupMetadata | null;
 }
 
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
 export async function republishMetadataAfterReset(
 	newGroupIdHex: string,
-	resetGeneration?: number
+	resetGeneration?: number,
+	conversationId?: string
 ): Promise<unknown> {
+	if (import.meta.env.DEV && _devTransport?.republishMetadataAfterReset) {
+		return _devTransport.republishMetadataAfterReset(
+			newGroupIdHex,
+			resetGeneration,
+			conversationId
+		);
+	}
 	if (isTauri) {
-		return null;
+		if (!conversationId) return null;
+		return tauriInvoke('republish_group_metadata', {
+			conversationId,
+			newGroupId: newGroupIdHex,
+			resetGeneration: resetGeneration ?? 0
+		});
 	}
 	const w = getWorker();
-	return (w as unknown as {
-		republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-	}).republishMetadataAfterReset(newGroupIdHex, resetGeneration);
+	return w.republishMetadataAfterReset(newGroupIdHex, resetGeneration);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.leaveConversation) {
+		return _devTransport.leaveConversation(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('leave_conversation', { conversationId });
 	}
@@ -1232,15 +1614,23 @@ export async function updateGroupMetadata(
 	description?: string,
 	avatarHash?: string,
 	avatarBlobLocator?: string,
-	avatarContentType?: string
+	avatarContentType?: string,
+	avatarBytes?: Uint8Array
 ): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.updateGroupMetadata) {
+		return _devTransport.updateGroupMetadata(
+			conversationId,
+			name,
+			description,
+			avatarHash,
+			avatarBlobLocator,
+			avatarContentType,
+			avatarBytes
+		);
+	}
 	if (isTauri) {
-		// Tauri now uses Phase A.2 encrypted update — accepts avatar
-		// locator + content-type, not a content-addressed hash. Old
-		// callers passing only `avatarHash` get null avatar fields
-		// (rename / description still work; avatar must be uploaded
-		// via a separate flow once available on desktop).
 		void avatarHash;
+		void avatarBytes;
 		return tauriInvoke('update_group_metadata', {
 			conversationId,
 			name,
@@ -1249,31 +1639,15 @@ export async function updateGroupMetadata(
 			avatarContentType: avatarContentType ?? null
 		});
 	}
-	// MLS metadata cutover: WASM `update_group_metadata` takes the richer
-	// (title, description, avatarBlobLocator, avatarContentType, avatarBytes)
-	// shape. The legacy `avatarHash` arg was a content-addressed locator hint
-	// that's no longer meaningful — the encrypted blob path uses fresh UUID
-	// locators per upload. We pass it through as the locator so callers
-	// that still send a hash work, but new callers should pass the avatar
-	// bytes directly via the worker `updateGroupMetadata` method.
 	const w = getWorker();
-	void avatarHash;
-	await (w as unknown as {
-		updateGroupMetadata: (
-			c: string,
-			t: string | null,
-			d: string | null,
-			al: string | null,
-			act: string | null,
-			ab: Uint8Array | null
-		) => Promise<unknown>;
-	}).updateGroupMetadata(
+	const effectiveLocator = avatarBlobLocator ?? avatarHash ?? null;
+	await w.updateGroupMetadata(
 		conversationId,
 		name ?? null,
 		description ?? null,
-		null,
-		null,
-		null
+		effectiveLocator,
+		avatarContentType ?? null,
+		avatarBytes ?? null
 	);
 }
 
@@ -1285,11 +1659,23 @@ export async function resetGroup(
 	conversationId: string,
 	reason?: string
 ): Promise<Record<string, unknown>> {
+	if (import.meta.env.DEV && _devTransport?.resetGroup) {
+		return _devTransport.resetGroup(conversationId, reason);
+	}
 	if (isTauri) {
 		return tauriInvoke('reset_group', { conversationId, reason });
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+
+	const w = getWorker();
+	const hasSigner = await w.hasSignerBridge().catch(() => false);
+	if (!hasSigner) {
+		throw new Error(
+			'Group reset requires an active browser signer, which is not available in this browser build.'
+		);
+	}
+
 	const requestJson = JSON.stringify({
 		convoId: conversationId,
 		reason: reason ?? undefined
@@ -1314,6 +1700,9 @@ export async function reportSpam(
 	reportedDid: string,
 	reason?: string
 ): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.reportSpam) {
+		return _devTransport.reportSpam(conversationId, reportedDid, reason);
+	}
 	if (isTauri) {
 		return tauriInvoke('report_spam', { conversationId, reportedDid, reason });
 	}
@@ -1338,18 +1727,12 @@ export async function reportSpam(
 
 // ---------------------------------------------------------------------------
 // Blocks (app.bsky.graph.block)
-//
-// Both runtimes call `com.atproto.repo.createRecord` / `listRecords` via the
-// nest BFF. Browser mode uses the session bearer directly from sessionStorage;
-// Tauri mode routes through dedicated IPC commands that use the keychained
-// session on the Rust side.
 // ---------------------------------------------------------------------------
 
-/**
- * Publish an `app.bsky.graph.block` record for `targetDid`.
- * Uses `com.atproto.repo.createRecord` via the nest BFF. Returns the AT-URI.
- */
 export async function createBlock(targetDid: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.createBlock) {
+		return _devTransport.createBlock(targetDid);
+	}
 	if (isTauri) {
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
 		return;
@@ -1379,12 +1762,10 @@ export async function createBlock(targetDid: string): Promise<void> {
 	}
 }
 
-/**
- * List every DID currently blocked by the authenticated user by paginating
- * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
- */
 export async function listOwnBlocks(): Promise<Set<string>> {
+	if (import.meta.env.DEV && _devTransport?.listOwnBlocks) {
+		return _devTransport.listOwnBlocks();
+	}
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
@@ -1395,7 +1776,6 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 	if (!saved) return blocked;
 
 	let cursor: string | undefined;
-	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
 	for (let page = 0; page < 1000; page++) {
 		const params = new URLSearchParams({
 			repo: saved.did,
@@ -1429,7 +1809,26 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 // Voice Messages
 // ---------------------------------------------------------------------------
 
-export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: number): Promise<any> {
+/** Check whether the active runtime supports sending encrypted voice messages. */
+export async function isVoiceSupported(): Promise<boolean> {
+	if (import.meta.env.DEV && _devTransport) {
+		if (_devTransport.isVoiceSupported) {
+			return _devTransport.isVoiceSupported();
+		}
+		return Boolean(_devTransport.sendVoice);
+	}
+	if (isTauri) {
+		// Tauri desktop voice IPC commands are not yet registered in src-tauri/src/lib.rs.
+		return false;
+	}
+	try {
+		return await getWorker().hasVoiceSupport();
+	} catch {
+		return false;
+	}
+}
+
+export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: number): Promise<unknown> {
 	if (isTauri) {
 		return tauriInvoke('prepare_voice_message', { pcmPath, sampleRate });
 	}
@@ -1453,6 +1852,16 @@ export async function sendVoice(
 	waveform: number[],
 	transcript?: string
 ): Promise<Message> {
+	if (import.meta.env.DEV && _devTransport?.sendVoice) {
+		return _devTransport.sendVoice(
+			conversationId,
+			audioData,
+			contentType,
+			durationMs,
+			waveform,
+			transcript
+		);
+	}
 	if (isTauri) {
 		return tauriInvoke('send_voice', {
 			conversationId,
@@ -1480,6 +1889,9 @@ export async function fetchAndDecryptBlob(
 	iv: Uint8Array,
 	sha256: string
 ): Promise<Uint8Array> {
+	if (import.meta.env.DEV && _devTransport?.fetchAndDecryptBlob) {
+		return _devTransport.fetchAndDecryptBlob(blobId, key, iv, sha256);
+	}
 	if (isTauri) {
 		return tauriInvoke('fetch_and_decrypt_blob', {
 			blobId,
@@ -1493,38 +1905,27 @@ export async function fetchAndDecryptBlob(
 }
 
 // ---------------------------------------------------------------------------
-// Layer 3 quarantine (Tauri-only; catbird-mls-web hasn't shipped this surface)
+// Layer 3 quarantine
 // ---------------------------------------------------------------------------
 
-import type { QuarantineState } from './tauri';
-
-/**
- * Snapshot quarantine state for a conversation, used by the conversation
- * view to gate the composer + show the banner on first paint after restart.
- * Returns `null` when the conversation is not quarantined.
- *
- * Browser/WASM: returns `null` until catbird-mls-web exposes the same
- * surface — quarantine cascades cannot harm a browser tab today since the
- * WASM client doesn't run the orchestrator (catmos web uses a thinner facade).
- */
 export async function getQuarantineState(
 	conversationId: string
 ): Promise<QuarantineState | null> {
+	if (import.meta.env.DEV && _devTransport?.getQuarantineState) {
+		return _devTransport.getQuarantineState(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('get_quarantine_state', { conversationId });
 	}
 	return null;
 }
 
-/**
- * User-confirmed manual reset. Reports the deliberate vote to the server's
- * A7 reset pyramid AND clears local quarantine state. The follow-up
- * server-pushed `groupResetEvent` is handled by the existing
- * `mls:group-reset` listener in `+page.svelte`.
- */
 export async function confirmManualReset(conversationId: string): Promise<void> {
+	if (import.meta.env.DEV && _devTransport?.confirmManualReset) {
+		return _devTransport.confirmManualReset(conversationId);
+	}
 	if (isTauri) {
 		return tauriInvoke('confirm_manual_reset', { conversationId });
 	}
-	throw new Error('confirmManualReset is not yet implemented in browser builds');
+	throw new Error('Manual reset confirmation is not yet available in browser builds.');
 }

@@ -1,92 +1,154 @@
 import { writable } from 'svelte/store';
 
-const STORAGE_KEY = 'catmos-drafts';
+const STORAGE_KEY_PREFIX = 'catmos-drafts:';
 const DEBOUNCE_MS = 500;
 
+function isTauriRuntime(): boolean {
+	return (
+		typeof window !== 'undefined' &&
+		typeof (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== 'undefined'
+	);
+}
+
 function getStorage(): Storage | null {
-  if (typeof window === 'undefined') return null;
-  // Tauri desktop → localStorage (persists across sessions)
-  // Browser → sessionStorage (clears on tab close)
-  if (typeof (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== 'undefined') {
-    return window.localStorage;
-  }
-  return window.sessionStorage;
+	if (typeof window === 'undefined') return null;
+	// Tauri desktop -> localStorage (persists across restarts)
+	// Browser -> sessionStorage (clears on tab close)
+	return isTauriRuntime() ? window.localStorage ?? null : window.sessionStorage ?? null;
 }
 
-function loadDrafts(): Map<string, string> {
-  const storage = getStorage();
-  if (!storage) return new Map();
-  try {
-    const raw = storage.getItem(STORAGE_KEY);
-    if (!raw) return new Map();
-    const entries: [string, string][] = JSON.parse(raw);
-    return new Map(entries);
-  } catch {
-    return new Map();
-  }
+function storageKeyForDid(did: string): string {
+	return `${STORAGE_KEY_PREFIX}${did}`;
 }
 
-function persistDrafts(drafts: Map<string, string>): void {
-  const storage = getStorage();
-  if (!storage) return;
-  try {
-    const entries = Array.from(drafts.entries());
-    storage.setItem(STORAGE_KEY, JSON.stringify(entries));
-  } catch {
-    // Storage full or unavailable — silently ignore
-  }
+function loadDrafts(did: string | null): Map<string, string> {
+	if (!did) return new Map();
+	const storage = getStorage();
+	if (!storage) return new Map();
+	try {
+		const raw = storage.getItem(storageKeyForDid(did));
+		if (!raw) return new Map();
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return new Map();
+		const entries: [string, string][] = parsed.filter(
+			(entry): entry is [string, string] =>
+				Array.isArray(entry) &&
+				entry.length === 2 &&
+				typeof entry[0] === 'string' &&
+				typeof entry[1] === 'string'
+		);
+		return new Map(entries);
+	} catch {
+		return new Map();
+	}
+}
+
+function persistDrafts(did: string | null, draftsMap: Map<string, string>): void {
+	if (!did) return;
+	const storage = getStorage();
+	if (!storage) return;
+	try {
+		const entries = Array.from(draftsMap.entries());
+		if (entries.length === 0) {
+			storage.removeItem(storageKeyForDid(did));
+		} else {
+			storage.setItem(storageKeyForDid(did), JSON.stringify(entries));
+		}
+	} catch {
+		// Storage full or unavailable
+	}
 }
 
 function createDraftsStore() {
-  const map = loadDrafts();
-  const { subscribe, set } = writable<Map<string, string>>(map);
+	let activeDid: string | null = null;
+	let map = new Map<string, string>();
+	const { subscribe, set } = writable<Map<string, string>>(new Map());
 
-  const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function notify() {
-    set(new Map(map));
-  }
+	function notify() {
+		set(new Map(map));
+	}
 
-  return {
-    subscribe,
+	function flushPersist() {
+		if (persistTimer !== null) {
+			clearTimeout(persistTimer);
+			persistTimer = null;
+		}
+		persistDrafts(activeDid, map);
+	}
 
-    setDraft(convoId: string, text: string): void {
-      // Clear any pending debounce for this conversation
-      const existing = debounceTimers.get(convoId);
-      if (existing) clearTimeout(existing);
+	function schedulePersist() {
+		if (persistTimer !== null) {
+			clearTimeout(persistTimer);
+		}
+		persistTimer = setTimeout(() => {
+			persistTimer = null;
+			persistDrafts(activeDid, map);
+		}, DEBOUNCE_MS);
+	}
 
-      const timer = setTimeout(() => {
-        debounceTimers.delete(convoId);
-        if (text.trim()) {
-          map.set(convoId, text);
-        } else {
-          map.delete(convoId);
-        }
-        persistDrafts(map);
-        notify();
-      }, DEBOUNCE_MS);
-      debounceTimers.set(convoId, timer);
-    },
+	return {
+		subscribe,
 
-    getDraft(convoId: string): string {
-      return map.get(convoId) ?? '';
-    },
+		/** Scope drafts to the signed-in account DID. */
+		setActiveDid(did: string | null): void {
+			const normalized = did?.trim() || null;
+			if (normalized === activeDid) return;
+			// Flush any pending writes for the outgoing account first.
+			flushPersist();
+			activeDid = normalized;
+			map = loadDrafts(activeDid);
+			notify();
+		},
 
-    clearDraft(convoId: string): void {
-      const existing = debounceTimers.get(convoId);
-      if (existing) {
-        clearTimeout(existing);
-        debounceTimers.delete(convoId);
-      }
-      map.delete(convoId);
-      persistDrafts(map);
-      notify();
-    },
+		/**
+		 * Immediately update the in-memory draft map so fast conversation switches
+		 * never lose text typed within the debounce window, while debouncing storage I/O.
+		 */
+		setDraft(convoId: string, text: string): void {
+			if (text.trim()) {
+				map.set(convoId, text);
+			} else {
+				map.delete(convoId);
+			}
+			notify();
+			schedulePersist();
+		},
 
-    hasDraft(convoId: string): boolean {
-      return map.has(convoId) && (map.get(convoId)?.trim().length ?? 0) > 0;
-    }
-  };
+		getDraft(convoId: string): string {
+			return map.get(convoId) ?? '';
+		},
+
+		clearDraft(convoId: string): void {
+			map.delete(convoId);
+			notify();
+			flushPersist();
+		},
+
+		hasDraft(convoId: string): boolean {
+			return map.has(convoId) && (map.get(convoId)?.trim().length ?? 0) > 0;
+		},
+
+		/** Clear in-memory drafts and session storage on logout. */
+		reset(): void {
+			if (persistTimer !== null) {
+				clearTimeout(persistTimer);
+				persistTimer = null;
+			}
+			if (activeDid && !isTauriRuntime()) {
+				const storage = getStorage();
+				try {
+					storage?.removeItem(storageKeyForDid(activeDid));
+				} catch {
+					// Ignore storage errors on teardown
+				}
+			}
+			activeDid = null;
+			map = new Map();
+			notify();
+		}
+	};
 }
 
 export const drafts = createDraftsStore();

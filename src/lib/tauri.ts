@@ -1,147 +1,83 @@
-import { invoke } from '@tauri-apps/api/core';
+/**
+ * Legacy Tauri IPC module.
+ *
+ * Re-exports all domain types from `$lib/types` without eagerly importing
+ * `@tauri-apps/api/core`. Runtime callers should import from `$lib/wasm`.
+ */
 
-export interface Conversation {
-	id: string;
-	/** Current MLS group identifier (hex). Changes on group reset. */
-	groupId: string;
-	displayName: string;
-	description?: string;
-	members: string[];
-	/** Immutable projection kind from the browser/WASM conversation API. */
-	conversationKind?: 'direct' | 'group' | string;
-	/** Server MemberView roster, including creator and role. */
-	memberViews?: ConversationMember[];
-	lastMessage?: string;
-	lastMessageAt?: string;
-	unreadCount: number;
-	isGroup: boolean;
-	mutedUntil?: string;
-	/**
-	 * Decrypted avatar rendered as a `data:` URL by the Tauri backend after
-	 * `bootstrap_group_metadata` succeeds. Frontend embeds it directly into
-	 * an `<img src>`. `undefined` means the group has no avatar (or
-	 * bootstrap hasn't run yet).
-	 */
-	avatarDataUrl?: string;
-}
+export type {
+	Conversation,
+	ConversationView,
+	ConversationMember,
+	Message,
+	MessageView,
+	MessageStatus,
+	ImageAttachment,
+	AudioAttachment,
+	PreparedImageUpload,
+	ReplyReference,
+	ReactionView,
+	ReactionEvent,
+	TypingEvent,
+	GroupResetEvent,
+	AuthState,
+	UserInfo,
+	GroupMember,
+	MemberView,
+	ProfileView,
+	SearchResult,
+	OptInStatus,
+	SearchHit,
+	GroupMetadataView,
+	BootstrappedGroupMetadata,
+	PreparedGatewayRequest,
+	GatewayResponse,
+	CleanStorageRecord,
+	QuarantineReasonTag,
+	QuarantineExitTag,
+	QuarantineEnteredEvent,
+	QuarantineClearedEvent,
+	QuarantineState,
+	NormalizedWsStatus,
+	RawWsStatus
+} from './types';
 
-export interface ConversationMember {
-	did: string;
-	role: 'admin' | 'member' | string;
-}
+import type {
+	Conversation,
+	Message,
+	ImageAttachment,
+	AuthState,
+	GroupMember,
+	ProfileView,
+	SearchResult,
+	OptInStatus,
+	GroupMetadataView,
+	QuarantineState
+} from './types';
 
-export interface Message {
-	id: string;
-	conversationId: string;
-	senderDid: string;
-	senderHandle: string;
-	content: string;
-	timestamp: string;
-	/** Canonical conversation sequence; absent or zero means not yet confirmed. */
-	sequenceNumber?: number;
-	status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
-	messageType?: 'text' | 'image' | 'voice' | 'system' | 'event';
-	image?: ImageAttachment;
-	audioAttachment?: AudioAttachment;
-	reactions?: Record<string, string[]>;
-}
-
-export interface ImageAttachment {
-	blobId: string;
-	keyB64: string;
-	ivB64: string;
-	sha256: string;
-	contentType: string;
-	size: number;
-	width: number;
-	height: number;
-	altText?: string;
-	blurhash?: string;
-	localUrl?: string;
-}
-
-export interface AudioAttachment {
-	blobId: string;
-	key: Uint8Array;
-	iv: Uint8Array;
-	sha256: string;
-	contentType: string;
-	size: number;
-	durationMs: number;
-	waveform: number[];
-	transcript?: string;
-}
-
-export interface PreparedImageUpload {
-	data: Uint8Array;
-	contentType: string;
-	width: number;
-	height: number;
-	altText?: string;
-	previewUrl?: string;
-}
-
-export interface ReactionEvent {
-	conversationId: string;
-	messageId: string;
-	senderDid: string;
-	emoji: string;
-	action: 'add' | 'remove';
-}
-
-export interface TypingEvent {
-	conversationId: string;
-	senderDid: string;
-	isTyping: boolean;
-}
-
-export interface GroupResetEvent {
-	convoId: string;
-	newGroupId: string;
-	resetGeneration: number;
-	resetBy: string;
-	reason?: string;
-}
-
-export interface AuthState {
-	did: string;
-	handle: string;
-	displayName?: string;
-	avatar?: string;
-}
-
-export interface GroupMember {
-	did: string;
-	handle: string;
-	displayName?: string;
-	role: 'admin' | 'member';
-}
-
-export interface ProfileView {
-	did: string;
-	handle: string;
-	displayName?: string;
-	avatar?: string;
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+	const { invoke } = await import('@tauri-apps/api/core');
+	return invoke<T>(cmd, args);
 }
 
 export async function startLogin(identifier: string): Promise<void> {
-	return invoke('start_login', { identifier });
+	return tauriInvoke('start_login', { identifier });
 }
 
 export async function completeLogin(sessionId: string): Promise<AuthState> {
-	return invoke('complete_login', { sessionId });
+	return tauriInvoke('complete_login', { sessionId });
 }
 
 export async function tryRestoreSession(): Promise<AuthState | null> {
-	return invoke('try_restore_session');
+	return tauriInvoke('try_restore_session');
 }
 
 export async function logout(): Promise<void> {
-	return invoke('logout');
+	return tauriInvoke('logout');
 }
 
 export async function getConversations(): Promise<Conversation[]> {
-	return invoke('get_conversations');
+	return tauriInvoke('get_conversations');
 }
 
 export async function createGroup(
@@ -149,11 +85,11 @@ export async function createGroup(
 	memberDids: string[],
 	description?: string
 ): Promise<Conversation> {
-	return invoke('create_group', { name, memberDids, description });
+	return tauriInvoke('create_group', { name, memberDids, description });
 }
 
 export async function sendMessage(conversationId: string, content: string): Promise<Message> {
-	return invoke('send_message', { conversationId, content });
+	return tauriInvoke('send_message', { conversationId, content });
 }
 
 export async function sendImage(
@@ -165,7 +101,7 @@ export async function sendImage(
 	height: number,
 	altText?: string
 ): Promise<Message> {
-	return invoke('send_image', {
+	return tauriInvoke('send_image', {
 		conversationId,
 		content,
 		data: Array.from(data),
@@ -177,11 +113,11 @@ export async function sendImage(
 }
 
 export async function getMessages(conversationId: string, before?: string): Promise<Message[]> {
-	return invoke('get_messages', { conversationId, before });
+	return tauriInvoke('get_messages', { conversationId, before });
 }
 
 export async function getImageAttachment(image: ImageAttachment): Promise<string> {
-	return invoke('get_image_attachment', {
+	return tauriInvoke('get_image_attachment', {
 		blobId: image.blobId,
 		keyB64: image.keyB64,
 		ivB64: image.ivB64,
@@ -191,31 +127,31 @@ export async function getImageAttachment(image: ImageAttachment): Promise<string
 }
 
 export async function getGroupMembers(conversationId: string): Promise<GroupMember[]> {
-	return invoke('get_group_members', { conversationId });
+	return tauriInvoke('get_group_members', { conversationId });
 }
 
 export async function subscribeConversation(conversationId: string): Promise<void> {
-	return invoke('subscribe_conversation', { conversationId });
+	return tauriInvoke('subscribe_conversation', { conversationId });
 }
 
 export async function unsubscribeConversation(conversationId: string): Promise<void> {
-	return invoke('unsubscribe_conversation', { conversationId });
+	return tauriInvoke('unsubscribe_conversation', { conversationId });
 }
 
 export async function subscribeAllEvents(): Promise<void> {
-	return invoke('subscribe_all_events');
+	return tauriInvoke('subscribe_all_events');
 }
 
 export async function unsubscribeAllEvents(): Promise<void> {
-	return invoke('unsubscribe_all_events');
+	return tauriInvoke('unsubscribe_all_events');
 }
 
 export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
-	return invoke('fetch_new_messages', { conversationId });
+	return tauriInvoke('fetch_new_messages', { conversationId });
 }
 
 export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
-	return invoke('get_profiles', { dids });
+	return tauriInvoke('get_profiles', { dids });
 }
 
 export async function sendReaction(
@@ -224,71 +160,41 @@ export async function sendReaction(
 	emoji: string,
 	action: 'add' | 'remove'
 ): Promise<void> {
-	return invoke('send_reaction', { conversationId, messageId, emoji, action });
+	return tauriInvoke('send_reaction', { conversationId, messageId, emoji, action });
 }
 
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
-	return invoke('send_typing', { conversationId, isTyping });
+	return tauriInvoke('send_typing', { conversationId, isTyping });
 }
 
-export async function updateCursor(
-	conversationId: string,
-	cursor: string
-): Promise<void> {
-	return invoke('update_cursor', { conversationId, cursor });
-}
-
-export interface SearchResult {
-	did: string;
-	handle: string;
-	displayName?: string;
-	avatar?: string;
-}
-
-export interface OptInStatus {
-	did: string;
-	optedIn: boolean;
+export async function updateCursor(conversationId: string, cursor: string): Promise<void> {
+	return tauriInvoke('update_cursor', { conversationId, cursor });
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
-	return invoke('search_users', { query });
+	return tauriInvoke('search_users', { query });
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
-	return invoke('check_opt_in_status', { dids });
+	return tauriInvoke('check_opt_in_status', { dids });
 }
 
 export async function promoteMember(conversationId: string, targetDid: string): Promise<void> {
-	return invoke('promote_member', { conversationId, targetDid });
+	return tauriInvoke('promote_member', { conversationId, targetDid });
 }
 
 export async function demoteMember(conversationId: string, targetDid: string): Promise<void> {
-	return invoke('demote_member', { conversationId, targetDid });
+	return tauriInvoke('demote_member', { conversationId, targetDid });
 }
 
 export async function removeGroupMember(conversationId: string, targetDid: string): Promise<void> {
-	return invoke('remove_group_member', { conversationId, targetDid });
-}
-
-export interface SearchHit {
-	messageId: string;
-	conversationId: string;
-	conversationName: string;
-	senderDid: string;
-	content: string;
-	timestamp: string;
-}
-
-export interface GroupMetadataView {
-	name?: string;
-	description?: string;
-	avatarHash?: string;
+	return tauriInvoke('remove_group_member', { conversationId, targetDid });
 }
 
 export async function getGroupMetadata(
 	conversationId: string
 ): Promise<GroupMetadataView | null> {
-	return invoke('get_group_metadata', { conversationId });
+	return tauriInvoke('get_group_metadata', { conversationId });
 }
 
 export async function updateGroupMetadata(
@@ -298,7 +204,7 @@ export async function updateGroupMetadata(
 	avatarBlobLocator?: string,
 	avatarContentType?: string
 ): Promise<void> {
-	return invoke('update_group_metadata', {
+	return tauriInvoke('update_group_metadata', {
 		conversationId,
 		name,
 		description,
@@ -312,47 +218,15 @@ export async function reportSpam(
 	reportedDid: string,
 	reason?: string
 ): Promise<void> {
-	return invoke('report_spam', { conversationId, reportedDid, reason });
-}
-
-// ── Layer 3 quarantine ───────────────────────────────────────────────────────
-// Wire format mirrors the Rust serde camelCase output from
-// `quarantine_observer::QuarantineEnteredPayload` /
-// `commands::QuarantineStateView`.
-
-export type QuarantineReasonTag =
-	| 'peer_bad_commit'
-	| 'multi_peer_bad_commits'
-	| 'repeated_framing_failures';
-
-export type QuarantineExitTag =
-	| 'peer_commit_succeeded'
-	| 'server_reset'
-	| 'user_confirmed_reset';
-
-export interface QuarantineEnteredEvent {
-	convoId: string;
-	reasonTag: QuarantineReasonTag;
-	suspectedDids: string[];
-}
-
-export interface QuarantineClearedEvent {
-	convoId: string;
-	viaTag: QuarantineExitTag;
-}
-
-export interface QuarantineState {
-	reasonTag: QuarantineReasonTag;
-	sinceMs: number;
-	suspectedDids: string[];
+	return tauriInvoke('report_spam', { conversationId, reportedDid, reason });
 }
 
 export async function getQuarantineState(
 	conversationId: string
 ): Promise<QuarantineState | null> {
-	return invoke('get_quarantine_state', { conversationId });
+	return tauriInvoke('get_quarantine_state', { conversationId });
 }
 
 export async function confirmManualReset(conversationId: string): Promise<void> {
-	return invoke('confirm_manual_reset', { conversationId });
+	return tauriInvoke('confirm_manual_reset', { conversationId });
 }

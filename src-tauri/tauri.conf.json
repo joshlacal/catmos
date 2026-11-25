@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://api.catbird.blue wss://api.catbird.blue"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://rsms.me; font-src 'self' data: https://rsms.me; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' https://api.catbird.blue wss://api.catbird.blue https://public.api.bsky.app"
     }
   },
   "bundle": {

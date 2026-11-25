@@ -9,6 +9,7 @@
  * - Exact record binding and verifier computation
  * - Case-distinct DIDs never collapse onto the same coordinates
  */
+import { describe, expect, it } from 'vitest';
 import {
 	CLEAN_STORAGE_GENERATION_TOKEN,
 	CLEAN_STORAGE_SUFFIX,
@@ -21,146 +22,126 @@ import {
 	type CleanStorageRecord
 } from './wasm';
 
-function assert(condition: unknown, msg?: string): asserts condition {
-	if (!condition) {
-		throw new Error(msg ?? 'Assertion failed');
-	}
-}
+describe('clean storage contract', () => {
+	it('enforces exact generation token, suffix, active DID key, and content root prefix', () => {
+		expect(CLEAN_STORAGE_GENERATION_TOKEN).toBe(
+			'mls-state-clean-v2-openmls-v09-device-identity-v1'
+		);
+		expect(CLEAN_STORAGE_SUFFIX).toBe('-clean-v2-openmls-v09-device-identity-v1');
+		expect(SS_ACTIVE_DID).toBe(
+			'catbird_mls_active_did-clean-v2-openmls-v09-device-identity-v1'
+		);
+		expect(CONTENT_ROOT_PREFIX).toBe('mls.content.root.');
+	});
 
-function assertEqual<T>(actual: T, expected: T, msg?: string): void {
-	if (actual !== expected) {
-		throw new Error(`${msg ?? 'Assertion failed'}: expected ${String(expected)}, got ${String(actual)}`);
-	}
-}
+	it('derives collision-resistant DID-scoped coordinates ending in the exact suffix', async () => {
+		const didA = 'did:plc:user-alpha-123';
+		const coordsA = await deriveDidStorageCoordinates(didA);
 
-async function runCleanStorageContractTests(): Promise<void> {
-	// 1. Enforces exact generation token and suffix
-	assertEqual(
-		CLEAN_STORAGE_GENERATION_TOKEN,
-		'mls-state-clean-v2-openmls-v09-device-identity-v1'
-	);
-	assertEqual(CLEAN_STORAGE_SUFFIX, '-clean-v2-openmls-v09-device-identity-v1');
-	assertEqual(
-		SS_ACTIVE_DID,
-		'catbird_mls_active_did-clean-v2-openmls-v09-device-identity-v1'
-	);
-	assertEqual(CONTENT_ROOT_PREFIX, 'mls.content.root.');
+		expect(coordsA.normalizedDid).toBe('did:plc:user-alpha-123');
+		expect(coordsA.didDigest).toMatch(/^[0-9a-f]{64}$/);
+		expect(coordsA.storagePrefix).toBe(
+			`catbird_mls_${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
+		);
+		expect(coordsA.dbPrefix).toBe(
+			`catbird-mls-${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
+		);
+		expect(coordsA.dbIdentity).toBe(
+			`catbird-mls-${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1-app.db`
+		);
+		expect(coordsA.recordKey).toBe(
+			`catbird_mls:${didA}:init_record-clean-v2-openmls-v09-device-identity-v1`
+		);
+		expect(coordsA.mlsDbKeyLabel).toBe(
+			`catbird_mls:${didA}:mls_db_key-clean-v2-openmls-v09-device-identity-v1`
+		);
+		expect(coordsA.contentRootKeyLabel).toBe(
+			`mls.content.root.${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
+		);
+		expect(coordsA.cursorRegistryKey).toBe(
+			`catbird_mls:${didA}:cursor_registry-clean-v2-openmls-v09-device-identity-v1`
+		);
 
-	// 2. Derives collision-resistant DID-scoped coordinates ending in exact suffix
-	const didA = 'did:plc:user-alpha-123';
-	const coordsA = await deriveDidStorageCoordinates(didA);
+		expect(coordsA.storagePrefix.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+		expect(coordsA.dbPrefix.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+		expect(coordsA.recordKey.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+		expect(coordsA.mlsDbKeyLabel.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+		expect(coordsA.contentRootKeyLabel.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+		expect(coordsA.cursorRegistryKey.endsWith(CLEAN_STORAGE_SUFFIX)).toBe(true);
+	});
 
-	assertEqual(coordsA.normalizedDid, 'did:plc:user-alpha-123');
-	assert(/^[0-9a-f]{64}$/.test(coordsA.didDigest), 'didDigest must be 64-character lowercase hex');
-	assertEqual(
-		coordsA.storagePrefix,
-		`catbird_mls_${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
-	);
-	assertEqual(
-		coordsA.dbPrefix,
-		`catbird-mls-${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
-	);
-	assertEqual(
-		coordsA.dbIdentity,
-		`catbird-mls-${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1-app.db`
-	);
-	assertEqual(
-		coordsA.recordKey,
-		`catbird_mls:${didA}:init_record-clean-v2-openmls-v09-device-identity-v1`
-	);
-	assertEqual(
-		coordsA.mlsDbKeyLabel,
-		`catbird_mls:${didA}:mls_db_key-clean-v2-openmls-v09-device-identity-v1`
-	);
-	assertEqual(
-		coordsA.contentRootKeyLabel,
-		`mls.content.root.${coordsA.didDigest}-clean-v2-openmls-v09-device-identity-v1`
-	);
-	assertEqual(
-		coordsA.cursorRegistryKey,
-		`catbird_mls:${didA}:cursor_registry-clean-v2-openmls-v09-device-identity-v1`
-	);
+	it('isolates coordinates between distinct accounts', async () => {
+		const coordsA = await deriveDidStorageCoordinates('did:plc:user-alpha-123');
+		const coordsB = await deriveDidStorageCoordinates('did:plc:bob-account');
 
-	assert(coordsA.storagePrefix.endsWith(CLEAN_STORAGE_SUFFIX));
-	assert(coordsA.dbPrefix.endsWith(CLEAN_STORAGE_SUFFIX));
-	assert(coordsA.recordKey.endsWith(CLEAN_STORAGE_SUFFIX));
-	assert(coordsA.mlsDbKeyLabel.endsWith(CLEAN_STORAGE_SUFFIX));
-	assert(coordsA.contentRootKeyLabel.endsWith(CLEAN_STORAGE_SUFFIX));
-	assert(coordsA.cursorRegistryKey.endsWith(CLEAN_STORAGE_SUFFIX));
+		expect(coordsA.didDigest).not.toBe(coordsB.didDigest);
+		expect(coordsA.storagePrefix).not.toBe(coordsB.storagePrefix);
+		expect(coordsA.dbPrefix).not.toBe(coordsB.dbPrefix);
+		expect(coordsA.dbIdentity).not.toBe(coordsB.dbIdentity);
+		expect(coordsA.recordKey).not.toBe(coordsB.recordKey);
+		expect(coordsA.mlsDbKeyLabel).not.toBe(coordsB.mlsDbKeyLabel);
+		expect(coordsA.contentRootKeyLabel).not.toBe(coordsB.contentRootKeyLabel);
+		expect(coordsA.cursorRegistryKey).not.toBe(coordsB.cursorRegistryKey);
+	});
 
-	// 3. Isolates coordinates between two distinct accounts
-	const didB = 'did:plc:bob-account';
-	const coordsB = await deriveDidStorageCoordinates(didB);
+	it('verifies clean storage record binding and SHA-256 verifier computation', async () => {
+		const did = 'did:plc:test-verifier-user';
+		const coords = await deriveDidStorageCoordinates(did);
 
-	assert(coordsA.didDigest !== coordsB.didDigest);
-	assert(coordsA.storagePrefix !== coordsB.storagePrefix);
-	assert(coordsA.dbPrefix !== coordsB.dbPrefix);
-	assert(coordsA.dbIdentity !== coordsB.dbIdentity);
-	assert(coordsA.recordKey !== coordsB.recordKey);
-	assert(coordsA.mlsDbKeyLabel !== coordsB.mlsDbKeyLabel);
-	assert(coordsA.contentRootKeyLabel !== coordsB.contentRootKeyLabel);
-	assert(coordsA.cursorRegistryKey !== coordsB.cursorRegistryKey);
+		const testDbKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+		const testCrBytes = new Uint8Array(32).fill(7);
 
-	// 4. Verifies exact clean storage record binding and verifier computation
-	const did = 'did:plc:test-verifier-user';
-	const coords = await deriveDidStorageCoordinates(did);
+		const dbKeyVerifier = await sha256Hex(testDbKey);
+		const crVerifier = await sha256HexBytes(testCrBytes);
 
-	const testDbKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-	const testCrBytes = new Uint8Array(32).fill(7);
+		const record: CleanStorageRecord = {
+			generation: CLEAN_STORAGE_GENERATION_TOKEN,
+			normalizedDid: coords.normalizedDid,
+			didDigest: coords.didDigest,
+			storagePrefix: coords.storagePrefix,
+			dbPrefix: coords.dbPrefix,
+			dbIdentity: coords.dbIdentity,
+			mlsDbKeyLabel: coords.mlsDbKeyLabel,
+			mlsDbKeyVerifier: dbKeyVerifier,
+			contentRootKeyLabel: coords.contentRootKeyLabel,
+			contentRootKeyVerifier: crVerifier,
+			creatorToken: 'test-creator-token-uuid',
+			state: 'complete',
+			createdAt: 1000,
+			completedAt: 2000
+		};
 
-	const dbKeyVerifier = await sha256Hex(testDbKey);
-	const crVerifier = await sha256HexBytes(testCrBytes);
+		expect(record.generation).toBe('mls-state-clean-v2-openmls-v09-device-identity-v1');
+		expect(record.state).toBe('complete');
+		expect(record.mlsDbKeyVerifier).toBe(dbKeyVerifier);
+		expect(record.contentRootKeyVerifier).toBe(crVerifier);
+		expect(record.dbIdentity).toBe(coords.dbIdentity);
+		expect(record.storagePrefix).toBe(coords.storagePrefix);
+		expect(record.dbPrefix).toBe(coords.dbPrefix);
+		expect(record.mlsDbKeyLabel).toBe(coords.mlsDbKeyLabel);
+		expect(record.contentRootKeyLabel).toBe(coords.contentRootKeyLabel);
+		expect(record.normalizedDid).toBe(coords.normalizedDid);
+		expect(record.didDigest).toBe(coords.didDigest);
+		expect(record.creatorToken.length).toBeGreaterThan(0);
+		expect(record.createdAt).toBeGreaterThan(0);
+	});
 
-	const record: CleanStorageRecord = {
-		generation: CLEAN_STORAGE_GENERATION_TOKEN,
-		normalizedDid: coords.normalizedDid,
-		didDigest: coords.didDigest,
-		storagePrefix: coords.storagePrefix,
-		dbPrefix: coords.dbPrefix,
-		dbIdentity: coords.dbIdentity,
-		mlsDbKeyLabel: coords.mlsDbKeyLabel,
-		mlsDbKeyVerifier: dbKeyVerifier,
-		contentRootKeyLabel: coords.contentRootKeyLabel,
-		contentRootKeyVerifier: crVerifier,
-		creatorToken: 'test-creator-token-uuid',
-		state: 'complete',
-		createdAt: 1000,
-		completedAt: 2000
-	};
+	it('keeps case-distinct valid DIDs separate without lowercase collapsing', async () => {
+		const caseDidUpper = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
+		const caseDidLower = 'did:key:z6mkhaxgbzdvotdkl5257faiztigic2qtklgpbnnegta2dok';
 
-	assertEqual(record.generation, 'mls-state-clean-v2-openmls-v09-device-identity-v1');
-	assertEqual(record.state, 'complete');
-	assertEqual(record.mlsDbKeyVerifier, dbKeyVerifier);
-	assertEqual(record.contentRootKeyVerifier, crVerifier);
-	assertEqual(record.dbIdentity, coords.dbIdentity);
-	assertEqual(record.storagePrefix, coords.storagePrefix);
-	assertEqual(record.dbPrefix, coords.dbPrefix);
-	assertEqual(record.mlsDbKeyLabel, coords.mlsDbKeyLabel);
-	assertEqual(record.contentRootKeyLabel, coords.contentRootKeyLabel);
-	assertEqual(record.normalizedDid, coords.normalizedDid);
-	assertEqual(record.didDigest, coords.didDigest);
-	assert(typeof record.creatorToken === 'string' && record.creatorToken.length > 0);
-	assert(typeof record.createdAt === 'number' && record.createdAt > 0);
+		const coordsUpper = await deriveDidStorageCoordinates(caseDidUpper);
+		const coordsLower = await deriveDidStorageCoordinates(caseDidLower);
 
-	// 5. Case-distinct valid DIDs produce distinct storage coordinates without lowercase collapsing
-	const caseDidUpper = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
-	const caseDidLower = 'did:key:z6mkhaxgbzdvotdkl5257faiztigic2qtklgpbnnegta2dok';
-
-	const coordsUpper = await deriveDidStorageCoordinates(caseDidUpper);
-	const coordsLower = await deriveDidStorageCoordinates(caseDidLower);
-
-	assertEqual(coordsUpper.normalizedDid, caseDidUpper);
-	assertEqual(coordsLower.normalizedDid, caseDidLower);
-	assert(coordsUpper.didDigest !== coordsLower.didDigest, 'Case-distinct DIDs must produce distinct digests');
-	assert(coordsUpper.storagePrefix !== coordsLower.storagePrefix, 'Storage prefixes must not collide');
-	assert(coordsUpper.dbPrefix !== coordsLower.dbPrefix, 'DB prefixes must not collide');
-	assert(coordsUpper.recordKey !== coordsLower.recordKey, 'Record keys must not collide');
-	assert(coordsUpper.contentRootKeyLabel !== coordsLower.contentRootKeyLabel, 'CR keys must not collide');
-	assert(
-		(await contentRootStorageKey(caseDidUpper)) !== (await contentRootStorageKey(caseDidLower)),
-		'Content root storage keys must be case-distinct'
-	);
-}
-
-await runCleanStorageContractTests();
-console.log('Clean storage contract tests passed');
+		expect(coordsUpper.normalizedDid).toBe(caseDidUpper);
+		expect(coordsLower.normalizedDid).toBe(caseDidLower);
+		expect(coordsUpper.didDigest).not.toBe(coordsLower.didDigest);
+		expect(coordsUpper.storagePrefix).not.toBe(coordsLower.storagePrefix);
+		expect(coordsUpper.dbPrefix).not.toBe(coordsLower.dbPrefix);
+		expect(coordsUpper.recordKey).not.toBe(coordsLower.recordKey);
+		expect(coordsUpper.contentRootKeyLabel).not.toBe(coordsLower.contentRootKeyLabel);
+		expect(await contentRootStorageKey(caseDidUpper)).not.toBe(
+			await contentRootStorageKey(caseDidLower)
+		);
+	});
+});

@@ -1,13 +1,42 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#111318" />
 		<meta name="color-scheme" content="light dark" />
+		<script>
+			try {
+				var raw = localStorage.getItem('catmos-prefs');
+				var prefs = raw ? JSON.parse(raw) : null;
+				var schemes = { system: 1, light: 1, dim: 1, black: 1 };
+				var accents = { catbird: 1, twilight: 1, lavender: 1, sunrise: 1, aurora: 1, dusk: 1, midnight: 1 };
+				var scheme = prefs && schemes[prefs.scheme] ? prefs.scheme : null;
+				if (!scheme) {
+					var legacy = localStorage.getItem('catmos-theme');
+					scheme = legacy === 'light' ? 'light' : legacy === 'dark' ? 'dim' : 'system';
+				}
+				var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+				var effective = scheme === 'system' ? (prefersDark ? 'dim' : 'light') : scheme;
+				var accent = prefs && accents[prefs.accent] ? prefs.accent : 'catbird';
+				var contrast = prefs && prefs.contrast === 'more' ? 'more' : 'system';
+				var density = prefs && prefs.density === 'compact' ? 'compact' : 'comfortable';
+				var root = document.documentElement;
+				root.setAttribute('data-theme', effective);
+				root.setAttribute('data-accent', accent);
+				root.setAttribute('data-contrast', contrast);
+				root.setAttribute('data-density', density);
+				var cs = document.querySelector('meta[name="color-scheme"]');
+				if (cs) cs.setAttribute('content', effective === 'light' ? 'light' : 'dark');
+				var tc = document.querySelector('meta[name="theme-color"]');
+				if (tc) tc.setAttribute('content', effective === 'light' ? '#FFFFFF' : effective === 'black' ? '#000000' : '#111318');
+			} catch (_) {}
+		</script>
+		<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+		<link rel="icon" href="/favicon.png" type="image/png" />
 		<link rel="preconnect" href="https://rsms.me/" />
 		<link rel="stylesheet" href="https://rsms.me/inter/inter.css" />
 		<link rel="manifest" href="/manifest.json" />
-		<meta name="theme-color" content="#0a84ff" />
 		<title>Catmos</title>
 		%sveltekit.head%
 	</head>

@@ -1,120 +1,76 @@
-export {};
-
-class MockStorage implements Storage {
-	private readonly values = new Map<string, string>();
-
-	get length(): number {
-		return this.values.size;
-	}
-
-	clear(): void {
-		this.values.clear();
-	}
-
-	getItem(key: string): string | null {
-		return this.values.get(key) ?? null;
-	}
-
-	key(index: number): string | null {
-		return [...this.values.keys()][index] ?? null;
-	}
-
-	removeItem(key: string): void {
-		this.values.delete(key);
-	}
-
-	setItem(key: string, value: string): void {
-		this.values.set(key, value);
-	}
-}
-
-function assertEqual<T>(actual: T, expected: T, message: string): void {
-	if (actual !== expected) {
-		throw new Error(`${message}: expected ${String(expected)}, got ${String(actual)}`);
-	}
-}
-
-Object.assign(globalThis, {
-	window: globalThis,
-	location: {
-		hostname: 'localhost',
-		port: '5173',
-		origin: 'http://localhost:5173'
-	},
-	localStorage: new MockStorage(),
-	sessionStorage: new MockStorage()
-});
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const legacySuffix = '-clean-v2-openmls-v09';
 const expectedSuffix = '-clean-v2-openmls-v09-device-identity-v1';
-const legacyDbKey = `catbird_mls:did:plc:legacy:mls_db_key${legacySuffix}`;
-const legacyToken = `catbird_mls:did:plc:legacy:session_id${legacySuffix}`;
-const unrelatedLegacyKey = `other-app${legacySuffix}`;
-// Current-generation keys must also be seeded before the purge runs: the legacy
-// sweep is the one code path that can delete live credentials and cursors.
-const currentToken = `catbird_mls:did:plc:current:session_id${expectedSuffix}`;
-const currentCursorKey = `catbird_ws_cursor${expectedSuffix}:did:plc:current:convo-1`;
-localStorage.setItem(legacyDbKey, 'legacy-db-key');
-sessionStorage.setItem(legacyToken, 'legacy-token');
-localStorage.setItem(unrelatedLegacyKey, 'keep');
-sessionStorage.setItem(currentToken, 'live-token');
-sessionStorage.setItem(currentCursorKey, 'live-cursor');
 
-// Browser globals must exist before these platform-selecting modules are evaluated.
-const {
-	CLEAN_STORAGE_SUFFIX: CURSOR_STORAGE_SUFFIX,
-	CURSOR_PREFIX,
-	SS_ACTIVE_DID,
-	clearAllCursorsForDid
-} = await import('./stores/cursors');
-const { TAB_LOCK_NAME } = await import('./stores/tab-lock');
-const { didKey } = await import('./wasm');
-const { auth } = await import('./stores/auth');
+describe('browser cleanup contract', () => {
+	beforeEach(() => {
+		localStorage.clear();
+		sessionStorage.clear();
+		vi.resetModules();
+	});
 
-// The legacy purge is an import-time side effect of './wasm', so it has already
-// run by this point.
-assertEqual(localStorage.getItem(legacyDbKey), null, 'legacy MLS key cleanup');
-assertEqual(sessionStorage.getItem(legacyToken), null, 'legacy session cleanup');
-assertEqual(localStorage.getItem(unrelatedLegacyKey), 'keep', 'unrelated legacy isolation');
-assertEqual(sessionStorage.getItem(currentToken), 'live-token', 'current token survives purge');
-assertEqual(
-	sessionStorage.getItem(currentCursorKey),
-	'live-cursor',
-	'current cursor survives purge'
-);
+	it('purges legacy storage keys on import while preserving current-generation and unrelated keys', async () => {
+		const legacyDbKey = `catbird_mls:did:plc:legacy:mls_db_key${legacySuffix}`;
+		const legacyToken = `catbird_mls:did:plc:legacy:session_id${legacySuffix}`;
+		const unrelatedLegacyKey = `other-app${legacySuffix}`;
+		const currentToken = `catbird_mls:did:plc:current:session_id${expectedSuffix}`;
+		const currentCursorKey = `catbird_ws_cursor${expectedSuffix}:did:plc:current:convo-1`;
 
-assertEqual(CURSOR_STORAGE_SUFFIX, expectedSuffix, 'cursor storage suffix');
-assertEqual(CURSOR_PREFIX, `catbird_ws_cursor${expectedSuffix}`, 'cursor prefix');
-assertEqual(TAB_LOCK_NAME, `catmos-mls-session${expectedSuffix}`, 'tab lock generation');
+		localStorage.setItem(legacyDbKey, 'legacy-db-key');
+		sessionStorage.setItem(legacyToken, 'legacy-token');
+		localStorage.setItem(unrelatedLegacyKey, 'keep');
+		sessionStorage.setItem(currentToken, 'live-token');
+		sessionStorage.setItem(currentCursorKey, 'live-cursor');
 
-const logoutDid = 'did:plc:logout-test';
-const sessionIdKey = didKey(logoutDid, 'session_id');
-sessionStorage.setItem(SS_ACTIVE_DID, logoutDid);
-sessionStorage.setItem(sessionIdKey, 'secret-session');
-await auth.logout();
-assertEqual(sessionStorage.getItem(SS_ACTIVE_DID), null, 'logout active DID cleanup');
-assertEqual(sessionStorage.getItem(sessionIdKey), null, 'logout session credential cleanup');
+		const {
+			CLEAN_STORAGE_SUFFIX: CURSOR_STORAGE_SUFFIX,
+			CURSOR_PREFIX,
+			SS_ACTIVE_DID,
+			clearAllCursorsForDid
+		} = await import('./stores/cursors');
+		const { TAB_LOCK_NAME } = await import('./stores/tab-lock');
+		const { didKey } = await import('./wasm');
+		const { auth } = await import('./stores/auth');
 
-const resetDid = 'did:plc:reset-test';
-const registryKey = `catbird_mls:${resetDid}:cursor_registry${expectedSuffix}`;
-const localCursorKey = `${CURSOR_PREFIX}:${resetDid}:known-conversation`;
-const sessionCursorKey = `${CURSOR_PREFIX}:${resetDid}:stale-conversation`;
-// Cursor of the neighboring DID `${resetDid}:user`, not a conversation of resetDid.
-const neighboringCursorKey = `${CURSOR_PREFIX}:${resetDid}:user:neighbor-conversation`;
-sessionStorage.setItem(registryKey, '{invalid json');
-sessionStorage.setItem(sessionCursorKey, 'stale-cursor');
-sessionStorage.setItem(neighboringCursorKey, 'neighbor-cursor');
-localStorage.setItem(registryKey, JSON.stringify(['known-conversation']));
-localStorage.setItem(localCursorKey, 'cursor');
-clearAllCursorsForDid(resetDid);
-assertEqual(sessionStorage.getItem(registryKey), null, 'corrupt session cursor registry cleanup');
-assertEqual(sessionStorage.getItem(sessionCursorKey), null, 'orphaned session cursor cleanup');
-assertEqual(
-	sessionStorage.getItem(neighboringCursorKey),
-	'neighbor-cursor',
-	'neighboring DID cursor isolation'
-);
-assertEqual(localStorage.getItem(registryKey), null, 'local cursor registry cleanup');
-assertEqual(localStorage.getItem(localCursorKey), null, 'registered local cursor cleanup');
+		expect(localStorage.getItem(legacyDbKey)).toBeNull();
+		expect(sessionStorage.getItem(legacyToken)).toBeNull();
+		expect(localStorage.getItem(unrelatedLegacyKey)).toBe('keep');
+		expect(sessionStorage.getItem(currentToken)).toBe('live-token');
+		expect(sessionStorage.getItem(currentCursorKey)).toBe('live-cursor');
 
-console.log('Browser cleanup contract tests passed');
+		expect(CURSOR_STORAGE_SUFFIX).toBe(expectedSuffix);
+		expect(CURSOR_PREFIX).toBe(`catbird_ws_cursor${expectedSuffix}`);
+		expect(TAB_LOCK_NAME).toBe(`catmos-mls-session${expectedSuffix}`);
+
+		const logoutDid = 'did:plc:logout-test';
+		const sessionIdKey = didKey(logoutDid, 'session_id');
+		sessionStorage.setItem(SS_ACTIVE_DID, logoutDid);
+		sessionStorage.setItem(sessionIdKey, 'secret-session');
+
+		await auth.logout();
+
+		expect(sessionStorage.getItem(SS_ACTIVE_DID)).toBeNull();
+		expect(sessionStorage.getItem(sessionIdKey)).toBeNull();
+
+		const resetDid = 'did:plc:reset-test';
+		const registryKey = `catbird_mls:${resetDid}:cursor_registry${expectedSuffix}`;
+		const localCursorKey = `${CURSOR_PREFIX}:${resetDid}:known-conversation`;
+		const sessionCursorKey = `${CURSOR_PREFIX}:${resetDid}:stale-conversation`;
+		const neighboringCursorKey = `${CURSOR_PREFIX}:${resetDid}:user:neighbor-conversation`;
+
+		sessionStorage.setItem(registryKey, '{invalid json');
+		sessionStorage.setItem(sessionCursorKey, 'stale-cursor');
+		sessionStorage.setItem(neighboringCursorKey, 'neighbor-cursor');
+		localStorage.setItem(registryKey, JSON.stringify(['known-conversation']));
+		localStorage.setItem(localCursorKey, 'cursor');
+
+		clearAllCursorsForDid(resetDid);
+
+		expect(sessionStorage.getItem(registryKey)).toBeNull();
+		expect(sessionStorage.getItem(sessionCursorKey)).toBeNull();
+		expect(sessionStorage.getItem(neighboringCursorKey)).toBe('neighbor-cursor');
+		expect(localStorage.getItem(registryKey)).toBeNull();
+		expect(localStorage.getItem(localCursorKey)).toBeNull();
+	});
+});

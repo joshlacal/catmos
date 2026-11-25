@@ -1,17 +1,65 @@
 import { writable } from 'svelte/store';
 import type {
 	Message,
-	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
 	TypingEvent
-} from '$lib/tauri';
+} from '$lib/wasm';
 import * as api from '$lib/wasm';
 
-interface MessagesStore {
+export interface MessagesStore {
 	byConversation: Map<string, Message[]>;
 	typingByConversation: Map<string, string[]>;
+	hasMoreByConversation: Map<string, boolean>;
+	loadingOlderByConversation: Map<string, boolean>;
+	errorByConversation: Map<string, string | null>;
 	loading: boolean;
+}
+
+export interface MessageActivityUpdate {
+	text: string;
+	timestamp: string;
+	isOwn: boolean;
+}
+
+export interface CurrentUserIdentity {
+	did: string;
+	handle?: string;
+}
+
+type RetryPayload =
+	| { kind: 'text'; content: string }
+	| { kind: 'image'; content: string; upload: PreparedImageUpload }
+	| { kind: 'voice'; audioData: Uint8Array; durationMs: number; waveform: number[] };
+
+let tempIdCounter = 0;
+
+function createTempId(prefix: string): string {
+	const suffix =
+		typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+			? crypto.randomUUID()
+			: `${Date.now()}-${++tempIdCounter}`;
+	return `${prefix}-${suffix}`;
+}
+
+function errorMessageOf(error: unknown, fallback: string): string {
+	if (error instanceof Error && error.message.trim()) return error.message;
+	const text = String(error ?? '').trim();
+	return text || fallback;
+}
+
+function formatVoiceError(error: unknown): string {
+	const raw = errorMessageOf(error, 'Could not send voice message.');
+	const lower = raw.toLowerCase();
+	if (
+		lower.includes('not yet supported') ||
+		lower.includes('not implemented') ||
+		lower.includes('unknown command') ||
+		lower.includes('is not a function')
+	) {
+		return 'Voice messages are not yet supported in this environment.';
+	}
+	return raw;
 }
 
 function sortMessages(msgs: Message[]): Message[] {
@@ -28,26 +76,103 @@ function sortMessages(msgs: Message[]): Message[] {
 		// consistently so the comparator remains transitive even for old rows.
 		const aTime = Date.parse(a.timestamp);
 		const bTime = Date.parse(b.timestamp);
-		const timestampOrder = (Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
+		const timestampOrder =
+			(Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
 		if (timestampOrder !== 0) return timestampOrder;
 		return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 	});
 }
 
-function createMessagesStore() {
-	const { subscribe, update } = writable<MessagesStore>({
+function createInitialState(): MessagesStore {
+	return {
 		byConversation: new Map(),
 		typingByConversation: new Map(),
+		hasMoreByConversation: new Map(),
+		loadingOlderByConversation: new Map(),
+		errorByConversation: new Map(),
 		loading: false
+	};
+}
+
+function createMessagesStore() {
+	const { subscribe, set, update } = writable<MessagesStore>(createInitialState());
+
+	let currentState: MessagesStore = createInitialState();
+	subscribe((s) => {
+		currentState = s;
 	});
+
+	let currentUserProvider: () => CurrentUserIdentity | null = () => null;
+	let activityHandler: ((conversationId: string, update: MessageActivityUpdate) => void) | null =
+		null;
+	const pendingPayloads = new Map<string, RetryPayload>();
+	let resetEpoch = 0;
+
+	function resolveSender(explicitSenderDid?: string): { did: string; handle: string } {
+		const user = currentUserProvider();
+		return {
+			did: explicitSenderDid ?? user?.did ?? '',
+			handle: user?.handle || 'You'
+		};
+	}
+
+	function notifyActivity(conversationId: string, text: string, timestamp: string, isOwn: boolean) {
+		activityHandler?.(conversationId, { text, timestamp, isOwn });
+	}
+
+	function replaceOptimistic(conversationId: string, tempId: string, sent: Message) {
+		pendingPayloads.delete(tempId);
+		update((s) => {
+			const byConversation = new Map(s.byConversation);
+			const existing = byConversation.get(conversationId) ?? [];
+			const withoutDup = existing.filter((m) => m.id !== sent.id || m.id === tempId);
+			byConversation.set(
+				conversationId,
+				sortMessages(withoutDup.map((m) => (m.id === tempId ? sent : m)))
+			);
+			return { ...s, byConversation };
+		});
+	}
+
+	function markOptimisticFailed(conversationId: string, tempId: string, errorText: string) {
+		update((s) => {
+			const byConversation = new Map(s.byConversation);
+			const existing = byConversation.get(conversationId) ?? [];
+			byConversation.set(
+				conversationId,
+				existing.map((m) =>
+					m.id === tempId ? { ...m, status: 'failed' as const, error: errorText } : m
+				)
+			);
+			return { ...s, byConversation };
+		});
+	}
 
 	return {
 		subscribe,
+
+		/** Register provider returning the signed-in user's DID/handle (wired by auth store). */
+		setCurrentUserProvider(provider: () => CurrentUserIdentity | null) {
+			currentUserProvider = provider;
+		},
+
+		/** Register callback notified whenever a message is sent or arrives (wired by conversations store). */
+		setActivityHandler(
+			handler: ((conversationId: string, update: MessageActivityUpdate) => void) | null
+		) {
+			activityHandler = handler;
+		},
+
 		async load(conversationId: string) {
-			update((s) => ({ ...s, loading: true }));
+			const epoch = resetEpoch;
+			update((s) => {
+				const errorByConversation = new Map(s.errorByConversation);
+				errorByConversation.set(conversationId, null);
+				return { ...s, errorByConversation, loading: true };
+			});
 			try {
 				const msgs = await api.getMessages(conversationId);
-				// Deduplicate by ID to prevent Svelte {#each} key collisions
+				if (epoch !== resetEpoch) return;
 				const seen = new Set<string>();
 				const deduped = msgs.filter((m) => {
 					if (seen.has(m.id)) return false;
@@ -56,46 +181,151 @@ function createMessagesStore() {
 				});
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
+					const hasMoreByConversation = new Map(s.hasMoreByConversation);
+					const errorByConversation = new Map(s.errorByConversation);
 					byConversation.set(conversationId, sortMessages(deduped));
-					return { ...s, byConversation, loading: false };
+					hasMoreByConversation.set(conversationId, deduped.length > 0);
+					errorByConversation.set(conversationId, null);
+					return {
+						...s,
+						byConversation,
+						hasMoreByConversation,
+						errorByConversation,
+						loading: false
+					};
 				});
-			} catch {
-				update((s) => ({ ...s, loading: false }));
+			} catch (e) {
+				if (epoch !== resetEpoch) return;
+				const message = errorMessageOf(e, 'Could not load messages.');
+				update((s) => {
+					const errorByConversation = new Map(s.errorByConversation);
+					errorByConversation.set(conversationId, message);
+					return { ...s, errorByConversation, loading: false };
+				});
 			}
 		},
+
+		/** Load an older page of messages using cursor pagination (`before` oldest message ID). */
+		async loadOlder(conversationId: string): Promise<number> {
+			if (currentState.loadingOlderByConversation.get(conversationId)) return 0;
+			if (currentState.hasMoreByConversation.get(conversationId) === false) return 0;
+			const existing = currentState.byConversation.get(conversationId) ?? [];
+			const oldest = existing[0];
+			if (!oldest) {
+				update((s) => {
+					const hasMoreByConversation = new Map(s.hasMoreByConversation);
+					hasMoreByConversation.set(conversationId, false);
+					return { ...s, hasMoreByConversation };
+				});
+				return 0;
+			}
+
+			const epoch = resetEpoch;
+			update((s) => {
+				const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
+				const errorByConversation = new Map(s.errorByConversation);
+				loadingOlderByConversation.set(conversationId, true);
+				errorByConversation.set(conversationId, null);
+				return { ...s, loadingOlderByConversation, errorByConversation };
+			});
+
+			try {
+				const older = await api.getMessages(conversationId, oldest.id);
+				if (epoch !== resetEpoch) return 0;
+				let addedCount = 0;
+				update((s) => {
+					const byConversation = new Map(s.byConversation);
+					const hasMoreByConversation = new Map(s.hasMoreByConversation);
+					const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
+					const current = byConversation.get(conversationId) ?? [];
+					const existingIds = new Set(current.map((m) => m.id));
+					const uniqueOlder = older.filter((m) => {
+						if (existingIds.has(m.id)) return false;
+						existingIds.add(m.id);
+						return true;
+					});
+					addedCount = uniqueOlder.length;
+					if (addedCount > 0) {
+						byConversation.set(conversationId, sortMessages([...uniqueOlder, ...current]));
+					}
+					hasMoreByConversation.set(conversationId, addedCount > 0);
+					loadingOlderByConversation.set(conversationId, false);
+					return {
+						...s,
+						byConversation,
+						hasMoreByConversation,
+						loadingOlderByConversation
+					};
+				});
+				return addedCount;
+			} catch (e) {
+				if (epoch !== resetEpoch) return 0;
+				const message = errorMessageOf(e, 'Could not load older messages.');
+				update((s) => {
+					const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
+					const errorByConversation = new Map(s.errorByConversation);
+					loadingOlderByConversation.set(conversationId, false);
+					errorByConversation.set(conversationId, message);
+					return { ...s, loadingOlderByConversation, errorByConversation };
+				});
+				return 0;
+			}
+		},
+
 		async fetchFromServer(conversationId: string) {
+			const epoch = resetEpoch;
 			try {
 				const msgs = await api.fetchNewMessages(conversationId);
+				if (epoch !== resetEpoch) return;
+				let latestNew: Message | null = null;
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
 					const existing = byConversation.get(conversationId) ?? [];
-					// Merge: add any messages not already present (dedup both sides)
 					const existingIds = new Set(existing.map((m) => m.id));
 					const newMsgs = msgs.filter((m) => {
 						if (existingIds.has(m.id)) return false;
-						existingIds.add(m.id); // prevent dupes within the batch too
+						existingIds.add(m.id);
 						return true;
 					});
 					if (newMsgs.length > 0) {
-						byConversation.set(conversationId, sortMessages([...existing, ...newMsgs]));
+						const sorted = sortMessages([...existing, ...newMsgs]);
+						byConversation.set(conversationId, sorted);
+						latestNew = newMsgs[newMsgs.length - 1];
 					}
 					return { ...s, byConversation };
 				});
+				if (latestNew) {
+					const msg = latestNew as Message;
+					const user = currentUserProvider();
+					const isOwn = Boolean(user?.did && msg.senderDid === user.did);
+					const previewText =
+						msg.content ||
+						(msg.messageType === 'image'
+							? 'Photo'
+							: msg.messageType === 'voice'
+								? 'Voice message'
+								: '');
+					notifyActivity(conversationId, previewText, msg.timestamp, isOwn);
+				}
 			} catch (e) {
 				console.error('fetchFromServer failed:', e);
 			}
 		},
-		async send(conversationId: string, content: string) {
+
+		async send(conversationId: string, content: string, senderDid?: string) {
+			const sender = resolveSender(senderDid);
+			const tempId = createTempId('temp');
 			const optimistic: Message = {
-				id: `temp-${Date.now()}`,
+				id: tempId,
 				conversationId,
-				senderDid: '',
-				senderHandle: 'You',
+				senderDid: sender.did,
+				senderHandle: sender.handle,
 				content,
 				timestamp: new Date().toISOString(),
 				status: 'sending',
 				messageType: 'text'
 			};
+			pendingPayloads.set(tempId, { kind: 'text', content });
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
 				const existing = byConversation.get(conversationId) ?? [];
@@ -104,36 +334,27 @@ function createMessagesStore() {
 			});
 			try {
 				const sent = await api.sendMessage(conversationId, content);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						sortMessages(existing.map((m) => (m.id === optimistic.id ? sent : m)))
-					);
-					return { ...s, byConversation };
-				});
+				replaceOptimistic(conversationId, tempId, sent);
+				notifyActivity(conversationId, sent.content, sent.timestamp, true);
 			} catch (e) {
 				console.error('[catmos] sendMessage failed:', e);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						existing.map((m) =>
-							m.id === optimistic.id ? { ...m, status: 'failed' as const } : m
-						)
-					);
-					return { ...s, byConversation };
-				});
+				markOptimisticFailed(conversationId, tempId, errorMessageOf(e, 'Message failed to send.'));
 			}
 		},
-		async sendImage(conversationId: string, content: string, upload: PreparedImageUpload) {
+
+		async sendImage(
+			conversationId: string,
+			content: string,
+			upload: PreparedImageUpload,
+			senderDid?: string
+		) {
+			const sender = resolveSender(senderDid);
+			const tempId = createTempId('temp-image');
 			const optimistic: Message = {
-				id: `temp-image-${Date.now()}`,
+				id: tempId,
 				conversationId,
-				senderDid: '',
-				senderHandle: 'You',
+				senderDid: sender.did,
+				senderHandle: sender.handle,
 				content,
 				timestamp: new Date().toISOString(),
 				status: 'sending',
@@ -151,6 +372,7 @@ function createMessagesStore() {
 					localUrl: upload.previewUrl
 				}
 			};
+			pendingPayloads.set(tempId, { kind: 'image', content, upload });
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
 				const existing = byConversation.get(conversationId) ?? [];
@@ -167,36 +389,28 @@ function createMessagesStore() {
 					upload.height,
 					upload.altText
 				);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						sortMessages(existing.map((m) => (m.id === optimistic.id ? sent : m)))
-					);
-					return { ...s, byConversation };
-				});
+				replaceOptimistic(conversationId, tempId, sent);
+				notifyActivity(conversationId, sent.content || 'Photo', sent.timestamp, true);
 			} catch (e) {
 				console.error('[catmos] sendImage failed:', e);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						existing.map((m) =>
-							m.id === optimistic.id ? { ...m, status: 'failed' as const } : m
-						)
-					);
-					return { ...s, byConversation };
-				});
+				markOptimisticFailed(conversationId, tempId, errorMessageOf(e, 'Image failed to send.'));
 			}
 		},
-		async sendVoice(conversationId: string, audioData: Uint8Array, durationMs: number, waveform: number[]) {
+
+		async sendVoice(
+			conversationId: string,
+			audioData: Uint8Array,
+			durationMs: number,
+			waveform: number[],
+			senderDid?: string
+		) {
+			const sender = resolveSender(senderDid);
+			const tempId = createTempId('temp-voice');
 			const optimistic: Message = {
-				id: `temp-voice-${Date.now()}`,
+				id: tempId,
 				conversationId,
-				senderDid: '',
-				senderHandle: 'You',
+				senderDid: sender.did,
+				senderHandle: sender.handle,
 				content: '',
 				timestamp: new Date().toISOString(),
 				status: 'sending',
@@ -212,6 +426,7 @@ function createMessagesStore() {
 					waveform
 				}
 			};
+			pendingPayloads.set(tempId, { kind: 'voice', audioData, durationMs, waveform });
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
 				const existing = byConversation.get(conversationId) ?? [];
@@ -226,40 +441,125 @@ function createMessagesStore() {
 					durationMs,
 					waveform
 				);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						sortMessages(existing.map((m) => (m.id === optimistic.id ? sent : m)))
-					);
-					return { ...s, byConversation };
-				});
+				replaceOptimistic(conversationId, tempId, sent);
+				notifyActivity(conversationId, 'Voice message', sent.timestamp, true);
 			} catch (e) {
 				console.error('[catmos] sendVoice failed:', e);
-				update((s) => {
-					const byConversation = new Map(s.byConversation);
-					const existing = byConversation.get(conversationId) ?? [];
-					byConversation.set(
-						conversationId,
-						existing.map((m) =>
-							m.id === optimistic.id ? { ...m, status: 'failed' as const } : m
-						)
-					);
-					return { ...s, byConversation };
-				});
+				markOptimisticFailed(conversationId, tempId, formatVoiceError(e));
 			}
 		},
+
+		/** Retry a failed optimistic message in place. */
+		async retryMessage(conversationId: string, messageId: string): Promise<void> {
+			const existing = currentState.byConversation.get(conversationId) ?? [];
+			const target = existing.find((m) => m.id === messageId);
+			if (!target || target.status !== 'failed') return;
+
+			const payload: RetryPayload | undefined =
+				pendingPayloads.get(messageId) ??
+				(target.messageType === 'text' || !target.messageType
+					? { kind: 'text', content: target.content }
+					: undefined);
+
+			if (!payload) return;
+
+			update((s) => {
+				const byConversation = new Map(s.byConversation);
+				const list = byConversation.get(conversationId) ?? [];
+				byConversation.set(
+					conversationId,
+					list.map((m) =>
+						m.id === messageId
+							? {
+									...m,
+									status: 'sending' as const,
+									error: undefined,
+									timestamp: new Date().toISOString()
+								}
+							: m
+					)
+				);
+				return { ...s, byConversation };
+			});
+
+			try {
+				let sent: Message;
+				if (payload.kind === 'text') {
+					sent = await api.sendMessage(conversationId, payload.content);
+					replaceOptimistic(conversationId, messageId, sent);
+					notifyActivity(conversationId, sent.content, sent.timestamp, true);
+				} else if (payload.kind === 'image') {
+					sent = await api.sendImage(
+						conversationId,
+						payload.content,
+						payload.upload.data,
+						payload.upload.contentType,
+						payload.upload.width,
+						payload.upload.height,
+						payload.upload.altText
+					);
+					replaceOptimistic(conversationId, messageId, sent);
+					notifyActivity(conversationId, sent.content || 'Photo', sent.timestamp, true);
+				} else {
+					sent = await api.sendVoice(
+						conversationId,
+						payload.audioData,
+						'audio/webm;codecs=opus',
+						payload.durationMs,
+						payload.waveform
+					);
+					replaceOptimistic(conversationId, messageId, sent);
+					notifyActivity(conversationId, 'Voice message', sent.timestamp, true);
+				}
+			} catch (e) {
+				const errMsg =
+					payload.kind === 'voice'
+						? formatVoiceError(e)
+						: errorMessageOf(e, 'Message failed to send.');
+				markOptimisticFailed(conversationId, messageId, errMsg);
+			}
+		},
+
+		/** Discard a failed message from the thread. */
+		deleteFailedMessage(conversationId: string, messageId: string): void {
+			pendingPayloads.delete(messageId);
+			update((s) => {
+				const byConversation = new Map(s.byConversation);
+				const existing = byConversation.get(conversationId);
+				if (!existing) return s;
+				byConversation.set(
+					conversationId,
+					existing.filter((m) => !(m.id === messageId && m.status === 'failed'))
+				);
+				return { ...s, byConversation };
+			});
+		},
+
 		addIncoming(message: Message) {
+			let wasAdded = false;
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
 				const existing = byConversation.get(message.conversationId) ?? [];
 				if (!existing.find((m) => m.id === message.id)) {
+					wasAdded = true;
 					byConversation.set(message.conversationId, sortMessages([...existing, message]));
 				}
 				return { ...s, byConversation };
 			});
+			if (wasAdded) {
+				const user = currentUserProvider();
+				const isOwn = Boolean(user?.did && message.senderDid === user.did);
+				const previewText =
+					message.content ||
+					(message.messageType === 'image'
+						? 'Photo'
+						: message.messageType === 'voice'
+							? 'Voice message'
+							: '');
+				notifyActivity(message.conversationId, previewText, message.timestamp, isOwn);
+			}
 		},
+
 		applyReaction(event: ReactionEvent) {
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
@@ -294,6 +594,7 @@ function createMessagesStore() {
 				return { ...s, byConversation };
 			});
 		},
+
 		applyTyping(event: TypingEvent) {
 			update((s) => {
 				const typingByConversation = new Map(s.typingByConversation);
@@ -317,6 +618,13 @@ function createMessagesStore() {
 
 				return { ...s, typingByConversation };
 			});
+		},
+
+		/** Clear all in-memory message state on logout. */
+		reset() {
+			resetEpoch += 1;
+			pendingPayloads.clear();
+			set(createInitialState());
 		}
 	};
 }

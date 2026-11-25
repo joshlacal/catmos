@@ -2,44 +2,39 @@
  * Layer 3 MLS quarantine store.
  *
  * Tracks quarantine state per conversation, sourced from:
- *  - `mls://quarantined` Tauri events (live transitions)
- *  - `mls://quarantine-cleared` Tauri events
+ *  - `mls://quarantined` events (live transitions)
+ *  - `mls://quarantine-cleared` events
  *  - `getQuarantineState()` pull on conversation select / app load
- *    (covers restart with a pre-existing quarantined row, where no event
- *    fires because the state was set in a prior process)
- *
- * Consumers: the `+page.svelte` conversation view (banner + composer gate)
- * and the member info panel (paused-since / suspected DIDs surface).
  */
-import { writable, derived } from 'svelte/store';
+import { writable } from 'svelte/store';
 import type {
 	QuarantineState,
 	QuarantineEnteredEvent,
 	QuarantineClearedEvent
-} from '$lib/tauri';
+} from '$lib/wasm';
 import { getQuarantineState as fetchQuarantineState } from '$lib/wasm';
 
-type QuarantineMap = Record<string, QuarantineState>;
+export type QuarantineMap = Record<string, QuarantineState>;
 
 function createQuarantineStore() {
 	const { subscribe, update, set } = writable<QuarantineMap>({});
+	let resetEpoch = 0;
 
 	return {
 		subscribe,
+
 		/** Apply a `mls://quarantined` event payload. */
 		applyEnteredEvent(event: QuarantineEnteredEvent) {
 			update((map) => ({
 				...map,
 				[event.convoId]: {
 					reasonTag: event.reasonTag,
-					// Server doesn't send `since_ms` on the event payload (it's
-					// only on the persisted state snapshot); use the time we
-					// observed the event so the UI has something to render.
 					sinceMs: Date.now(),
 					suspectedDids: event.suspectedDids
 				}
 			}));
 		},
+
 		/** Apply a `mls://quarantine-cleared` event payload. */
 		applyClearedEvent(event: QuarantineClearedEvent) {
 			update((map) => {
@@ -49,13 +44,13 @@ function createQuarantineStore() {
 				return next;
 			});
 		},
-		/**
-		 * Pull-based seed for a conversation's quarantine state. Idempotent.
-		 * Call on conversation select (or on app load for the active convo).
-		 */
+
+		/** Pull-based seed for a conversation's quarantine state. Idempotent. */
 		async refresh(conversationId: string) {
+			const epoch = resetEpoch;
 			try {
 				const state = await fetchQuarantineState(conversationId);
+				if (epoch !== resetEpoch) return;
 				update((map) => {
 					const next = { ...map };
 					if (state) {
@@ -69,8 +64,10 @@ function createQuarantineStore() {
 				console.warn('[quarantine] refresh failed:', err);
 			}
 		},
-		/** Wipe the entire store, e.g. on logout. */
+
+		/** Wipe the entire store on logout. */
 		reset() {
+			resetEpoch += 1;
 			set({});
 		}
 	};
@@ -78,17 +75,13 @@ function createQuarantineStore() {
 
 export const quarantine = createQuarantineStore();
 
-/**
- * Derived helper: quarantine state for a single conversation, or `null`.
- * Consumers should call this with `derived` themselves when they need
- * reactivity tied to a specific conversation id; this is just a pure helper.
- */
+/** Pure helper returning whether a conversation is currently quarantined. */
 export function isQuarantined(map: QuarantineMap, conversationId: string | null): boolean {
 	if (!conversationId) return false;
 	return conversationId in map;
 }
 
-/** Friendlier copy for each `QuarantineReasonTag`, used in the banner / info panel. */
+/** Friendlier copy for each `QuarantineReasonTag`, used in the banner and inspector. */
 export function quarantineReasonCopy(reasonTag: string): string {
 	switch (reasonTag) {
 		case 'peer_bad_commit':
@@ -96,7 +89,7 @@ export function quarantineReasonCopy(reasonTag: string): string {
 		case 'multi_peer_bad_commits':
 			return 'Multiple participants sent invalid commits.';
 		case 'repeated_framing_failures':
-			return 'Recent messages could not be decoded — likely a buggy client.';
+			return 'Recent messages could not be decoded. A participant may be using an outdated or buggy client.';
 		default:
 			return 'A participant may be sending invalid messages.';
 	}
