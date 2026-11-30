@@ -5,15 +5,14 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
-	import { formatDayDivider, isSameCalendarDay } from '#lib/utils/time.ts';
+	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
-	import MessageBubble, { type ClusterPosition } from './MessageBubble.svelte';
+	import MessageBubble from './MessageBubble.svelte';
 
-	const CLUSTER_GAP_MS = 5 * 60 * 1000;
-	const MAX_CLUSTER_SIZE = 5;
 	const NEAR_BOTTOM_THRESHOLD_PX = 96;
 	const ABOVE_THE_FOLD_COUNT = 25;
+	const EMPTY_MESSAGES: Message[] = [];
 
 	let {
 		conversation,
@@ -24,16 +23,6 @@
 		highlightMessageId?: string | null;
 		onReply: (message: Message) => void;
 	} = $props();
-
-	interface RenderedRow {
-		message: Message;
-		clusterPosition: ClusterPosition;
-		startsNewGroup: boolean;
-		showDayDivider: boolean;
-		dayLabel: string;
-		showUnreadDivider: boolean;
-		deferRendering: boolean;
-	}
 
 	let scrollContainer: HTMLDivElement | undefined = $state();
 	let bottomSentinelEl: HTMLDivElement | undefined = $state();
@@ -53,7 +42,7 @@
 	let wasJumpFocused = false;
 	let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
-	let list = $derived($messages.byConversation.get(conversation.id) ?? []);
+	let list = $derived($messages.byConversation.get(conversation.id) ?? EMPTY_MESSAGES);
 	let typingUsers = $derived(
 		dedupeAccountDids(
 			($messages.typingByConversation.get(conversation.id) ?? []).filter(
@@ -128,75 +117,9 @@
 		return `${names[0]} and ${names.length - 1} others are typing`;
 	});
 
-	function isSystemMessage(msg: Message): boolean {
-		return msg.messageType === 'system' || msg.messageType === 'event';
-	}
-
-	function canClusterTogether(a: Message, b: Message): boolean {
-		if (isSystemMessage(a) || isSystemMessage(b)) return false;
-		if (!a.senderDid || !b.senderDid || !isSameAccountDid(a.senderDid, b.senderDid)) return false;
-		if (!isSameCalendarDay(a.timestamp, b.timestamp)) return false;
-		if (b.id === unreadDividerMessageId) return false;
-		const timeA = Date.parse(a.timestamp);
-		const timeB = Date.parse(b.timestamp);
-		if (!Number.isFinite(timeA) || !Number.isFinite(timeB)) return false;
-		return Math.abs(timeB - timeA) <= CLUSTER_GAP_MS;
-	}
-
-	let renderedRows = $derived.by<RenderedRow[]>(() => {
-		const total = list.length;
-		if (total === 0) return [];
-
-		// Partition into clusters of at most MAX_CLUSTER_SIZE consecutive messages
-		const clusterIndices: number[][] = [];
-		for (let i = 0; i < total; i += 1) {
-			const msg = list[i];
-			const currentCluster = clusterIndices[clusterIndices.length - 1];
-			if (
-				currentCluster &&
-				currentCluster.length < MAX_CLUSTER_SIZE &&
-				canClusterTogether(list[currentCluster[currentCluster.length - 1]], msg)
-			) {
-				currentCluster.push(i);
-			} else {
-				clusterIndices.push([i]);
-			}
-		}
-
-		const positionByIndex = new Array<ClusterPosition>(total).fill('single');
-		const groupStartByIndex = new Array<boolean>(total).fill(false);
-
-		for (const cluster of clusterIndices) {
-			groupStartByIndex[cluster[0]] = true;
-			if (cluster.length === 1) {
-				positionByIndex[cluster[0]] = 'single';
-			} else {
-				positionByIndex[cluster[0]] = 'first';
-				for (let k = 1; k < cluster.length - 1; k += 1) {
-					positionByIndex[cluster[k]] = 'middle';
-				}
-				positionByIndex[cluster[cluster.length - 1]] = 'last';
-			}
-		}
-
-		const deferCutoff = total - ABOVE_THE_FOLD_COUNT;
-
-		return list.map((msg, i) => {
-			const prev = i > 0 ? list[i - 1] : null;
-			const showDayDivider = i === 0 || !isSameCalendarDay(prev?.timestamp, msg.timestamp);
-			const showUnreadDivider = unreadDividerMessageId === msg.id;
-
-			return {
-				message: msg,
-				clusterPosition: positionByIndex[i],
-				startsNewGroup: i > 0 && groupStartByIndex[i],
-				showDayDivider,
-				dayLabel: showDayDivider ? formatDayDivider(msg.timestamp) : '',
-				showUnreadDivider,
-				deferRendering: i < deferCutoff
-			};
-		});
-	});
+	let renderedRows = $derived.by<RenderedMessageRow[]>(() =>
+		computeRenderedRows(list, unreadDividerMessageId, ABOVE_THE_FOLD_COUNT)
+	);
 
 	function prefersReducedMotion(): boolean {
 		return (

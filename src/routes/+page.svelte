@@ -179,12 +179,12 @@
 		});
 	}
 
-	function findLatestConfirmedMessageId(convoId: string): string | null {
+	function findLatestConfirmedMessage(convoId: string): { id: string; seq: number } | null {
 		const list = get(messages).byConversation.get(convoId) ?? [];
 		for (let i = list.length - 1; i >= 0; i--) {
 			const msg = list[i];
 			if (msg && msg.id && !msg.id.startsWith('temp-')) {
-				return msg.id;
+				return { id: msg.id, seq: msg.sequenceNumber ?? 0 };
 			}
 		}
 		return null;
@@ -299,10 +299,11 @@
 
 		if (!isCurrent()) return;
 
-		const latestConfirmedId = findLatestConfirmedMessageId(convoId);
-		if (latestConfirmedId) {
-			saveCursor(convoId, latestConfirmedId);
-			api.updateCursor(convoId, latestConfirmedId).catch(() => {});
+		const latestConfirmed = findLatestConfirmedMessage(convoId);
+		if (latestConfirmed) {
+			saveCursor(convoId, latestConfirmed.id);
+			const cursorVal = latestConfirmed.seq > 0 ? String(latestConfirmed.seq) : latestConfirmed.id;
+			api.updateCursor(convoId, cursorVal).catch(() => {});
 		}
 		conversations.markConversationRead(convoId);
 	}
@@ -592,11 +593,12 @@
 			if (!active || switchToken !== activeSwitchToken) return;
 
 			if (!demo) {
-				await messages.fetchFromServer(selectedId);
-				if (!active || switchToken !== activeSwitchToken) return;
+				void api.warmSendServiceAuth(selectedId);
 			}
-
+			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
+			if (!active || switchToken !== activeSwitchToken) return;
+			await serverCatchup;
 			if (!active || switchToken !== activeSwitchToken) return;
 
 			if (!demo) {

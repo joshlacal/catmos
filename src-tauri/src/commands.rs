@@ -1039,6 +1039,17 @@ pub async fn send_message(
     Ok(ui_message_from_row(row))
 }
 
+#[tauri::command]
+pub async fn warm_send_service_auth(
+    state: State<'_, AppState>,
+    _conversation_id: Option<String>,
+) -> Result<bool, String> {
+    let Ok(did) = require_authenticated_did(&state) else {
+        return Ok(false);
+    };
+    state.mls_manager.warm_send_service_auth(&did).await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn send_image(

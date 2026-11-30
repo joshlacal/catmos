@@ -523,6 +523,14 @@ async fn platform_response(resp: reqwest::Response) -> Result<PlatformHttpRespon
     })
 }
 
+struct WarmSendServiceAuth {
+    account_did: Option<String>,
+    audience: String,
+    auth_ptr: usize,
+    token: String,
+    minted_at: std::time::Instant,
+}
+
 pub struct TauriTransport {
     client: reqwest::Client,
     direct_client: reqwest::Client,
@@ -534,6 +542,8 @@ pub struct TauriTransport {
     home_ds_did: RwLock<String>,
     offline_pds_spaces_override: RwLock<Option<bool>>,
     offline_space_records: Mutex<std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>>,
+    warm_send_auth: Arc<Mutex<Option<WarmSendServiceAuth>>>,
+    warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TauriTransport {
@@ -560,7 +570,93 @@ impl TauriTransport {
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
             offline_pds_spaces_override: RwLock::new(offline_pds_spaces_override),
             offline_space_records: Mutex::new(std::collections::BTreeMap::new()),
+            warm_send_auth: Arc::new(Mutex::new(None)),
+            warming_send_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn clear_warm_send_auth(&self) {
+        if let Ok(mut guard) = self.warm_send_auth.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+    /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token (`WP-4`).
+    pub async fn warm_send_service_auth_async(&self) -> Result<bool, String> {
+        use std::sync::atomic::Ordering;
+        if self
+            .offline_pds_spaces_override
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(auth) = self.account_auth.read().ok().and_then(|g| g.clone()) else {
+            return Ok(false);
+        };
+        let account_did = self.account_did.read().ok().and_then(|g| g.clone());
+        let home_ds_did = self
+            .home_ds_did
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+        let audience = format!("{home_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
+        let auth_ptr = Arc::as_ptr(&auth) as *const () as usize;
+
+        if let Ok(guard) = self.warm_send_auth.lock() {
+            if let Some(existing) = guard.as_ref() {
+                if existing.account_did == account_did
+                    && existing.audience == audience
+                    && existing.auth_ptr == auth_ptr
+                    && existing.minted_at.elapsed() < std::time::Duration::from_secs(30)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if self.warming_send_auth.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        struct ResetWarming<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetWarming<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ResetWarming(&self.warming_send_auth);
+
+        let minted_at = std::time::Instant::now();
+        let token = auth
+            .service_token(&audience, "blue.catbird.chat.sendMessage")
+            .await?;
+        let cur_auth_ptr = self
+            .account_auth
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| Arc::as_ptr(a) as *const () as usize));
+        let cur_did = self.account_did.read().ok().and_then(|g| g.clone());
+        let cur_ds_did = self
+            .home_ds_did
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+        let cur_audience = format!("{cur_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
+        if cur_auth_ptr != Some(auth_ptr) || cur_did != account_did || cur_audience != audience {
+            return Ok(false);
+        }
+        if let Ok(mut guard) = self.warm_send_auth.lock() {
+            *guard = Some(WarmSendServiceAuth {
+                account_did,
+                audience,
+                auth_ptr,
+                token,
+                minted_at,
+            });
+        }
+        Ok(true)
     }
 
     pub fn configure_endpoints(
@@ -569,6 +665,7 @@ impl TauriTransport {
         home_ds_endpoint: &str,
         home_ds_did: &str,
     ) {
+        self.clear_warm_send_auth();
         if let Ok(mut g) = self.pds_endpoint.write() {
             *g = pds_endpoint.trim_end_matches('/').to_string();
         }
@@ -585,6 +682,7 @@ impl TauriTransport {
     }
 
     pub(crate) fn set_pds_endpoint(&self, pds_endpoint: &str) {
+        self.clear_warm_send_auth();
         if let Ok(mut g) = self.pds_endpoint.write() {
             *g = pds_endpoint.trim_end_matches('/').to_string();
         }
@@ -599,12 +697,14 @@ impl TauriTransport {
 
     /// Installs or removes the signed-in account's request signer.
     pub(crate) fn set_account_auth(&self, auth: Option<Arc<dyn AccountAuth>>) {
+        self.clear_warm_send_auth();
         if let Ok(mut guard) = self.account_auth.write() {
             *guard = auth;
         }
     }
 
     pub fn set_account_did(&self, did: Option<String>) {
+        self.clear_warm_send_auth();
         if let Ok(mut guard) = self.account_did.write() {
             *guard = did.map(|d| d.split('#').next().unwrap_or(&d).to_string());
         }
@@ -902,6 +1002,8 @@ impl PlatformTransport for TauriTransport {
         let direct_client = self.direct_client.clone();
         let account_auth = self.account_auth.read().ok().and_then(|g| g.clone());
         let account_did = self.account_did.read().ok().and_then(|g| g.clone());
+        let account_did_for_auth = account_did.clone();
+        let warm_send_auth = self.warm_send_auth.clone();
         let cached_pds = account_did.as_ref().and_then(|did| {
             self.resolved_pds_cache
                 .read()
@@ -1005,12 +1107,33 @@ impl PlatformTransport for TauriTransport {
                                 // server minted for this one method. There is no fallback.
                                 let audience =
                                     format!("{home_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
-                                let service_jwt =
-                                    auth.service_token(&audience, &nsid).await.map_err(|e| {
-                                        MLSError::Internal(format!(
-                                            "mint getServiceAuth `{nsid}` failed: {e}"
-                                        ))
-                                    })?;
+                                let warm_jwt = if nsid == "blue.catbird.chat.sendMessage" {
+                                    warm_send_auth
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut g| g.take())
+                                        .filter(|w| {
+                                            w.account_did == account_did_for_auth
+                                                && w.audience == audience
+                                                && w.auth_ptr
+                                                    == Arc::as_ptr(&auth) as *const () as usize
+                                                && w.minted_at.elapsed()
+                                                    < std::time::Duration::from_secs(40)
+                                        })
+                                        .map(|w| w.token)
+                                } else {
+                                    None
+                                };
+                                let service_jwt = match warm_jwt {
+                                    Some(jwt) => jwt,
+                                    None => {
+                                        auth.service_token(&audience, &nsid).await.map_err(|e| {
+                                            MLSError::Internal(format!(
+                                                "mint getServiceAuth `{nsid}` failed: {e}"
+                                            ))
+                                        })?
+                                    }
+                                };
                                 builder = builder.bearer_auth(service_jwt);
                             }
                             if let Some(body) = request.body {
@@ -1160,6 +1283,7 @@ pub struct TauriMlsManager {
     transport: Arc<TauriTransport>,
     observer: Arc<TauriChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
+    read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1172,6 +1296,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(None)),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1185,6 +1310,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1204,6 +1330,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(None)),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 transport,
                 pds_endpoint.into(),
@@ -1228,6 +1355,9 @@ impl TauriMlsManager {
             None => {
                 self.transport.set_account_auth(None);
                 self.transport.set_pds_endpoint("");
+                if let Ok(mut wm) = self.read_state_watermarks.lock() {
+                    wm.clear();
+                }
             }
         }
     }
@@ -1587,6 +1717,9 @@ impl TauriMlsManager {
         if let Ok(mut guard) = self.clients.lock() {
             guard.remove(&did_hash);
         }
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.retain(|(d, _), _| d != &normalized);
+        }
         let _ = self.set_opted_in(did, false);
         let _ = std::fs::remove_file(
             self.data_dir
@@ -1606,6 +1739,9 @@ impl TauriMlsManager {
         client.delete_account_data().map_err(|e| e.to_string())?;
         if let Ok(mut guard) = self.clients.lock() {
             guard.remove(&did_hash);
+        }
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.retain(|(d, _), _| d != &normalized);
         }
         let _ = self.set_opted_in(did, false);
         let _ = std::fs::remove_file(
@@ -2011,15 +2147,38 @@ impl TauriMlsManager {
         conversation_id: &str,
         candidate_seq: u64,
     ) -> Result<MailboxReadStateRecord, String> {
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+        let wm_key = (normalized, conversation_id.to_owned());
+        if let Ok(wm) = self.read_state_watermarks.lock() {
+            if let Some(cached) = wm.get(&wm_key) {
+                if candidate_seq <= cached.read_through_seq {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let client = self.open_or_get_client(did)?;
-        client
+        let out = client
             .advance_read_state(conversation_id, candidate_seq)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.insert(wm_key, out.clone());
+        }
+        Ok(out)
     }
 
     pub fn list_read_states(&self, did: &str) -> Result<Vec<MailboxReadStateRecord>, String> {
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
         let client = self.open_or_get_client(did)?;
-        client.list_read_states().map_err(|e| e.to_string())
+        let records = client.list_read_states().map_err(|e| e.to_string())?;
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            for rec in &records {
+                wm.insert(
+                    (normalized.clone(), rec.conversation_id.clone()),
+                    rec.clone(),
+                );
+            }
+        }
+        Ok(records)
     }
 
     pub fn get_circle_owner_state(
@@ -2190,8 +2349,27 @@ impl TauriMlsManager {
         let row = client
             .send_message(conversation_id, &message_id, content)
             .map_err(|e| e.to_string())?;
-        let _ = client.flush_labyrinth_queue();
+        // Replenish the 1-slot pre-warmed `sendMessage` service-auth token (`WP-4`) and flush
+        // queued Labyrinth archive records asynchronously off the send IPC critical path.
+        let transport_for_warm = self.transport.clone();
+        tauri_http_runtime().spawn(async move {
+            let _ = transport_for_warm.warm_send_service_auth_async().await;
+        });
+        std::thread::spawn(move || {
+            let _ = client.flush_labyrinth_queue();
+        });
         Ok(row)
+    }
+
+    pub async fn warm_send_service_auth(&self, did: &str) -> Result<bool, String> {
+        if !self.is_opted_in(did) {
+            return Ok(false);
+        }
+        let transport = self.transport.clone();
+        tauri_http_runtime()
+            .spawn(async move { transport.warm_send_service_auth_async().await })
+            .await
+            .map_err(|e| format!("warm_send_service_auth join error: {e}"))?
     }
 
     pub fn list_messages(
@@ -3231,6 +3409,141 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn tauri_transport_warm_send_service_auth_is_single_use_and_respects_opt_in_and_invalidation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAuth {
+            calls: Arc<AtomicUsize>,
+        }
+        impl AccountAuth for CountingAuth {
+            fn service_token<'a>(
+                &'a self,
+                audience: &'a str,
+                method: &'a str,
+            ) -> AuthFuture<'a, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let tok = format!("jti-{method}-{audience}-{n}");
+                Box::pin(async move { Ok(tok) })
+            }
+            fn pds_exchange<'a>(
+                &'a self,
+                _request: &'a PlatformHttpRequest,
+            ) -> AuthFuture<'a, PlatformHttpResponse> {
+                Box::pin(async {
+                    Ok(PlatformHttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: b"{}".to_vec(),
+                    })
+                })
+            }
+        }
+
+        // ctl #2: Un-opted-in accounts must NEVER mint service tokens on warmSendServiceAuth.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new(tmp.path().to_path_buf());
+        let opt_out_calls = Arc::new(AtomicUsize::new(0));
+        mgr.set_account_did(Some("did:plc:alicewarmtest00000000001".to_string()));
+        mgr.set_account_auth(Some((
+            "https://pds.example.test".to_string(),
+            Arc::new(CountingAuth {
+                calls: opt_out_calls.clone(),
+            }),
+        )));
+        let opted_out_res = tauri_http_runtime()
+            .block_on(mgr.warm_send_service_auth("did:plc:alicewarmtest00000000001"))
+            .expect("warm_send_service_auth on opted-out account");
+        assert!(!opted_out_res);
+        assert_eq!(opt_out_calls.load(Ordering::SeqCst), 0);
+
+        // Local mock DS server recording Authorization headers across 2 sendMessage POSTs.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock DS");
+        let addr = listener.local_addr().expect("addr");
+        let seen_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_auths.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            for _ in 0..2 {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = raw
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                seen_clone.lock().unwrap().push(auth_line);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
+                    )
+                    .expect("write");
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = TauriTransport::new(None);
+        let ds_url = format!("http://{addr}");
+        transport.configure_endpoints(
+            "https://pds.example.test",
+            &ds_url,
+            "did:web:chat.catbird.blue",
+        );
+        transport.set_account_did(Some("did:plc:alicewarmtest00000000001".to_string()));
+        transport.set_account_auth(Some(Arc::new(CountingAuth {
+            calls: calls.clone(),
+        })));
+
+        // Warm + duplicate warm (<30s) -> exactly 1 service_token call.
+        assert!(tauri_http_runtime()
+            .block_on(transport.warm_send_service_auth_async())
+            .unwrap());
+        assert!(tauri_http_runtime()
+            .block_on(transport.warm_send_service_auth_async())
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let send_req = || PlatformHttpRequest {
+            method: "POST".to_string(),
+            url: format!("{ds_url}/xrpc/blue.catbird.chat.sendMessage"),
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: Some(b"{}".to_vec()),
+        };
+
+        // 1st sendMessage consumes jti #1 with 0 new service_token calls.
+        let r1 = transport.execute_http(send_req()).expect("send 1");
+        assert_eq!(r1.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2nd sendMessage without re-warming MUST NOT reuse jti #1; it mints jti #2.
+        let r2 = transport.execute_http(send_req()).expect("send 2");
+        assert_eq!(r2.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server.join().expect("join server");
+        let auths = seen_auths.lock().unwrap().clone();
+        assert_eq!(auths.len(), 2);
+        assert_ne!(
+            auths[0], auths[1],
+            "ENFORCE_JTI: sendMessage tokens must never be reused"
+        );
+
+        // Account change immediately invalidates any staged warm token.
+        assert!(tauri_http_runtime()
+            .block_on(transport.warm_send_service_auth_async())
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        transport.set_account_did(Some("did:plc:bobwarmtest0000000000002".to_string()));
+        assert!(transport.warm_send_auth.lock().unwrap().is_none());
     }
 }
 

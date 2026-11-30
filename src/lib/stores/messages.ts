@@ -50,8 +50,19 @@ function createMessagesStore() {
 	const { subscribe, update } = store;
 	const latest = new Map<string, symbol>();
 	const retryPayloads = new Map<string, RetryAction>();
+	const sendQueues = new Map<string, Promise<void>>();
+	const settledOptimisticIds = new Set<string>();
 	let accountDid: string | undefined;
 	let session = Symbol();
+
+	function rowsReferenceEqual(a: Message[], b: Message[]): boolean {
+		if (a === b) return true;
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i += 1) {
+			if (a[i] !== b[i]) return false;
+		}
+		return true;
+	}
 
 	function updateRoom(
 		cid: string,
@@ -59,22 +70,38 @@ function createMessagesStore() {
 		opts?: { loading?: boolean; error?: string | null; hasMore?: boolean }
 	) {
 		update((s) => {
+			const prevRows = s.byConversation.get(cid);
+			const nextRows = apply(prevRows ?? []);
+			const nextLoading = opts?.loading ?? s.loading;
+			const hasErrorOpt = Boolean(opts && 'error' in opts);
+			const nextError = hasErrorOpt ? (opts?.error ?? null) : s.errorByConversation.get(cid);
+			const hasMoreOpt = Boolean(opts && typeof opts.hasMore === 'boolean');
+			const nextHasMore = hasMoreOpt ? opts!.hasMore! : s.hasMoreByConversation.get(cid);
+
+			if (
+				prevRows !== undefined &&
+				rowsReferenceEqual(prevRows, nextRows) &&
+				nextLoading === s.loading &&
+				(!hasErrorOpt || s.errorByConversation.get(cid) === nextError) &&
+				(!hasMoreOpt || s.hasMoreByConversation.get(cid) === nextHasMore)
+			) {
+				return s;
+			}
+
 			const byConversation = new Map(s.byConversation);
-			byConversation.set(cid, apply(byConversation.get(cid) ?? []));
-			const errorByConversation = new Map(s.errorByConversation);
-			if (opts && 'error' in opts) {
-				errorByConversation.set(cid, opts.error ?? null);
-			}
-			const hasMoreByConversation = new Map(s.hasMoreByConversation);
-			if (opts && typeof opts.hasMore === 'boolean') {
-				hasMoreByConversation.set(cid, opts.hasMore);
-			}
+			byConversation.set(cid, nextRows);
+			const errorByConversation = hasErrorOpt
+				? new Map(s.errorByConversation).set(cid, nextError ?? null)
+				: s.errorByConversation;
+			const hasMoreByConversation = hasMoreOpt
+				? new Map(s.hasMoreByConversation).set(cid, nextHasMore!)
+				: s.hasMoreByConversation;
 			return {
 				...s,
 				byConversation,
 				errorByConversation,
 				hasMoreByConversation,
-				loading: opts?.loading ?? s.loading
+				loading: nextLoading
 			};
 		});
 	}
@@ -84,7 +111,7 @@ function createMessagesStore() {
 		const request = Symbol();
 		latest.set(conversationId, request);
 		const previous = get(store).byConversation.get(conversationId) ?? [];
-		if (source === 'open') update((s) => ({ ...s, loading: true }));
+		if (source === 'open') update((s) => (s.loading ? s : { ...s, loading: true }));
 		try {
 			const page =
 				source === 'server'
@@ -99,20 +126,40 @@ function createMessagesStore() {
 				return;
 			}
 			const hasMore = page.length >= DEFAULT_PAGE_SIZE;
-			updateRoom(conversationId, (rows) => reconcileMessages(rows, stored), {
-				loading: false,
-				error: null,
-				hasMore: source === 'open' ? hasMore : undefined
-			});
+			updateRoom(
+				conversationId,
+				(rows) =>
+					reconcileMessages(
+						settledOptimisticIds.size > 0
+							? rows.filter((r) => !settledOptimisticIds.has(r.id))
+							: rows,
+						stored
+					),
+				{
+					loading: false,
+					error: null,
+					hasMore: source === 'open' ? hasMore : undefined
+				}
+			);
 		} catch (error) {
 			if (latest.get(conversationId) !== request) return;
 			console.warn('[catmos] Could not refresh room messages', error);
 			const errMsg = error instanceof Error ? error.message : 'Could not load messages.';
 			// A failed read cannot vouch for previously displayed plaintext.
-			updateRoom(conversationId, (rows) => reconcileMessages(rows, []), {
-				loading: false,
-				error: errMsg
-			});
+			updateRoom(
+				conversationId,
+				(rows) =>
+					reconcileMessages(
+						settledOptimisticIds.size > 0
+							? rows.filter((r) => !settledOptimisticIds.has(r.id))
+							: rows,
+						[]
+					),
+				{
+					loading: false,
+					error: errMsg
+				}
+			);
 		}
 	}
 
@@ -137,7 +184,18 @@ function createMessagesStore() {
 			isOwn: true,
 			isSelected: true
 		});
+
+		const priorSend = sendQueues.get(cid) ?? Promise.resolve();
+		let releaseTurn!: () => void;
+		const currentTurn = new Promise<void>((resolve) => {
+			releaseTurn = resolve;
+		});
+		const chained = priorSend.then(() => currentTurn);
+		sendQueues.set(cid, chained);
+
 		try {
+			await priorSend;
+			if (owner !== session) return;
 			await send();
 		} catch (error) {
 			if (owner !== session) return;
@@ -146,12 +204,22 @@ function createMessagesStore() {
 				rows.map((row) => (row.id === optimistic.id ? { ...row, status: 'failed' } : row))
 			);
 			return;
+		} finally {
+			releaseTurn();
+			if (sendQueues.get(cid) === chained) {
+				sendQueues.delete(cid);
+			}
 		}
 		if (owner !== session) return;
 		retryPayloads.delete(optimistic.id);
-		updateRoom(cid, (rows) => rows.filter((row) => row.id !== optimistic.id));
-		// The send response may precede or follow an erasure. Read the committed rows.
-		await refresh(cid, 'local');
+		// Swap optimistic -> committed stored rows atomically inside refresh() so the bubble never
+		// flashes out of the DOM while still honoring erasures committed before/after the response.
+		settledOptimisticIds.add(optimistic.id);
+		try {
+			await refresh(cid, 'local');
+		} finally {
+			settledOptimisticIds.delete(optimistic.id);
+		}
 	}
 
 	return {
@@ -162,6 +230,8 @@ function createMessagesStore() {
 			session = Symbol();
 			latest.clear();
 			retryPayloads.clear();
+			sendQueues.clear();
+			settledOptimisticIds.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -184,7 +254,11 @@ function createMessagesStore() {
 			});
 
 			try {
-				const older = await api.getMessages(conversationId, oldest.id, false);
+				const beforeCursor =
+					oldest.sequenceNumber && oldest.sequenceNumber > 0
+						? String(oldest.sequenceNumber)
+						: oldest.id;
+				const older = await api.getMessages(conversationId, beforeCursor, false);
 				const hasMore = older.length >= DEFAULT_PAGE_SIZE;
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
