@@ -415,10 +415,10 @@
 		uploadError = null;
 		clearIdleTimer();
 		emitTyping(conversationId, false);
-		sending = true;
 
-		try {
-			if (staged) {
+		if (staged) {
+			sending = true;
+			try {
 				const prepared = await prepareImageUpload(staged.file, staged.altText);
 				revokeTrackedObjectUrl(staged.previewUrl);
 				pendingImage = null;
@@ -441,45 +441,53 @@
 						revokeTrackedObjectUrl(prepared.previewUrl);
 					}
 				}
-			} else {
-				let payload = trimmed;
-				if (replyTo) {
-					const replyPreview =
-						extractMessagePreview(replyTo.content) ||
-						(replyTo.image
-							? 'Photo'
-							: (replyTo.audio ?? replyTo.audioAttachment)
-								? 'Voice message'
-								: replyTo.embed?.type === 'post'
-									? 'Shared post'
-									: replyTo.embed?.type === 'link'
-										? 'Shared link'
-										: replyTo.embed?.type === 'gif'
-											? 'GIF'
-											: '');
-					payload = JSON.stringify({
-						text: trimmed,
-						reply: {
-							messageId: replyTo.id,
-							senderDid: stripDidFragment(replyTo.senderDid) || replyTo.senderDid,
-							preview: replyPreview.slice(0, 120)
-						}
-					});
-					onCancelReply();
-				}
-				text = '';
-				drafts.clearDraft(conversationId);
-				await tick();
-				syncTextareaHeight();
-				await messages.send(conversationId, payload);
+			} catch (err) {
+				console.error('[catmos] Failed to send image:', err);
+				uploadError = err instanceof Error ? err.message : 'Could not send message.';
+			} finally {
+				sending = false;
+				inputEl?.focus();
 			}
-		} catch (err) {
+			return;
+		}
+
+		let payload = trimmed;
+		if (replyTo) {
+			const replyPreview =
+				extractMessagePreview(replyTo.content) ||
+				(replyTo.image
+					? 'Photo'
+					: (replyTo.audio ?? replyTo.audioAttachment)
+						? 'Voice message'
+						: replyTo.embed?.type === 'post'
+							? 'Shared post'
+							: replyTo.embed?.type === 'link'
+								? 'Shared link'
+								: replyTo.embed?.type === 'gif'
+									? 'GIF'
+									: '');
+			payload = JSON.stringify({
+				text: trimmed,
+				reply: {
+					messageId: replyTo.id,
+					senderDid: stripDidFragment(replyTo.senderDid) || replyTo.senderDid,
+					preview: replyPreview.slice(0, 120)
+				}
+			});
+			onCancelReply();
+		}
+		text = '';
+		drafts.clearDraft(conversationId);
+		void tick().then(() => {
+			syncTextareaHeight();
+			inputEl?.focus();
+		});
+		// Dispatch without locking `sending`: `messages.send` inserts the optimistic bubble
+		// synchronously, serializes network sends per conversation, and marks failures inline.
+		void messages.send(conversationId, payload).catch((err) => {
 			console.error('[catmos] Failed to send message:', err);
 			uploadError = err instanceof Error ? err.message : 'Could not send message.';
-		} finally {
-			sending = false;
-			inputEl?.focus();
-		}
+		});
 	}
 
 	function handleStartVoice() {

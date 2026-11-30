@@ -8,6 +8,31 @@
 	}
 
 	let nextBubbleUid = 0;
+
+	let sharedReducedMotion = $state(
+		typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+			? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+			: false
+	);
+	let reducedMotionListenerInstalled = false;
+
+	function ensureSharedReducedMotionListener() {
+		if (
+			reducedMotionListenerInstalled ||
+			typeof window === 'undefined' ||
+			typeof window.matchMedia !== 'function'
+		) {
+			return;
+		}
+		reducedMotionListenerInstalled = true;
+		const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+		sharedReducedMotion = mq.matches;
+		if (typeof mq.addEventListener === 'function') {
+			mq.addEventListener('change', (event: MediaQueryListEvent) => {
+				sharedReducedMotion = event.matches;
+			});
+		}
+	}
 </script>
 
 <script lang="ts">
@@ -72,25 +97,8 @@
 	let moreOpenedAtPoint = false;
 	let contextPoint = { x: 0, y: 0 };
 
-	let prefersReducedMotion = $state(
-		typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-			? window.matchMedia('(prefers-reduced-motion: reduce)').matches
-			: false
-	);
-
-	$effect(() => {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-		const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-		prefersReducedMotion = mq.matches;
-		const onChange = (event: MediaQueryListEvent) => {
-			prefersReducedMotion = event.matches;
-		};
-		if (typeof mq.addEventListener === 'function') {
-			mq.addEventListener('change', onChange);
-			return () => mq.removeEventListener('change', onChange);
-		}
-		return;
-	});
+	ensureSharedReducedMotionListener();
+	let prefersReducedMotion = $derived(sharedReducedMotion);
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isSystem = $derived(message.messageType === 'system' || message.messageType === 'event');

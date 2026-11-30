@@ -1160,6 +1160,7 @@ pub struct TauriMlsManager {
     transport: Arc<TauriTransport>,
     observer: Arc<TauriChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
+    read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1172,6 +1173,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(None)),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1185,6 +1187,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1204,6 +1207,7 @@ impl TauriMlsManager {
             transport: Arc::new(TauriTransport::new(None)),
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 transport,
                 pds_endpoint.into(),
@@ -1228,6 +1232,9 @@ impl TauriMlsManager {
             None => {
                 self.transport.set_account_auth(None);
                 self.transport.set_pds_endpoint("");
+                if let Ok(mut wm) = self.read_state_watermarks.lock() {
+                    wm.clear();
+                }
             }
         }
     }
@@ -1587,6 +1594,9 @@ impl TauriMlsManager {
         if let Ok(mut guard) = self.clients.lock() {
             guard.remove(&did_hash);
         }
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.retain(|(d, _), _| d != &normalized);
+        }
         let _ = self.set_opted_in(did, false);
         let _ = std::fs::remove_file(
             self.data_dir
@@ -1606,6 +1616,9 @@ impl TauriMlsManager {
         client.delete_account_data().map_err(|e| e.to_string())?;
         if let Ok(mut guard) = self.clients.lock() {
             guard.remove(&did_hash);
+        }
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.retain(|(d, _), _| d != &normalized);
         }
         let _ = self.set_opted_in(did, false);
         let _ = std::fs::remove_file(
@@ -2011,15 +2024,38 @@ impl TauriMlsManager {
         conversation_id: &str,
         candidate_seq: u64,
     ) -> Result<MailboxReadStateRecord, String> {
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+        let wm_key = (normalized, conversation_id.to_owned());
+        if let Ok(wm) = self.read_state_watermarks.lock() {
+            if let Some(cached) = wm.get(&wm_key) {
+                if candidate_seq <= cached.read_through_seq {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let client = self.open_or_get_client(did)?;
-        client
+        let out = client
             .advance_read_state(conversation_id, candidate_seq)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            wm.insert(wm_key, out.clone());
+        }
+        Ok(out)
     }
 
     pub fn list_read_states(&self, did: &str) -> Result<Vec<MailboxReadStateRecord>, String> {
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
         let client = self.open_or_get_client(did)?;
-        client.list_read_states().map_err(|e| e.to_string())
+        let records = client.list_read_states().map_err(|e| e.to_string())?;
+        if let Ok(mut wm) = self.read_state_watermarks.lock() {
+            for rec in &records {
+                wm.insert(
+                    (normalized.clone(), rec.conversation_id.clone()),
+                    rec.clone(),
+                );
+            }
+        }
+        Ok(records)
     }
 
     pub fn get_circle_owner_state(
@@ -2190,7 +2226,10 @@ impl TauriMlsManager {
         let row = client
             .send_message(conversation_id, &message_id, content)
             .map_err(|e| e.to_string())?;
-        let _ = client.flush_labyrinth_queue();
+        // Flush queued Labyrinth archive record asynchronously off the send IPC critical path.
+        std::thread::spawn(move || {
+            let _ = client.flush_labyrinth_queue();
+        });
         Ok(row)
     }
 

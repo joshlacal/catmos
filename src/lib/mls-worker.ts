@@ -2,6 +2,7 @@
 import { expose } from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
 import { decodeBase64Bytes, extractMessageDetails } from './message-embed.ts';
+import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 
 // Initialize the WASM binary when the worker starts.
 // Stored as a module-level promise — each exposed method awaits it before calling WASM.
@@ -242,23 +243,15 @@ function hasLiveAuth(): boolean {
 }
 
 // WASM return values may contain non-cloneable JsValue handles or BigInt (from Rust i64).
-// Strip them to plain JSON-safe objects for structured clone across Worker boundary.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const plain = (v: any) =>
-	v === undefined || v === null
-		? v
-		: JSON.parse(
-				JSON.stringify(v, (_k, val) => {
-					if (typeof val === 'bigint') return Number(val);
-					if (val instanceof Uint8Array) return Array.from(val);
-					return val;
-				})
-			);
+// Normalize in a single pass without JSON.stringify/JSON.parse roundtrips.
+const plain = normalizeWasmValue;
 
-function bytesToHex(bytes: number[] | Uint8Array | undefined | null): string {
-	if (!bytes) return '';
-	const arr = bytes instanceof Uint8Array ? Array.from(bytes) : bytes;
-	return arr.map((b) => Number(b & 0xff).toString(16).padStart(2, '0')).join('');
+const lastAdvancedReadSeq = new Map<string, number>();
+const inFlightReadSeq = new Map<string, number>();
+
+function resetReadStateWatermarks() {
+	lastAdvancedReadSeq.clear();
+	inFlightReadSeq.clear();
 }
 
 function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
@@ -290,8 +283,8 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mapMessageRowToUi(rawRow: any) {
-	const row = plain(rawRow);
+function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
+	const row = alreadyNormalized ? rawRow : plain(rawRow);
 	const { messageType, content, image, audio, embed } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
 	);
@@ -316,14 +309,67 @@ function mapMessageRowToUi(rawRow: any) {
 
 function bestEffortAdvanceReadState(convoId: string, maxSeq: number) {
 	if (!unifiedClient || !hasLiveAuth() || maxSeq < 1) return;
-	unifiedClient.advanceReadState(convoId, BigInt(Math.trunc(maxSeq))).catch(() => {});
+	const targetSeq = Math.trunc(maxSeq);
+	if (
+		targetSeq <= (lastAdvancedReadSeq.get(convoId) ?? 0) ||
+		targetSeq <= (inFlightReadSeq.get(convoId) ?? 0)
+	) {
+		return;
+	}
+	inFlightReadSeq.set(convoId, targetSeq);
+	unifiedClient
+		.advanceReadState(convoId, BigInt(targetSeq))
+		.then((res) => {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const resolvedSeq = Number((res as any)?.readThroughSeq ?? (res as any)?.read_through_seq ?? targetSeq);
+			const prev = lastAdvancedReadSeq.get(convoId) ?? 0;
+			lastAdvancedReadSeq.set(convoId, Math.max(prev, Number.isFinite(resolvedSeq) ? resolvedSeq : targetSeq));
+		})
+		.catch(() => {})
+		.finally(() => {
+			if (inFlightReadSeq.get(convoId) === targetSeq) {
+				inFlightReadSeq.delete(convoId);
+			}
+		});
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, rawLastMsg: any) {
-	const row = plain(rawRow);
-	const meta = rawMeta ? plain(rawMeta) : null;
-	const lastMsg = rawLastMsg ? plain(rawLastMsg) : null;
+function mapDetailedConversationToUi(item: any) {
+	const members = Array.isArray(item.members) ? (item.members as string[]) : [];
+	const metaTitle =
+		typeof item.metaTitle === 'string' && item.metaTitle.trim() ? item.metaTitle : null;
+	const rowTitle = typeof item.title === 'string' && item.title.trim() ? item.title : null;
+	const id = String(item.conversationId ?? '');
+	const displayName =
+		metaTitle ?? rowTitle ?? (members.length > 0 ? members.join(', ') : id);
+	const description =
+		typeof item.metaDescription === 'string' && item.metaDescription.trim()
+			? item.metaDescription
+			: undefined;
+	let lastMessage: string | undefined;
+	let lastMessageAt: string | undefined;
+	if (typeof item.lastMessagePlaintextJson === 'string') {
+		lastMessage = extractMessageDetails(item.lastMessagePlaintextJson).content;
+		lastMessageAt = new Date(Number(item.lastMessageCreatedAtMs ?? Date.now())).toISOString();
+	}
+	return {
+		id,
+		groupId: String(item.groupIdHex ?? ''),
+		displayName,
+		description,
+		members,
+		lastMessage,
+		lastMessageAt,
+		unreadCount: Math.max(0, Number(item.unreadCount ?? 0)),
+		isGroup: members.length > 2 || Boolean(item.hasMetadata)
+	};
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, rawLastMsg: any, alreadyNormalized = false) {
+	const row = alreadyNormalized ? rawRow : plain(rawRow);
+	const meta = rawMeta ? (alreadyNormalized ? rawMeta : plain(rawMeta)) : null;
+	const lastMsg = rawLastMsg ? (alreadyNormalized ? rawLastMsg : plain(rawLastMsg)) : null;
 	const metaTitle = typeof meta?.title === 'string' && meta.title.trim() ? meta.title : null;
 	const rowTitle = typeof row?.title === 'string' && row.title.trim() ? row.title : null;
 	const displayName =
@@ -376,10 +422,8 @@ const api = {
 		}
 		backgroundSyncTimer = setInterval(() => {
 			if (unifiedClient) {
+				// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
 				unifiedClient.sync().catch((e) => console.warn('[catmos] background sync warning:', e));
-				unifiedClient
-					.fulfillPendingGroupLeaves()
-					.catch((e) => console.warn('[catmos] background group leave warning:', e));
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
@@ -498,6 +542,7 @@ const api = {
 		latestAuthToken = null;
 		activeOAuthDid = null;
 		activeOAuthPds = null;
+		resetReadStateWatermarks();
 		if (backgroundSyncTimer) {
 			clearInterval(backgroundSyncTimer);
 			backgroundSyncTimer = null;
@@ -594,7 +639,14 @@ const api = {
 		} catch (e) {
 			console.warn('[catmos] listConversations sync warning:', e);
 		}
-		const rows = plain(unifiedClient.listConversations(null, 100)) as unknown[];
+		const dynamicClient = unifiedClient as unknown as {
+			listConversationsDetailed?: (beforeUpdatedMs: bigint | null, limit: number) => unknown[];
+		};
+		if (typeof dynamicClient.listConversationsDetailed === 'function') {
+			const detailed = plain(dynamicClient.listConversationsDetailed(null, 100)) as unknown[];
+			return (detailed ?? []).map(mapDetailedConversationToUi);
+		}
+		const rows = (plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
 		return rows.map((row) => {
 			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			const convoId = String((row as any).conversation_id ?? '');
@@ -603,10 +655,10 @@ const api = {
 				// eslint-disable-next-line @typescript-eslint/no-explicit-any
 				.map((m: any) => (typeof m === 'string' ? m : String(m?.did ?? '')))
 				.filter((d) => d.length > 0);
-			const meta = unifiedClient!.getGroupMetadata(convoId);
+			const meta = plain(unifiedClient!.getGroupMetadata(convoId));
 			const msgs = (plain(unifiedClient!.listMessages(convoId, null, 1)) as unknown[]) ?? [];
 			const lastMsg = msgs.length > 0 ? msgs[0] : null;
-			return mapConversationRowToUi(row, members, meta, lastMsg);
+			return mapConversationRowToUi(row, members, meta, lastMsg, true);
 		});
 	},
 	createConversation: async (name: string, memberDids: string[], description?: string) => {
@@ -693,9 +745,9 @@ const api = {
 		if (!unifiedClient) return [];
 		const beforeSeq = before && /^\d+$/.test(before) ? BigInt(before) : null;
 		const rows = (plain(unifiedClient.listMessages(convoId, beforeSeq, 50)) as unknown[]) ?? [];
-		const mapped = rows.map(mapMessageRowToUi);
+		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.reduce((acc, m) => Math.max(acc, m.sequenceNumber), 0);
+		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
 		if (markRead && !before) bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -725,14 +777,21 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
-			await unifiedClient.sync();
+			const dynamicClient = unifiedClient as unknown as {
+				syncConversation?: (cid: string) => Promise<number>;
+			};
+			if (typeof dynamicClient.syncConversation === 'function') {
+				await dynamicClient.syncConversation(convoId);
+			} else {
+				await unifiedClient.sync();
+			}
 		} catch (e) {
 			console.warn('[catmos] fetchNewMessages sync warning:', e);
 		}
 		const rows = (plain(unifiedClient.listMessages(convoId, null, 50)) as unknown[]) ?? [];
-		const mapped = rows.map(mapMessageRowToUi);
+		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.reduce((acc, m) => Math.max(acc, m.sequenceNumber), 0);
+		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
 		bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -811,35 +870,58 @@ const api = {
 		onStatus('connected');
 		let closed = false;
 		let running = false;
+		let tickCount = 0;
 		const timer = setInterval(async () => {
 			if (closed || running || !unifiedClient) return;
 			running = true;
+			tickCount += 1;
+			let applied = 0;
+			let syncFailed = false;
 			try {
-				await unifiedClient.sync();
-				unifiedClient.fulfillPendingGroupLeaves().catch(() => {});
-				const targetIds: string[] =
-					convoId === '*'
-						? ((plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [])
-								// eslint-disable-next-line @typescript-eslint/no-explicit-any
-								.map((c: any) => String(c?.conversation_id ?? ''))
-								.filter((id) => id.length > 0)
-						: [convoId];
-				for (const cid of targetIds) {
-					const rows = (plain(unifiedClient.listMessages(cid, null, 20)) as unknown[]) ?? [];
-					const ordered = rows.map(mapMessageRowToUi).sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-					for (const msg of ordered) {
-						const key = `${cid}:${msg.id}`;
-						if (msg.id && !seenIds.has(key)) {
-							seenIds.add(key);
-							onMessage(msg);
+				const dynamicClient = unifiedClient as unknown as {
+					syncConversation?: (cid: string) => Promise<number>;
+				};
+				// Fast targeted delta sync on 4/5 ticks for active room; full account sync every 15s (5th tick).
+				if (
+					convoId !== '*' &&
+					tickCount % 5 !== 0 &&
+					typeof dynamicClient.syncConversation === 'function'
+				) {
+					applied = Number((await dynamicClient.syncConversation(convoId)) ?? 0);
+				} else {
+					applied = Number((await unifiedClient.sync()) ?? 0);
+				}
+				if (applied > 0) {
+					const targetIds: string[] =
+						convoId === '*'
+							? ((plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [])
+									// eslint-disable-next-line @typescript-eslint/no-explicit-any
+									.map((c: any) => String(c?.conversation_id ?? ''))
+									.filter((id) => id.length > 0)
+							: [convoId];
+					for (const cid of targetIds) {
+						const rows = (plain(unifiedClient.listMessages(cid, null, 20)) as unknown[]) ?? [];
+						const ordered = rows
+							.map((r) => mapMessageRowToUi(r, true))
+							.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
+						for (const msg of ordered) {
+							const key = `${cid}:${msg.id}`;
+							if (msg.id && !seenIds.has(key)) {
+								seenIds.add(key);
+								onMessage(msg);
+							}
 						}
 					}
 				}
 			} catch (err) {
+				syncFailed = true;
 				console.warn('[catmos] unified subscription sync warning:', err);
 			} finally {
-				// Sync can commit a verified deletion before another conversation fails.
-				if (!closed) onEvent({ type: 'messagesChanged' });
+				// Emit `messagesChanged` only when sync applied changes or failed partway (e.g. a
+				// verified deletion committed before another conversation failed), eliminating idle 3s churn.
+				if (!closed && (applied > 0 || syncFailed)) {
+					onEvent({ type: 'messagesChanged' });
+				}
 				running = false;
 			}
 		}, 3000);
@@ -1087,6 +1169,7 @@ const api = {
 			unifiedClient = null;
 			unifiedDeviceId = null;
 		}
+		resetReadStateWatermarks();
 		unifiedClient = await wasm.WasmMlsClient.openAsync(
 			params.accountDid,
 			params.deviceId,
