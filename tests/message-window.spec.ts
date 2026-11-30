@@ -60,3 +60,34 @@ test('open and background rooms, search, late reads and sends follow the committ
 	await pending;
 	assert.equal(get(messages).byConversation.size, 0);
 });
+
+test('a newer local read replaces the optimistic row after the send refresh is superseded', async () => {
+	const committed = row(1, 'overlap');
+	const sendRead = Promise.withResolvers<Message[]>();
+	const pushRead = Promise.withResolvers<Message[]>();
+	const sendReadStarted = Promise.withResolvers<void>();
+	const pushReadStarted = Promise.withResolvers<void>();
+	let reads = 0;
+	__setWorkerFactoryForTests(() => ({ worker: {
+		sendMessage: async () => committed,
+		getMessages: () => {
+			if (++reads === 1) {
+				sendReadStarted.resolve();
+				return sendRead.promise;
+			}
+			pushReadStarted.resolve();
+			return pushRead.promise;
+		}
+	} as never }));
+	messages.setAccount('did:example:overlap');
+	const sent = messages.send('overlap', committed.content);
+	await sendReadStarted.promise;
+	const pushed = messages.refreshLocal('overlap');
+	await pushReadStarted.promise;
+	sendRead.resolve([committed]);
+	await sent;
+	assert.equal(get(messages).byConversation.get('overlap')?.[0].status, 'sending');
+	pushRead.resolve([committed]);
+	await pushed;
+	assert.deepEqual(get(messages).byConversation.get('overlap')?.map((m) => m.id), [committed.id]);
+});

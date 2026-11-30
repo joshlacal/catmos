@@ -51,7 +51,7 @@ function createMessagesStore() {
 	const latest = new Map<string, symbol>();
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
-	const settledOptimisticIds = new Set<string>();
+	const settledByRoom = new Map<string, Set<string>>();
 	let accountDid: string | undefined;
 	let session = Symbol();
 
@@ -106,6 +106,14 @@ function createMessagesStore() {
 		});
 	}
 
+	function reconcileRoom(cid: string, rows: Message[], stored: Message[]) {
+		const settled = settledByRoom.get(cid);
+		const current = settled ? rows.filter((row) => !settled.has(row.id)) : rows;
+		const reconciled = reconcileMessages(current, stored);
+		settledByRoom.delete(cid);
+		return reconciled;
+	}
+
 	async function refresh(conversationId: string, source: 'local' | 'open' | 'server') {
 		const owner = session;
 		const request = Symbol();
@@ -128,13 +136,7 @@ function createMessagesStore() {
 			const hasMore = page.length >= DEFAULT_PAGE_SIZE;
 			updateRoom(
 				conversationId,
-				(rows) =>
-					reconcileMessages(
-						settledOptimisticIds.size > 0
-							? rows.filter((r) => !settledOptimisticIds.has(r.id))
-							: rows,
-						stored
-					),
+				(rows) => reconcileRoom(conversationId, rows, stored),
 				{
 					loading: false,
 					error: null,
@@ -148,13 +150,7 @@ function createMessagesStore() {
 			// A failed read cannot vouch for previously displayed plaintext.
 			updateRoom(
 				conversationId,
-				(rows) =>
-					reconcileMessages(
-						settledOptimisticIds.size > 0
-							? rows.filter((r) => !settledOptimisticIds.has(r.id))
-							: rows,
-						[]
-					),
+				(rows) => reconcileRoom(conversationId, rows, []),
 				{
 					loading: false,
 					error: errMsg
@@ -214,12 +210,10 @@ function createMessagesStore() {
 		retryPayloads.delete(optimistic.id);
 		// Swap optimistic -> committed stored rows atomically inside refresh() so the bubble never
 		// flashes out of the DOM while still honoring erasures committed before/after the response.
-		settledOptimisticIds.add(optimistic.id);
-		try {
-			await refresh(cid, 'local');
-		} finally {
-			settledOptimisticIds.delete(optimistic.id);
-		}
+		const settled = settledByRoom.get(cid) ?? new Set<string>();
+		settled.add(optimistic.id);
+		settledByRoom.set(cid, settled);
+		await refresh(cid, 'local');
 	}
 
 	return {
@@ -231,7 +225,7 @@ function createMessagesStore() {
 			latest.clear();
 			retryPayloads.clear();
 			sendQueues.clear();
-			settledOptimisticIds.clear();
+			settledByRoom.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {

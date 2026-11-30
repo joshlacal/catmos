@@ -12,7 +12,11 @@ const wasmReady = init().then(() => undefined);
 
 // Active WebSocket subscriptions keyed by conversation ID.
 // WsSubscription structs can't cross the Worker boundary, so we track them here.
-const subscriptions = new Map<string, { close(): void }>();
+const subscriptions = new Map<string, {
+	client: wasm.WasmMlsClient;
+	storageChanged(conversationId?: string): void;
+	close(): void;
+}>();
 
 let unifiedClient: wasm.WasmMlsClient | null = null;
 let unifiedDeviceId: string | null = null;
@@ -406,12 +410,46 @@ function requireUnified(): wasm.WasmMlsClient {
 	return unifiedClient;
 }
 
+function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: string) {
+	if (unifiedClient !== client) return;
+	for (const sub of subscriptions.values()) {
+		if (sub.client !== client) continue;
+		try {
+			sub.storageChanged(conversationId);
+		} catch (error) {
+			console.warn('[catmos] subscription storage read warning:', error);
+		}
+	}
+}
+
+async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string) {
+	let applied: number | undefined;
+	try {
+		applied = conversationId && typeof client.syncConversation === 'function'
+			? await client.syncConversation(conversationId)
+			: await client.sync();
+		return applied;
+	} finally {
+		// A rejected sync can still have committed a deletion or an earlier room's entries.
+		// Targeted sync can also fall back to a full account sync inside WASM.
+		if (applied === undefined || applied > 0) notifyStorageChanges(client);
+	}
+}
+
+async function ingestAndNotify(client: wasm.WasmMlsClient, eventJson: string) {
+	const outcome = plain(await client.ingestLiveEvent(eventJson));
+	if (Number(outcome?.applied) > 0) {
+		notifyStorageChanges(client, typeof outcome.conversationId === 'string' ? outcome.conversationId : undefined);
+	}
+	return outcome;
+}
+
 const api = {
 	// Keep background orchestration in the worker that owns the WASM instance.
 	runDeferredRecovery: async () => {
 		await wasmReady;
 		if (unifiedClient) {
-			return unifiedClient.sync();
+			return syncMessages(unifiedClient);
 		}
 		return 0;
 	},
@@ -423,7 +461,7 @@ const api = {
 		backgroundSyncTimer = setInterval(() => {
 			if (unifiedClient) {
 				// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
-				unifiedClient.sync().catch((e) => console.warn('[catmos] background sync warning:', e));
+				syncMessages(unifiedClient).catch((e) => console.warn('[catmos] background sync warning:', e));
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
@@ -616,7 +654,7 @@ const api = {
 		await wasmReady;
 		if (unifiedClient) {
 			try {
-				await unifiedClient.sync();
+				await syncMessages(unifiedClient);
 			} catch (e) {
 				console.warn('[catmos] initial unified sync warning:', e);
 			}
@@ -635,7 +673,7 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
-			await unifiedClient.sync();
+			await syncMessages(unifiedClient);
 		} catch (e) {
 			console.warn('[catmos] listConversations sync warning:', e);
 		}
@@ -685,7 +723,7 @@ const api = {
 	joinGroup: async (convoId: string) => {
 		await wasmReady;
 		const client = requireUnified();
-		await client.sync();
+		await syncMessages(client);
 		const rows = (plain(client.listConversations(null, 100)) as unknown[]) ?? [];
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const found = rows.find((r: any) => r.conversation_id === convoId);
@@ -716,11 +754,8 @@ const api = {
 	ingestLiveEvent: async (eventJson: string) => {
 		await wasmReady;
 		if (!unifiedClient || !hasLiveAuth()) return null;
-		const dyn = unifiedClient as unknown as {
-			ingestLiveEvent?: (raw: string) => Promise<unknown>;
-		};
-		if (typeof dyn.ingestLiveEvent !== 'function') return null;
-		return plain(await dyn.ingestLiveEvent(eventJson));
+		if (typeof unifiedClient.ingestLiveEvent !== 'function') return null;
+		return ingestAndNotify(unifiedClient, eventJson);
 	},
 	sendMessage: async (convoId: string, content: string) => {
 		await wasmReady;
@@ -805,14 +840,7 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
-			const dynamicClient = unifiedClient as unknown as {
-				syncConversation?: (cid: string) => Promise<number>;
-			};
-			if (typeof dynamicClient.syncConversation === 'function') {
-				await dynamicClient.syncConversation(convoId);
-			} else {
-				await unifiedClient.sync();
-			}
+			await syncMessages(unifiedClient, convoId);
 		} catch (e) {
 			console.warn('[catmos] fetchNewMessages sync warning:', e);
 		}
@@ -873,6 +901,7 @@ const api = {
 		subscriptions.delete(convoId);
 		if (!unifiedClient) return;
 
+		const client = unifiedClient;
 		const seenIds = new Set<string>();
 		const seedConvo = (cid: string) => {
 			try {
@@ -906,9 +935,8 @@ const api = {
 		let wsQueue: Promise<void> = Promise.resolve();
 
 		const emitUnseenMessages = (targetIds: string[]) => {
-			if (!unifiedClient) return;
 			for (const cid of targetIds) {
-				const rows = (plain(unifiedClient.listMessages(cid, null, 20)) as unknown[]) ?? [];
+				const rows = (plain(client.listMessages(cid, null, 20)) as unknown[]) ?? [];
 				const ordered = rows
 					.map((r) => mapMessageRowToUi(r, true))
 					.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
@@ -919,6 +947,21 @@ const api = {
 						onMessage(msg);
 					}
 				}
+			}
+		};
+
+		const storageChanged = (changedId?: string) => {
+			try {
+				if (convoId !== '*') {
+					if (!changedId || changedId === convoId) emitUnseenMessages([convoId]);
+				} else if (changedId) {
+					emitUnseenMessages([changedId]);
+				} else {
+					const rooms = plain(client.listConversations(null, 100)) as { conversation_id: string }[];
+					emitUnseenMessages(rooms.map((room) => room.conversation_id).filter(Boolean));
+				}
+			} finally {
+				onEvent({ type: 'messagesChanged' });
 			}
 		};
 
@@ -937,7 +980,7 @@ const api = {
 			void dynStreamClient
 				.prepareSubscriptionTicket()
 				.then((rawTicket) => {
-					if (closed || !unifiedClient) return;
+					if (closed || unifiedClient !== client) return;
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					const ticketObj = plain(rawTicket) as any;
 					const endpoint = String(ticketObj?.endpoint ?? '');
@@ -955,9 +998,9 @@ const api = {
 						const rawFrame = ev.data;
 						wsQueue = wsQueue
 							.then(async () => {
-								if (closed || !unifiedClient) return;
-								// eslint-disable-next-line @typescript-eslint/no-explicit-any
-								const outcome = (plain(await dynStreamClient.ingestLiveEvent!(rawFrame)) ?? {}) as any;
+								if (closed || unifiedClient !== client) return;
+								const outcome = await ingestAndNotify(client, rawFrame);
+								if (closed || unifiedClient !== client || !outcome) return;
 								const evType = String(outcome.eventType ?? '');
 								const evCid =
 									typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
@@ -972,22 +1015,6 @@ const api = {
 									});
 									return;
 								}
-								const appliedCount = Number(outcome.applied ?? 0);
-								if (appliedCount > 0 && !closed) {
-									if (evCid && (convoId === '*' || evCid === convoId)) {
-										emitUnseenMessages([evCid]);
-									} else if (!evCid && convoId === '*') {
-										const convos =
-											(plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
-										emitUnseenMessages(
-											convos
-												// eslint-disable-next-line @typescript-eslint/no-explicit-any
-												.map((c: any) => String(c?.conversation_id ?? ''))
-												.filter((id) => id.length > 0)
-										);
-									}
-									onEvent({ type: 'messagesChanged' });
-								}
 							})
 							.catch(() => {
 								// Fallback sync tick will reconcile any rejected/gapped hint.
@@ -1000,49 +1027,22 @@ const api = {
 		}
 
 		const timer = setInterval(async () => {
-			if (closed || running || !unifiedClient) return;
+			if (closed || running || unifiedClient !== client) return;
 			running = true;
 			tickCount += 1;
-			let applied = 0;
-			let syncFailed = false;
 			try {
-				const dynamicClient = unifiedClient as unknown as {
-					syncConversation?: (cid: string) => Promise<number>;
-				};
-				// Fast targeted delta sync on 4/5 ticks for active room; full account sync every 15s (5th tick).
-				if (
-					convoId !== '*' &&
-					tickCount % 5 !== 0 &&
-					typeof dynamicClient.syncConversation === 'function'
-				) {
-					applied = Number((await dynamicClient.syncConversation(convoId)) ?? 0);
-				} else {
-					applied = Number((await unifiedClient.sync()) ?? 0);
-				}
-				if (applied > 0) {
-					const targetIds: string[] =
-						convoId === '*'
-							? ((plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [])
-									// eslint-disable-next-line @typescript-eslint/no-explicit-any
-									.map((c: any) => String(c?.conversation_id ?? ''))
-									.filter((id) => id.length > 0)
-							: [convoId];
-					emitUnseenMessages(targetIds);
-				}
+				const room = convoId !== '*' && tickCount % 5 !== 0 ? convoId : undefined;
+				await syncMessages(client, room);
 			} catch (err) {
-				syncFailed = true;
 				console.warn('[catmos] unified subscription sync warning:', err);
 			} finally {
-				// Emit `messagesChanged` only when sync applied changes or failed partway (e.g. a
-				// verified deletion committed before another conversation failed), eliminating idle 3s churn.
-				if (!closed && (applied > 0 || syncFailed)) {
-					onEvent({ type: 'messagesChanged' });
-				}
 				running = false;
 			}
 		}, 3000);
 
 		subscriptions.set(convoId, {
+			client,
+			storageChanged,
 			close() {
 				closed = true;
 				clearInterval(timer);
@@ -1327,7 +1327,7 @@ const api = {
 	syncUnified: async () => {
 		await wasmReady;
 		if (!unifiedClient) return 0;
-		return unifiedClient.sync();
+		return syncMessages(unifiedClient);
 	},
 	evaluateSpacesEligibility: async (pdsSupportsSpaces: boolean, grantedScopes: string[]) => {
 		await wasmReady;
