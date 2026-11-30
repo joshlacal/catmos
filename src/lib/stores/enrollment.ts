@@ -54,7 +54,15 @@ export function setChatEnrollment(next: ChatEnrollment): void {
 	store.set(next);
 }
 
+let epoch = 0;
+
+/** Bumped on every reset; an enrollment flight started in an older epoch is stale and must stop. */
+export function getEnrollmentEpoch(): number {
+	return epoch;
+}
+
 /** Back to idle (sign-out, account delete, DID change). */
 export function resetChatEnrollment(): void {
+	epoch += 1;
 	store.set(IDLE);
 }

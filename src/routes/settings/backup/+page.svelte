@@ -6,6 +6,12 @@
 	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
 	import { chatEnrollment } from '#lib/stores/enrollment.ts';
 	import {
+		DEVICE_AWAITING_APPROVAL_COPY,
+		PROTECTION_UNAVAILABLE_COPY,
+		REPLACE_RECOVERY_CODE_CONFIRM,
+		RESTORED_BUT_AWAITING_APPROVAL_COPY
+	} from '#lib/backup-copy.ts';
+	import {
 		approveLabyrinthSiblingDevice,
 		completeLabyrinthOtcPairing,
 		DEVICE_RECORD_PENDING_MESSAGE,
@@ -289,6 +295,11 @@
 	const needsAttention = $derived(
 		enrollState === 'error' || enrollState === 'needs_restore' || enrollState.startsWith('blocked_')
 	);
+	const protectionBlocked = $derived(
+		enrollState === 'needs_restore' ||
+			devicePendingApproval ||
+			currentDeviceEntry?.status === 'pending_approval'
+	);
 	const isProtected = $derived(
 		Boolean($chatEnrollment.protected || status?.has_recovery_code || status?.has_passkey_prf)
 	);
@@ -331,6 +342,13 @@
 	}
 
 	async function handleGenerateRecoveryCode() {
+		if (protectionBlocked) {
+			errorBanner = PROTECTION_UNAVAILABLE_COPY;
+			return;
+		}
+		if (isProtected && typeof window !== 'undefined' && !window.confirm(REPLACE_RECOVERY_CODE_CONFIRM)) {
+			return;
+		}
 		busy = true;
 		errorBanner = null;
 		try {
@@ -366,7 +384,7 @@
 			restoreCodeInput = '';
 			statusBanner = 'Backup restored. Your history is syncing.';
 			if (devicePendingApproval) {
-				errorBanner = `Mailbox keys restored, but device ${effectiveCurrentDeviceId ?? ''} is still pending approval on chat.catbird.blue. Approve it on your iPhone (Settings -> Account & Security -> Devices), then click Sync History Now.`;
+				errorBanner = RESTORED_BUT_AWAITING_APPROVAL_COPY;
 			}
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -378,6 +396,10 @@
 	}
 
 	async function handleRegisterPasskeyPrf() {
+		if (protectionBlocked) {
+			errorBanner = PROTECTION_UNAVAILABLE_COPY;
+			return;
+		}
 		const session = accountSession;
 		busy = true;
 		errorBanner = null;
@@ -711,11 +733,7 @@
 				<p class="banner info" role="status">Setting up encryption…</p>
 			{/if}
 			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
-				<p class="banner warn" role="status">
-					This device is waiting for approval. Open Catbird Chat on a device you already use, find
-					this device under <strong>Your devices</strong>, and tap <strong>Approve</strong>. Then
-					sync here.
-				</p>
+				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
 			{/if}
 			{#if statusBanner}
 				<p class="banner ok" role="status">{statusBanner}</p>
@@ -778,14 +796,14 @@
 
 			{#snippet registerPasskey()}
 				<button type="button" class={preferPasskey ? 'btn-primary' : 'btn-secondary'}
-					disabled={!optedIn || !canRegisterPasskeyPrf || busy} onclick={handleRegisterPasskeyPrf}>
+					disabled={!optedIn || !canRegisterPasskeyPrf || busy || protectionBlocked} onclick={handleRegisterPasskeyPrf}>
 					Add a passkey
 				</button>
 			{/snippet}
 			<div class="button-row">
 				{#if preferPasskey}{@render registerPasskey()}{/if}
 				<button type="button" class={preferPasskey ? 'btn-secondary' : 'btn-primary'}
-					disabled={!optedIn || busy} onclick={handleGenerateRecoveryCode}>
+					disabled={!optedIn || busy || protectionBlocked} onclick={handleGenerateRecoveryCode}>
 					Create a recovery code
 				</button>
 				{#if !preferPasskey}{@render registerPasskey()}{/if}
@@ -798,6 +816,10 @@
 					Restore with a passkey
 				</button>
 			</div>
+
+			{#if protectionBlocked}
+				<p class="hint">{PROTECTION_UNAVAILABLE_COPY}</p>
+			{/if}
 
 			{#if passkeyReason}
 				<p class="hint">{passkeyReason}</p>

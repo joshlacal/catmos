@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { auth } from '#lib/stores/auth.ts';
 	import { chatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
-	import { isTauri, readBrowserAuth, refreshChatEnrollment } from '#lib/wasm.ts';
+	import { ensureChatEnrolled, isTauri, readBrowserAuth, refreshChatEnrollment } from '#lib/wasm.ts';
 	import {
 		detectPasskeyPrfCapability,
 		REQUIRED_LABYRINTH_OAUTH_SCOPES
@@ -19,9 +19,10 @@
 	import BlockedCard from '#lib/components/welcome/BlockedCard.svelte';
 	import {
 		computePlan,
+		deepLinkPlan,
 		hostFromMessage,
+		isClassified,
 		isBlockedState,
-		isChatReady,
 		nextStep,
 		resolveStartStep,
 		type WelcomeStep
@@ -29,12 +30,10 @@
 
 	const user = $derived($auth.user);
 	const enrollment = $derived($chatEnrollment as ChatEnrollment);
-	const blocked = $derived(isBlockedState(enrollment));
-	const settingUp = $derived(
-		enrollment.state === 'idle' ||
-			enrollment.state === 'checking' ||
-			enrollment.state === 'enrolling'
-	);
+	// A recovery code on screen stays on screen until it is saved, even if the state flips to an error.
+	let protectCode = $state('');
+	const blocked = $derived(isBlockedState(enrollment) && !protectCode);
+	const classified = $derived(isClassified(enrollment));
 
 	// The plan is frozen once the person leaves Hello, so steps do not shift under them
 	// when the backup flips to "protected" or a restore finishes.
@@ -42,6 +41,8 @@
 	const plan = $derived(frozenPlan ?? computePlan(enrollment));
 	let step = $state<WelcomeStep>('hello');
 	let passkeyOffered = $state(false);
+	let capabilityChecked = $state(isTauri);
+	let retryBusy = $state(false);
 	let upgradeBusy = $state(false);
 	let blockedError = $state('');
 	let started = false;
@@ -71,6 +72,7 @@
 
 	// Freeze the plan from the enrollment as it stands when the person leaves Hello.
 	function advanceFromHello() {
+		if (!classified) return;
 		frozenPlan = computePlan(enrollment);
 		go(nextStep(frozenPlan, 'hello'));
 	}
@@ -106,10 +108,18 @@
 	async function retry() {
 		blockedError = '';
 		if (!user) return;
+		retryBusy = true;
 		try {
-			await refreshChatEnrollment(user.did);
+			if (enrollment.state === 'error' || enrollment.state === 'blocked_spaces') {
+				// Not enrolled yet, so a status refresh would do nothing: run enrollment again.
+				await ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+			} else {
+				await refreshChatEnrollment(user.did);
+			}
 		} catch (e) {
 			blockedError = plainBackupMessage(e);
+		} finally {
+			retryBusy = false;
 		}
 	}
 
@@ -130,20 +140,32 @@
 
 	$effect(() => {
 		if (started || !user) return;
+		const link = new URLSearchParams(location.search).get('step');
+		// A deep link needs the enrollment settled before it can say which steps apply.
+		if (link && !classified) return;
 		started = true;
 		const requested = demoStep();
+		const linked = deepLinkPlan(enrollment, link);
 		if (requested) {
 			frozenPlan = computePlan(enrollment);
 			step = resolveStartStep(frozenPlan, requested);
+		} else if (linked) {
+			frozenPlan = linked;
+			step = resolveStartStep(linked, link);
 		}
 		void focusHeading();
 	});
 
 	onMount(() => {
 		if (!isTauri) {
-			void detectPasskeyPrfCapability().then((r) => {
-				passkeyOffered = r.canRegisterPasskeyPrf;
-			});
+			void detectPasskeyPrfCapability()
+				.then((r) => {
+					passkeyOffered = r.canRegisterPasskeyPrf;
+				})
+				.catch(() => {})
+				.finally(() => {
+					capabilityChecked = true;
+				});
 		}
 	});
 </script>
@@ -159,7 +181,7 @@
 				kind={enrollment.state as 'blocked_spaces' | 'blocked_scopes' | 'error'}
 				{host}
 				message={enrollment.message}
-				busy={upgradeBusy}
+				busy={upgradeBusy || retryBusy}
 				error={blockedError}
 				onSignOut={signOut}
 				onUpgrade={upgrade}
@@ -171,7 +193,7 @@
 			{#if step === 'hello'}
 				<StepHello
 					name={displayName}
-					busy={settingUp && !isChatReady(enrollment)}
+					busy={!classified}
 					onNext={advanceFromHello}
 				/>
 			{:else if step === 'people'}
@@ -182,6 +204,9 @@
 					handle={user.handle}
 					{displayName}
 					{passkeyOffered}
+					isDesktop={isTauri}
+					{capabilityChecked}
+					bind:code={protectCode}
 					onNext={advance}
 				/>
 			{:else if step === 'restore'}

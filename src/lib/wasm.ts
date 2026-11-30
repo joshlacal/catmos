@@ -68,7 +68,9 @@ import {
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
 import {
+	chatUsable,
 	getChatEnrollment,
+	getEnrollmentEpoch,
 	resetChatEnrollment,
 	setChatEnrollment,
 	type ChatEnrollment
@@ -690,15 +692,26 @@ export async function startLogin(identifier: string): Promise<void> {
  * Fails closed (`false`) when unauthenticated or on network / 5xx errors.
  */
 export async function probePdsSpacesSupport(): Promise<boolean> {
+	return (await probePdsSpacesSupportDetailed()) === 'supported';
+}
+
+/**
+ * Tri-state probe: `unsupported` only on a definitive answer (404, 501, XRPCNotSupported,
+ * MethodNotImplemented); `unknown` for network errors, 5xx, auth and worker failures, so callers
+ * can offer a retry instead of telling the user their server lacks Spaces.
+ */
+async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupported' | 'unknown'> {
 	if (isTauri) {
 		try {
-			return await tauriInvoke<boolean>('labyrinth_probe_pds_spaces');
+			// The backend reports false for both "unsupported" and "could not ask"; only a thrown
+			// error is distinguishable as unknown.
+			return (await tauriInvoke<boolean>('labyrinth_probe_pds_spaces')) ? 'supported' : 'unsupported';
 		} catch {
-			return false;
+			return 'unknown';
 		}
 	}
 	const saved = readBrowserAuth();
-	if (!saved) return false;
+	if (!saved) return 'unknown';
 	try {
 		const w = getWorker();
 		const resp = await w.oauthPdsExchange(
@@ -725,9 +738,10 @@ export async function probePdsSpacesSupport(): Promise<boolean> {
 			resp.status === 501 ||
 			errCode === 'XRPCNotSupported' ||
 			errCode === 'MethodNotImplemented';
-		return !notImplemented && (resp.status === 200 || resp.status === 400);
+		if (notImplemented) return 'unsupported';
+		return resp.status === 200 || resp.status === 400 ? 'supported' : 'unknown';
 	} catch {
-		return false;
+		return 'unknown';
 	}
 }
 
@@ -2269,12 +2283,33 @@ async function resumePendingDeviceRecord(
 // Catbird Chat enrollment (automatic; runs in the background after sign-in)
 // ---------------------------------------------------------------------------
 
-const _enrollmentFlights = new Map<string, Promise<ChatEnrollment>>();
+const _enrollmentFlights = new Map<string, { epoch: number; promise: Promise<ChatEnrollment> }>();
+/** Last scopes each DID signed in with, so a retry can re-run enrollment. */
+const _enrollmentScopes = new Map<string, string[]>();
+
+class StaleEnrollmentError extends Error {
+	constructor() {
+		super('enrollment superseded by sign-out');
+	}
+}
+
+const PROBE_FAILED_MESSAGE =
+	'Catbird Chat could not check whether your server supports Spaces. Check your connection and try again.';
+
+function normalizeOrSelf(did: string): string {
+	try {
+		return normalizeAccountDid(did);
+	} catch {
+		return did;
+	}
+}
 
 /** Drops a DID's enrolled marker, retry timer, welcome flag and published state (sign-out/delete). */
 function forgetChatEnrollment(did: string): void {
 	cancelDeviceRecordRetry();
+	_enrollmentFlights.clear();
 	if (did) {
+		_enrollmentScopes.delete(normalizeOrSelf(did));
 		setMlsOptedInForDid(did, false);
 		setWelcomeDone(did, false);
 	}
@@ -2298,7 +2333,8 @@ const NEEDS_RESTORE_MESSAGE =
  * Reads the backup status plus the device list and turns them into a store state.
  *
  * `needs_restore`: this device is pending approval, or other active devices exist while this one
- * has not opened the archive (`archive_established` false). `firstDevice`: no pending approval and
+ * explicitly has not opened the archive (`archive_established === false`) and has no local
+ * conversations. `firstDevice`: no pending approval and
  * no other active device. Known gap: an existing backup with no live sibling device looks like a
  * first device here (catbird-mls does not expose `LabyrinthRecoveryPresence` to catmos yet), so
  * `firstDevice` can over-report for a returning account on a fresh install.
@@ -2336,12 +2372,25 @@ async function classifyEnrollment(
 	} catch (err) {
 		console.warn('[catmos] device list failed; using backup status:', err);
 	}
+	let hasLocalConversations = false;
+	if (activeCount > 1 && status.archive_established === false && !pending) {
+		try {
+			hasLocalConversations = ((await getConversations()) ?? []).length > 0;
+		} catch {
+			// Client not readable: fall back to the backup status alone.
+		}
+	}
 	const base = {
 		did: accountDid,
 		status,
 		protected: Boolean(status.has_recovery_code || status.has_passkey_prf)
 	};
-	if (pending || (activeCount > 1 && status.archive_established !== true)) {
+	// Blocks chat only when this device awaits approval, or the backup status says outright (false,
+	// not merely absent) that this device never opened the archive and it holds no conversations.
+	if (
+		pending ||
+		(activeCount > 1 && status.archive_established === false && !hasLocalConversations)
+	) {
 		return { ...base, state: 'needs_restore', message: NEEDS_RESTORE_MESSAGE, firstDevice: false };
 	}
 	const firstDevice = activeCount <= 1;
@@ -2357,10 +2406,14 @@ async function classifyEnrollment(
 }
 
 /** Browser reload-equivalent activation: open client, content key, setup, KeyPackages. */
-async function activateWebClient(accountDid: string): Promise<void> {
+async function activateWebClient(accountDid: string, check: () => void): Promise<void> {
+	check();
 	await initWasm(accountDid);
+	check();
 	await installContentRootKey(accountDid);
+	check();
 	await getWorker().setup();
+	check();
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
 }
@@ -2378,18 +2431,51 @@ function blockedFromGate(
 	};
 }
 
+function blockedOrProbeError(
+	accountDid: string,
+	probe: 'supported' | 'unsupported' | 'unknown',
+	scopes: readonly string[]
+): ChatEnrollment | null {
+	if (probe === 'unknown') {
+		return { did: accountDid, state: 'error', message: PROBE_FAILED_MESSAGE };
+	}
+	const supported = probe === 'supported';
+	const gate = evaluateSpacesGateForUi(supported, scopes, accountDid);
+	return gate.eligible ? null : blockedFromGate(accountDid, gate, supported);
+}
+
+/** An account that was set up before the welcome flow existed skips it (flag is backfilled). */
+function backfillWelcomeIfEstablished(accountDid: string, established: boolean): void {
+	if (established) setWelcomeDone(accountDid, true);
+}
+
+async function backfillWelcomeFromConversations(accountDid: string): Promise<void> {
+	try {
+		if (((await getConversations()) ?? []).length > 0) setWelcomeDone(accountDid, true);
+	} catch {
+		// Not readable yet; the flag stays as it was.
+	}
+}
+
 async function runEnrollment(
 	accountDid: string,
-	scopes: readonly string[]
+	scopes: readonly string[],
+	check: () => void
 ): Promise<ChatEnrollment> {
 	if (isTauri) {
 		const existing = await getLabyrinthStatus(accountDid);
-		if (existing) return publishEnrollment(await classifyEnrollment(accountDid, false));
-		const supported = await probePdsSpacesSupport();
-		const gate = evaluateSpacesGateForUi(supported, scopes, accountDid);
-		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, supported));
+		check();
+		if (existing) {
+			backfillWelcomeIfEstablished(accountDid, true);
+			return publishEnrollment(await classifyEnrollment(accountDid, false));
+		}
+		const probe = await probePdsSpacesSupportDetailed();
+		check();
+		const stop = blockedOrProbeError(accountDid, probe, scopes);
+		if (stop) return publishEnrollment(stop);
 		publishEnrollment({ did: accountDid, state: 'enrolling' });
 		await enableMlsAndEnroll(accountDid, true, scopes);
+		check();
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
 
@@ -2397,15 +2483,19 @@ async function runEnrollment(
 		// Fast path: already enrolled on this browser. No probe, no enrollment call.
 		const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
 		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
-		await activateWebClient(accountDid);
+		await activateWebClient(accountDid, check);
 		void resumePendingDeviceRecord(accountDid, scopes);
 		const owed = await deviceRecordPending(accountDid);
-		return publishEnrollment(await classifyEnrollment(accountDid, owed));
+		check();
+		const result = await classifyEnrollment(accountDid, owed);
+		check();
+		return publishEnrollment(result);
 	}
 
-	const supported = await probePdsSpacesSupport();
-	const gate = evaluateSpacesGateForUi(supported, scopes, accountDid);
-	if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, supported));
+	const probe = await probePdsSpacesSupportDetailed();
+	check();
+	const stop = blockedOrProbeError(accountDid, probe, scopes);
+	if (stop) return publishEnrollment(stop);
 	publishEnrollment({ did: accountDid, state: 'enrolling' });
 	let owed = false;
 	try {
@@ -2414,9 +2504,12 @@ async function runEnrollment(
 		if (!(err instanceof DeviceRecordPendingError)) throw err;
 		owed = true;
 	}
+	check();
 	// enableMlsAndEnroll opens the client but skips what a reload does: finish it here.
-	await activateWebClient(accountDid);
-	return publishEnrollment(await classifyEnrollment(accountDid, owed));
+	await activateWebClient(accountDid, check);
+	const result = await classifyEnrollment(accountDid, owed);
+	check();
+	return publishEnrollment(result);
 }
 
 /**
@@ -2434,12 +2527,32 @@ export function ensureChatEnrolled(
 	} catch (err) {
 		return Promise.resolve({ did, state: 'error', message: describeEnrollmentError(err) });
 	}
+	const epoch = getEnrollmentEpoch();
 	const inflight = _enrollmentFlights.get(accountDid);
-	if (inflight) return inflight;
+	if (inflight && inflight.epoch === epoch) {
+		// A reused flight must still be visible in the store (it was reset after the flight began).
+		if (getChatEnrollment().did !== accountDid) {
+			setChatEnrollment({ did: accountDid, state: 'checking' });
+		}
+		return inflight.promise;
+	}
 	const scopes = Array.from(grantedScopes, (s) => String(s).trim()).filter(Boolean);
+	_enrollmentScopes.set(accountDid, scopes);
+	// Already enrolled on this browser before this sign-in: an established user, not a new one.
+	if (!isTauri && isMlsOptedInForDid(accountDid)) backfillWelcomeIfEstablished(accountDid, true);
 	setChatEnrollment({ did: accountDid, state: 'checking' });
-	const flight = runEnrollment(accountDid, scopes)
+	const check = (): void => {
+		if (getEnrollmentEpoch() !== epoch) throw new StaleEnrollmentError();
+	};
+	const flight = runEnrollment(accountDid, scopes, check)
+		.then(async (result) => {
+			if (chatUsable(result)) await backfillWelcomeFromConversations(accountDid);
+			return result;
+		})
 		.catch((err): ChatEnrollment => {
+			if (err instanceof StaleEnrollmentError || getEnrollmentEpoch() !== epoch) {
+				return { did: accountDid, state: 'idle' };
+			}
 			console.error('[catmos] Catbird Chat enrollment failed:', err);
 			return publishEnrollment({
 				did: accountDid,
@@ -2448,9 +2561,11 @@ export function ensureChatEnrolled(
 			});
 		})
 		.finally(() => {
-			_enrollmentFlights.delete(accountDid);
+			if (_enrollmentFlights.get(accountDid)?.promise === flight) {
+				_enrollmentFlights.delete(accountDid);
+			}
 		});
-	_enrollmentFlights.set(accountDid, flight);
+	_enrollmentFlights.set(accountDid, { epoch, promise: flight });
 	return flight;
 }
 
@@ -2461,7 +2576,10 @@ export async function refreshChatEnrollment(did: string): Promise<ChatEnrollment
 	const enrolled = isTauri
 		? current.did === accountDid && current.status !== undefined
 		: isMlsOptedInForDid(accountDid);
-	if (!enrolled) return current;
+	if (!enrolled) {
+		// Not enrolled (probe failed, hard failure cleared the marker): run enrollment again.
+		return ensureChatEnrolled(accountDid, _enrollmentScopes.get(accountDid) ?? []);
+	}
 	try {
 		const owed = isTauri ? false : await deviceRecordPending(accountDid);
 		return publishEnrollment(await classifyEnrollment(accountDid, owed));

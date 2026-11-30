@@ -489,4 +489,18 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 			'wasm.ts must generate canonical lowercase UUIDv4 deviceId'
 		);
 	});
+
+	it('backup settings: shared plain copy and guarded recovery actions', () => {
+		const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+		const page = fs.readFileSync(path.join(root, 'src/routes/settings/backup/+page.svelte'), 'utf8');
+		const copy = fs.readFileSync(path.join(root, 'src/lib/backup-copy.ts'), 'utf8');
+		for (const stale of ['Sync History Now', 'Mailbox keys', 'chat.catbird.blue', ' -> ']) {
+			assert.ok(!page.includes(stale) && !copy.includes(stale), `stale copy: ${stale}`);
+		}
+		assert.ok(page.includes('RESTORED_BUT_AWAITING_APPROVAL_COPY'));
+		assert.ok(page.includes('protectionBlocked'));
+		assert.ok(page.includes('window.confirm(REPLACE_RECOVERY_CODE_CONFIRM)'));
+		const auth = fs.readFileSync(path.join(root, 'src/lib/components/AuthScreen.svelte'), 'utf8');
+		assert.ok(!/\.brand-wordmark\s*\{[^}]*accent-fill/.test(auth), 'wordmark must use text tokens');
+	});
 });

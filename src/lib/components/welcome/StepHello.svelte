@@ -22,6 +22,8 @@
 		{/if}
 	</div>
 	<div class="wl-actions">
-		<button type="button" class="catmos-btn-primary" onclick={onNext}>Get started</button>
+		<button type="button" class="catmos-btn-primary" disabled={busy} onclick={onNext}>
+			{busy ? 'Setting up…' : 'Get started'}
+		</button>
 	</div>
 </div>

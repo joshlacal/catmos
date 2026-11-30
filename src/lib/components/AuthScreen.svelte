@@ -231,7 +231,7 @@
 			'wght' 800;
 		letter-spacing: -0.01em;
 		line-height: 1;
-		color: var(--accent-fill);
+		color: var(--text-primary);
 	}
 
 	.auth-heading {

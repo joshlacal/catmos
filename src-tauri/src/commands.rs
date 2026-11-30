@@ -719,12 +719,24 @@ pub async fn labyrinth_probe_pds_spaces(state: State<'_, AppState>) -> Result<bo
         .await
     {
         Ok(response) => response,
-        Err(_) => return Ok(false),
+        // Couldn't ask: report an error so the app offers Retry instead of
+        // calling the server unsupported.
+        Err(e) => {
+            return Err(format!(
+                "Could not reach your server to check Spaces support: {e}"
+            ))
+        }
     };
-    Ok(classify_pds_spaces_probe_response(
-        response.status().as_u16(),
-        response.body(),
-    ))
+    let status = response.status().as_u16();
+    if classify_pds_spaces_probe_response(status, response.body()) {
+        return Ok(true);
+    }
+    if status == 401 || status == 429 || status >= 500 {
+        return Err(format!(
+            "Your server could not answer the Spaces check (HTTP {status})."
+        ));
+    }
+    Ok(false)
 }
 
 #[tauri::command]

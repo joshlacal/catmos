@@ -12,6 +12,9 @@
 		handle,
 		displayName,
 		passkeyOffered,
+		isDesktop,
+		capabilityChecked,
+		code = $bindable(''),
 		onNext
 	}: {
 		did: string;
@@ -19,12 +22,17 @@
 		displayName: string;
 		/** Web only, and only when this browser can make a backup passkey. */
 		passkeyOffered: boolean;
+		/** The desktop app, where passkeys are not offered. */
+		isDesktop: boolean;
+		/** False while the browser is still being checked for passkey support. */
+		capabilityChecked: boolean;
+		/** The new recovery code. Bound so the page keeps it on screen until it is saved. */
+		code?: string;
 		onNext: () => void;
 	} = $props();
 
 	let busy = $state<'' | 'passkey' | 'code'>('');
 	let error = $state('');
-	let code = $state('');
 
 	async function addPasskey() {
 		busy = 'passkey';
@@ -65,7 +73,12 @@
 		<RecoveryCodePanel {code} {handle} onContinue={onNext} />
 	{:else}
 		<div class="wl-actions">
-			{#if passkeyOffered}
+			{#if !isDesktop && !capabilityChecked}
+				<div class="wl-progress" role="status" aria-live="polite">
+					<progress class="catmos-progress" aria-label="Checking this browser"></progress>
+					<span>Checking this browser…</span>
+				</div>
+			{:else if passkeyOffered}
 				<button
 					type="button"
 					class="catmos-btn-primary"
@@ -93,7 +106,13 @@
 					<Icon name="shield" size={18} />
 					{busy === 'code' ? 'Creating…' : 'Save a recovery code'}
 				</button>
-				<p class="wl-note">Passkeys work in the web app at catmos.catbird.blue.</p>
+				<p class="wl-note">
+					{#if isDesktop}
+						Passkey backups are available in the web version of Catbird Chat.
+					{:else}
+						This browser can't make a backup passkey. Use a recovery code instead.
+					{/if}
+				</p>
 			{/if}
 			<button type="button" class="catmos-btn-ghost" disabled={busy !== ''} onclick={onNext}>
 				Skip for now

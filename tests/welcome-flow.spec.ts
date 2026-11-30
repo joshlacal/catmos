@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+	backupCreationBlockedMessage,
 	cleanRecoveryCode,
 	computePlan,
+	deepLinkPlan,
+	isClassified,
 	formatPairingCode,
 	formatRecoveryCode,
 	groupRecoveryCode,
@@ -98,5 +101,38 @@ describe('misc formatting', () => {
 		assert.equal(hostFromMessage('The server pds.example.social has no spaces'), 'pds.example.social');
 		assert.equal(hostFromMessage('nothing here'), null);
 		assert.equal(hostFromMessage(undefined), null);
+	});
+});
+
+describe('welcome classification and guards', () => {
+	it('is not classified while enrollment is still running', () => {
+		for (const state of ['idle', 'checking', 'enrolling'] as const) {
+			assert.equal(isClassified({ state }), false);
+		}
+		for (const state of [
+			'active',
+			'record_pending',
+			'needs_restore',
+			'blocked_spaces',
+			'blocked_scopes',
+			'error'
+		] as const) {
+			assert.equal(isClassified({ state }), true);
+		}
+	});
+	it('refuses to create protection on a device that needs restore', () => {
+		assert.ok(backupCreationBlockedMessage({ state: 'needs_restore' }));
+		assert.equal(backupCreationBlockedMessage({ state: 'active' }), null);
+	});
+	it('step=protect deep link applies only to a ready, unprotected account', () => {
+		assert.deepEqual(deepLinkPlan({ state: 'active', protected: false }, 'protect'), [
+			'protect',
+			'done'
+		]);
+		assert.equal(deepLinkPlan({ state: 'active', protected: true }, 'protect'), null);
+		assert.equal(deepLinkPlan({ state: 'needs_restore' }, 'protect'), null);
+		assert.equal(deepLinkPlan({ state: 'checking' }, 'protect'), null);
+		assert.equal(deepLinkPlan({ state: 'active' }, 'restore'), null);
+		assert.equal(deepLinkPlan({ state: 'active' }, null), null);
 	});
 });

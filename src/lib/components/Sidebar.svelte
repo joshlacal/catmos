@@ -681,6 +681,7 @@
 		letter-spacing: -0.025em;
 		color: var(--text-primary);
 		line-height: 1;
+		white-space: nowrap;
 	}
 
 	.sidebar-banner {

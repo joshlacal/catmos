@@ -14,9 +14,11 @@ import {
 	__setDeviceRecordRetryDelaysForTests,
 	__setWorkerFactoryForTests,
 	ensureChatEnrolled,
+	refreshChatEnrollment,
 	logout,
 	persistBrowserAuth
 } from '../src/lib/wasm.ts';
+import { isWelcomeDone } from '../src/lib/onboarding.ts';
 import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
@@ -58,14 +60,15 @@ interface Counters {
 	pending: boolean;
 }
 
-function installWorker(opts: { spaces: boolean; enroll?: () => Promise<unknown>; pending?: boolean }) {
+function installWorker(opts: { spaces: boolean; probeStatus?: number; probeThrows?: () => boolean; extra?: Partial<WorkerApi>; enroll?: () => Promise<unknown>; pending?: boolean }) {
 	const c: Counters = { probes: 0, opens: 0, enrolls: 0, pending: opts.pending ?? false };
 	__setWorkerFactoryForTests(() => {
 		const api: Partial<WorkerApi> = {
 			oauthPdsExchange: async () => {
 				c.probes += 1;
+				if (opts.probeThrows?.()) throw new Error('network down');
 				return {
-					status: opts.spaces ? 400 : 501,
+					status: opts.probeStatus ?? (opts.spaces ? 400 : 501),
 					contentType: 'application/json',
 					headers: [['content-type', 'application/json']],
 					body: new TextEncoder().encode(
@@ -93,7 +96,8 @@ function installWorker(opts: { spaces: boolean; enroll?: () => Promise<unknown>;
 			clearAuth: async () => {},
 			closeUnifiedClient: async () => {},
 			oauthLogout: async () => {},
-			labyrinthStatus: async () => STATUS
+			labyrinthStatus: async () => STATUS,
+			...opts.extra
 		};
 		const worker = new Proxy(api, {
 			get: (target, name) =>
@@ -193,5 +197,97 @@ describe('ensureChatEnrolled state matrix', () => {
 		assert.equal(c.enrolls, 0);
 		assert.equal(c.probes, 0);
 		assert.ok(c.opens >= 1, "client is reopened on restore");
+	});
+
+	it('a probe network failure is an error (not blocked_spaces) and Retry re-runs enrollment', async () => {
+		let down = true;
+		const c = installWorker({ spaces: true, probeThrows: () => down });
+		const first = await ensureChatEnrolled(DID, FULL);
+		assert.equal(first.state, 'error');
+		assert.equal(isMlsOptedInForDid(DID), false);
+		down = false;
+		const retried = await refreshChatEnrollment(DID);
+		assert.equal(retried.state, 'active');
+		assert.equal(c.enrolls, 1);
+	});
+
+	it('a 503 probe is an error, not blocked_spaces', async () => {
+		installWorker({ spaces: true, probeStatus: 503 });
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'error');
+	});
+
+	it('Retry after a hard enrollment failure runs enrollment again', async () => {
+		let fail = true;
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				if (fail) throw new Error('chat service refused this device');
+				return STATUS;
+			}
+		});
+		assert.equal((await ensureChatEnrolled(DID, FULL)).state, 'error');
+		fail = false;
+		assert.equal((await refreshChatEnrollment(DID)).state, 'active');
+	});
+
+	it('sign-out during a slow flight discards it; the next sign-in starts fresh', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const c = installWorker({
+			spaces: true,
+			extra: { oauthPdsExchange: (async () => {
+				await gate;
+				return { status: 400, contentType: 'application/json', headers: [], body: new TextEncoder().encode('{}') };
+			}) as unknown as WorkerApi['oauthPdsExchange'] }
+		});
+		const stale = ensureChatEnrolled(DID, FULL);
+		await logout();
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.example.test',
+			pds: 'https://pds.example.test',
+			grantedScopes: FULL
+		});
+		const fresh = ensureChatEnrolled(DID, FULL);
+		assert.equal(getChatEnrollment().state, 'checking');
+		release();
+		assert.equal((await stale).state, 'idle');
+		assert.equal((await fresh).state, 'active');
+		assert.equal(c.enrolls, 1);
+	});
+
+	it('several devices with archive_established undefined does not lock the device out', async () => {
+		installWorker({
+			spaces: true,
+			enroll: async () => ({ ...STATUS, active_device_ids: ['a', 'b'] })
+		});
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+	});
+
+	it('several devices, archive_established false and no conversations needs_restore', async () => {
+		installWorker({
+			spaces: true,
+			enroll: async () => ({ ...STATUS, active_device_ids: ['a', 'b'], archive_established: false }),
+			extra: {
+				labyrinthStatus: (async () => ({ ...STATUS, active_device_ids: ['a', 'b'], archive_established: false })) as unknown as WorkerApi['labyrinthStatus']
+			}
+		});
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'needs_restore');
+	});
+
+	it('a device already enrolled before this sign-in skips the welcome flow (flag backfilled)', async () => {
+		setMlsOptedInForDid(DID, true);
+		installWorker({ spaces: true });
+		assert.equal(isWelcomeDone(DID), false);
+		await ensureChatEnrolled(DID, FULL);
+		assert.equal(isWelcomeDone(DID), true);
+	});
+
+	it('a brand-new account still sees the welcome flow', async () => {
+		installWorker({ spaces: true });
+		await ensureChatEnrolled(DID, FULL);
+		assert.equal(isWelcomeDone(DID), false);
 	});
 });

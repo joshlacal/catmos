@@ -154,3 +154,73 @@ test('invite opens the Bluesky compose intent with the invite text', async () =>
 	assert.match(opened, /^https:\/\/bsky\.app\/intent\/compose\?text=/);
 	assert.match(decodeURIComponent(opened), /on Catbird Chat .* https:\/\/catmos\.catbird\.blue$/);
 });
+
+test('invite does not treat a null window handle as a blocked pop-up', async () => {
+	const g = globalThis as { window?: unknown };
+	const prev = g.window;
+	let args: unknown[] = [];
+	g.window = { open: (...a: unknown[]) => ((args = a), null) };
+	try {
+		__setGraphDepsForTest(null);
+		await openInvite();
+	} finally {
+		g.window = prev;
+	}
+	assert.equal(args[1], '_blank');
+	assert.equal(args[2], undefined);
+});
+
+test('loadFollowsOnChat reports unknown presence and keeps page 1 when page 2 fails', async () => {
+	const page1 = Array.from({ length: 100 }, (_, i) => ({ did: `did:plc:g${i}`, handle: `g${i}.t` }));
+	let calls = 0;
+	__setGraphDepsForTest({
+		fetch: (u) => {
+			if (u.includes('getProfile?')) return json({}, 500);
+			calls++;
+			return calls === 1 ? json({ follows: page1, cursor: 'x' }) : json({}, 429);
+		},
+		checkOptIn: async () => {
+			throw new Error('down');
+		}
+	});
+	const r = await loadFollowsOnChat('did:plc:me');
+	assert.equal(r.sampled, 100);
+	assert.equal(r.presenceUnknown, 100);
+});
+
+test('presence retries 429 honoring Retry-After, then succeeds', async () => {
+	const waits: number[] = [];
+	let n = 0;
+	__setGraphDepsForTest({
+		sleep: async (ms) => void waits.push(ms),
+		checkOptIn: async (c) => {
+			if (n++ < 2) throw Object.assign(new Error('rate limited'), { status: 429, retryAfter: 2 });
+			return c.map((did) => ({ did, optedIn: true }));
+		}
+	});
+	const m = await getChatPresence(['did:plc:a']);
+	assert.equal(m.get('did:plc:a'), true);
+	assert.deepEqual(waits, [2000, 2000]);
+});
+
+test('malformed dids are dropped before chunking', () => {
+	assert.deepEqual(normalizePresenceDids(['did:plc:a', 'not a did', 'did:web:EX ample']), ['did:plc:a']);
+});
+
+test('loadFollowsOnChat caches complete results per DID', async () => {
+	let fetches = 0;
+	__setGraphDepsForTest({
+		fetch: (u) => {
+			fetches++;
+			return u.includes('getProfile?')
+				? json({ followsCount: 1 })
+				: json({ follows: [{ did: 'did:plc:z', handle: 'z.t' }] });
+		},
+		checkOptIn: async (c) => c.map((did) => ({ did, optedIn: true }))
+	});
+	await loadFollowsOnChat('did:plc:me');
+	const first = fetches;
+	const r = await loadFollowsOnChat('did:plc:me');
+	assert.equal(fetches, first);
+	assert.equal(r.onChat.length, 1);
+});

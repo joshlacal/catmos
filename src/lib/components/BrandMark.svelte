@@ -40,7 +40,8 @@
 	.brand-mark.tile {
 		background: linear-gradient(160deg, #dcebff 0%, #b9d6ff 100%);
 		border-radius: 24%;
-		padding: 10%;
+		/* Percentage padding resolves against the parent's width, so size it from the mark. */
+		padding: calc(var(--brand-mark-size) * 0.1);
 		box-sizing: border-box;
 	}
 </style>

@@ -697,7 +697,7 @@ export function createDemoDataset(options?: {
 					url: 'https://catbird.blue/docs/mls-protocol',
 					title: 'Catbird MLS Client Protocol Specification',
 					description:
-						'End-to-end encrypted group messaging with OpenMLS, Labyrinth history sync, and ATProto Spaces.',
+						'End-to-end encrypted group messaging with OpenMLS, encrypted backups, and ATProto Spaces.',
 					domain: 'catbird.blue'
 				}
 			}

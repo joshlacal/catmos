@@ -24,6 +24,36 @@ export function isBlockedState(e: Pick<ChatEnrollment, 'state'>): boolean {
 }
 
 /**
+ * True once enrollment has settled into a state the plan can be built from.
+ * Until then (idle, checking, enrolling) the plan would be a guess: a device that needs a
+ * restore looks like a first device.
+ */
+export function isClassified(e: Pick<ChatEnrollment, 'state'>): boolean {
+	return isChatReady(e) || e.state === 'needs_restore' || isBlockedState(e);
+}
+
+/** Plain-English reason that creating a new backup protection is not allowed, or null if it is. */
+export function backupCreationBlockedMessage(e: Pick<ChatEnrollment, 'state'>): string | null {
+	if (e.state === 'needs_restore') {
+		return 'This device must be unlocked with your existing backup first. Restore it, then you can add protection.';
+	}
+	return null;
+}
+
+/**
+ * Plan for a `?step=protect` deep link (the "Protect your history" reminders), or null when the
+ * link does not apply: not classified yet, a restore is needed, or the account is already protected.
+ */
+export function deepLinkPlan(
+	e: Pick<ChatEnrollment, 'state' | 'protected'>,
+	requested: string | null | undefined
+): WelcomeStep[] | null {
+	if (requested !== 'protect') return null;
+	if (!isChatReady(e) || e.protected) return null;
+	return ['protect', 'done'];
+}
+
+/**
  * The ordered steps for this account.
  * A device that must restore restores first, because finding contacts needs a working device.
  * A first device offers a backup unless one already protects the account.

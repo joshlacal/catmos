@@ -40,7 +40,9 @@
 		variant === 'onboarding' ? visible.slice(0, MAX_SHOWN_ONBOARDING) : visible
 	);
 	const extra = $derived(Math.max(0, visible.length - shown.length));
-	const sampleTotal = $derived(result?.sampled ?? 0);
+	const presenceMostlyUnknown = $derived(
+		!!result && result.sampled > 0 && result.presenceUnknown * 2 >= result.sampled
+	);
 
 	async function load() {
 		const run = ++runId;
@@ -107,6 +109,8 @@
 			{:else if visible.length > 0}
 				{visible.length === 1 ? '1 person you follow is' : `${visible.length} people you follow are`}
 				already here
+			{:else if presenceMostlyUnknown}
+				Couldn't check who's here right now
 			{:else}
 				None of the people you follow are here yet
 			{/if}
@@ -117,9 +121,11 @@
 
 	<p class="sr-only" role="status" aria-live="polite">
 		{#if loading}
-			Checked {checked} of {sampleTotal || 'your'} follows.
+			Finding people you follow on Catbird Chat.
 		{:else if loadError}
 			{loadError}
+		{:else if presenceMostlyUnknown && visible.length === 0}
+			Couldn't check who's here right now.
 		{:else}
 			{visible.length} of the people you follow are on Catbird Chat.
 		{/if}
@@ -138,6 +144,13 @@
 				<li class="skeleton-item"><span class="skeleton-dot"></span><span class="skeleton-line"></span></li>
 			{/each}
 		</ul>
+	{:else if visible.length === 0 && presenceMostlyUnknown}
+		<div class="notice" role="status">
+			<span>Couldn't check who's here right now.</span>
+			<button type="button" class="catmos-btn-secondary" onclick={() => void load()}>
+				Try again
+			</button>
+		</div>
 	{:else if visible.length === 0}
 		<p class="empty">
 			{variant === 'onboarding'

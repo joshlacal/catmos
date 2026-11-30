@@ -31,6 +31,7 @@ interface GraphDeps {
 	checkOptIn: (dids: string[]) => Promise<Array<{ did: string; optedIn: boolean }>>;
 	openExternal: (url: string) => Promise<void>;
 	now: () => number;
+	sleep: (ms: number) => Promise<void>;
 }
 
 const defaultDeps: GraphDeps = {
@@ -46,25 +47,78 @@ const defaultDeps: GraphDeps = {
 			await open(url);
 			return;
 		}
-		const win = window.open(url, '_blank', 'noopener,noreferrer');
-		if (!win) {
-			throw new Error('Your browser blocked the invite window. Allow pop-ups and try again.');
+		// Do not pass the "noopener" feature: it makes window.open return null even
+		// when the tab opened, which looks exactly like a blocked pop-up. Cut the
+		// opener link by hand instead.
+		const win = window.open(url, '_blank');
+		if (win) {
+			try {
+				win.opener = null;
+			} catch {
+				// Cross-origin handles can refuse; the tab is open either way.
+			}
 		}
 	},
-	now: () => Date.now()
+	now: () => Date.now(),
+	sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 };
 
 let deps: GraphDeps = defaultDeps;
 const presenceCache = new Map<string, { value: boolean; expires: number }>();
+const followsCache = new Map<string, { value: FollowsOnChatResult; expires: number }>();
+export const FOLLOWS_TTL_MS = PRESENCE_TTL_MS;
+const PRESENCE_MAX_RETRIES = 3;
+const PRESENCE_BACKOFF_MS = 500;
+const PRESENCE_MAX_WAIT_MS = 10_000;
 
 /** Test hook: swap network/clock dependencies and clear the cache. */
 export function __setGraphDepsForTest(next: Partial<GraphDeps> | null): void {
 	deps = next ? { ...defaultDeps, ...next } : defaultDeps;
 	presenceCache.clear();
+	followsCache.clear();
 }
 
 export function clearPresenceCache(): void {
 	presenceCache.clear();
+	followsCache.clear();
+}
+
+/** Pull an HTTP status and Retry-After (seconds) out of whatever the transport threw. */
+function errorHints(err: unknown): { status?: number; retryAfterMs?: number } {
+	const e = err as { status?: unknown; retryAfter?: unknown; message?: unknown } | null;
+	let status = typeof e?.status === 'number' ? e.status : undefined;
+	const message = typeof e?.message === 'string' ? e.message : typeof err === 'string' ? err : '';
+	if (status === undefined) {
+		const m = /\b(429|5\d\d)\b/.exec(message);
+		if (m) status = Number(m[1]);
+	}
+	let retryAfterMs: number | undefined;
+	const ra = e?.retryAfter;
+	if (typeof ra === 'number' && ra >= 0) retryAfterMs = ra * 1000;
+	else {
+		const m = /retry[- ]?after\D{0,3}(\d+)/i.exec(message);
+		if (m) retryAfterMs = Number(m[1]) * 1000;
+	}
+	return { status, retryAfterMs };
+}
+
+async function checkWithBackoff(
+	chunk: string[]
+): Promise<Array<{ did: string; optedIn: boolean }>> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await deps.checkOptIn(chunk);
+		} catch (err) {
+			const { status, retryAfterMs } = errorHints(err);
+			const retryable = status === 429 || (status !== undefined && status >= 500);
+			if (!retryable || attempt >= PRESENCE_MAX_RETRIES) throw err;
+			const wait = Math.min(
+				PRESENCE_MAX_WAIT_MS,
+				retryAfterMs ?? PRESENCE_BACKOFF_MS * 2 ** attempt
+			);
+			await deps.sleep(wait);
+		}
+	}
 }
 
 interface RawFollow {
@@ -116,12 +170,17 @@ export async function getFollowsPage(
 	return next ? { follows, cursor: next } : { follows };
 }
 
-/** Dedupe, strip device fragments, and sort ascending by UTF-8 byte order. */
+const PRESENCE_DID_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]+$/;
+
+/**
+ * Dedupe, strip device fragments, drop malformed DIDs (the server rejects a
+ * whole request over one bad entry), and sort ascending by UTF-8 byte order.
+ */
 export function normalizePresenceDids(dids: string[]): string[] {
 	const unique = new Set<string>();
 	for (const did of dids) {
 		const bare = stripDidFragment(did);
-		if (bare) unique.add(bare);
+		if (bare && bare.length <= 261 && PRESENCE_DID_PATTERN.test(bare)) unique.add(bare);
 	}
 	const encoder = new TextEncoder();
 	return [...unique].sort((a, b) => {
@@ -168,7 +227,7 @@ export async function getChatPresence(
 			const chunk = chunks[nextChunk++];
 			let statuses: Array<{ did: string; optedIn: boolean }>;
 			try {
-				statuses = await deps.checkOptIn(chunk);
+				statuses = await checkWithBackoff(chunk);
 			} catch {
 				// Unknown, not "absent": leave these out and do not cache.
 				continue;
@@ -196,6 +255,8 @@ export interface FollowsOnChatResult {
 	onChat: FollowProfile[];
 	totalFollows?: number;
 	sampled: number;
+	/** Follows whose chat status we could not check (not the same as "not on chat"). */
+	presenceUnknown: number;
 }
 
 async function fetchFollowsCount(actorDid: string): Promise<number | undefined> {
@@ -225,16 +286,32 @@ export async function loadFollowsOnChat(
 	} = {}
 ): Promise<FollowsOnChatResult> {
 	const sample = Math.max(1, opts.sample ?? DEFAULT_FOLLOW_SAMPLE);
+	const cacheKey = `${actorDid}|${sample}`;
+	const cached = followsCache.get(cacheKey);
+	if (cached && cached.expires > deps.now()) {
+		opts.onProgress?.({
+			checked: cached.value.sampled - cached.value.presenceUnknown,
+			onChat: cached.value.onChat
+		});
+		return cached.value;
+	}
 	const totalPromise = fetchFollowsCount(actorDid);
 	const follows: FollowProfile[] = [];
 	const seen = new Set<string>();
 	let cursor: string | undefined;
 	do {
-		const page = await getFollowsPage(
-			actorDid,
-			cursor,
-			Math.min(FOLLOWS_PAGE_LIMIT, sample - follows.length)
-		);
+		let page: { follows: FollowProfile[]; cursor?: string };
+		try {
+			page = await getFollowsPage(
+				actorDid,
+				cursor,
+				Math.min(FOLLOWS_PAGE_LIMIT, sample - follows.length)
+			);
+		} catch (err) {
+			// Keep what we already have; only a failed first page is an error.
+			if (follows.length === 0) throw err;
+			break;
+		}
 		for (const f of page.follows) {
 			const key = stripDidFragment(f.did) || f.did;
 			if (seen.has(key)) continue;
@@ -258,7 +335,19 @@ export async function loadFollowsOnChat(
 	};
 	const presence = await getChatPresence([...byDid.keys()], report);
 	const onChat = sampled.filter((f) => presence.get(stripDidFragment(f.did) || f.did) === true);
-	return { follows: sampled, onChat, totalFollows: await totalPromise, sampled: sampled.length };
+	const presenceUnknown = [...byDid.keys()].filter((d) => !presence.has(d)).length;
+	const out: FollowsOnChatResult = {
+		follows: sampled,
+		onChat,
+		totalFollows: await totalPromise,
+		sampled: sampled.length,
+		presenceUnknown
+	};
+	// Only remember a complete answer; a partial one should be retried on remount.
+	if (presenceUnknown === 0 && sampled.length > 0) {
+		followsCache.set(cacheKey, { value: out, expires: deps.now() + FOLLOWS_TTL_MS });
+	}
+	return out;
 }
 
 export function inviteUrl(): string {

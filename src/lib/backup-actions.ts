@@ -26,6 +26,8 @@ import {
 	requireBackupEligiblePasskey,
 	resolveLabyrinthPasskeyRpId
 } from '#lib/labyrinth-ui.ts';
+import { getChatEnrollment } from '#lib/stores/enrollment.ts';
+import { backupCreationBlockedMessage } from '#lib/components/welcome/welcome-flow.ts';
 
 export interface DevicePairingOffer {
 	/** Six digits, no separators. */
@@ -82,6 +84,12 @@ function fail(err: unknown, fallback?: string): never {
 	throw new Error(plainBackupMessage(err, fallback));
 }
 
+/** Never mint new backup protection on a device that must restore the existing backup first. */
+function assertCanCreateProtection(): void {
+	const blocked = backupCreationBlockedMessage(getChatEnrollment());
+	if (blocked) throw new Error(blocked);
+}
+
 async function settle(did: string): Promise<void> {
 	// refreshChatEnrollment publishes the new state to the enrollment store.
 	await refreshChatEnrollment(did);
@@ -92,6 +100,7 @@ export async function registerBackupPasskey(
 	did: string,
 	displayName: string
 ): Promise<LabyrinthBackupStatusView> {
+	assertCanCreateProtection();
 	let status: LabyrinthBackupStatusView;
 	try {
 		if (typeof navigator === 'undefined' || !navigator.credentials) {
@@ -163,6 +172,7 @@ export async function restoreWithBackupPasskey(did: string): Promise<LabyrinthBa
 
 /** Create the 40-character recovery code. Returns it ungrouped; show it and make the person save it. */
 export async function createRecoveryCode(did: string): Promise<string> {
+	assertCanCreateProtection();
 	let code: string;
 	try {
 		code = await setupLabyrinthRecoveryCode(did);
@@ -172,7 +182,9 @@ export async function createRecoveryCode(did: string): Promise<string> {
 	if (!code || !code.trim()) {
 		fail(null, 'We could not create a recovery code. Try again.');
 	}
-	await settle(did);
+	// The code exists now and the person has not seen it. A failed status refresh must not hide it,
+	// so refresh in the background; refreshChatEnrollment publishes its own error state.
+	void settle(did).catch(() => {});
 	return code;
 }
 
@@ -211,6 +223,11 @@ export async function startDevicePairing(did: string): Promise<DevicePairingOffe
 			sessionIdHex: started.session_id_hex
 		};
 	} catch (liveErr) {
+		// A device waiting for approval can only be answered through a live session; the older
+		// path would show a code nobody can approve, and would hide the real failure.
+		if (getChatEnrollment().state === 'needs_restore') {
+			fail(liveErr, 'We could not start linking. Check your connection and try again.');
+		}
 		try {
 			const offer = await initiateLabyrinthOtcPairing(did);
 			return { code: offer.six_digit_code, formattedCode: offer.formatted_code, sessionIdHex: '' };
