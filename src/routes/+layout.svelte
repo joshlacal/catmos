@@ -7,9 +7,9 @@
 	import LiveAnnouncer from '#lib/components/LiveAnnouncer.svelte';
 	import TabBlockedMessage from '#lib/components/TabBlockedMessage.svelte';
 	import ToastHost from '#lib/components/ToastHost.svelte';
-	import { isMlsOptedInForDid } from '#lib/labyrinth-ui.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
+	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { applyPreferencesToDom, preferences } from '#lib/stores/preferences.ts';
 	import { acquireTabLock, type TabLockStatus } from '#lib/stores/tab-lock.ts';
@@ -24,7 +24,7 @@
 		ui
 	} from '#lib/stores/ui.ts';
 	import * as api from '#lib/wasm.ts';
-	import { initWasm, isTauri, readBrowserAuth } from '#lib/wasm.ts';
+	import { isTauri } from '#lib/wasm.ts';
 
 	let { children } = $props();
 
@@ -128,7 +128,7 @@
 		if (isTauri) return;
 		const user = get(auth).user;
 		if (!user) return;
-		if (!demoActive && !isMlsOptedInForDid(user.did)) return;
+		if (!demoActive && !chatUsable(get(chatEnrollment))) return;
 		const connState = get(connection).state;
 		if (connState === 'offline') return;
 		if (demoActive && connState !== 'connected') return;
@@ -156,14 +156,8 @@
 		tabSessionBootstrapped = true;
 
 		try {
-			if (!isTauri) {
-				const savedAuth = readBrowserAuth();
-				// ctl #2: never open OPFS SQLite or trigger MLS/Spaces calls unless explicitly opted in
-				if (savedAuth?.did && isMlsOptedInForDid(savedAuth.did)) {
-					await initWasm(savedAuth.did);
-				}
-			}
-
+			// The encrypted client is opened exactly once, by `ensureChatEnrolled`, which the auth
+			// store starts after a successful restore. Nothing here touches OPFS or MLS.
 			await auth.tryRestore();
 		} catch (err) {
 			console.error('[catmos] session bootstrap failed:', err);

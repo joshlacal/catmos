@@ -1828,7 +1828,7 @@ impl TauriMlsManager {
                 .flatten()
                 .unwrap_or_else(|| "this device".to_string());
             summary.errors.push(format!(
-                "Device {dev_label} is still pending approval on chat.catbird.blue — your Labyrinth mailbox keys are unlocked, but the delivery service blocks conversation listing until approved. Open Catbird on your iPhone -> Settings -> Account & Security -> Devices, tap Approve for {dev_label}, then click Sync History Now."
+                "Device {dev_label} is waiting for approval. Open Catbird on a device you already use, go to Settings, then Account & Security, then Devices, and approve {dev_label}. Then tap Sync now."
             ));
         } else if let Err(err) = client.sync() {
             // Step 1: Run live sync so `blue.catbird.chat.getConversations` populates

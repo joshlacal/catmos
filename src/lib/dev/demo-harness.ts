@@ -12,10 +12,15 @@
  * - `?contrast=more|system`
  * - `?density=comfortable|compact`
  * - `?demo=<scenario>`:
- *   `inbox`, `dm`, `empty`, `opt-in`, `auth`, `auth-error`, `oauth-waiting`,
+ *   `inbox`, `dm`, `empty`, `auth`, `auth-error`, `oauth-waiting`,
  *   `quarantine`, `members`, `inspector`, `dm-inspector`, `search`,
  *   `new-group`, `settings`, `tab-blocked`, `init-error`,
- *   `reconnecting`, `offline`, `reauth`
+ *   `reconnecting`, `offline`, `reauth`,
+ *   `welcome` (first device, protect step available), `welcome-restore` (needs_restore),
+ *   `welcome-blocked` (blocked_spaces), `welcome-scopes` (blocked_scopes),
+ *   `welcome-protect` (jump to the Protect step), `welcome-done` (jump to Done).
+ *   Welcome scenarios set the enrollment store directly, stub follows and device lookups,
+ *   mark `<html data-catmos-welcome-demo>` and navigate to `/welcome`.
  */
 
 import {
@@ -25,7 +30,9 @@ import {
 	persistBrowserAuth
 } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES, setMlsOptedInForDid } from '#lib/labyrinth-ui.ts';
+import { goto } from '$app/navigation';
 import { auth } from '#lib/stores/auth.ts';
+import { setChatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
 import { conversations } from '#lib/stores/conversations.ts';
 import { messages } from '#lib/stores/messages.ts';
 import { profiles } from '#lib/stores/profiles.ts';
@@ -64,6 +71,8 @@ import {
 	DEMO_QUARANTINE_STATE,
 	DEMO_SAVED_DRAFT,
 	DEMO_SESSION_ID,
+	demoGetDevicesResponse,
+	demoGetFollowsResponse,
 	type DemoFixtureDataset
 } from './fixtures.ts';
 
@@ -182,6 +191,16 @@ function installDemoFetchInterceptor(
 				return jsonResponse({ error: 'NotFound', message: 'Demo post not found' }, 404);
 			}
 
+			if (parsed.pathname.endsWith('/app.bsky.graph.getFollows')) {
+				const actor = parsed.searchParams.get('actor') ?? dataset.user.did;
+				const subject =
+					dataset.profiles.get(actor) ??
+					Array.from(dataset.profiles.values()).find((p) => p.handle === actor) ??
+					dataset.profiles.get(dataset.user.did);
+				if (subject) return jsonResponse(demoGetFollowsResponse(subject));
+				return jsonResponse({ error: 'NotFound' }, 404);
+			}
+
 			if (parsed.pathname.endsWith('/app.bsky.actor.getProfiles')) {
 				const actors = parsed.searchParams.getAll('actors');
 				const list = actors
@@ -232,6 +251,9 @@ function installDemoFetchInterceptor(
 		if (parsed.hostname === 'chat.catbird.blue') {
 			if (parsed.pathname.endsWith('/blue.catbird.chat.reportSpam')) {
 				return jsonResponse({});
+			}
+			if (parsed.pathname.endsWith('/blue.catbird.chat.getDevices')) {
+				return jsonResponse(demoGetDevicesResponse(parsed.searchParams.getAll('userDids')));
 			}
 			if (parsed.pathname.includes('/blue.catbird.chat.')) {
 				return jsonResponse({ ok: true });
@@ -338,6 +360,30 @@ async function seedAuthenticatedWorkspace(options: {
 	}
 }
 
+function welcomeEnrollment(scenario: string): ChatEnrollment {
+	const did = DEMO_CURRENT_USER.did;
+	switch (scenario) {
+		case 'welcome-restore':
+			return { did, state: 'needs_restore', firstDevice: false, protected: true };
+		case 'welcome-blocked':
+			return {
+				did,
+				state: 'blocked_spaces',
+				message: 'The PDS at demo-pds.example.com does not support ATProto Spaces.'
+			};
+		case 'welcome-scopes':
+			return {
+				did,
+				state: 'blocked_scopes',
+				missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
+			};
+		case 'welcome-done':
+			return { did, state: 'active', firstDevice: true, protected: true };
+		default:
+			return { did, state: 'active', firstDevice: true, protected: false };
+	}
+}
+
 export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 	if (!import.meta.env.DEV || typeof window === 'undefined') {
 		return { active: false };
@@ -405,12 +451,23 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 			return { active: true, scenario };
 		}
 
-		case 'opt-in': {
-			await seedAuthenticatedWorkspace({
-				empty: true,
-				optedIn: false,
-				selectedConvoId: null
-			});
+		case 'welcome':
+		case 'welcome-restore':
+		case 'welcome-blocked':
+		case 'welcome-scopes':
+		case 'welcome-protect':
+		case 'welcome-done': {
+			await seedAuthenticatedWorkspace({ empty: true, optedIn: true, selectedConvoId: null });
+			setChatEnrollment(welcomeEnrollment(scenario));
+			document.documentElement.dataset.catmosWelcomeDemo = 'true';
+			if (scenario === 'welcome-protect') {
+				document.documentElement.dataset.catmosWelcomeStep = 'protect';
+			} else if (scenario === 'welcome-done') {
+				document.documentElement.dataset.catmosWelcomeStep = 'done';
+			} else {
+				delete document.documentElement.dataset.catmosWelcomeStep;
+			}
+			await goto('/welcome', { replaceState: true });
 			return { active: true, scenario };
 		}
 

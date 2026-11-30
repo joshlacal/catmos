@@ -4,19 +4,23 @@
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import FollowsOnChat from './FollowsOnChat.svelte';
 
 	let {
 		selected = $bindable<SearchResult[]>([]),
 		mode = 'multiple',
 		inputId = 'user-search-input',
 		placeholder = 'Search by Bluesky name or handle...',
-		excludeDids = []
+		excludeDids = [],
+		followsDid = null
 	}: {
 		selected: SearchResult[];
 		mode?: 'single' | 'multiple';
 		inputId?: string;
 		placeholder?: string;
 		excludeDids?: string[];
+		/** When set, an empty search box lists the followed people who are on Catbird Chat. */
+		followsDid?: string | null;
 	} = $props();
 
 	let query = $state('');
@@ -213,7 +217,15 @@
 		{/if}
 	</div>
 
-	{#if searching}
+	{#if followsDid && !query.trim()}
+		<FollowsOnChat
+			did={followsDid}
+			variant="picker"
+			selectedDids={selected.map((u) => u.did)}
+			{excludeDids}
+			onSelect={toggleUser}
+		/>
+	{:else if searching}
 		<div class="search-status">
 			<progress class="catmos-progress search-progress" aria-label="Searching accounts"></progress>
 			<span>Searching accounts...</span>
@@ -247,10 +259,10 @@
 								<span class="result-handle">@{user.handle}</span>
 								{#if optInMap[optInKey(user.did)] === true}
 									<span class="meta-sep" aria-hidden="true">·</span>
-									<span class="optin-status ready">Encrypted ready</span>
+									<span class="optin-status ready">On Catbird Chat</span>
 								{:else if optInMap[optInKey(user.did)] === false}
 									<span class="meta-sep" aria-hidden="true">·</span>
-									<span class="optin-status unavailable">Not set up for Catmos</span>
+									<span class="optin-status unavailable">Not on Catbird Chat yet</span>
 								{/if}
 							</span>
 						</span>

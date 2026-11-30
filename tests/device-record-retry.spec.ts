@@ -15,12 +15,14 @@ import {
 	setMlsOptedInForDid
 } from '../src/lib/labyrinth-ui.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import { getChatEnrollment } from '../src/lib/stores/enrollment.ts';
 import {
 	__setDeviceRecordRetryDelaysForTests,
 	__setWorkerFactoryForTests,
 	DEVICE_RECORD_PENDING_MESSAGE,
 	DeviceRecordPendingError,
 	enableMlsAndEnroll,
+	ensureChatEnrolled,
 	isLabyrinthDeviceRecordPending,
 	logout,
 	onDeviceRecordSaved,
@@ -184,16 +186,25 @@ describe('Device record retry after the chat service enrolled the device', () =>
 
 		const restored = await tryRestoreSession();
 		assert.ok(restored, 'the session restores');
+		assert.equal(worker.enrollCalls, 0, 'restoring the session never enrolls by itself');
+
+		// The auth store runs this after a restore; the resume now lives inside it.
+		const outcome = await ensureChatEnrolled(DID, SCOPES);
+		assert.equal(outcome.state, 'record_pending');
+		assert.equal(getChatEnrollment().state, 'record_pending');
 
 		await until(() => !worker.pending, 'the resumed retry to save the record');
 		assert.equal(worker.enrollCalls, 2, 'retried at once, then again after the backoff');
 		assert.equal(isMlsOptedInForDid(DID), true);
+		await until(() => getChatEnrollment().state === 'active', 'the saved record to mark chat active');
 	});
 
 	it('does not resume when nothing is owed', async () => {
 		setMlsOptedInForDid(DID, true);
 		const worker = installWorker({ failures: 0, pending: false });
 		await tryRestoreSession();
+		const outcome = await ensureChatEnrolled(DID, SCOPES);
+		assert.equal(outcome.state, 'active');
 		await new Promise((resolve) => setTimeout(resolve, 40));
 		assert.equal(worker.enrollCalls, 0);
 	});

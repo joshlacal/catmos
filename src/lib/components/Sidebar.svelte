@@ -1,10 +1,9 @@
 <script lang="ts">
-	import { page } from '$app/state';
 	import * as api from '#lib/wasm.ts';
 	import type { Conversation, ProfileView } from '#lib/wasm.ts';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
-	import { isMlsOptedInForDid } from '#lib/labyrinth-ui.ts';
 	import { auth } from '#lib/stores/auth.ts';
+	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
@@ -19,6 +18,7 @@
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import BrandMark from './BrandMark.svelte';
 	import ConversationRow from './ConversationRow.svelte';
 
 	type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
@@ -54,11 +54,45 @@
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
 	const shortcutMod = isMac ? '⌘' : 'Ctrl+';
 
-	const isOptedIn = $derived.by(() => {
-		void page.url.pathname;
-		void $conversations.items.length;
-		return Boolean($auth.user?.did && isMlsOptedInForDid($auth.user.did));
-	});
+	const PROTECT_DISMISS_KEY = 'catmos.protectReminderDismissed';
+	let protectDismissed = $state(readProtectDismissed());
+	let retryingEnroll = $state(false);
+
+	function readProtectDismissed(): boolean {
+		try {
+			return sessionStorage.getItem(PROTECT_DISMISS_KEY) === '1';
+		} catch {
+			return false;
+		}
+	}
+
+	function dismissProtectReminder() {
+		protectDismissed = true;
+		try {
+			sessionStorage.setItem(PROTECT_DISMISS_KEY, '1');
+		} catch {
+			// Session storage can be unavailable; the in-memory flag still hides it.
+		}
+	}
+
+	const enrollState = $derived($chatEnrollment.state);
+	const needsFinish = $derived(
+		enrollState === 'needs_restore' || enrollState.startsWith('blocked_')
+	);
+	const showProtectReminder = $derived(
+		chatUsable($chatEnrollment) && !$chatEnrollment.protected && !protectDismissed
+	);
+
+	async function retryEnrollment() {
+		const user = $auth.user;
+		if (!user?.did || retryingEnroll) return;
+		retryingEnroll = true;
+		try {
+			await api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+		} finally {
+			retryingEnroll = false;
+		}
+	}
 
 	// Resolve profiles for all conversation members so 1:1 chats show real names and avatars
 	$effect(() => {
@@ -273,10 +307,8 @@
 				<Icon name="sidebar" size={18} />
 			</button>
 			<span class="brand-lockup">
-				<span class="brand-mark" aria-hidden="true">
-					<Icon name="catbird" size={16} />
-				</span>
-				<span class="brand-wordmark">catmos</span>
+				<BrandMark size={28} tile />
+				<span class="brand-wordmark">Catbird Chat</span>
 			</span>
 		</div>
 
@@ -401,6 +433,42 @@
 		</div>
 	{/if}
 
+	{#if enrollState === 'enrolling'}
+		<p class="sidebar-banner" role="status">
+			<progress class="catmos-progress banner-progress" aria-label="Setting up encryption"></progress>
+			Setting up encryption…
+		</p>
+	{:else if enrollState === 'error'}
+		<div class="sidebar-banner warn" role="alert">
+			<span class="banner-text">{$chatEnrollment.message ?? 'Encryption setup hit a snag.'}</span>
+			<button
+				type="button"
+				class="catmos-btn-secondary retry-btn"
+				disabled={retryingEnroll}
+				onclick={retryEnrollment}
+			>
+				Retry
+			</button>
+		</div>
+	{:else if needsFinish}
+		<a class="sidebar-banner warn banner-link" href="/welcome">
+			<Icon name="shield-alert" size={16} />
+			<span class="banner-text">Finish setting up</span>
+		</a>
+	{:else if showProtectReminder}
+		<div class="sidebar-banner" role="note">
+			<a class="banner-text banner-link" href="/welcome?step=protect">Protect your history</a>
+			<button
+				type="button"
+				class="banner-dismiss"
+				aria-label="Dismiss reminder"
+				onclick={dismissProtectReminder}
+			>
+				<Icon name="x" size={14} />
+			</button>
+		</div>
+	{/if}
+
 	<nav class="conversations-nav" aria-label="Conversation list">
 		{#if $conversations.loading && $conversations.items.length === 0}
 			<div class="sidebar-state">
@@ -434,31 +502,12 @@
 				<span class="empty-shield" aria-hidden="true">
 					<Icon name="shield" size={24} />
 				</span>
-				{#if $auth.user?.did && !isOptedIn}
-					<p class="state-title">Encrypted Chat is off</p>
-					<p class="state-desc">
-						Enable Encrypted Chat and Labyrinth Backup to sync conversations and restore history
-						from your PDS.
-					</p>
-					<a href="/settings/labyrinth" class="catmos-btn-primary state-cta">
-						Set Up &amp; Restore History
-					</a>
-				{:else}
-					<p class="state-title">Start an encrypted chat</p>
-					<p class="state-desc">
-						Private messages stay end-to-end encrypted on your devices with MLS.
-					</p>
-					<button
-						type="button"
-						class="catmos-btn-primary state-cta"
-						onclick={onOpenNewConversation}
-					>
-						New conversation
-					</button>
-					<a href="/settings/labyrinth" class="state-secondary-link">
-						Labyrinth Backup &amp; Restore
-					</a>
-				{/if}
+				<p class="state-title">Say hi to someone</p>
+				<p class="state-desc">Messages stay end-to-end encrypted on your devices.</p>
+				<button type="button" class="catmos-btn-primary state-cta" onclick={onOpenNewConversation}>
+					New conversation
+				</button>
+				<a href="/settings/backup" class="state-secondary-link">Backup and restore</a>
 			</div>
 		{:else if hasActiveFilters}
 			<div class="sidebar-state">
@@ -502,10 +551,10 @@
 
 		<div class="footer-actions">
 			<a
-				href="/settings/labyrinth"
+				href="/settings/backup"
 				class="icon-btn"
-				title="Labyrinth Backup and Security"
-				aria-label="Labyrinth Backup and Security"
+				title="Backup and security"
+				aria-label="Backup and security"
 			>
 				<Icon name="shield" size={18} />
 			</a>
@@ -622,17 +671,6 @@
 		user-select: none;
 	}
 
-	.brand-mark {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		inline-size: 1.75rem;
-		block-size: 1.75rem;
-		border-radius: 8px;
-		background: var(--brand-gradient);
-		flex-shrink: 0;
-	}
-
 	.brand-wordmark {
 		font-family: var(--font-display);
 		font-size: 1.125rem;
@@ -643,6 +681,53 @@
 		letter-spacing: -0.025em;
 		color: var(--text-primary);
 		line-height: 1;
+	}
+
+	.sidebar-banner {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin: 0 var(--space-3) var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		background: var(--bg-surface);
+		color: var(--text-secondary);
+		font-size: 0.8125rem;
+		min-block-size: 2.75rem;
+	}
+
+	.sidebar-banner.warn {
+		border-color: var(--danger-border, var(--border));
+	}
+
+	.banner-text {
+		flex: 1;
+		min-inline-size: 0;
+	}
+
+	.banner-link {
+		color: var(--text-primary);
+		text-decoration: none;
+		font-weight: 600;
+	}
+
+	.banner-progress {
+		inline-size: 2.5rem;
+		flex-shrink: 0;
+	}
+
+	.banner-dismiss {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-inline-size: 2.75rem;
+		min-block-size: 2.75rem;
+		margin-inline-end: calc(var(--space-2) * -1);
+		border: 0;
+		background: transparent;
+		color: var(--text-secondary);
+		cursor: pointer;
 	}
 
 	.sidebar-header-actions {

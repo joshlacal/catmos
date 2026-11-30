@@ -29,8 +29,8 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
 
-describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, and WebAuthn capabilities', () => {
-	it('keeps MLS and Spaces off by default on fresh sign-in (ctl #2)', () => {
+describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-device marker, and WebAuthn capabilities', () => {
+	it('keeps MLS and Spaces off by default on fresh sign-in (enrolled marker)', () => {
 		const mem = new Map<string, string>();
 		const store = {
 			getItem: (k: string) => mem.get(k) ?? null,
@@ -242,10 +242,10 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, a
 
 		assert.match(
 			mapWebAuthnErrorToMessage({ name: 'InvalidStateError' }),
-			/already registered/i
+			/already added a passkey/i
 		);
 		assert.match(mapWebAuthnErrorToMessage({ name: 'NotAllowedError' }), /cancelled|denied/i);
-		assert.match(mapWebAuthnErrorToMessage({ name: 'SecurityError' }), /origin|RP ID/i);
+		assert.match(mapWebAuthnErrorToMessage({ name: 'SecurityError' }), /web address/i);
 	});
 
 	it('shows the reason when a step after the passkey prompt fails', () => {
@@ -267,14 +267,14 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, a
 		data.set(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rpId))));
 		for (const flags of [0, 1, 5, 8, 12]) {
 			data[32] = flags;
-			await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'assertion'), /backup-eligible/);
+			await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'assertion'), /syncs across your devices/);
 		}
 		data[32] = 0x0d;
 		await requireBackupEligiblePasskey(data.buffer, rpId, 'assertion');
-		await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'registration'), /backup-eligible/);
+		await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'registration'), /syncs across your devices/);
 		data[32] = 0x4d;
 		await requireBackupEligiblePasskey(data.buffer, rpId, 'registration');
-		await assert.rejects(requireBackupEligiblePasskey(data.buffer, 'localhost', 'registration'), /domain/);
+		await assert.rejects(requireBackupEligiblePasskey(data.buffer, 'localhost', 'registration'), /wasn.t made for Catbird Chat/);
 		await assert.rejects(requireBackupEligiblePasskey(data.slice(0, 32).buffer, rpId, 'assertion'));
 	});
 
@@ -282,9 +282,9 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, a
 		assert.equal(LABYRINTH_PRF_DOMAIN_PREFIX, 'catbird.labyrinth.passkey-recovery.v1:');
 		assert.equal(LABYRINTH_PASSKEY_RP_ID, 'passkey.catbird.blue');
 		assert.equal(resolveLabyrinthPasskeyRpId('catmos.catbird.blue'), 'passkey.catbird.blue');
-		assert.throws(() => resolveLabyrinthPasskeyRpId('catbird.blue'), /web origin/);
-		assert.throws(() => resolveLabyrinthPasskeyRpId('localhost', 'tauri:'), /web origin/);
-		assert.throws(() => resolveLabyrinthPasskeyRpId('catmos.catbird.blue', 'http:'), /web origin/);
+		assert.throws(() => resolveLabyrinthPasskeyRpId('catbird.blue'), /web app/);
+		assert.throws(() => resolveLabyrinthPasskeyRpId('localhost', 'tauri:'), /web app/);
+		assert.throws(() => resolveLabyrinthPasskeyRpId('catmos.catbird.blue', 'http:'), /web app/);
 		assert.equal((await detectPasskeyPrfCapability(undefined, {
 			hostname: 'localhost', protocol: 'tauri:'
 		})).canRegisterPasskeyPrf, false);
@@ -417,10 +417,10 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, a
 		assert.match(backfill.label, /14 \/ 20 batches/);
 	});
 
-	it('uses semantic HTML (<figure><pre tabindex="0"><code> and native <dialog method="dialog">) in /settings/labyrinth/+page.svelte', () => {
+	it('uses semantic HTML (<figure><pre tabindex="0"><code> and native <dialog method="dialog">) in /settings/backup/+page.svelte', () => {
 		const sveltePath = path.join(
 			CATMOS_ROOT,
-			'src/routes/settings/labyrinth/+page.svelte'
+			'src/routes/settings/backup/+page.svelte'
 		);
 		const markup = fs.readFileSync(sveltePath, 'utf8');
 		const h1Matches = markup.match(/<h1\b/g) ?? [];
@@ -434,11 +434,11 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), ctl #2 default-off, a
 		assert.ok(markup.includes('<dialog'), 'must use native <dialog> for device revocation');
 		assert.ok(markup.includes('method="dialog"'), 'must use <form method="dialog"> inside <dialog>');
 		assert.ok(markup.includes('.showModal()'), 'must open confirmation modal via .showModal()');
-		assert.ok(markup.includes('Restore with Passkey PRF'), 'must render Passkey PRF restore button');
+		assert.ok(markup.includes('Restore with a passkey'), 'must render passkey restore button');
 		assert.ok(markup.includes('This Device'), 'must render This Device pill');
 		assert.ok(markup.includes('Pending Approval'), 'must render Pending Approval badge');
 		assert.ok(
-			markup.includes('Grant Spaces Permissions'),
+			markup.includes('Approve backup permission'),
 			'must render progressive /auth/upgrade button when scopes are missing'
 		);
 		assert.ok(

@@ -3,12 +3,12 @@
 	import { goto } from '$app/navigation';
 
 	onMount(() => {
-		void goto('/settings/labyrinth', { replaceState: true });
+		void goto('/welcome', { replaceState: true });
 	});
 </script>
 
 <svelte:head>
-	<title>Redirecting · Catmos</title>
+	<title>Finishing setup · Catbird Chat</title>
 </svelte:head>
 
 <main id="main-thread" class="callback-shell">
@@ -16,15 +16,15 @@
 		<div class="callback-state" role="status">
 			<progress
 				class="catmos-progress callback-progress"
-				aria-label="Redirecting to Encrypted Chat settings"
+				aria-label="Returning to Catbird Chat setup"
 			></progress>
-			<h1 class="callback-heading">Redirecting</h1>
+			<h1 class="callback-heading">Finishing setup</h1>
 			<p class="callback-body">
-				Permissions are now requested directly during Bluesky sign-in.
+				Taking you back to Catbird Chat.
 			</p>
 			<div class="callback-actions">
-				<a class="catmos-btn-primary callback-link" href="/settings/labyrinth">
-					Open backup settings
+				<a class="catmos-btn-primary callback-link" href="/welcome">
+					Back to Catbird Chat setup
 				</a>
 			</div>
 		</div>

@@ -1,0 +1,1442 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { auth } from '#lib/stores/auth.ts';
+	import { conversations } from '#lib/stores/conversations.ts';
+	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
+	import { chatEnrollment } from '#lib/stores/enrollment.ts';
+	import {
+		approveLabyrinthSiblingDevice,
+		completeLabyrinthOtcPairing,
+		DEVICE_RECORD_PENDING_MESSAGE,
+		DeviceRecordPendingError,
+		ensureChatEnrolled,
+		getCurrentLabyrinthDeviceId,
+		getLabyrinthStatus,
+		initiateLabyrinthOtcPairing,
+		isLabyrinthDevicePendingApproval,
+		isLabyrinthDeviceRecordPending,
+		onDeviceRecordSaved,
+		isTauri,
+		listRegisteredLabyrinthDevices,
+		probePdsSpacesSupport,
+		registerLabyrinthPasskeyPrf,
+		respondLiveLabyrinthOtcPairing,
+		restoreArchivedLabyrinthConversations,
+		restoreLabyrinthConversationHistory,
+		restoreWithLabyrinthPasskeyPrf,
+		restoreWithLabyrinthRecoveryCode,
+		revokeRegisteredLabyrinthDeviceLive,
+		setupLabyrinthRecoveryCode,
+		startLiveLabyrinthOtcPairing,
+		syncLabyrinthBackfill,
+		verifyAndReindexLabyrinthHistory,
+		type LabyrinthBackupStatusView,
+		type LiveOtcInitiationView,
+		type OtcPairingOfferView
+	} from '#lib/wasm.ts';
+	import {
+		assertCanRevokeLabyrinthDevice,
+		createLabyrinthPasskeyUserId,
+		deriveLabyrinthPrfSalt,
+		deriveSiblingBackfillSummary,
+		detectPasskeyPrfCapability,
+		evaluateSpacesGateForUi,
+		isMlsOptedInForDid,
+		mapWebAuthnErrorToMessage,
+		normalizeLabyrinthDeviceList,
+		performPasskeyPrfAssertion,
+		REQUIRED_LABYRINTH_OAUTH_SCOPES,
+		resolveLabyrinthPasskeyRpId,
+		requireBackupEligiblePasskey,
+		setMlsOptedInForDid
+	} from '#lib/labyrinth-ui.ts';
+
+	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
+
+	let pdsSupportsSpaces = $state(false);
+	let probingPds = $state(false);
+	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
+	const spacesGate = $derived(
+		evaluateSpacesGateForUi(pdsSupportsSpaces, grantedScopes, activeDid ?? '')
+	);
+
+	let optedIn = $state(false);
+	let status = $state<LabyrinthBackupStatusView | null>(null);
+	let currentDeviceId = $state<string | null>(null);
+	let displayedCode = $state<{ did: string; code: string } | null>(null);
+	const generatedRecoveryCode = $derived(displayedCode?.did === activeDid ? displayedCode?.code : null);
+	let restoreCodeInput = $state('');
+	let otcOffer = $state<OtcPairingOfferView | null>(null);
+	let liveOtcSession = $state<LiveOtcInitiationView | null>(null);
+	let otcInput = $state('');
+	let otcResponderSessionId = $state('');
+	let otcResponderCode = $state('');
+	let reindexConversationId = $state('');
+	let devicePendingApproval = $state(false);
+	let canRegisterPasskeyPrf = $state(false);
+	let passkeyReason = $state<string | null>(null);
+	const preferPasskey = $derived(canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1));
+	let statusBanner = $state<string | null>(null);
+	let errorBanner = $state<string | null>(null);
+	let busy = $state(false);
+	let busyLabel = $state<string | null>(null);
+	let initializedForDid = $state<string | null>(null);
+	let accountSession = 0;
+
+	let pendingRevokeDeviceId = $state<string | null>(null);
+	let revokeDialogEl: HTMLDialogElement | undefined = $state(undefined);
+	let deleteAccountDialogEl: HTMLDialogElement | undefined = $state(undefined);
+
+	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
+	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
+	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const backfillSummary = $derived(deriveSiblingBackfillSummary(status));
+
+	function requireAuthenticatedDid(): string {
+		if (!activeDid) {
+			throw new Error('Sign in to manage your encrypted backup.');
+		}
+		return normalizeAccountDid(activeDid);
+	}
+
+	async function applyAccountStatus(did: string, session: number, next: LabyrinthBackupStatusView | null) {
+		if (activeDid !== did || session !== accountSession) return false;
+		const device = await getCurrentLabyrinthDeviceId(did);
+		if (activeDid !== did || session !== accountSession) return false;
+		status = next;
+		currentDeviceId = device;
+		return true;
+	}
+
+	async function refreshDeviceIdentityAndStatus(did: string) {
+		const session = accountSession;
+		const nextDeviceId = await getCurrentLabyrinthDeviceId(did);
+		const nextStatus = await getLabyrinthStatus(did);
+		let pendingApproval = false;
+		try {
+			pendingApproval = await isLabyrinthDevicePendingApproval(did);
+		} catch {
+			pendingApproval = false;
+		}
+		if (nextStatus) {
+			try {
+				const liveDevices = await listRegisteredLabyrinthDevices(did);
+				if (Array.isArray(liveDevices) && liveDevices.length > 0) {
+					nextStatus.devices = liveDevices;
+				}
+			} catch {
+				// Keep local status snapshot when offline
+			}
+		}
+		if (activeDid !== did || session !== accountSession) return;
+		currentDeviceId = nextDeviceId;
+		devicePendingApproval = pendingApproval;
+		status = nextStatus;
+	}
+
+	async function loadAccountLabyrinthState(did: string) {
+		probingPds = true;
+		const session = accountSession;
+		try {
+			const supported = await probePdsSpacesSupport();
+			if (activeDid !== did || session !== accountSession) return;
+			pdsSupportsSpaces = supported;
+		} catch (err) {
+			if (activeDid === did && session === accountSession) errorBanner = String(err);
+			return;
+		} finally {
+			if (activeDid === did && session === accountSession) probingPds = false;
+		}
+		if (isTauri) {
+			try {
+				const existingStatus = await getLabyrinthStatus(did);
+				if (activeDid !== did || session !== accountSession) return;
+				optedIn = existingStatus !== null;
+				setMlsOptedInForDid(did, optedIn);
+			} catch {
+				optedIn = isMlsOptedInForDid(did);
+			}
+		} else {
+			optedIn = isMlsOptedInForDid(did);
+		}
+		if (optedIn) {
+			try {
+				await refreshDeviceIdentityAndStatus(did);
+				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
+					if (activeDid === did && session === accountSession) {
+						errorBanner = DEVICE_RECORD_PENDING_MESSAGE;
+					}
+				}
+			} catch (err) {
+				errorBanner = err instanceof Error ? err.message : String(err);
+			}
+		} else {
+			status = null;
+			currentDeviceId = null;
+		}
+	}
+
+	onMount(() =>
+		onDeviceRecordSaved((did) => {
+			if (!activeDid || normalizeAccountDid(activeDid) !== did) return;
+			if (errorBanner === DEVICE_RECORD_PENDING_MESSAGE) errorBanner = null;
+			statusBanner = 'Encrypted backup is on for this device.';
+			void refreshDeviceIdentityAndStatus(activeDid).catch(() => {});
+			void conversations.load();
+		})
+	);
+
+	onMount(async () => {
+		if (isTauri) {
+			canRegisterPasskeyPrf = false;
+			passkeyReason =
+				'Passkeys work in the Catbird Chat web app. On this device, use a recovery code or approve it from another device.';
+		} else {
+			const prfCap = await detectPasskeyPrfCapability();
+			canRegisterPasskeyPrf = prfCap.canRegisterPasskeyPrf;
+			passkeyReason = prfCap.reason;
+		}
+
+		if (!activeDid && !$auth.loading) {
+			await auth.tryRestore();
+		}
+	});
+
+	$effect(() => {
+		const did = activeDid;
+		if (initializedForDid !== did) {
+			accountSession += 1;
+			displayedCode = null;
+			otcOffer = null;
+			liveOtcSession = null;
+			otcInput = '';
+			otcResponderSessionId = '';
+			otcResponderCode = '';
+			restoreCodeInput = '';
+			reindexConversationId = '';
+			pendingRevokeDeviceId = null;
+			currentDeviceId = null;
+			devicePendingApproval = false;
+			pdsSupportsSpaces = false;
+			optedIn = false;
+			status = null;
+			errorBanner = null;
+			statusBanner = null;
+		}
+		if (!did) {
+			initializedForDid = null;
+			pdsSupportsSpaces = false;
+			optedIn = false;
+			status = null;
+			currentDeviceId = null;
+			return;
+		}
+		if (initializedForDid !== did) {
+			initializedForDid = did;
+			void loadAccountLabyrinthState(did);
+		}
+	});
+
+	function formatDeviceTimestamp(iso: string | null): string {
+		if (!iso) return '—';
+		const parsed = new Date(iso);
+		if (Number.isNaN(parsed.getTime())) return iso;
+		return parsed.toLocaleString();
+	}
+
+	async function handleUpgradeScopes() {
+		busy = true;
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			requireAuthenticatedDid();
+			const targetScopes =
+				spacesGate.missingScopes.length > 0
+					? spacesGate.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES;
+			await auth.upgradeScopes(targetScopes, '/settings/backup');
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRetryEnroll() {
+		const session = accountSession;
+		busy = true;
+		busyLabel = 'Setting up encryption…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			await ensureChatEnrolled(did, grantedScopes);
+			if (session !== accountSession) return;
+			optedIn = true;
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	const enrollState = $derived($chatEnrollment.state);
+	const needsAttention = $derived(
+		enrollState === 'error' || enrollState === 'needs_restore' || enrollState.startsWith('blocked_')
+	);
+	const isProtected = $derived(
+		Boolean($chatEnrollment.protected || status?.has_recovery_code || status?.has_passkey_prf)
+	);
+	const protectedBy = $derived(
+		status?.has_passkey_prf ? 'a passkey' : status?.has_recovery_code ? 'a recovery code' : null
+	);
+
+	async function handleSyncBackfillNow() {
+		const session = accountSession;
+		busy = true;
+		busyLabel =
+			'Syncing your history. The first sync can take a minute or two…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			if (isTauri) {
+				const summary = await restoreArchivedLabyrinthConversations(did);
+				const nextStatus = await getLabyrinthStatus(did);
+				if (!await applyAccountStatus(did, session, nextStatus)) return;
+				await refreshDeviceIdentityAndStatus(did);
+				await conversations.load();
+				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
+				if (summary.errors.length > 0) {
+					errorBanner = summary.errors.join(' | ');
+				}
+			} else {
+				const nextStatus = await syncLabyrinthBackfill(did);
+				if (!await applyAccountStatus(did, session, nextStatus)) return;
+				await conversations.load();
+				statusBanner = 'History synced.';
+			}
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleGenerateRecoveryCode() {
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const session = accountSession;
+			displayedCode = null;
+			const code = await setupLabyrinthRecoveryCode(did);
+			if (activeDid !== did || session !== accountSession) return;
+			displayedCode = { did, code };
+			await refreshDeviceIdentityAndStatus(did);
+			statusBanner = 'Recovery code created. Save it somewhere safe.';
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestoreRecoveryCode(event: SubmitEvent) {
+		event.preventDefault();
+		if (!restoreCodeInput.trim()) return;
+		const session = accountSession;
+		busy = true;
+		busyLabel = 'Restoring your history from your recovery code. This can take a few seconds…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, restoreCodeInput.trim());
+			if (!await applyAccountStatus(did, session, nextStatus)) return;
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			restoreCodeInput = '';
+			statusBanner = 'Backup restored. Your history is syncing.';
+			if (devicePendingApproval) {
+				errorBanner = `Mailbox keys restored, but device ${effectiveCurrentDeviceId ?? ''} is still pending approval on chat.catbird.blue. Approve it on your iPhone (Settings -> Account & Security -> Devices), then click Sync History Now.`;
+			}
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleRegisterPasskeyPrf() {
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		try {
+			const canonicalDid = requireAuthenticatedDid();
+			const challenge = crypto.getRandomValues(new Uint8Array(32));
+			const prfSalt = await deriveLabyrinthPrfSalt(canonicalDid);
+			const userId = createLabyrinthPasskeyUserId();
+			const rpId = resolveLabyrinthPasskeyRpId(
+				typeof window !== 'undefined' ? window.location.hostname : undefined
+			);
+
+			const cred = (await navigator.credentials.create({
+				publicKey: {
+					challenge: challenge as BufferSource,
+					rp: { name: 'Catbird Chat', id: rpId },
+					user: {
+						id: userId as BufferSource,
+						name: canonicalDid,
+						displayName: $auth.user?.displayName ?? $auth.user?.handle ?? canonicalDid
+					},
+					pubKeyCredParams: [
+						{ alg: -7, type: 'public-key' },
+						{ alg: -8, type: 'public-key' },
+						{ alg: -257, type: 'public-key' }
+					],
+					authenticatorSelection: {
+						authenticatorAttachment: 'platform',
+						residentKey: 'required',
+						userVerification: 'required'
+					},
+					extensions: {
+						prf: {
+							eval: {
+								first: prfSalt as BufferSource
+							}
+						}
+					} as AuthenticationExtensionsClientInputs
+				}
+			})) as PublicKeyCredential | null;
+
+			if (!cred) {
+				throw new Error('The passkey didn\'t finish saving. Try again.');
+			}
+
+			await requireBackupEligiblePasskey(
+				(cred.response as AuthenticatorAttestationResponse).getAuthenticatorData?.(), rpId, 'registration'
+			);
+			const ext = cred.getClientExtensionResults() as {
+				prf?: { results?: { first?: ArrayBuffer } };
+			};
+			const prfBytes = ext.prf?.results?.first
+				? new Uint8Array(ext.prf.results.first)
+				: null;
+			if (!prfBytes || prfBytes.byteLength !== 32) {
+				throw new Error(
+					'This passkey can\'t unlock your backup. Use a recovery code instead.'
+				);
+			}
+
+			if (activeDid !== canonicalDid || session !== accountSession) return;
+			const nextStatus = await registerLabyrinthPasskeyPrf(
+				canonicalDid,
+				new Uint8Array(cred.rawId),
+				prfBytes
+			);
+			if (!await applyAccountStatus(canonicalDid, session, nextStatus)) return;
+			statusBanner = 'Passkey added. It can now unlock your backup.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = mapWebAuthnErrorToMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestorePasskeyPrf() {
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		try {
+			const canonicalDid = requireAuthenticatedDid();
+			const { credentialId, prfOutput32 } = await performPasskeyPrfAssertion({
+				did: canonicalDid
+			});
+			if (activeDid !== canonicalDid || session !== accountSession) return;
+			const nextStatus = await restoreWithLabyrinthPasskeyPrf(canonicalDid, credentialId, prfOutput32);
+			if (!await applyAccountStatus(canonicalDid, session, nextStatus)) return;
+			await refreshDeviceIdentityAndStatus(canonicalDid);
+			await conversations.load();
+			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = mapWebAuthnErrorToMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function generateRandomSixDigitCode(): string {
+		const buf = new Uint32Array(1);
+		crypto.getRandomValues(buf);
+		return String(buf[0] % 1_000_000).padStart(6, '0');
+	}
+
+	async function handleOfferOtc() {
+		busy = true;
+		busyLabel = 'Getting a link code ready…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const session = accountSession;
+			const sixDigit = generateRandomSixDigitCode();
+			try {
+				const started = await startLiveLabyrinthOtcPairing(did, sixDigit);
+				if (activeDid !== did || session !== accountSession) return;
+				liveOtcSession = started;
+				otcOffer = {
+					six_digit_code: started.six_digit_code,
+					formatted_code: started.formatted_code
+				};
+				otcInput = started.six_digit_code;
+				statusBanner =
+					'Link code ready. Enter it on a device you already use, then tap Finish linking here.';
+				return;
+			} catch (liveErr) {
+				if (devicePendingApproval) {
+					throw liveErr;
+				}
+			}
+			const offer = await initiateLabyrinthOtcPairing(did);
+			if (activeDid !== did || session !== accountSession) return;
+			otcOffer = offer;
+			liveOtcSession = null;
+			otcInput = offer.six_digit_code;
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleRespondLiveOtc(event: SubmitEvent) {
+		event.preventDefault();
+		if (!otcResponderSessionId.trim() || !otcResponderCode.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			await respondLiveLabyrinthOtcPairing(
+				did,
+				otcResponderSessionId.trim(),
+				otcResponderCode.trim()
+			);
+			await refreshDeviceIdentityAndStatus(did);
+			otcResponderSessionId = '';
+			otcResponderCode = '';
+			statusBanner = 'Link code sent. Finish linking on the new device.';
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestoreConversationFromArchive() {
+		if (!reindexConversationId.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const targetConvo = reindexConversationId.trim();
+			const restored = await restoreLabyrinthConversationHistory(did, targetConvo);
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			reindexConversationId = '';
+			statusBanner = `Restored ${restored} message(s) from your backup.`;
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleVerifyAndReindexHistory(event: SubmitEvent) {
+		event.preventDefault();
+		if (!reindexConversationId.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const targetConvo = reindexConversationId.trim();
+			const reindexed = await verifyAndReindexLabyrinthHistory(did, targetConvo);
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			reindexConversationId = '';
+			statusBanner = `Verified and re-indexed ${reindexed} message(s).`;
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleCompleteOtc(event: SubmitEvent) {
+		event.preventDefault();
+		if (!otcInput.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const res = await completeLabyrinthOtcPairing(did, otcInput.trim());
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			otcInput = '';
+			statusBanner = 'Device linked. Your history is syncing.';
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleApproveSiblingDevice(deviceId: string) {
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const nextStatus = await approveLabyrinthSiblingDevice(did, deviceId);
+			if (!await applyAccountStatus(did, session, nextStatus)) return;
+			statusBanner = 'Device approved.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function promptRevokeDevice(deviceId: string) {
+		try {
+			assertCanRevokeLabyrinthDevice(deviceId, effectiveCurrentDeviceId);
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+			return;
+		}
+		pendingRevokeDeviceId = deviceId;
+		revokeDialogEl?.showModal();
+	}
+
+	async function handleRevokeDialogClose() {
+		if (revokeDialogEl?.returnValue !== 'confirm' || !pendingRevokeDeviceId) {
+			pendingRevokeDeviceId = null;
+			return;
+		}
+		const target = pendingRevokeDeviceId;
+		pendingRevokeDeviceId = null;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const session = accountSession;
+			assertCanRevokeLabyrinthDevice(target, effectiveCurrentDeviceId);
+			displayedCode = null;
+			const report = await revokeRegisteredLabyrinthDeviceLive(did, target);
+			if (activeDid !== did || session !== accountSession) return;
+			if (report.rekeyed_recovery_code) displayedCode = { did, code: report.rekeyed_recovery_code };
+			await refreshDeviceIdentityAndStatus(did);
+			if (activeDid === did) {
+				statusBanner = report.labyrinth_rotated
+					? 'Device removed and backup keys changed.'
+					: 'Device removed.';
+			}
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function promptDeleteAccountData() {
+		deleteAccountDialogEl?.showModal();
+	}
+
+	async function handleDeleteAccountDialogClose() {
+		if (deleteAccountDialogEl?.returnValue !== 'confirm') {
+			return;
+		}
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			await auth.deleteAccountData(did);
+			optedIn = false;
+			status = null;
+			goto('/');
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<section class="labyrinth-settings" aria-labelledby="labyrinth-page-title">
+	<header class="page-header">
+		<div class="header-row">
+			<h1 id="labyrinth-page-title">Encrypted backup</h1>
+			<a class="back-link" href="/">Back to chat</a>
+		</div>
+		<p class="subtitle">Encrypted backups on ATProto Spaces. Only you can read them.</p>
+	</header>
+
+	{#if !activeDid}
+		<section class="card" aria-labelledby="auth-required-heading">
+			<h2 id="auth-required-heading">Sign in first</h2>
+			<p class="gate-copy">Sign in with Bluesky to manage your backup and your devices.</p>
+			<div class="button-row">
+				<a class="back-link" href="/">Go to sign in</a>
+			</div>
+		</section>
+	{:else}
+		<div class="banner-stack">
+			{#if busy && busyLabel}
+				<p class="banner info" role="status">{busyLabel}</p>
+			{/if}
+			{#if enrollState === 'enrolling'}
+				<p class="banner info" role="status">Setting up encryption…</p>
+			{/if}
+			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
+				<p class="banner warn" role="status">
+					This device is waiting for approval. Open Catbird Chat on a device you already use, find
+					this device under <strong>Your devices</strong>, and tap <strong>Approve</strong>. Then
+					sync here.
+				</p>
+			{/if}
+			{#if statusBanner}
+				<p class="banner ok" role="status">{statusBanner}</p>
+			{/if}
+			{#if errorBanner}
+				<p class="banner err" role="alert">{errorBanner}</p>
+			{/if}
+		</div>
+
+		<section class="card summary-card" aria-labelledby="summary-heading">
+			<h2 id="summary-heading">Backup status</h2>
+			{#if probingPds}
+				<p class="gate-copy">Checking your Bluesky server…</p>
+			{:else if needsAttention || !spacesGate.eligible}
+				<p class="gate-copy">
+					{$chatEnrollment.message ?? spacesGate.message}
+				</p>
+				<div class="button-row">
+					{#if spacesGate.missingScopes.length > 0}
+						<button type="button" class="btn-primary" disabled={busy} onclick={handleUpgradeScopes}>
+							Approve backup permission
+						</button>
+					{/if}
+					{#if enrollState === 'error' || enrollState.startsWith('blocked_')}
+						<button type="button" class="btn-secondary" disabled={busy} onclick={handleRetryEnroll}>
+							Retry
+						</button>
+					{/if}
+				</div>
+			{:else if optedIn && status}
+				<ul class="summary-list">
+					<li><span class="dot ok" aria-hidden="true"></span>Backup is on</li>
+					<li>
+						<span class="dot {isProtected ? 'ok' : 'warn'}" aria-hidden="true"></span>
+						{#if isProtected}
+							Protected with {protectedBy ?? 'a recovery method'}
+						{:else}
+							Not protected yet. Add a passkey or a recovery code below.
+						{/if}
+					</li>
+					<li>Last sync: {formatDeviceTimestamp(backfillSummary.lastSyncedAt)}</li>
+					<li class="muted">{backfillSummary.label}</li>
+				</ul>
+				<div class="button-row">
+					<button type="button" class="btn-secondary" disabled={busy} onclick={handleSyncBackfillNow}>
+						Sync now
+					</button>
+				</div>
+			{:else}
+				<p class="gate-copy">Setting up your backup…</p>
+			{/if}
+		</section>
+
+		<section class="card" aria-labelledby="recovery-heading">
+			<h2 id="recovery-heading">Protect your backup</h2>
+			<p>
+				Add a passkey or save a recovery code. You will need one of them to get your history back on
+				a new device.
+			</p>
+
+			{#snippet registerPasskey()}
+				<button type="button" class={preferPasskey ? 'btn-primary' : 'btn-secondary'}
+					disabled={!optedIn || !canRegisterPasskeyPrf || busy} onclick={handleRegisterPasskeyPrf}>
+					Add a passkey
+				</button>
+			{/snippet}
+			<div class="button-row">
+				{#if preferPasskey}{@render registerPasskey()}{/if}
+				<button type="button" class={preferPasskey ? 'btn-secondary' : 'btn-primary'}
+					disabled={!optedIn || busy} onclick={handleGenerateRecoveryCode}>
+					Create a recovery code
+				</button>
+				{#if !preferPasskey}{@render registerPasskey()}{/if}
+				<button
+					type="button"
+					class="btn-secondary"
+					disabled={!optedIn || !canRegisterPasskeyPrf || busy}
+					onclick={handleRestorePasskeyPrf}
+				>
+					Restore with a passkey
+				</button>
+			</div>
+
+			{#if passkeyReason}
+				<p class="hint">{passkeyReason}</p>
+			{/if}
+
+			{#if generatedRecoveryCode}
+				<figure class="recovery-figure">
+					<figcaption>
+						Save this recovery code in your password manager. We can't recover it for you.
+					</figcaption>
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<pre tabindex="0"><code>{generatedRecoveryCode}</code></pre>
+				</figure>
+			{/if}
+
+			<form class="inline-form" onsubmit={handleRestoreRecoveryCode}>
+				<label for="restore-code-input">Restore with a recovery code</label>
+				<div class="input-row">
+					<input
+						id="restore-code-input"
+						type="text"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+						bind:value={restoreCodeInput}
+						disabled={!optedIn || busy}
+					/>
+					<button type="submit" class="btn-secondary" disabled={!optedIn || busy}>
+						Restore history
+					</button>
+				</div>
+			</form>
+		</section>
+
+		<section class="card" aria-labelledby="otc-heading">
+			<h2 id="otc-heading">Link a device</h2>
+			<p>
+				Get a short code here and enter it on your other device. The code works once and expires
+				quickly.
+			</p>
+
+			<div class="button-row">
+				<button type="button" class="btn-secondary" disabled={!optedIn || busy} onclick={handleOfferOtc}>
+					Show a link code
+				</button>
+				{#if otcOffer}
+					<span class="otc-badge" aria-live="polite">{otcOffer.formatted_code}</span>
+				{/if}
+			</div>
+			{#if liveOtcSession}
+				<p class="hint">
+					Session ID: <code>{liveOtcSession.session_id_hex}</code>
+				</p>
+			{/if}
+
+			<form class="inline-form" onsubmit={handleCompleteOtc}>
+				<label for="otc-code-input">Finish linking on the new device (6-digit code)</label>
+				<div class="input-row">
+					<input
+						id="otc-code-input"
+						type="text"
+						inputmode="numeric"
+						maxlength="7"
+						placeholder="123-456"
+						bind:value={otcInput}
+						disabled={!optedIn || busy}
+					/>
+					<button type="submit" class="btn-primary" disabled={!optedIn || busy}>
+						Finish linking
+					</button>
+				</div>
+			</form>
+
+			<form class="inline-form" onsubmit={handleRespondLiveOtc}>
+				<label for="otc-session-id-input">Approve a new device (session ID and 6-digit code)</label>
+				<div class="input-row">
+					<input
+						id="otc-session-id-input"
+						type="text"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="Session ID"
+						bind:value={otcResponderSessionId}
+						disabled={!optedIn || busy}
+					/>
+					<input
+						id="otc-responder-code-input"
+						type="text"
+						inputmode="numeric"
+						maxlength="7"
+						placeholder="123-456"
+						bind:value={otcResponderCode}
+						disabled={!optedIn || busy}
+					/>
+					<button type="submit" class="btn-secondary" disabled={!optedIn || busy}>
+						Send code
+					</button>
+				</div>
+			</form>
+		</section>
+
+		<section class="card" aria-labelledby="devices-heading">
+			<h2 id="devices-heading">Your devices</h2>
+			{#if devices.length > 0}
+				<ul class="device-list">
+					{#each devices as device (device.deviceId)}
+						<li class="device-row">
+							<div class="device-details">
+								<div class="device-title-row">
+									<span class="device-name">{device.deviceName}</span>
+									{#if device.isCurrent}
+										<span class="device-pill current">This Device</span>
+									{/if}
+									{#if device.status === 'pending_approval'}
+										<span class="device-pill pending">Pending Approval</span>
+									{:else if device.status === 'dormant'}
+										<span class="device-pill dormant">Inactive</span>
+									{:else}
+										<span class="device-pill active">Active</span>
+									{/if}
+								</div>
+								<div class="device-meta-row">
+									<span>Last active: {formatDeviceTimestamp(device.lastActiveAt)}</span>
+									{#if device.dormantAt}
+										<span>Inactive since: {formatDeviceTimestamp(device.dormantAt)}</span>
+									{/if}
+								</div>
+							</div>
+							<div class="device-actions">
+								{#if !device.isCurrent && device.status === 'pending_approval'}
+									<button
+										type="button"
+										class="btn-primary"
+										disabled={busy}
+										onclick={() => handleApproveSiblingDevice(device.deviceId)}
+									>
+										Approve
+									</button>
+								{/if}
+								<button
+									type="button"
+									class="btn-danger"
+									disabled={busy || device.isCurrent}
+									title={device.isCurrent
+										? 'Sign out to remove this device'
+										: 'Remove this device and change your backup keys'}
+									onclick={() => promptRevokeDevice(device.deviceId)}
+								>
+									{device.isCurrent ? 'This device' : 'Revoke'}
+								</button>
+							</div>
+						</li>
+					{/each}
+				</ul>
+			{:else}
+				<p class="hint">No devices yet.</p>
+			{/if}
+		</section>
+
+		<details class="card advanced-card">
+			<summary>Advanced</summary>
+			{#if status}
+				<dl class="status-grid">
+					<div>
+						<dt>Backup space</dt>
+						<dd><code>{status.mailbox_space_uri}</code></dd>
+					</div>
+					<div>
+						<dt>Version (epoch)</dt>
+						<dd>{status.epoch_seq}</dd>
+					</div>
+					<div>
+						<dt>Recovery code</dt>
+						<dd>{status.has_recovery_code ? 'Set' : 'Not set'}</dd>
+					</div>
+					<div>
+						<dt>Passkey</dt>
+						<dd>{status.has_passkey_prf ? 'Added' : 'Not added'}</dd>
+					</div>
+					<div>
+						<dt>Device ID</dt>
+						<dd><code>{effectiveCurrentDeviceId ?? '—'}</code></dd>
+					</div>
+				</dl>
+			{/if}
+			<p class="hint">
+				Crypto: MLS_256_XWING messages, Labyrinth 1.1 history, CPace + ML-KEM-768 device linking.
+			</p>
+			<form class="inline-form" onsubmit={handleVerifyAndReindexHistory}>
+				<label for="reindex-convo-input">Conversation ID</label>
+				<div class="input-row">
+					<input
+						id="reindex-convo-input"
+						type="text"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="00000000-0000-4000-8000-000000000000"
+						bind:value={reindexConversationId}
+						disabled={!optedIn || busy}
+					/>
+					<button
+						type="button"
+						class="btn-primary"
+						disabled={!optedIn || busy || !reindexConversationId.trim()}
+						onclick={handleRestoreConversationFromArchive}
+					>
+						Restore from archive
+					</button>
+					<button type="submit" class="btn-secondary" disabled={!optedIn || busy}>
+						Verify and re-index
+					</button>
+				</div>
+			</form>
+		</details>
+
+		<section class="card danger-card" aria-labelledby="delete-account-heading">
+			<h2 id="delete-account-heading">Delete encrypted data</h2>
+			<p class="hint">
+				This erases your encrypted chats and keys on this device and asks the server to delete your
+				encrypted chat account.
+			</p>
+			<div class="button-row">
+				<button type="button" class="btn-danger" disabled={busy} onclick={promptDeleteAccountData}>
+					Delete encrypted data
+				</button>
+			</div>
+		</section>
+
+		<dialog
+			bind:this={revokeDialogEl}
+			aria-labelledby="revoke-dialog-title"
+			onclose={handleRevokeDialogClose}
+		>
+			<form method="dialog" class="revoke-dialog-form">
+				<h3 id="revoke-dialog-title">Remove this device?</h3>
+				<p>
+					This device will stop reading new backups. We change your backup keys so it can't get
+					back in.
+				</p>
+				<div class="dialog-actions">
+					<button type="submit" value="cancel" class="btn-secondary">Cancel</button>
+					<button type="submit" value="confirm" class="btn-danger">Remove device</button>
+				</div>
+			</form>
+		</dialog>
+
+		<dialog
+			bind:this={deleteAccountDialogEl}
+			aria-labelledby="delete-account-dialog-title"
+			onclose={handleDeleteAccountDialogClose}
+		>
+			<form method="dialog" class="revoke-dialog-form">
+				<h3 id="delete-account-dialog-title">Delete encrypted data?</h3>
+				<p>
+					This erases your encrypted messages and keys on this device and asks the server to delete
+					your encrypted chat account. You can't undo this.
+				</p>
+				<div class="dialog-actions">
+					<button type="submit" value="cancel" class="btn-secondary">Cancel</button>
+					<button type="submit" value="confirm" class="btn-danger">Delete</button>
+				</div>
+			</form>
+		</dialog>
+	{/if}
+</section>
+
+
+<style>
+	.labyrinth-settings {
+		max-width: 760px;
+		margin: 0 auto;
+		padding: 32px 24px 64px;
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
+		overflow-x: hidden;
+		overflow-y: auto;
+		height: 100%;
+	}
+
+	.banner-stack {
+		position: sticky;
+		top: 0;
+		z-index: 10;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		background: var(--bg-app);
+		padding: 6px 0;
+	}
+
+	.banner.info {
+		background: color-mix(in srgb, var(--accent) 14%, var(--bg-card));
+		border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+		color: var(--text-primary);
+	}
+
+	.header-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 16px;
+	}
+
+	h1 {
+		font-size: 22px;
+		font-weight: 600;
+		color: var(--text-primary);
+		margin: 0;
+	}
+
+	h2 {
+		font-size: 16px;
+		font-weight: 600;
+		color: var(--text-primary);
+		margin: 0 0 8px;
+	}
+
+	h3 {
+		font-size: 16px;
+		font-weight: 600;
+		margin: 0 0 8px;
+	}
+
+	.subtitle,
+	.gate-copy,
+	.hint {
+		font-size: 14px;
+		color: var(--text-secondary);
+		line-height: 1.5;
+		margin: 6px 0;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+
+	.back-link {
+		font-size: 13px;
+		color: var(--accent);
+		text-decoration: none;
+	}
+
+	.card {
+		padding: 20px;
+		background: var(--bg-card);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		min-width: 0;
+	}
+
+	.danger-card {
+		border-color: rgba(220, 38, 38, 0.4);
+	}
+
+	.banner {
+		padding: 12px 16px;
+		border-radius: var(--radius-sm);
+		font-size: 14px;
+		line-height: 1.45;
+		margin: 0;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+		max-height: 200px;
+		overflow-y: auto;
+	}
+
+	.banner.ok {
+		background: color-mix(in srgb, var(--success) 14%, var(--bg-card));
+		border: 1px solid color-mix(in srgb, var(--success) 55%, transparent);
+		color: var(--text-primary);
+	}
+
+	.banner.warn {
+		background: color-mix(in srgb, var(--warning) 16%, var(--bg-card));
+		border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+		color: var(--text-primary);
+	}
+
+	.banner.err {
+		background: color-mix(in srgb, var(--danger) 14%, var(--bg-card));
+		border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+		color: var(--text-primary);
+	}
+
+	.status-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+		gap: 12px;
+		margin: 8px 0 0;
+	}
+
+	.status-grid dt {
+		font-size: 12px;
+		color: var(--text-secondary);
+	}
+
+	.status-grid dd {
+		margin: 4px 0 0;
+		font-size: 14px;
+		font-weight: 500;
+		word-break: break-all;
+	}
+
+	.button-row,
+	.input-row,
+	.dialog-actions,
+	.device-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.inline-form {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		margin-top: 6px;
+	}
+
+	.inline-form label {
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--text-secondary);
+	}
+
+	.input-row input {
+		flex: 1;
+		min-width: 220px;
+		padding: 8px 12px;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		background: var(--bg-elevated);
+		color: var(--text-primary);
+		font-family: monospace;
+	}
+
+	.recovery-figure {
+		margin: 8px 0;
+		padding: 12px;
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+	}
+
+	.recovery-figure figcaption {
+		font-size: 12px;
+		color: var(--text-secondary);
+		margin-bottom: 8px;
+	}
+
+	.recovery-figure pre {
+		margin: 0;
+		padding: 10px;
+		overflow-x: auto;
+		background: var(--bg-app);
+		border-radius: var(--radius-sm);
+	}
+
+	.otc-badge {
+		font-family: monospace;
+		font-size: 18px;
+		font-weight: 700;
+		letter-spacing: 0.08em;
+		padding: 6px 12px;
+		border-radius: var(--radius-sm);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+	}
+
+	.device-list {
+		list-style: none;
+		padding: 0;
+		margin: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.device-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 12px 14px;
+		border-radius: var(--radius-sm);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+	}
+
+	.device-details {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+
+	.device-title-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.device-name {
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+
+	.device-meta-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 12px;
+		font-size: 12px;
+		color: var(--text-tertiary, var(--text-secondary));
+	}
+
+	.device-pill {
+		font-size: 11px;
+		font-weight: 600;
+		padding: 2px 8px;
+		border-radius: 999px;
+	}
+
+	.device-pill.current {
+		background: color-mix(in srgb, var(--accent) 18%, transparent);
+		color: var(--accent);
+		border: 1px solid var(--accent);
+	}
+
+	.device-pill.active {
+		background: color-mix(in srgb, var(--success) 16%, transparent);
+		color: color-mix(in srgb, var(--success) 75%, var(--text-primary));
+	}
+
+	.device-pill.pending {
+		background: color-mix(in srgb, var(--warning) 18%, transparent);
+		color: color-mix(in srgb, var(--warning) 65%, var(--text-primary));
+	}
+
+	.device-pill.dormant {
+		background: rgba(148, 163, 184, 0.16);
+		color: var(--text-secondary);
+	}
+
+	.btn-primary,
+	.btn-secondary,
+	.btn-danger {
+		padding: 9px 16px;
+		border-radius: var(--radius-sm);
+		font-size: 13px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.btn-primary {
+		background: var(--accent);
+		color: var(--text-on-accent);
+		border: none;
+	}
+
+	.btn-secondary {
+		background: var(--bg-elevated);
+		color: var(--text-primary);
+		border: 1px solid var(--border);
+	}
+
+	.btn-danger {
+		background: color-mix(in srgb, var(--danger) 14%, transparent);
+		color: var(--danger);
+		border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+	}
+
+	button:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
+	dialog {
+		margin: auto;
+		max-width: 440px;
+		padding: 24px;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-card);
+		color: var(--text-primary);
+	}
+
+	dialog::backdrop {
+		background: rgba(0, 0, 0, 0.6);
+	}
+
+	.revoke-dialog-form {
+		display: flex;
+		flex-direction: column;
+		gap: 16px;
+	}
+
+	.summary-list {
+		list-style: none;
+		margin: 0 0 12px;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.summary-list .muted {
+		color: var(--text-secondary);
+		font-size: 13px;
+	}
+
+	.dot {
+		display: inline-block;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		margin-right: 8px;
+		background: var(--text-secondary);
+	}
+
+	.dot.ok {
+		background: var(--shield, #3ca56b);
+	}
+
+	.dot.warn {
+		background: #d99a2b;
+	}
+
+	.advanced-card > summary {
+		cursor: pointer;
+		min-height: 44px;
+		display: flex;
+		align-items: center;
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+</style>

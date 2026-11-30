@@ -1,7 +1,7 @@
 {
-  "name": "Catmos",
-  "short_name": "Catmos",
-  "description": "End-to-end encrypted messaging on AT Protocol",
+  "name": "Catbird Chat",
+  "short_name": "Catbird Chat",
+  "description": "Private, end-to-end encrypted messages for the people you follow on Bluesky.",
   "start_url": "/",
   "display": "standalone",
   "theme_color": "#5192FF",

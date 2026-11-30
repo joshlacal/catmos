@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/main/nicegui/static/schema/tauri.conf.json",
-  "productName": "Catmos",
+  "productName": "Catbird Chat",
   "identifier": "blue.catbird.catmos",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Catmos",
+        "title": "Catbird Chat",
         "width": 1200,
         "height": 800,
         "minWidth": 800,
@@ -32,7 +32,9 @@
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
-      "icons/128x128@2x.png"
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
     ],
     "macOS": {
       "entitlements": "Entitlements.plist",

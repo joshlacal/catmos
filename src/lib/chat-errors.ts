@@ -73,8 +73,8 @@ function messageForCode(code: string, kind: ConversationKind): string | null {
 			return 'You have reached the limit for new chat invitations for now. Try again later.';
 		case 'RecipientNotReady':
 			return kind === 'direct'
-				? 'This person has not set up encrypted chat on Catbird yet.'
-				: 'One of these people has not set up encrypted chat on Catbird yet.';
+				? "This person isn't on Catbird Chat yet."
+				: "One of these people isn't on Catbird Chat yet.";
 		case 'ConversationAlreadyExists':
 			return 'This conversation already exists. Reload to see it.';
 		default:

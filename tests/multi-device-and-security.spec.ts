@@ -40,6 +40,7 @@ import {
 	completeOAuthRedirect,
 	deleteAccountData,
 	enableMlsAndEnroll,
+	ensureChatEnrolled,
 	getBrowserOAuthConfig,
 	getOrCreateBrowserDeviceId,
 	getOrCreateMlsDbKey,
@@ -623,17 +624,24 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		assert.equal(loggedIn.did, aliceDid);
 		assert.deepEqual(loggedIn.grantedScopes, ['atproto']);
 		assert.equal(readBrowserAuth()?.pds, 'https://pds.example.test');
-		assert.equal(unifiedClientOpened, false, 'ctl #2: must not open MLS DB before opt-in');
+		assert.equal(unifiedClientOpened, false, 'sign-in itself never opens the MLS client');
 
 		const restored = await tryRestoreSession();
 		assert.deepEqual(restored?.grantedScopes, ['atproto']);
 		assert.equal(unifiedClientOpened, false);
 
+		// Base-only scopes: automatic enrollment is blocked on scopes and opens no client.
+		pdsProbeResponse = { status: 400, body: { error: 'InvalidRequest' } };
+		const blocked = await ensureChatEnrolled(aliceDid, loggedIn.grantedScopes ?? []);
+		assert.equal(blocked.state, 'blocked_scopes');
+		assert.equal(unifiedClientOpened, false, 'base-only scopes must not open the MLS client');
+		pdsProbeResponse = { status: 401, body: { error: 'AuthRequired' } };
+
 		// 2. Fail-closed enableMlsAndEnroll when called with defaults or missing scopes (zero MLS DB opens)
 		await assert.rejects(() => enableMlsAndEnroll(aliceDid), /PDS|Spaces/i);
 		await assert.rejects(
 			() => enableMlsAndEnroll(aliceDid, true, loggedIn.grantedScopes ?? []),
-			/Grant required OAuth scopes/i
+			/needs permission/i
 		);
 		assert.equal(unifiedClientOpened, false, 'must not open MLS DB when I15 gate rejects');
 		assert.equal(isMlsOptedInForDid(aliceDid), false);
@@ -682,6 +690,6 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 			'utf8'
 		);
 		assert.ok(callbackPage.includes('!validated.state || !validated.iss'));
-		assert.ok(callbackPage.includes('older cached version of Catmos'));
+		assert.ok(callbackPage.includes('older cached version of Catbird Chat'));
 	});
 });

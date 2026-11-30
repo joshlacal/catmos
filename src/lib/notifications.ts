@@ -1,5 +1,5 @@
 /**
- * Browser notification support for Catmos.
+ * Browser notification support for Catbird Chat.
  * Only active in browser mode (not Tauri).
  */
 import { isSameAccountDid } from '#lib/did.ts';
@@ -72,7 +72,7 @@ export async function notifyIncomingMessage(
 			: cleanPreview || 'New encrypted message'
 		: 'New encrypted message';
 
-	const notification = new Notification(sender || 'Catmos', {
+	const notification = new Notification(sender || 'Catbird Chat', {
 		body,
 		tag: `catmos-${convoId}`,
 		icon: '/favicon.png'

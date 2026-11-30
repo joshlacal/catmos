@@ -67,6 +67,13 @@ import {
 	isMlsOptedInForDid,
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
+import {
+	getChatEnrollment,
+	resetChatEnrollment,
+	setChatEnrollment,
+	type ChatEnrollment
+} from './stores/enrollment.ts';
+import { setWelcomeDone } from './onboarding.ts';
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -763,19 +770,9 @@ export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthSt
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
 
 	try {
+		// Sign-in only persists the session. Chat enrollment runs afterwards from the auth
+		// store (`ensureChatEnrolled`) so a slow or failing enrollment never blocks sign-in.
 		persistBrowserAuth(did, 'petrel-oauth', { handle, pds, grantedScopes });
-		// ctl #2: Chat/Spaces off by default — zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
-		if (!isMlsOptedInForDid(did)) {
-			return { did, handle, grantedScopes };
-		}
-		await initWasm(did);
-		await installContentRootKey(did);
-		await w.setup();
-
-		replenishKeyPackages();
-		startKeyPackageReplenishment();
-		void resumePendingDeviceRecord(did, grantedScopes);
-
 		return { did, handle, grantedScopes };
 	} catch (error) {
 		if (_replenishInterval) {
@@ -1040,17 +1037,8 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 		const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
 
 		persistBrowserAuth(restoredDid, 'petrel-oauth', { handle, pds, grantedScopes });
-		if (!isMlsOptedInForDid(restoredDid)) {
-			return { did: restoredDid, handle, grantedScopes };
-		}
-		await initWasm(restoredDid);
-		await installContentRootKey(restoredDid);
-		await w.setup();
-
-		replenishKeyPackages();
-		startKeyPackageReplenishment();
-		void resumePendingDeviceRecord(restoredDid, grantedScopes);
-
+		// The reload sequence (open client, content key, setup, KeyPackages, pending device
+		// record) now lives in `ensureChatEnrolled`, which the auth store runs after restore.
 		return { did: restoredDid, handle, grantedScopes };
 	} catch (error) {
 		if (_replenishInterval) {
@@ -1122,6 +1110,8 @@ export interface AccountCleanupOptions {
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	_lastWarmSendAuthMs = 0;
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
+	// Sign-out retires and wipes this device, so the enrolled marker no longer describes it.
+	forgetChatEnrollment(stripDidFragment(getChatEnrollment().did || readBrowserAuth()?.did || ''));
 	if (isTauri) {
 		await withBoundedTimeout(
 			tauriInvoke('retire_current_device').catch(() => undefined),
@@ -1205,6 +1195,7 @@ export async function deleteAccountData(
 	const timeoutMs = options?.retireTimeoutMs ?? 5_000;
 
 	if (isTauri) {
+		resetChatEnrollment();
 		await tauriInvoke('delete_account_data', targetDid ? { did: targetDid } : undefined);
 		if (targetDid) {
 			setMlsOptedInForDid(targetDid, false);
@@ -1265,9 +1256,7 @@ export async function deleteAccountData(
 	}
 	terminateWorkerInstance();
 
-	if (targetDid) {
-		setMlsOptedInForDid(targetDid, false);
-	}
+	forgetChatEnrollment(targetDid);
 	clearBrowserAuth();
 	if (typeof sessionStorage !== 'undefined') {
 		clearPendingOAuthLogin();
@@ -2055,6 +2044,19 @@ export interface LabyrinthBackupStatusView {
 		total_batches?: number | null;
 		last_synced_at?: string | null;
 	};
+	/**
+	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) already serializes and
+	 * that the UI now reads. Optional because older builds omit them.
+	 * `archive_established`: this device has opened or created the archive (false right after a
+	 * fresh enroll). `recovery_needs_attention`: a rotation minted a replacement recovery code
+	 * that still has to be saved.
+	 */
+	archive_established?: boolean;
+	recovery_needs_attention?: boolean;
+	recovery_generation?: number;
+	recovery_method_stale?: boolean;
+	rotation_exclusions?: unknown[];
+	pending_directory_epoch?: number | null;
 }
 
 export interface LabyrinthRevocationOutcomeView {
@@ -2148,7 +2150,7 @@ export async function enableMlsAndEnroll(
 }
 
 export const DEVICE_RECORD_PENDING_MESSAGE =
-	'This device is registered for encrypted chat, but saving its record to your account server failed. Catmos will keep retrying. You can approve this device from your phone once the record is saved.';
+	'This device is registered for Catbird Chat, but saving its record to your account server failed. Catbird Chat will keep retrying. You can approve this device from your phone once the record is saved.';
 
 /**
  * Thrown by `enableMlsAndEnroll` when the chat service enrolled this device but its
@@ -2262,6 +2264,222 @@ async function resumePendingDeviceRecord(
 	if (_deviceRecordRetryTimer || !(await deviceRecordPending(accountDid))) return;
 	scheduleDeviceRecordRetry(accountDid, true, grantedScopes, 0, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Catbird Chat enrollment (automatic; runs in the background after sign-in)
+// ---------------------------------------------------------------------------
+
+const _enrollmentFlights = new Map<string, Promise<ChatEnrollment>>();
+
+/** Drops a DID's enrolled marker, retry timer, welcome flag and published state (sign-out/delete). */
+function forgetChatEnrollment(did: string): void {
+	cancelDeviceRecordRetry();
+	if (did) {
+		setMlsOptedInForDid(did, false);
+		setWelcomeDone(did, false);
+	}
+	resetChatEnrollment();
+}
+
+/** Publishes `next` unless the store was reset (sign-out) or moved to another DID meanwhile. */
+function publishEnrollment(next: ChatEnrollment): ChatEnrollment {
+	if (getChatEnrollment().did === next.did) setChatEnrollment(next);
+	return next;
+}
+
+function describeEnrollmentError(err: unknown): string {
+	return err instanceof Error && err.message ? err.message : String(err);
+}
+
+const NEEDS_RESTORE_MESSAGE =
+	'Catbird Chat found an encrypted backup for this account. Restore it with your recovery code or approve this device from another one.';
+
+/**
+ * Reads the backup status plus the device list and turns them into a store state.
+ *
+ * `needs_restore`: this device is pending approval, or other active devices exist while this one
+ * has not opened the archive (`archive_established` false). `firstDevice`: no pending approval and
+ * no other active device. Known gap: an existing backup with no live sibling device looks like a
+ * first device here (catbird-mls does not expose `LabyrinthRecoveryPresence` to catmos yet), so
+ * `firstDevice` can over-report for a returning account on a fresh install.
+ */
+async function classifyEnrollment(
+	accountDid: string,
+	recordPending: boolean
+): Promise<ChatEnrollment> {
+	const status = await getLabyrinthStatus(accountDid);
+	if (!status) {
+		return {
+			did: accountDid,
+			state: 'error',
+			message: 'Catbird Chat could not read its backup status.'
+		};
+	}
+	let pending = Boolean(
+		status.current_device_id && status.pending_device_ids?.includes(status.current_device_id)
+	);
+	if (!pending) {
+		try {
+			pending = await isLabyrinthDevicePendingApproval(accountDid);
+		} catch (err) {
+			console.warn('[catmos] pending-approval check failed; using backup status:', err);
+		}
+	}
+	let activeCount = status.active_device_ids?.length ?? 0;
+	try {
+		const devices = await listRegisteredLabyrinthDevices(accountDid);
+		if (Array.isArray(devices) && devices.length > 0) {
+			activeCount = devices.filter(
+				(d) => !d.pending_approval && (d.status ?? 'active') === 'active'
+			).length;
+		}
+	} catch (err) {
+		console.warn('[catmos] device list failed; using backup status:', err);
+	}
+	const base = {
+		did: accountDid,
+		status,
+		protected: Boolean(status.has_recovery_code || status.has_passkey_prf)
+	};
+	if (pending || (activeCount > 1 && status.archive_established !== true)) {
+		return { ...base, state: 'needs_restore', message: NEEDS_RESTORE_MESSAGE, firstDevice: false };
+	}
+	const firstDevice = activeCount <= 1;
+	if (recordPending) {
+		return {
+			...base,
+			state: 'record_pending',
+			message: DEVICE_RECORD_PENDING_MESSAGE,
+			firstDevice
+		};
+	}
+	return { ...base, state: 'active', firstDevice };
+}
+
+/** Browser reload-equivalent activation: open client, content key, setup, KeyPackages. */
+async function activateWebClient(accountDid: string): Promise<void> {
+	await initWasm(accountDid);
+	await installContentRootKey(accountDid);
+	await getWorker().setup();
+	replenishKeyPackages();
+	startKeyPackageReplenishment();
+}
+
+function blockedFromGate(
+	accountDid: string,
+	gate: ReturnType<typeof evaluateSpacesGateForUi>,
+	supported: boolean
+): ChatEnrollment {
+	return {
+		did: accountDid,
+		state: supported ? 'blocked_scopes' : 'blocked_spaces',
+		message: gate.message,
+		missingScopes: [...gate.missingScopes]
+	};
+}
+
+async function runEnrollment(
+	accountDid: string,
+	scopes: readonly string[]
+): Promise<ChatEnrollment> {
+	if (isTauri) {
+		const existing = await getLabyrinthStatus(accountDid);
+		if (existing) return publishEnrollment(await classifyEnrollment(accountDid, false));
+		const supported = await probePdsSpacesSupport();
+		const gate = evaluateSpacesGateForUi(supported, scopes, accountDid);
+		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, supported));
+		publishEnrollment({ did: accountDid, state: 'enrolling' });
+		await enableMlsAndEnroll(accountDid, true, scopes);
+		return publishEnrollment(await classifyEnrollment(accountDid, false));
+	}
+
+	if (isMlsOptedInForDid(accountDid)) {
+		// Fast path: already enrolled on this browser. No probe, no enrollment call.
+		const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
+		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
+		await activateWebClient(accountDid);
+		void resumePendingDeviceRecord(accountDid, scopes);
+		const owed = await deviceRecordPending(accountDid);
+		return publishEnrollment(await classifyEnrollment(accountDid, owed));
+	}
+
+	const supported = await probePdsSpacesSupport();
+	const gate = evaluateSpacesGateForUi(supported, scopes, accountDid);
+	if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, supported));
+	publishEnrollment({ did: accountDid, state: 'enrolling' });
+	let owed = false;
+	try {
+		await enableMlsAndEnroll(accountDid, true, scopes);
+	} catch (err) {
+		if (!(err instanceof DeviceRecordPendingError)) throw err;
+		owed = true;
+	}
+	// enableMlsAndEnroll opens the client but skips what a reload does: finish it here.
+	await activateWebClient(accountDid);
+	return publishEnrollment(await classifyEnrollment(accountDid, owed));
+}
+
+/**
+ * Enrolls this device in Catbird Chat in the background after sign-in. Single-flight per DID,
+ * never throws; the outcome lands in the `chatEnrollment` store. Safe to call again after
+ * `blocked_*`/`error` (it re-evaluates); already-enrolled devices make no enrollment call.
+ */
+export function ensureChatEnrolled(
+	did: string,
+	grantedScopes: readonly string[]
+): Promise<ChatEnrollment> {
+	let accountDid: string;
+	try {
+		accountDid = normalizeAccountDid(did);
+	} catch (err) {
+		return Promise.resolve({ did, state: 'error', message: describeEnrollmentError(err) });
+	}
+	const inflight = _enrollmentFlights.get(accountDid);
+	if (inflight) return inflight;
+	const scopes = Array.from(grantedScopes, (s) => String(s).trim()).filter(Boolean);
+	setChatEnrollment({ did: accountDid, state: 'checking' });
+	const flight = runEnrollment(accountDid, scopes)
+		.catch((err): ChatEnrollment => {
+			console.error('[catmos] Catbird Chat enrollment failed:', err);
+			return publishEnrollment({
+				did: accountDid,
+				state: 'error',
+				message: describeEnrollmentError(err)
+			});
+		})
+		.finally(() => {
+			_enrollmentFlights.delete(accountDid);
+		});
+	_enrollmentFlights.set(accountDid, flight);
+	return flight;
+}
+
+/** Re-classifies an already-enrolled account (after restore, approval or a saved device record). */
+export async function refreshChatEnrollment(did: string): Promise<ChatEnrollment> {
+	const accountDid = normalizeAccountDid(did);
+	const current = getChatEnrollment();
+	const enrolled = isTauri
+		? current.did === accountDid && current.status !== undefined
+		: isMlsOptedInForDid(accountDid);
+	if (!enrolled) return current;
+	try {
+		const owed = isTauri ? false : await deviceRecordPending(accountDid);
+		return publishEnrollment(await classifyEnrollment(accountDid, owed));
+	} catch (err) {
+		console.error('[catmos] Catbird Chat enrollment refresh failed:', err);
+		return publishEnrollment({
+			did: accountDid,
+			state: 'error',
+			message: describeEnrollmentError(err)
+		});
+	}
+}
+
+// A background retry that finally saved the device record moves record_pending to active.
+onDeviceRecordSaved((did) => {
+	const current = getChatEnrollment();
+	if (current.did === did && current.state === 'record_pending') void refreshChatEnrollment(did);
+});
 
 export async function getLabyrinthStatus(did: string): Promise<LabyrinthBackupStatusView | null> {
 	if (isTauri) {

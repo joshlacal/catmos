@@ -1,4 +1,5 @@
 <script lang="ts">
+	import BrandMark from '#lib/components/BrandMark.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import { auth, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { preferences, setScheme, type ThemeScheme } from '#lib/stores/preferences.ts';
@@ -57,18 +58,15 @@
 <main id="main-thread" class="auth-workspace">
 	<div class="auth-stack">
 		<section class="auth-panel" aria-labelledby="auth-heading">
-			<div class="brand-lockup">
-				<span class="brand-mark squircle" aria-hidden="true">
-					<Icon name="catbird" size={26} />
-				</span>
-				<span class="brand-wordmark">catmos</span>
-			</div>
-
-			<div class="auth-intro">
-				<h1 id="auth-heading" class="auth-heading">Private messaging for Bluesky</h1>
+			<div class="hero">
+				<div class="hero-bird">
+					<BrandMark size={120} tile />
+				</div>
+				<p class="brand-wordmark">Catbird Chat</p>
+				<h1 id="auth-heading" class="auth-heading">Private messages for the people you follow</h1>
 				<p class="auth-subtitle">
-					Sign in with your Bluesky handle. Messages stay end-to-end encrypted on your devices with
-					MLS.
+					End-to-end encrypted chat that runs on your Bluesky account. No phone number. No new
+					contact list.
 				</p>
 			</div>
 
@@ -87,9 +85,9 @@
 			{:else}
 				<form class="auth-form" onsubmit={handleSubmit} novalidate>
 					<div class="field-group">
-						<label class="field-label" for="login-handle">Bluesky handle or DID</label>
+						<label class="field-label" for="login-handle">Your Bluesky handle</label>
 						<p id="login-handle-hint" class="field-hint">
-							For example, alice.bsky.social or did:plc:...
+							For example, alice.bsky.social
 						</p>
 						<input
 							bind:this={inputEl}
@@ -145,12 +143,18 @@
 							<progress class="catmos-progress btn-progress" aria-hidden="true"></progress>
 							<span>Signing in...</span>
 						{:else}
-							<span>Sign in with Bluesky</span>
+							<span>Continue with Bluesky</span>
 						{/if}
 					</button>
 				</form>
 			{/if}
 		</section>
+
+		<ul class="trust-points">
+			<li><Icon name="lock" size={18} /><span>End-to-end encrypted</span></li>
+			<li><Icon name="shield" size={18} /><span>Backups in your own account</span></li>
+			<li><Icon name="check" size={18} /><span>Built on the AT Protocol</span></li>
+		</ul>
 
 		<footer class="auth-footer">
 			<fieldset class="catmos-segmented theme-switcher">
@@ -188,7 +192,7 @@
 
 	.auth-stack {
 		inline-size: 100%;
-		max-inline-size: 25rem;
+		max-inline-size: 26rem;
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-5);
@@ -205,55 +209,70 @@
 		box-shadow: var(--shadow-md);
 	}
 
-	.brand-lockup {
+	.hero {
 		display: flex;
+		flex-direction: column;
 		align-items: center;
-		gap: var(--space-3);
+		gap: var(--space-2);
+		text-align: center;
 	}
 
-	.brand-mark {
-		inline-size: 2.75rem;
-		block-size: 2.75rem;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		background: var(--brand-gradient);
-		border-radius: var(--radius-sm);
-		flex-shrink: 0;
+	.hero-bird {
+		margin-block-end: var(--space-2);
+		filter: drop-shadow(0 10px 24px color-mix(in srgb, var(--accent-fill) 28%, transparent));
 	}
 
 	.brand-wordmark {
 		font-family: var(--font-display);
-		font-size: 1.75rem;
-		font-weight: 900;
+		font-size: 1.125rem;
+		font-weight: 800;
 		font-variation-settings:
 			'wdth' 125,
-			'wght' 900;
-		letter-spacing: -0.025em;
+			'wght' 800;
+		letter-spacing: -0.01em;
 		line-height: 1;
-		color: var(--text-primary);
-	}
-
-	.auth-intro {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
+		color: var(--accent-fill);
 	}
 
 	.auth-heading {
-		font-size: 1.25rem;
-		font-weight: 650;
-		letter-spacing: -0.02em;
-		line-height: 1.3;
+		font-family: var(--font-display);
+		font-size: 1.75rem;
+		font-weight: 800;
+		letter-spacing: -0.025em;
+		line-height: 1.15;
 		color: var(--text-primary);
 		text-wrap: balance;
 	}
 
 	.auth-subtitle {
-		font-size: var(--text-sm);
-		line-height: 1.48;
+		font-size: var(--text-body);
+		line-height: 1.5;
 		color: var(--text-secondary);
-		max-inline-size: 65ch;
+		max-inline-size: 36ch;
+		text-wrap: pretty;
+	}
+
+	.trust-points {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: var(--space-2) var(--space-4);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
+
+	.trust-points li {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.trust-points :global(svg) {
+		color: var(--shield, var(--accent-fill));
+		flex-shrink: 0;
 	}
 
 	.auth-form {

@@ -207,6 +207,15 @@ async function oauthDpopKeyDispatch(
 	throw new Error(`Unsupported DPoP key store operation: ${op}`);
 }
 
+function compareUtf8(a: string, b: string): number {
+	const enc = new TextEncoder();
+	const x = enc.encode(a);
+	const y = enc.encode(b);
+	const len = Math.min(x.length, y.length);
+	for (let i = 0; i < len; i++) if (x[i] !== y[i]) return x[i] - y[i];
+	return x.length - y.length;
+}
+
 async function ensurePetrelAuthClient(config?: BrowserOAuthConfig): Promise<wasm.WasmAuthClient> {
 	await wasmReady;
 	const key = JSON.stringify({
@@ -1152,18 +1161,37 @@ const api = {
 	) => {
 		await wasmReady;
 		const actorDid = opts?.did ?? activeOAuthDid;
-		if (actorDid && (petrelAuthClient || opts?.oauthConfig)) {
-			const client = await ensurePetrelAuthClient(opts?.oauthConfig);
-			return plain(
-				await client.checkOptInStatus(
-					actorDid,
-					opts?.homeDsDid ?? 'did:web:chat.catbird.blue',
-					opts?.homeDsEndpoint ?? 'https://chat.catbird.blue',
-					dids
-				)
-			);
+		const deviceId = unifiedDeviceId;
+		// Not signed in, or this device is not enrolled yet: nobody is reachable
+		// from here, so answer "unknown" (empty) instead of failing.
+		if (!actorDid || !deviceId || !(petrelAuthClient || opts?.oauthConfig)) return [];
+		const targets = [...new Set(dids.map((d) => d.split('#')[0].trim()).filter(Boolean))].sort(
+			compareUtf8
+		);
+		if (targets.length === 0) return [];
+		const client = await ensurePetrelAuthClient(opts?.oauthConfig);
+		const dsDid = (opts?.homeDsDid ?? 'did:web:chat.catbird.blue').split('#')[0];
+		const endpoint = (opts?.homeDsEndpoint ?? 'https://chat.catbird.blue').replace(/\/+$/, '');
+		const method = 'blue.catbird.chat.getDevices';
+		const present = new Set<string>();
+		// The delivery service accepts 1 to 5 sorted DIDs per call.
+		for (let i = 0; i < targets.length; i += 5) {
+			const chunk = targets.slice(i, i + 5);
+			const token = await client.serviceToken(actorDid, `${dsDid}#atproto_mls`, method);
+			const query = new URLSearchParams({ actorDeviceId: deviceId });
+			for (const did of chunk) query.append('userDids', did);
+			const response = await fetch(`${endpoint}/xrpc/${method}?${query.toString()}`, {
+				headers: { Authorization: `Bearer ${token}` }
+			});
+			if (!response.ok) {
+				throw new Error(`Chat availability check failed (${response.status}).`);
+			}
+			const body = (await response.json()) as { devices?: Array<{ userDid?: string }> };
+			for (const device of body.devices ?? []) {
+				if (typeof device.userDid === 'string') present.add(device.userDid);
+			}
 		}
-		return plain(await wasm.catbird_mls_check_opt_in_status(dids));
+		return targets.map((did) => ({ did, optedIn: present.has(did) }));
 	},
 
 	// Group metadata
