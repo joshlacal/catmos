@@ -150,6 +150,7 @@ pub fn run() {
             commands::get_conversations,
             commands::create_group,
             commands::send_message,
+            commands::warm_send_service_auth,
             commands::send_image,
             commands::send_voice,
             commands::get_messages,

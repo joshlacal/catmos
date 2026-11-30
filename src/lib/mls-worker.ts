@@ -700,11 +700,36 @@ const api = {
 	},
 
 	// Messages
+	warmSendServiceAuth: async (): Promise<boolean> => {
+		await wasmReady;
+		if (!unifiedClient || !hasLiveAuth()) return false;
+		const dyn = unifiedClient as unknown as {
+			warmSendServiceAuth?: () => Promise<boolean>;
+		};
+		if (typeof dyn.warmSendServiceAuth !== 'function') return false;
+		try {
+			return Boolean(await dyn.warmSendServiceAuth());
+		} catch {
+			return false;
+		}
+	},
+	ingestLiveEvent: async (eventJson: string) => {
+		await wasmReady;
+		if (!unifiedClient || !hasLiveAuth()) return null;
+		const dyn = unifiedClient as unknown as {
+			ingestLiveEvent?: (raw: string) => Promise<unknown>;
+		};
+		if (typeof dyn.ingestLiveEvent !== 'function') return null;
+		return plain(await dyn.ingestLiveEvent(eventJson));
+	},
 	sendMessage: async (convoId: string, content: string) => {
 		await wasmReady;
 		const client = requireUnified();
 		const msgId = crypto.randomUUID().toLowerCase();
 		const row = await client.sendMessage(convoId, msgId, content);
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
 		client.flushLabyrinthQueue().catch(() => {});
 		return mapMessageRowToUi(row);
 	},
@@ -737,6 +762,9 @@ const api = {
 			null,
 			null
 		);
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
 		client.flushLabyrinthQueue().catch(() => {});
 		return mapMessageRowToUi(row);
 	},
@@ -808,6 +836,9 @@ const api = {
 			}
 		});
 		await client.sendMessage(convoId, reactionMsgId, payload);
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
 		client.flushLabyrinthQueue().catch(() => {});
 	},
 	updateCursor: async (convoId: string, cursor: string) => {
@@ -871,6 +902,103 @@ const api = {
 		let closed = false;
 		let running = false;
 		let tickCount = 0;
+		let ws: WebSocket | null = null;
+		let wsQueue: Promise<void> = Promise.resolve();
+
+		const emitUnseenMessages = (targetIds: string[]) => {
+			if (!unifiedClient) return;
+			for (const cid of targetIds) {
+				const rows = (plain(unifiedClient.listMessages(cid, null, 20)) as unknown[]) ?? [];
+				const ordered = rows
+					.map((r) => mapMessageRowToUi(r, true))
+					.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
+				for (const msg of ordered) {
+					const key = `${cid}:${msg.id}`;
+					if (msg.id && !seenIds.has(key)) {
+						seenIds.add(key);
+						onMessage(msg);
+					}
+				}
+			}
+		};
+
+		// Connect live `subscribeEvents` WebSocket (`WP-1` 0-RTT inline push) when available,
+		// keeping the periodic delta sync below as a resilient fallback.
+		const dynStreamClient = unifiedClient as unknown as {
+			prepareSubscriptionTicket?: () => Promise<unknown>;
+			ingestLiveEvent?: (raw: string) => Promise<unknown>;
+		};
+		if (
+			typeof WebSocket !== 'undefined' &&
+			hasLiveAuth() &&
+			typeof dynStreamClient.prepareSubscriptionTicket === 'function' &&
+			typeof dynStreamClient.ingestLiveEvent === 'function'
+		) {
+			void dynStreamClient
+				.prepareSubscriptionTicket()
+				.then((rawTicket) => {
+					if (closed || !unifiedClient) return;
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					const ticketObj = plain(rawTicket) as any;
+					const endpoint = String(ticketObj?.endpoint ?? '');
+					const ticket = String(ticketObj?.ticket ?? '');
+					if (!endpoint || !ticket) return;
+					const url = new URL(endpoint);
+					url.searchParams.set('ticket', ticket);
+					if (typeof ticketObj?.eventCursor === 'string' && ticketObj.eventCursor) {
+						url.searchParams.set('cursor', ticketObj.eventCursor);
+					}
+					const socket = new WebSocket(url.toString());
+					ws = socket;
+					socket.onmessage = (ev) => {
+						if (closed || typeof ev.data !== 'string') return;
+						const rawFrame = ev.data;
+						wsQueue = wsQueue
+							.then(async () => {
+								if (closed || !unifiedClient) return;
+								// eslint-disable-next-line @typescript-eslint/no-explicit-any
+								const outcome = (plain(await dynStreamClient.ingestLiveEvent!(rawFrame)) ?? {}) as any;
+								const evType = String(outcome.eventType ?? '');
+								const evCid =
+									typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
+								if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+									onEvent({
+										type: 'typing',
+										data: {
+											conversationId: evCid,
+											senderDid: String(outcome.typingSenderDid ?? ''),
+											isTyping: Boolean(outcome.isTyping)
+										}
+									});
+									return;
+								}
+								const appliedCount = Number(outcome.applied ?? 0);
+								if (appliedCount > 0 && !closed) {
+									if (evCid && (convoId === '*' || evCid === convoId)) {
+										emitUnseenMessages([evCid]);
+									} else if (!evCid && convoId === '*') {
+										const convos =
+											(plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
+										emitUnseenMessages(
+											convos
+												// eslint-disable-next-line @typescript-eslint/no-explicit-any
+												.map((c: any) => String(c?.conversation_id ?? ''))
+												.filter((id) => id.length > 0)
+										);
+									}
+									onEvent({ type: 'messagesChanged' });
+								}
+							})
+							.catch(() => {
+								// Fallback sync tick will reconcile any rejected/gapped hint.
+							});
+					};
+				})
+				.catch(() => {
+					// Mock or offline environments without `getSubscriptionTicket` rely on the sync timer.
+				});
+		}
+
 		const timer = setInterval(async () => {
 			if (closed || running || !unifiedClient) return;
 			running = true;
@@ -899,19 +1027,7 @@ const api = {
 									.map((c: any) => String(c?.conversation_id ?? ''))
 									.filter((id) => id.length > 0)
 							: [convoId];
-					for (const cid of targetIds) {
-						const rows = (plain(unifiedClient.listMessages(cid, null, 20)) as unknown[]) ?? [];
-						const ordered = rows
-							.map((r) => mapMessageRowToUi(r, true))
-							.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-						for (const msg of ordered) {
-							const key = `${cid}:${msg.id}`;
-							if (msg.id && !seenIds.has(key)) {
-								seenIds.add(key);
-								onMessage(msg);
-							}
-						}
-					}
+					emitUnseenMessages(targetIds);
 				}
 			} catch (err) {
 				syncFailed = true;
@@ -930,6 +1046,14 @@ const api = {
 			close() {
 				closed = true;
 				clearInterval(timer);
+				if (ws) {
+					try {
+						ws.close();
+					} catch {
+						// Ignore WebSocket close error
+					}
+					ws = null;
+				}
 			}
 		});
 	},

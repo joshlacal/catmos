@@ -109,6 +109,7 @@ let _workerFactory: (() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(
 export function __setWorkerFactoryForTests(
 	factory: (() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(): void } }) | null
 ): void {
+	terminateWorkerInstance();
 	_workerFactory = factory;
 }
 
@@ -126,6 +127,7 @@ export function __getWorkerStateForTests(): {
 }
 
 function terminateWorkerInstance(): void {
+	_lastWarmSendAuthMs = 0;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -645,6 +647,7 @@ export function readBrowserAuth(): BrowserAuthSessionSummary | null {
 
 /** Clear the active DID's in-memory and sessionStorage markers. */
 export function clearBrowserAuth(): void {
+	_lastWarmSendAuthMs = 0;
 	const prevDid =
 		_browserSession?.did ??
 		(typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SS_ACTIVE_DID) : null);
@@ -1117,6 +1120,7 @@ export interface AccountCleanupOptions {
 }
 
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
+	_lastWarmSendAuthMs = 0;
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
 	if (isTauri) {
 		await withBoundedTimeout(
@@ -1379,7 +1383,38 @@ export async function unsubscribeAllEvents(): Promise<void> {
 // Messages
 // ---------------------------------------------------------------------------
 
+let _lastWarmSendAuthMs = 0;
+const WARM_SEND_AUTH_UI_THROTTLE_MS = 25_000;
+
+/**
+ * Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+ * compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token so the next live
+ * message send completes in 1 WAN RTT instead of 2 WAN RTTs (`WP-4`).
+ */
+export async function warmSendServiceAuth(conversationId?: string): Promise<boolean> {
+	const now = Date.now();
+	if (_lastWarmSendAuthMs > 0 && now - _lastWarmSendAuthMs < WARM_SEND_AUTH_UI_THROTTLE_MS) {
+		return true;
+	}
+	try {
+		if (isTauri) {
+			const ok = Boolean(await tauriInvoke('warm_send_service_auth', { conversationId }));
+			if (ok) _lastWarmSendAuthMs = Date.now();
+			return ok;
+		}
+		if (!_worker) return false;
+		const dyn = _worker as unknown as { warmSendServiceAuth?: () => Promise<boolean> };
+		if (typeof dyn.warmSendServiceAuth !== 'function') return false;
+		const ok = Boolean(await dyn.warmSendServiceAuth());
+		if (ok) _lastWarmSendAuthMs = Date.now();
+		return ok;
+	} catch {
+		return false;
+	}
+}
+
 export async function sendMessage(conversationId: string, content: string): Promise<Message> {
+	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
 		return tauriInvoke('send_message', { conversationId, content });
 	}
@@ -1396,6 +1431,7 @@ export async function sendImage(
 	height: number,
 	altText?: string
 ): Promise<Message> {
+	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
 		return tauriInvoke('send_image', {
 			conversationId,
@@ -1455,6 +1491,7 @@ export async function sendReaction(
 	emoji: string,
 	action: 'add' | 'remove'
 ): Promise<void> {
+	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
 		return tauriInvoke('send_reaction', { conversationId, messageId, emoji, action });
 	}
@@ -1903,6 +1940,7 @@ export async function sendVoice(
 	waveform: number[],
 	transcript?: string
 ): Promise<Message> {
+	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
 		return tauriInvoke('send_voice', {
 			conversationId,

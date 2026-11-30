@@ -592,6 +592,9 @@
 			}
 			if (!active || switchToken !== activeSwitchToken) return;
 
+			if (!demo) {
+				void api.warmSendServiceAuth(selectedId);
+			}
 			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
 			if (!active || switchToken !== activeSwitchToken) return;

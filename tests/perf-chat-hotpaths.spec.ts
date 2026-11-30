@@ -10,7 +10,12 @@ import { extractMessageDetails } from '../src/lib/message-embed.ts';
 import { isSameAccountDid } from '../src/lib/did.ts';
 import { formatDayDivider, isSameCalendarDay } from '../src/lib/utils/time.ts';
 import { messages } from '../src/lib/stores/messages.ts';
-import { __setWorkerFactoryForTests } from '../src/lib/wasm.ts';
+import {
+	__setWorkerFactoryForTests,
+	clearBrowserAuth,
+	sendMessage as wasmSendMessage,
+	warmSendServiceAuth
+} from '../src/lib/wasm.ts';
 
 function percentile(samples: number[], p: number): number {
 	const sorted = [...samples].sort((a, b) => a - b);
@@ -349,5 +354,54 @@ describe('Catmos chat hot-path latency & correctness', () => {
 				);
 			}
 		}
+	});
+
+	it('coalesces warmSendServiceAuth across room-select + composer-focus and resets on send/auth clear (WP-4)', async () => {
+		let warmWorkerCalls = 0;
+		let sendWorkerCalls = 0;
+		clearBrowserAuth();
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				warmSendServiceAuth: async () => {
+					warmWorkerCalls += 1;
+					return true;
+				},
+				sendMessage: async (cid: string, content: string) => {
+					sendWorkerCalls += 1;
+					return {
+						id: `sent-${sendWorkerCalls}`,
+						conversationId: cid,
+						senderDid: 'did:plc:aliceperf0001',
+						senderHandle: 'alice',
+						content,
+						timestamp: new Date(1_700_000_200_000).toISOString(),
+						sequenceNumber: sendWorkerCalls,
+						status: 'sent',
+						isOwn: true,
+						messageType: 'text'
+					};
+				}
+			} as never
+		}));
+
+		// Initialize worker singleton via send, then test UI warm coalescing
+		await wasmSendMessage('room-warm', 'init');
+		assert.equal(sendWorkerCalls, 1);
+
+		// Room selection + immediate composer focus should coalesce to 1 worker warm call
+		assert.equal(await warmSendServiceAuth('room-warm'), true);
+		assert.equal(await warmSendServiceAuth('room-warm'), true);
+		assert.equal(warmWorkerCalls, 1, 'repeated UI warm calls within 25s must coalesce');
+
+		// Sending consumes the 1-slot token and resets the UI throttle so next focus warms again
+		await wasmSendMessage('room-warm', 'consume');
+		assert.equal(await warmSendServiceAuth('room-warm'), true);
+		assert.equal(warmWorkerCalls, 2, 'sendMessage must reset warm throttle for replenishment');
+
+		// Clearing auth also resets warm throttle
+		clearBrowserAuth();
+		assert.equal(await warmSendServiceAuth('room-warm'), true);
+		assert.equal(warmWorkerCalls, 3, 'clearBrowserAuth must reset warm throttle');
 	});
 });

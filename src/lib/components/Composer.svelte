@@ -159,6 +159,12 @@
 		prevReplyId = nextReplyId;
 	});
 
+	function handleFocus() {
+		if (!disabled && conversationId) {
+			void api.warmSendServiceAuth(conversationId);
+		}
+	}
+
 	function handleInput() {
 		syncTextareaHeight();
 		if (disabled) return;
@@ -639,6 +645,7 @@
 				id="composer-input"
 				bind:this={inputEl}
 				bind:value={text}
+				onfocus={handleFocus}
 				oninput={handleInput}
 				onkeydown={handleKeydown}
 				onpaste={handlePaste}
