@@ -531,11 +531,12 @@
 				const started = await startLiveLabyrinthOtcPairing(did, sixDigit);
 				if (activeDid !== did || session !== accountSession) return;
 				liveOtcSession = started;
+				// The core does not echo the code back; show the one generated above.
 				otcOffer = {
-					six_digit_code: started.six_digit_code,
-					formatted_code: started.formatted_code
+					six_digit_code: sixDigit,
+					formatted_code: `${sixDigit.slice(0, 3)} ${sixDigit.slice(3)}`
 				};
-				otcInput = started.six_digit_code;
+				otcInput = sixDigit;
 				statusBanner =
 					'Link code ready. Enter it on a device you already use, then tap Finish linking here.';
 				return;

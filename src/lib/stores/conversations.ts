@@ -3,6 +3,7 @@ import type { Conversation } from '#lib/tauri.ts';
 import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 import * as api from '#lib/wasm.ts';
 import { createBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { userFacingError } from '#lib/scope-refusal.ts';
 
 export interface ConversationsStore {
 	items: Conversation[];
@@ -114,7 +115,8 @@ function createConversationsStore() {
 					}));
 				update((s) => ({ ...s, items, loading: false, error: null }));
 			} catch (err) {
-				const message = err instanceof Error ? err.message : 'Unable to load conversations.';
+				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
+				const message = userFacingError(err, 'Unable to load conversations.');
 				update((s) => ({ ...s, loading: false, error: message }));
 			}
 		},
