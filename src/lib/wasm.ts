@@ -36,6 +36,7 @@ export type {
 	QuarantineClearedEvent,
 	QuarantineState
 } from './tauri.ts';
+import { createReplenishGate } from './key-package-replenish.ts';
 
 import type {
 	Conversation,
@@ -174,6 +175,7 @@ export function resetWorkerAfterWasmTrap(err: unknown): boolean {
 		clearInterval(_replenishInterval);
 		_replenishInterval = null;
 	}
+	_replenishGate.reset();
 	terminateWorkerInstance();
 	_restoreAuthOnNextOpen = true;
 	return true;
@@ -1177,6 +1179,7 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 		clearInterval(_replenishInterval);
 		_replenishInterval = null;
 	}
+	_replenishGate.reset();
 
 	// Best-effort bounded device retirement + upstream OAuth token revocation BEFORE wiping local keys & OPFS DB
 	try {
@@ -1304,6 +1307,7 @@ export async function deleteAccountData(
 		clearInterval(_replenishInterval);
 		_replenishInterval = null;
 	}
+	_replenishGate.reset();
 	terminateWorkerInstance();
 
 	forgetChatEnrollment(targetDid);
@@ -1326,15 +1330,18 @@ export async function deleteAccountData(
 
 let _replenishInterval: ReturnType<typeof setInterval> | null = null;
 
-/** Replenish MLS key packages if running low. No-op in Tauri (desktop has its own monitor). */
+const _replenishGate = createReplenishGate({
+	run: async () => (await getWorker().replenishKeyPackages()) as number | void
+});
+
+/**
+ * Replenish MLS key packages. No-op in Tauri (desktop has its own monitor). Activation, the
+ * timer and group creation all ask; the gate coalesces them, rests after success, stays quiet
+ * for hours once the service reports a full inventory, and backs off other failures.
+ */
 export async function replenishKeyPackages(): Promise<void> {
 	if (isTauri) return;
-	const w = getWorker();
-	try {
-		await w.replenishKeyPackages();
-	} catch (e) {
-		console.warn('[catmos] key package replenishment failed:', e);
-	}
+	await _replenishGate.request();
 }
 
 /** Start periodic key package replenishment (every 5 minutes). */
