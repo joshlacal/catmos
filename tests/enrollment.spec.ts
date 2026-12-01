@@ -290,4 +290,17 @@ describe('ensureChatEnrolled state matrix', () => {
 		await ensureChatEnrolled(DID, FULL);
 		assert.equal(isWelcomeDone(DID), false);
 	});
+	it('shows sign-in-again when the core refuses the granted scopes', async () => {
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				throw new Error(
+					'Spaces-required gate blocked enrollment: Re-authentication is required to grant ATProto Spaces backup permissions (space:x). Standard Bluesky DMs remain available.'
+				);
+			}
+		});
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'blocked_scopes');
+		assert.equal(getChatEnrollment().state, 'blocked_scopes');
+	});
 });
