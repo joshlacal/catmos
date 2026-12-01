@@ -1,6 +1,7 @@
 import { assets, immutable } from '$app/manifest';
 import { version } from '$app/env';
 import { self } from '$app/service-worker';
+import { isUsableAsset } from './cache-policy';
 
 const CACHE_NAME = `catmos-cache-${version}`;
 
@@ -18,9 +19,28 @@ const APP_SHELL = [...immutable, ...assets]
   })
   .map(({ path }) => new URL(path, self.registration.scope).href);
 
+// Precache one file, skipping it when the host answered with something else
+// (see cache-policy.ts). A skipped file is fetched on demand later, so install
+// still succeeds and this version can replace an older, possibly poisoned cache.
+async function precache(cache: Cache, href: string): Promise<void> {
+  try {
+    const response = await fetch(href, { cache: 'no-cache' });
+    if (isUsableAsset(new URL(href).pathname, response)) {
+      await cache.put(href, response);
+    } else {
+      // Release the connection: an unread body holds it and can stall the remaining downloads.
+      await response.body?.cancel();
+    }
+  } catch {
+    // Offline or a dropped request: leave it to the fetch handler.
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => Promise.all(APP_SHELL.map((href) => precache(cache, href))))
   );
   self.skipWaiting();
 });
@@ -96,11 +116,14 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/_app/immutable/')) {
     event.respondWith(
       caches.match(request).then((cached) => {
-        if (cached) return cached;
+        // An HTML body under a bundle URL is a stored document fallback: ignore it and refetch.
+        if (cached && isUsableAsset(url.pathname, cached)) return cached;
         return fetch(request).then((response) => {
-          if (response.ok) {
+          if (isUsableAsset(url.pathname, response)) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          } else if (cached) {
+            caches.open(CACHE_NAME).then((cache) => cache.delete(request));
           }
           return response;
         });
@@ -113,12 +136,18 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(request)
       .then((response) => {
-        if (response.ok) {
+        if (isUsableAsset(url.pathname, response)) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
         }
         return response;
       })
-      .catch(() => caches.match(request).then((r) => r ?? new Response('Offline', { status: 503 })))
+      .catch(() =>
+        caches
+          .match(request)
+          .then((r) =>
+            r && isUsableAsset(url.pathname, r) ? r : new Response('Offline', { status: 503 })
+          )
+      )
   );
 });
