@@ -679,8 +679,10 @@ const api = {
 	replenishKeyPackages: async () => {
 		await wasmReady;
 		if (unifiedClient) {
-			await unifiedClient.replenishKeyPackages(10);
+			// 0 = the service already holds a full inventory for this device.
+			return await unifiedClient.replenishKeyPackages(10);
 		}
+		return undefined;
 	},
 	ping: () => wasm.catbird_mls_ping(),
 
