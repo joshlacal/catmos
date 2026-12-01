@@ -925,6 +925,10 @@
 	}
 
 	.state-secondary-link {
+		display: inline-flex;
+		align-items: center;
+		min-block-size: var(--touch-min);
+		padding-inline: var(--space-2);
 		margin-block-start: var(--space-1);
 		font-size: var(--text-sm);
 		font-weight: 500;

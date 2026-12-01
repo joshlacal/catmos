@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 
 	onMount(() => {
-		void goto('/welcome', { replaceState: true });
+		void goto('/welcome', { replace: true });
 	});
 </script>
 

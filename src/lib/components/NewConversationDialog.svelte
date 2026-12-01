@@ -154,12 +154,14 @@
 <dialog
 	bind:this={dialogEl}
 	class="catmos-dialog new-convo-dialog"
+	aria-modal="true"
+	aria-labelledby="new-convo-heading"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
 >
 	<header class="dialog-header">
-		<h1>New conversation</h1>
+		<h1 id="new-convo-heading">New conversation</h1>
 		<button
 			type="button"
 			class="dialog-close-btn"
