@@ -29,10 +29,15 @@ bash build.sh
 
 echo "==> Building SvelteKit..."
 cd "$SAFE_LINK"
+# The brand script resolves the workspace from its own path, which is /tmp here.
+export CATBIRD_BRAND_TOKENS="${CATBIRD_BRAND_TOKENS:-$PARENT_DIR/docs/brand/tokens/Catbird.pkl}"
 npm run build
 
 echo "==> Deploying to Cloudflare Pages..."
 cd "$SAFE_LINK"
-npx wrangler pages deploy build/ --project-name=catmos
+# jj leaves Git HEAD detached, so name the production branch explicitly;
+# otherwise Pages files the upload as a preview of a branch called "head".
+npx wrangler pages deploy build/ --project-name=catmos --branch="${CATMOS_PAGES_BRANCH:-main}" \
+    --commit-hash="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
 
 echo "==> Done!"
