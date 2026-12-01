@@ -18,83 +18,76 @@ export const FAILURE_BASE_MS = 30 * 1000;
 export const FAILURE_CAP_MS = 30 * 60 * 1000;
 
 export function isInventoryFull(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error);
-  return text.includes("KeyPackageInventoryLimitReached");
+	const text = error instanceof Error ? error.message : String(error);
+	return text.includes('KeyPackageInventoryLimitReached');
 }
 
 export interface ReplenishGateOptions {
-  /** Performs one replenishment; resolves to the number of packages the service accepted. */
-  run: () => Promise<number | void>;
-  now?: () => number;
-  random?: () => number;
-  warn?: (...args: unknown[]) => void;
+	/** Performs one replenishment; resolves to the number of packages the service accepted. */
+	run: () => Promise<number | void>;
+	now?: () => number;
+	random?: () => number;
+	warn?: (...args: unknown[]) => void;
 }
 
 export interface ReplenishGate {
-  request(): Promise<void>;
-  reset(): void;
-  readonly nextAllowedAt: number;
-  readonly consecutiveFailures: number;
+	request(): Promise<void>;
+	reset(): void;
+	readonly nextAllowedAt: number;
+	readonly consecutiveFailures: number;
 }
 
-export function createReplenishGate(
-  options: ReplenishGateOptions,
-): ReplenishGate {
-  const now = options.now ?? Date.now;
-  const random = options.random ?? Math.random;
-  const warn = options.warn ?? ((...args: unknown[]) => console.warn(...args));
-  let inFlight: Promise<void> | null = null;
-  let nextAllowedAt = 0;
-  let consecutiveFailures = 0;
-  let generation = 0;
+export function createReplenishGate(options: ReplenishGateOptions): ReplenishGate {
+	const now = options.now ?? Date.now;
+	const random = options.random ?? Math.random;
+	const warn = options.warn ?? ((...args: unknown[]) => console.warn(...args));
+	let inFlight: Promise<void> | null = null;
+	let nextAllowedAt = 0;
+	let consecutiveFailures = 0;
+	let generation = 0;
 
-  async function attempt(owner: number): Promise<void> {
-    try {
-      const added = await options.run();
-      if (owner !== generation) return;
-      consecutiveFailures = 0;
-      nextAllowedAt =
-        now() +
-        (added === 0 ? INVENTORY_FULL_COOLDOWN_MS : SUCCESS_COOLDOWN_MS);
-    } catch (error) {
-      if (owner !== generation) return;
-      if (isInventoryFull(error)) {
-        consecutiveFailures = 0;
-        nextAllowedAt = now() + INVENTORY_FULL_COOLDOWN_MS;
-        return;
-      }
-      consecutiveFailures += 1;
-      const ceiling = Math.min(
-        FAILURE_CAP_MS,
-        FAILURE_BASE_MS * 2 ** (consecutiveFailures - 1),
-      );
-      nextAllowedAt = now() + ceiling / 2 + random() * (ceiling / 2);
-      warn("[catmos] key package replenishment failed:", error);
-    }
-  }
+	async function attempt(owner: number): Promise<void> {
+		try {
+			const added = await options.run();
+			if (owner !== generation) return;
+			consecutiveFailures = 0;
+			nextAllowedAt = now() + (added === 0 ? INVENTORY_FULL_COOLDOWN_MS : SUCCESS_COOLDOWN_MS);
+		} catch (error) {
+			if (owner !== generation) return;
+			if (isInventoryFull(error)) {
+				consecutiveFailures = 0;
+				nextAllowedAt = now() + INVENTORY_FULL_COOLDOWN_MS;
+				return;
+			}
+			consecutiveFailures += 1;
+			const ceiling = Math.min(FAILURE_CAP_MS, FAILURE_BASE_MS * 2 ** (consecutiveFailures - 1));
+			nextAllowedAt = now() + ceiling / 2 + random() * (ceiling / 2);
+			warn('[catmos] key package replenishment failed:', error);
+		}
+	}
 
-  return {
-    request() {
-      if (inFlight) return inFlight;
-      if (now() < nextAllowedAt) return Promise.resolve();
-      const owner = generation;
-      const call = attempt(owner).finally(() => {
-        if (inFlight === call) inFlight = null;
-      });
-      inFlight = call;
-      return call;
-    },
-    reset() {
-      generation += 1;
-      inFlight = null;
-      nextAllowedAt = 0;
-      consecutiveFailures = 0;
-    },
-    get nextAllowedAt() {
-      return nextAllowedAt;
-    },
-    get consecutiveFailures() {
-      return consecutiveFailures;
-    },
-  };
+	return {
+		request() {
+			if (inFlight) return inFlight;
+			if (now() < nextAllowedAt) return Promise.resolve();
+			const owner = generation;
+			const call = attempt(owner).finally(() => {
+				if (inFlight === call) inFlight = null;
+			});
+			inFlight = call;
+			return call;
+		},
+		reset() {
+			generation += 1;
+			inFlight = null;
+			nextAllowedAt = 0;
+			consecutiveFailures = 0;
+		},
+		get nextAllowedAt() {
+			return nextAllowedAt;
+		},
+		get consecutiveFailures() {
+			return consecutiveFailures;
+		}
+	};
 }
