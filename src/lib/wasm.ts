@@ -2036,9 +2036,11 @@ export async function confirmManualReset(conversationId: string): Promise<void> 
 export interface LabyrinthDeviceMetadataView {
 	device_id: string;
 	device_name?: string;
-	status?: 'active' | 'pending_approval' | 'dormant';
+	status?: 'active' | 'pending_approval' | 'dormant' | 'revoked';
 	pending_approval?: boolean;
 	is_current?: boolean;
+	/** The name `RegisteredDeviceInfo` (catbird-mls) serializes. */
+	is_current_device?: boolean;
 	last_active_at?: string | null;
 	dormant_at?: string | null;
 }
@@ -2327,8 +2329,15 @@ function describeEnrollmentError(err: unknown): string {
 	return err instanceof Error && err.message ? err.message : String(err);
 }
 
-const NEEDS_RESTORE_MESSAGE =
-	'Catbird Chat found an encrypted backup for this account. Restore it with your recovery code or approve this device from another one.';
+/** Another device can approve this one. */
+const NEEDS_APPROVAL_MESSAGE =
+	'Catbird Chat is set up on another of your devices. Approve this one from there, or unlock your backup with your recovery code.';
+/**
+ * No other device can approve this one. The browser cannot tell from here whether a backup exists,
+ * so the message covers both: unlock it if there is one, start over if there never was.
+ */
+const NEEDS_UNLOCK_MESSAGE =
+	'This account used Catbird Chat on a device that is now signed out. Unlock your backup with your recovery code or passkey. If you never set one up, sign out and sign back in to start fresh.';
 
 /**
  * Reads the backup status plus the device list and turns them into a store state.
@@ -2363,12 +2372,27 @@ async function classifyEnrollment(
 		}
 	}
 	let activeCount = status.active_device_ids?.length ?? 0;
+	// Devices other than this one that could approve it (active or dormant, never pending).
+	let otherApprovers = (status.active_device_ids ?? []).filter(
+		(id) => id !== status.current_device_id
+	).length;
 	try {
 		const devices = await listRegisteredLabyrinthDevices(accountDid);
 		if (Array.isArray(devices) && devices.length > 0) {
 			activeCount = devices.filter(
 				(d) => !d.pending_approval && (d.status ?? 'active') === 'active'
 			).length;
+			// getOwnDevices also lists revoked (signed-out) devices; only a live one can approve.
+			otherApprovers = devices.filter((d) => {
+				const state = String(d.status ?? 'active');
+				return (
+					!d.is_current &&
+					!d.is_current_device &&
+					d.device_id !== status.current_device_id &&
+					!d.pending_approval &&
+					(state === 'active' || state === 'dormant')
+				);
+			}).length;
 		}
 	} catch (err) {
 		console.warn('[catmos] device list failed; using backup status:', err);
@@ -2392,7 +2416,14 @@ async function classifyEnrollment(
 		pending ||
 		(activeCount > 1 && status.archive_established === false && !hasLocalConversations)
 	) {
-		return { ...base, state: 'needs_restore', message: NEEDS_RESTORE_MESSAGE, firstDevice: false };
+		const approverAvailable = otherApprovers > 0;
+		return {
+			...base,
+			state: 'needs_restore',
+			message: approverAvailable ? NEEDS_APPROVAL_MESSAGE : NEEDS_UNLOCK_MESSAGE,
+			firstDevice: false,
+			approverAvailable
+		};
 	}
 	const firstDevice = activeCount <= 1;
 	if (recordPending) {
