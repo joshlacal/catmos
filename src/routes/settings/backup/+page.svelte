@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { auth } from '#lib/stores/auth.ts';
+	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
+	import { signedInPageGate } from '#lib/auth-gate.ts';
+	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
 	import { chatEnrollment } from '#lib/stores/enrollment.ts';
@@ -63,6 +65,16 @@
 	let pdsSupportsSpaces = $state(false);
 	let probingPds = $state(false);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
+	// Hard load: the layout restores the session after this page mounts; wait for it.
+	const authGate = $derived(
+		signedInPageGate({
+			hasUser: Boolean(activeDid),
+			loading: $auth.loading,
+			waitingForOAuth: $auth.waitingForOAuth,
+			error: $auth.error,
+			restoreSettled: $authRestoreSettled
+		})
+	);
 	const spacesGate = $derived(
 		evaluateSpacesGateForUi(pdsSupportsSpaces, grantedScopes, activeDid ?? '')
 	);
@@ -204,7 +216,8 @@
 			passkeyReason = prfCap.reason;
 		}
 
-		if (!activeDid && !$auth.loading) {
+		// The layout normally runs the restore; only start one if nobody has (e.g. Tauri deep link).
+		if (!activeDid && !$auth.loading && !$authRestoreSettled) {
 			await auth.tryRestore();
 		}
 	});
@@ -716,7 +729,23 @@
 		<p class="subtitle">Encrypted backups on ATProto Spaces. Only you can read them.</p>
 	</header>
 
-	{#if !activeDid}
+	{#if authGate === 'restoring'}
+		<section class="card gate-loading" role="status" aria-live="polite">
+			<progress class="catmos-progress" aria-label="Restoring your session"></progress>
+			<p class="gate-copy">Restoring your session…</p>
+		</section>
+	{:else if authGate === 'restore_failed'}
+		<section class="card" aria-labelledby="restore-failed-heading">
+			<h2 id="restore-failed-heading">Couldn’t restore your session</h2>
+			<p class="gate-copy">{humanizeWasmError($auth.error)}</p>
+			<div class="button-row">
+				<button type="button" class="btn-secondary" onclick={() => void auth.tryRestore()}>
+					Try again
+				</button>
+				<a class="back-link" href="/">Go to sign in</a>
+			</div>
+		</section>
+	{:else if !activeDid}
 		<section class="card" aria-labelledby="auth-required-heading">
 			<h2 id="auth-required-heading">Sign in first</h2>
 			<p class="gate-copy">Sign in with Bluesky to manage your backup and your devices.</p>
@@ -843,7 +872,7 @@
 						type="text"
 						autocomplete="off"
 						spellcheck="false"
-						placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+						placeholder="XXXX-XXXX-XXXX-…"
 						bind:value={restoreCodeInput}
 						disabled={!optedIn || busy}
 					/>
@@ -1250,7 +1279,8 @@
 
 	.input-row input {
 		flex: 1;
-		min-width: 220px;
+		min-width: min(220px, 100%);
+		text-overflow: ellipsis;
 		padding: 8px 12px;
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border);
