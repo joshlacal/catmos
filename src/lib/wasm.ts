@@ -77,6 +77,7 @@ import {
 	type ChatEnrollment
 } from './stores/enrollment.ts';
 import { setWelcomeDone } from './onboarding.ts';
+import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -138,6 +139,7 @@ export function __getWorkerStateForTests(): {
 
 function terminateWorkerInstance(): void {
 	_lastWarmSendAuthMs = 0;
+	_restoreAuthOnNextOpen = false;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -150,6 +152,35 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	cancelDeviceRecordRetry();
+}
+
+/**
+ * Set after a wasm trap tore the worker down: the replacement worker has no OAuth session
+ * loaded, so the next client open restores it first (a page reload does the same via
+ * `tryRestoreSession`).
+ */
+let _restoreAuthOnNextOpen = false;
+
+/**
+ * A Rust panic leaves the wasm instance poisoned (`unreachable` on every later call), so
+ * retrying on it can never succeed. Drop the worker; the next call gets a fresh instance.
+ * Returns true when `err` was a trap and the worker was reset.
+ */
+export function resetWorkerAfterWasmTrap(err: unknown): boolean {
+	if (isTauri || !isWasmTrap(err)) return false;
+	console.warn('[catmos] wasm trap; restarting the encryption worker:', err);
+	if (_replenishInterval) {
+		clearInterval(_replenishInterval);
+		_replenishInterval = null;
+	}
+	terminateWorkerInstance();
+	_restoreAuthOnNextOpen = true;
+	return true;
+}
+
+/** Test-only: whether the next client open will restore OAuth on a fresh worker first. */
+export function __restoreAuthOnNextOpenForTests(): boolean {
+	return _restoreAuthOnNextOpen;
 }
 
 function getWorker(): Remote<WorkerApi> {
@@ -779,6 +810,7 @@ export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthSt
 	}
 	const w = getWorker();
 	const signedIn = await w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig());
+	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
@@ -1042,6 +1074,7 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 	try {
 		const w = getWorker();
 		const signedIn = await w.oauthRestoreSession(getBrowserOAuthConfig());
+		_restoreAuthOnNextOpen = false;
 		if (!signedIn) {
 			clearBrowserAuth();
 			return null;
@@ -1075,7 +1108,8 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 		} finally {
 			terminateWorkerInstance();
 		}
-		throw error;
+		// The worker is already gone; just keep raw wasm trap text away from the UI.
+		throw isWasmTrap(error) ? new Error(humanizeWasmError(error)) : error;
 	}
 }
 
@@ -2113,6 +2147,11 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 	const authToken =
 		savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
 	const w = getWorker();
+	if (_restoreAuthOnNextOpen) {
+		// Fresh worker after a wasm trap: load the OAuth session into it before binding.
+		await w.oauthRestoreSession(getBrowserOAuthConfig());
+		_restoreAuthOnNextOpen = false;
+	}
 	await w.openUnifiedClient({
 		accountDid,
 		deviceId: getOrCreateBrowserDeviceId(didHash),
@@ -2342,7 +2381,7 @@ function publishEnrollment(next: ChatEnrollment): ChatEnrollment {
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return err instanceof Error && err.message ? err.message : String(err);
+	return humanizeWasmError(err);
 }
 
 /** Another device can approve this one. */
@@ -2620,6 +2659,8 @@ export function ensureChatEnrolled(
 				return { did: accountDid, state: 'idle' };
 			}
 			console.error('[catmos] Catbird Chat enrollment failed:', err);
+			// Retry must not reuse a poisoned wasm instance.
+			resetWorkerAfterWasmTrap(err);
 			return publishEnrollment(enrollmentFailure(accountDid, err));
 		})
 		.finally(() => {

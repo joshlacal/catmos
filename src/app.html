@@ -6,6 +6,7 @@
 		<meta name="color-scheme" content="light dark" />
 		<meta name="theme-color" content="#111318" />
 		<script src="/theme-init.js"></script>
+		<link rel="stylesheet" href="/boot.css" />
 		<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 		<link rel="icon" href="/favicon.png" type="image/png" />
 		<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -14,6 +15,7 @@
 		%sveltekit.head%
 	</head>
 	<body>
-		<div style="display: contents">%sveltekit.body%</div>
+		<div class="boot-splash" role="status" aria-live="polite">Loading Catbird Chat…</div>
+		<div id="svelte-root" style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

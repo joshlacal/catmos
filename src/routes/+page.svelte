@@ -568,7 +568,7 @@
 		const needsUser =
 			state === 'blocked_spaces' || state === 'blocked_scopes' || state === 'needs_restore';
 		if (!isWelcomeDone(activeDid) || needsUser) {
-			void goto('/welcome', { replaceState: true });
+			void goto('/welcome', { replace: true });
 		}
 	});
 

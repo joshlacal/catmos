@@ -79,6 +79,12 @@ export function validateLoginIdentifier(raw: string): LoginIdentifierValidation 
 	return { ok: true, identifier: withoutLeadingAt.toLowerCase() };
 }
 
+/**
+ * Becomes true once the first session restore attempt has finished (success, no session, or
+ * error). Signed-in-only pages wait for it before deciding the visitor is signed out.
+ */
+export const authRestoreSettled = writable(false);
+
 const initialState: AuthStore = {
 	user: null,
 	loading: false,
@@ -254,6 +260,8 @@ function createAuthStore() {
 					error: e instanceof Error ? e.message : String(e),
 					waitingForOAuth: false
 				});
+			} finally {
+				authRestoreSettled.set(true);
 			}
 		},
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */

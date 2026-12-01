@@ -1,0 +1,20 @@
+/* Shown until the SvelteKit app renders its first element (cold load can take seconds). */
+.boot-splash {
+	position: fixed;
+	inset: 0;
+	display: grid;
+	place-items: center;
+	font: 500 0.875rem/1.4 system-ui, -apple-system, sans-serif;
+	color: GrayText;
+	pointer-events: none;
+}
+
+body:has(> #svelte-root > :not(script)) .boot-splash {
+	display: none;
+}
+
+@supports not selector(:has(*)) {
+	.boot-splash {
+		display: none;
+	}
+}

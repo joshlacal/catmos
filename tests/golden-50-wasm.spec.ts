@@ -14,6 +14,13 @@ const GOLDEN_DIR = process.env.T7_GOLDEN_CORPUS_DIR
 	? path.resolve(process.env.T7_GOLDEN_CORPUS_DIR)
 	: path.resolve(__dirname, '../../catbird-sim/fixtures/golden_50');
 
+const GOLDEN_MANIFEST = path.join(GOLDEN_DIR, 'MANIFEST.sha256');
+// The corpus lives in the sibling catbird-sim checkout; skip loudly instead of failing when it is absent.
+const GOLDEN_SKIP = fs.existsSync(GOLDEN_MANIFEST)
+	? false
+	: `golden_50 fixtures not found at ${GOLDEN_DIR} (check out catbird-sim beside catmos or set T7_GOLDEN_CORPUS_DIR)`;
+if (GOLDEN_SKIP) console.warn(`[golden-50] skipping: ${GOLDEN_SKIP}`);
+
 let wasmInitialized = false;
 function ensureRealWasmLoaded(): void {
 	if (!wasmInitialized) {
@@ -23,7 +30,7 @@ function ensureRealWasmLoaded(): void {
 	}
 }
 
-describe('T7-GOLDEN-50 real compiled catbird-mls-web WASM conformance (C5)', () => {
+describe('T7-GOLDEN-50 real compiled catbird-mls-web WASM conformance (C5)', { skip: GOLDEN_SKIP }, () => {
 	it('checks manifest bytes and the recorded wire and state digests for all 50 transcripts in compiled WASM', () => {
 		ensureRealWasmLoaded();
 

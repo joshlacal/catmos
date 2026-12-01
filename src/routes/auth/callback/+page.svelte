@@ -15,9 +15,10 @@
 
 		// Scrub OAuth query parameters from browser history immediately so one-time
 		// authorization codes do not linger in the address bar or Referer header.
-		if (typeof window !== 'undefined' && window.history?.replaceState) {
-			window.history.replaceState({}, '', '/auth/callback');
-		}
+		// Router-aware shallow replace (raw history.replaceState trips history_api_conflict).
+		await goto('/auth/callback', { shallow: true, replace: true, state: {} }).catch(() => {
+			if (typeof window !== 'undefined') window.history.replaceState(history.state, '', '/auth/callback');
+		});
 
 		try {
 			const validated = validateWebOAuthCallbackUrl(rawHref, expectedOrigin);
@@ -62,7 +63,7 @@
 					// Ignore storage errors
 				}
 			}
-			await goto(destination, { replaceState: true });
+			await goto(destination, { replace: true });
 		} catch (e) {
 			phase = 'error';
 			const raw = e instanceof Error ? e.message : String(e);
