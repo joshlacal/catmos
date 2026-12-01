@@ -277,7 +277,9 @@ function createAuthStore() {
 					// Ignore storage errors
 				}
 			}
-			await this.startLogin(current.user.handle || current.user.did);
+			// The DID always names this account; the stored handle can be stale or
+			// `handle.invalid` (AppView could not verify it), which cannot be resolved.
+			await this.startLogin(current.user.did);
 		},
 		/** Complete direct Petrel CAB OAuth redirect callback on `/auth/callback`. */
 		async completeOAuthCallbackUrl(callbackUrl: string) {

@@ -64,6 +64,7 @@ import {
 import {
 	assertCanRevokeLabyrinthDevice,
 	evaluateSpacesGateForUi,
+	REQUIRED_LABYRINTH_OAUTH_SCOPES,
 	isMlsOptedInForDid,
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
@@ -2513,6 +2514,24 @@ async function runEnrollment(
 }
 
 /**
+ * The Rust core's own scope check can refuse a sign-in the UI check accepted. That refusal
+ * still means "sign in again to approve backups", so show the sign-in-again card, not an error.
+ */
+export function enrollmentFailure(accountDid: string, err: unknown): ChatEnrollment {
+	const text = err instanceof Error ? err.message : String(err);
+	if (/Re-authentication is required to grant ATProto Spaces/i.test(text)) {
+		return {
+			did: accountDid,
+			state: 'blocked_scopes',
+			message:
+				'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.',
+			missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
+		};
+	}
+	return { did: accountDid, state: 'error', message: describeEnrollmentError(err) };
+}
+
+/**
  * Enrolls this device in Catbird Chat in the background after sign-in. Single-flight per DID,
  * never throws; the outcome lands in the `chatEnrollment` store. Safe to call again after
  * `blocked_*`/`error` (it re-evaluates); already-enrolled devices make no enrollment call.
@@ -2554,11 +2573,7 @@ export function ensureChatEnrolled(
 				return { did: accountDid, state: 'idle' };
 			}
 			console.error('[catmos] Catbird Chat enrollment failed:', err);
-			return publishEnrollment({
-				did: accountDid,
-				state: 'error',
-				message: describeEnrollmentError(err)
-			});
+			return publishEnrollment(enrollmentFailure(accountDid, err));
 		})
 		.finally(() => {
 			if (_enrollmentFlights.get(accountDid)?.promise === flight) {
@@ -2585,11 +2600,7 @@ export async function refreshChatEnrollment(did: string): Promise<ChatEnrollment
 		return publishEnrollment(await classifyEnrollment(accountDid, owed));
 	} catch (err) {
 		console.error('[catmos] Catbird Chat enrollment refresh failed:', err);
-		return publishEnrollment({
-			did: accountDid,
-			state: 'error',
-			message: describeEnrollmentError(err)
-		});
+		return publishEnrollment(enrollmentFailure(accountDid, err));
 	}
 }
 
