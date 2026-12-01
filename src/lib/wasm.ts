@@ -64,9 +64,14 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	assertCanRevokeLabyrinthDevice,
+	CHAT_DATA_GENERATION,
+	clearChatDataGenerationForDid,
 	evaluateSpacesGateForUi,
+	getChatDataGenerationForDid,
+	isUnsupportedDataGenerationError,
 	REQUIRED_LABYRINTH_OAUTH_SCOPES,
 	isMlsOptedInForDid,
+	setChatDataGenerationForDid,
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
 import {
@@ -142,6 +147,7 @@ export function __getWorkerStateForTests(): {
 function terminateWorkerInstance(): void {
 	_lastWarmSendAuthMs = 0;
 	_restoreAuthOnNextOpen = false;
+	_lastClientOpenResetLocalState = false;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -157,11 +163,25 @@ function terminateWorkerInstance(): void {
 }
 
 /**
- * Set after a wasm trap tore the worker down: the replacement worker has no OAuth session
- * loaded, so the next client open restores it first (a page reload does the same via
- * `tryRestoreSession`).
+ * Set after a wasm trap or generation-mismatch teardown replaced the worker: the replacement
+ * worker has no OAuth session loaded, so the next worker auth/open call restores it first
+ * (a page reload does the same via `tryRestoreSession`).
  */
 let _restoreAuthOnNextOpen = false;
+
+/** Set when the most recent `openUnifiedClient` automatically wiped a pre-cutover OPFS DB. */
+let _lastClientOpenResetLocalState = false;
+
+/** Set when an auto-reset opened a blank DB under the old device ID and cleanup has not finished yet. */
+let _pendingGenerationResetDid: string | null = null;
+
+async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
+	if (!_restoreAuthOnNextOpen) return;
+	if (typeof w.oauthRestoreSession === 'function') {
+		await w.oauthRestoreSession(getBrowserOAuthConfig());
+	}
+	_restoreAuthOnNextOpen = false;
+}
 
 /**
  * A Rust panic leaves the wasm instance poisoned (`unreachable` on every later call), so
@@ -583,6 +603,10 @@ export async function initWasm(did?: string): Promise<void> {
 			_workerDid = resolvedDid;
 		} catch (err) {
 			terminateWorkerInstance();
+			if (isUnsupportedDataGenerationError(err)) {
+				// The replacement worker starts without an OAuth session; restore it before probing/enrolling.
+				_restoreAuthOnNextOpen = true;
+			}
 			throw err;
 		}
 	})();
@@ -749,6 +773,7 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 	if (!saved) return 'unknown';
 	try {
 		const w = getWorker();
+		await ensureWorkerAuthRestored(w);
 		const resp = await w.oauthPdsExchange(
 			saved.did,
 			'GET',
@@ -1252,6 +1277,7 @@ export async function deleteAccountData(
 		await tauriInvoke('delete_account_data', targetDid ? { did: targetDid } : undefined);
 		if (targetDid) {
 			setMlsOptedInForDid(targetDid, false);
+			clearChatDataGenerationForDid(targetDid);
 		}
 		return;
 	}
@@ -1317,6 +1343,7 @@ export async function deleteAccountData(
 	}
 
 	if (targetDid) {
+		clearChatDataGenerationForDid(targetDid);
 		const didHash = await accountDidHashHex(targetDid);
 		wipeBrowserDeviceId(didHash);
 		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(targetDid));
@@ -2155,12 +2182,8 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 	const authToken =
 		savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
 	const w = getWorker();
-	if (_restoreAuthOnNextOpen) {
-		// Fresh worker after a wasm trap: load the OAuth session into it before binding.
-		await w.oauthRestoreSession(getBrowserOAuthConfig());
-		_restoreAuthOnNextOpen = false;
-	}
-	await w.openUnifiedClient({
+	await ensureWorkerAuthRestored(w);
+	const openResult = await w.openUnifiedClient({
 		accountDid,
 		deviceId: getOrCreateBrowserDeviceId(didHash),
 		homeDsDid: HOME_DS_DID,
@@ -2170,6 +2193,9 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 		authToken,
 		oauthConfig: getBrowserOAuthConfig()
 	});
+	_lastClientOpenResetLocalState = Boolean(
+		(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
+	);
 	return w;
 }
 
@@ -2198,7 +2224,22 @@ export async function enableMlsAndEnroll(
 	const epoch = getEnrollmentEpoch();
 	const signedOutSince = (): boolean => getEnrollmentEpoch() !== epoch;
 	try {
-		const w = await ensureUnifiedBrowserClientOpen(accountDid);
+		const assertStillSignedIn = (): void => {
+			if (signedOutSince()) throw new StaleEnrollmentError();
+		};
+		let w: Remote<WorkerApi>;
+		try {
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		} catch (openErr) {
+			if (!isUnsupportedDataGenerationError(openErr)) throw openErr;
+			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		}
+		if (_lastClientOpenResetLocalState || _pendingGenerationResetDid === accountDid) {
+			_pendingGenerationResetDid = accountDid;
+			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		}
 		await w.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
 		if (signedOutSince()) throw new StaleEnrollmentError();
 		// The marker means "enrolled on this browser", and a set marker skips enrollment on the
@@ -2206,6 +2247,7 @@ export async function enableMlsAndEnroll(
 		// must leave it unset so the next load enrolls again (enrollDevice resumes a half-done
 		// attempt: it adopts a device the chat service already holds and finishes its records).
 		setMlsOptedInForDid(accountDid, true);
+		setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 		startKeyPackageReplenishment();
 		await w.startBackgroundTasks(30_000);
 		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
@@ -2387,7 +2429,9 @@ function forgetChatEnrollment(did: string): void {
 	cancelDeviceRecordRetry();
 	_enrollmentFlights.clear();
 	if (did) {
-		_enrollmentScopes.delete(normalizeOrSelf(did));
+		const normalized = normalizeOrSelf(did);
+		_enrollmentScopes.delete(normalized);
+		if (_pendingGenerationResetDid === normalized) _pendingGenerationResetDid = null;
 		setMlsOptedInForDid(did, false);
 		setWelcomeDone(did, false);
 	}
@@ -2529,10 +2573,19 @@ async function classifyEnrollment(
 	return { ...base, state: 'active', firstDevice };
 }
 
-/** Browser reload-equivalent activation: open client, content key, setup, KeyPackages. */
-async function activateWebClient(accountDid: string, check: () => void): Promise<void> {
+/**
+ * Browser reload-equivalent activation: open client, content key, setup, KeyPackages.
+ * Returns `true` when opening the client automatically wiped a pre-cutover OPFS database
+ * (caller must rotate the device ID and re-enroll instead of continuing activation).
+ */
+async function activateWebClient(accountDid: string, check: () => void): Promise<boolean> {
 	check();
 	await initWasm(accountDid);
+	if (_lastClientOpenResetLocalState) {
+		_lastClientOpenResetLocalState = false;
+		_pendingGenerationResetDid = accountDid;
+		return true;
+	}
 	check();
 	await installContentRootKey(accountDid);
 	check();
@@ -2540,6 +2593,7 @@ async function activateWebClient(accountDid: string, check: () => void): Promise
 	check();
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
+	return false;
 }
 
 function blockedFromGate(
@@ -2581,6 +2635,25 @@ async function backfillWelcomeFromConversations(accountDid: string): Promise<voi
 	}
 }
 
+async function resetStaleWebChatGeneration(accountDid: string, check: () => void): Promise<void> {
+	console.warn(
+		'[catmos] resetting pre-cutover local chat database for PQ 0x0010 generation',
+		CHAT_DATA_GENERATION
+	);
+	await getWorker().resetLocalDatabase(accountDid);
+	_workerDid = null;
+	_wasmReady = null;
+	_lastClientOpenResetLocalState = false;
+	if (_pendingGenerationResetDid === accountDid) _pendingGenerationResetDid = null;
+	check();
+	const didHash = await accountDidHashHex(accountDid);
+	check();
+	wipeBrowserDeviceId(didHash);
+	setMlsOptedInForDid(accountDid, false);
+	setWelcomeDone(accountDid, false);
+	setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
+}
+
 async function runEnrollment(
 	accountDid: string,
 	scopes: readonly string[],
@@ -2603,17 +2676,39 @@ async function runEnrollment(
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
 
-	if (isMlsOptedInForDid(accountDid)) {
+	const recordedGeneration = getChatDataGenerationForDid(accountDid);
+	if (
+		_pendingGenerationResetDid === accountDid ||
+		(recordedGeneration && recordedGeneration !== CHAT_DATA_GENERATION)
+	) {
+		await resetStaleWebChatGeneration(accountDid, check);
+	} else if (isMlsOptedInForDid(accountDid)) {
 		// Fast path: already enrolled on this browser. No probe, no enrollment call.
 		const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
 		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
-		await activateWebClient(accountDid, check);
-		void resumePendingDeviceRecord(accountDid, scopes);
-		const owed = await deviceRecordPending(accountDid);
-		check();
-		const result = await classifyEnrollment(accountDid, owed);
-		check();
-		return publishEnrollment(result);
+		let resetForGeneration = false;
+		try {
+			resetForGeneration = await activateWebClient(accountDid, check);
+			if (resetForGeneration) {
+				await resetStaleWebChatGeneration(accountDid, check);
+			}
+		} catch (err) {
+			if (isUnsupportedDataGenerationError(err)) {
+				await resetStaleWebChatGeneration(accountDid, check);
+				resetForGeneration = true;
+			} else {
+				throw err;
+			}
+		}
+		if (!resetForGeneration) {
+			setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
+			void resumePendingDeviceRecord(accountDid, scopes);
+			const owed = await deviceRecordPending(accountDid);
+			check();
+			const result = await classifyEnrollment(accountDid, owed);
+			check();
+			return publishEnrollment(result);
+		}
 	}
 
 	const probe = await probePdsSpacesSupportDetailed();

@@ -1298,7 +1298,7 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}) =>
+	}): Promise<{ accountDid: string; accountDidHash: string; localStateWasReset?: boolean }> =>
 		clientLifecycle(async () => {
 			await wasmReady;
 			if (params.authToken !== undefined) {
@@ -1319,7 +1319,8 @@ const api = {
 				}
 				return {
 					accountDid: unifiedClient.accountDid(),
-					accountDidHash: unifiedClient.accountDidHash()
+					accountDidHash: unifiedClient.accountDidHash(),
+					localStateWasReset: false
 				};
 			}
 			if (unifiedClient) {
@@ -1340,6 +1341,13 @@ const api = {
 				effectivePds,
 				params.dbKeyHex
 			);
+			const clientWithResetFlag = unifiedClient as unknown as {
+				localStateWasReset?: () => boolean;
+			};
+			const localStateWasReset =
+				typeof clientWithResetFlag.localStateWasReset === 'function'
+					? Boolean(clientWithResetFlag.localStateWasReset())
+					: false;
 			unifiedDeviceId = params.deviceId;
 			if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
 				unifiedClient.bindPetrelAuth(authClient);
@@ -1349,9 +1357,30 @@ const api = {
 			}
 			return {
 				accountDid: unifiedClient.accountDid(),
-				accountDidHash: unifiedClient.accountDidHash()
+				accountDidHash: unifiedClient.accountDidHash(),
+				localStateWasReset
 			};
 		}),
+	resetLocalDatabase: async (accountDid: string) =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			const normalizedTarget = accountDid.trim().toLowerCase();
+			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				try {
+					unifiedClient.close();
+				} catch {
+					// Ignore prior handle close
+				}
+				unifiedClient = null;
+				unifiedDeviceId = null;
+			}
+			resetReadStateWatermarks();
+			await wasm.WasmMlsClient.resetLocalDatabase(accountDid);
+		}),
+	chatDataGeneration: async () => {
+		await wasmReady;
+		return wasm.catbird_mls_chat_data_generation();
+	},
 	currentDeviceId: async () => {
 		await wasmReady;
 		if (unifiedClient) {
