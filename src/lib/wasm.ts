@@ -2290,6 +2290,22 @@ const _enrollmentFlights = new Map<string, { epoch: number; promise: Promise<Cha
 /** Last scopes each DID signed in with, so a retry can re-run enrollment. */
 const _enrollmentScopes = new Map<string, string[]>();
 
+/**
+ * Resolves once every in-flight enrollment has settled, or after `timeoutMs`.
+ * Call before reloading the document: unloading mid-enrollment can leave the
+ * enrolled marker set without a registered device.
+ */
+export async function settleChatEnrollmentFlights(timeoutMs: number): Promise<void> {
+	const flights = [..._enrollmentFlights.values()].map((f) => f.promise);
+	if (flights.length === 0) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs);
+	});
+	await Promise.race([Promise.allSettled(flights), timeout]);
+	clearTimeout(timer);
+}
+
 class StaleEnrollmentError extends Error {
 	constructor() {
 		super('enrollment superseded by sign-out');
