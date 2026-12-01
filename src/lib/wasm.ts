@@ -2145,11 +2145,15 @@ export async function enableMlsAndEnroll(
 	if (!gate.eligible) {
 		throw new Error(gate.message);
 	}
-	setMlsOptedInForDid(accountDid, true);
 	cancelDeviceRecordRetry();
 	try {
 		const w = await ensureUnifiedBrowserClientOpen(accountDid);
 		await w.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
+		// The marker means "enrolled on this browser", and a set marker skips enrollment on the
+		// next load. Write it only once enrollment has succeeded: a tab closed mid-enrollment
+		// must leave it unset so the next load enrolls again (enrollDevice resumes a half-done
+		// attempt: it adopts a device the chat service already holds and finishes its records).
+		setMlsOptedInForDid(accountDid, true);
 		startKeyPackageReplenishment();
 		await w.startBackgroundTasks(30_000);
 		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
@@ -2158,6 +2162,8 @@ export async function enableMlsAndEnroll(
 		// with no PDS record, and phone approval would keep failing. Keep it and keep retrying.
 		if (await deviceRecordPending(accountDid)) {
 			console.warn('[catmos] device record write failed; retrying in the background:', err);
+			// Set before scheduling: the retry gives up when the marker is unset.
+			setMlsOptedInForDid(accountDid, true);
 			scheduleDeviceRecordRetry(accountDid, Boolean(pdsSupportsSpaces), plainScopes, 0);
 			throw new DeviceRecordPendingError();
 		}
@@ -2292,8 +2298,8 @@ const _enrollmentScopes = new Map<string, string[]>();
 
 /**
  * Resolves once every in-flight enrollment has settled, or after `timeoutMs`.
- * Call before reloading the document: unloading mid-enrollment can leave the
- * enrolled marker set without a registered device.
+ * Call before reloading the document so a reload does not cut enrollment short
+ * (the next load would then have to enroll again).
  */
 export async function settleChatEnrollmentFlights(timeoutMs: number): Promise<void> {
 	const flights = [..._enrollmentFlights.values()].map((f) => f.promise);
