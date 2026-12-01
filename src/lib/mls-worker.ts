@@ -3,6 +3,10 @@ import { expose } from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
 import { decodeBase64Bytes, extractMessageDetails } from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
+import { createSerialQueue } from './wasm-recovery.ts';
+
+/** One in-flight client open / OAuth bind at a time (they share `unifiedClient` borrows). */
+const clientLifecycle = createSerialQueue();
 
 // Initialize the WASM binary when the worker starts.
 // Stored as a module-level promise — each exposed method awaits it before calling WASM.
@@ -489,49 +493,52 @@ const api = {
 		const client = await ensurePetrelAuthClient(config);
 		return client.startLogin(identifier);
 	},
-	oauthCompleteLogin: async (
+	// Login/restore/logout and openUnifiedClient all mutate the OAuth binding on the unified
+	// client; `clientLifecycle` keeps them from interleaving at await points (I-B QA fix).
+	oauthCompleteLogin: (
 		callbackUrl: string,
 		config?: BrowserOAuthConfig
-	): Promise<BrowserSignedInAccount> => {
-		const client = await ensurePetrelAuthClient(config);
-		const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
-		activeOAuthDid = result.did;
-		activeOAuthPds = result.pds;
-		if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
-			unifiedClient.bindPetrelAuth(client);
-		}
-		return result;
-	},
-	oauthRestoreSession: async (
-		config?: BrowserOAuthConfig
-	): Promise<BrowserSignedInAccount | null> => {
-		const client = await ensurePetrelAuthClient(config);
-		const raw = await client.restoreSession();
-		if (!raw) {
-			activeOAuthDid = null;
-			activeOAuthPds = null;
-			return null;
-		}
-		const result = plain(raw) as BrowserSignedInAccount;
-		activeOAuthDid = result.did;
-		activeOAuthPds = result.pds;
-		if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
-			unifiedClient.bindPetrelAuth(client);
-		}
-		return result;
-	},
-	oauthLogout: async (did: string, config?: BrowserOAuthConfig): Promise<void> => {
-		const client = await ensurePetrelAuthClient(config);
-		try {
-			await client.logout(did);
-		} finally {
-			activeOAuthDid = null;
-			activeOAuthPds = null;
-			if (unifiedClient) {
-				unifiedClient.clearPetrelAuth();
+	): Promise<BrowserSignedInAccount> =>
+		clientLifecycle(async () => {
+			const client = await ensurePetrelAuthClient(config);
+			const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
+			activeOAuthDid = result.did;
+			activeOAuthPds = result.pds;
+			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
+				unifiedClient.bindPetrelAuth(client);
 			}
-		}
-	},
+			return result;
+		}),
+	oauthRestoreSession: (config?: BrowserOAuthConfig): Promise<BrowserSignedInAccount | null> =>
+		clientLifecycle(async () => {
+			const client = await ensurePetrelAuthClient(config);
+			const raw = await client.restoreSession();
+			if (!raw) {
+				activeOAuthDid = null;
+				activeOAuthPds = null;
+				return null;
+			}
+			const result = plain(raw) as BrowserSignedInAccount;
+			activeOAuthDid = result.did;
+			activeOAuthPds = result.pds;
+			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
+				unifiedClient.bindPetrelAuth(client);
+			}
+			return result;
+		}),
+	oauthLogout: (did: string, config?: BrowserOAuthConfig): Promise<void> =>
+		clientLifecycle(async () => {
+			const client = await ensurePetrelAuthClient(config);
+			try {
+				await client.logout(did);
+			} finally {
+				activeOAuthDid = null;
+				activeOAuthPds = null;
+				if (unifiedClient) {
+					unifiedClient.clearPetrelAuth();
+				}
+			}
+		}),
 	oauthServiceToken: async (
 		did: string,
 		audience: string,
@@ -1289,17 +1296,48 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}) => {
-		await wasmReady;
-		if (params.authToken !== undefined) {
-			latestAuthToken = params.authToken;
-		}
-		const effectivePds = params.pdsEndpoint.trim() || activeOAuthPds || '';
-		const authClient =
-			petrelAuthClient ??
-			(params.oauthConfig ? await ensurePetrelAuthClient(params.oauthConfig) : null);
-		const normalizedTarget = params.accountDid.trim().toLowerCase();
-		if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+	}) =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			if (params.authToken !== undefined) {
+				latestAuthToken = params.authToken;
+			}
+			const effectivePds = params.pdsEndpoint.trim() || activeOAuthPds || '';
+			const authClient =
+				petrelAuthClient ??
+				(params.oauthConfig ? await ensurePetrelAuthClient(params.oauthConfig) : null);
+			const normalizedTarget = params.accountDid.trim().toLowerCase();
+			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				unifiedDeviceId = params.deviceId;
+				if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
+					unifiedClient.bindPetrelAuth(authClient);
+				}
+				if (latestAuthToken !== null) {
+					unifiedClient.setAuthToken(latestAuthToken);
+				}
+				return {
+					accountDid: unifiedClient.accountDid(),
+					accountDidHash: unifiedClient.accountDidHash()
+				};
+			}
+			if (unifiedClient) {
+				try {
+					unifiedClient.close();
+				} catch {
+					// Ignore prior handle close
+				}
+				unifiedClient = null;
+				unifiedDeviceId = null;
+			}
+			resetReadStateWatermarks();
+			unifiedClient = await wasm.WasmMlsClient.openAsync(
+				params.accountDid,
+				params.deviceId,
+				params.homeDsDid,
+				params.homeDsEndpoint,
+				effectivePds,
+				params.dbKeyHex
+			);
 			unifiedDeviceId = params.deviceId;
 			if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
 				unifiedClient.bindPetrelAuth(authClient);
@@ -1311,37 +1349,7 @@ const api = {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash()
 			};
-		}
-		if (unifiedClient) {
-			try {
-				unifiedClient.close();
-			} catch {
-				// Ignore prior handle close
-			}
-			unifiedClient = null;
-			unifiedDeviceId = null;
-		}
-		resetReadStateWatermarks();
-		unifiedClient = await wasm.WasmMlsClient.openAsync(
-			params.accountDid,
-			params.deviceId,
-			params.homeDsDid,
-			params.homeDsEndpoint,
-			effectivePds,
-			params.dbKeyHex
-		);
-		unifiedDeviceId = params.deviceId;
-		if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
-			unifiedClient.bindPetrelAuth(authClient);
-		}
-		if (latestAuthToken !== null) {
-			unifiedClient.setAuthToken(latestAuthToken);
-		}
-		return {
-			accountDid: unifiedClient.accountDid(),
-			accountDidHash: unifiedClient.accountDidHash()
-		};
-	},
+		}),
 	currentDeviceId: async () => {
 		await wasmReady;
 		if (unifiedClient) {
@@ -1541,14 +1549,15 @@ const api = {
 		const client = requireUnified();
 		await client.declineDirectRequest(requestId);
 	},
-	closeUnifiedClient: async () => {
-		await wasmReady;
-		if (unifiedClient) {
-			unifiedClient.close();
-			unifiedClient = null;
-		}
-		unifiedDeviceId = null;
-	}
+	closeUnifiedClient: () =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			if (unifiedClient) {
+				unifiedClient.close();
+				unifiedClient = null;
+			}
+			unifiedDeviceId = null;
+		})
 };
 
 export type WorkerApi = typeof api;
