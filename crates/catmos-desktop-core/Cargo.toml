@@ -1,0 +1,70 @@
+[package]
+name = "catmos-desktop-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust desktop core engine for Catmos (OAuth/CAB, keyring, SQLCipher, MLS, Labyrinth)"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+catbird_mls.workspace = true
+chrono.workspace = true
+ciborium.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+httparse.workspace = true
+keyring.workspace = true
+open.workspace = true
+petrel.workspace = true
+petrel-api.workspace = true
+petrel-catbird.workspace = true
+petrel-core.workspace = true
+petrel-spaces.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Unit tests open catbird-mls's explicit offline archive harness (`open_offline_archive_for_test`)
+# as well as live `CatbirdMlsClient::open` against the Space auth fixture.
+catbird_mls = { path = "../../../catbird-mls", features = ["test-utils"] }
+labyrinth.workspace = true
+# The native archive test transport exercises deployed Spaces credentials.
+atproto-spaces.workspace = true
+multibase.workspace = true
+# Spawns Petrel's Swift OAuth server and client assertion backend for the opt-in sign-in test.
+petrel-e2e.workspace = true
+p256.workspace = true
+p256-spaces.workspace = true
+serde_ipld_dagcbor.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils-keyring-store = "1.0.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"

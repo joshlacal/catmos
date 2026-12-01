@@ -1,9 +1,9 @@
-//! Unified Tauri desktop MLS + Labyrinth 1.1 manager (`Spec §6.3`, `D4`, `I8`, `I15`, `I16`, `ctl #2`).
+//! Unified desktop MLS + Labyrinth 1.1 manager (`Spec §6.3`, `D4`, `I8`, `I15`, `I16`, `ctl #2`).
 //!
 //! Wraps `catbird_mls::CatbirdMlsClient` directly on desktop with:
-//! - OS Keyring key custody (`TauriKeyStore`, falling back cleanly in headless unit tests)
-//! - `reqwest` HTTP transport (`TauriTransport`) preserving `Atproto-Space-Mac` and `Atproto-Space-Credential`
-//! - Tauri event invalidation (`TauriChangeObserver` emitting `mls://platform-change`)
+//! - OS Keyring key custody (`DesktopKeyStore`, falling back cleanly in headless unit tests)
+//! - `reqwest` HTTP transport (`DesktopTransport`) preserving `Atproto-Space-Mac` and `Atproto-Space-Credential`
+//! - Broadcast event invalidation (`DesktopChangeObserver` emitting [`crate::DesktopEvent::PlatformChange`])
 //! - Strict `ctl #2` default-off gate (`<data_dir>/mls-opt-in/<sha256(normalized_did)>.enabled`):
 //!   fresh sign-ins never open SQLite databases, upload KeyPackages, or probe PDS/DS endpoints
 //!   until explicit user opt-in.
@@ -13,23 +13,27 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use catbird_mls::MLSError;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    account_did_hash_hex, normalize_account_did, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CircleOwnerStateDto, DeviceRevocationReport, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
-    RegisteredDeviceInfo, UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport,
+    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
+    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    RegisteredDeviceInfo, UploadedConversationAttachment, account_did_hash_hex,
+    normalize_account_did,
 };
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
-use catbird_mls::MLSError;
 use petrel::identity::{DidDocument, ServiceKind};
 use petrel_core::{AtUri, Did, SpaceRef};
-use petrel_spaces::{did_document_url, sign_credential_request_minimal, SigningKeyPair};
-use tauri::{AppHandle, Emitter};
+use petrel_spaces::{SigningKeyPair, did_document_url, sign_credential_request_minimal};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::broadcast;
+
+use crate::events::DesktopEvent;
 
 const KEYRING_SERVICE: &str = "blue.catbird.catmos.clean-slate";
 
@@ -39,14 +43,19 @@ enum KeyStoreBackend {
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
     #[cfg(test)]
     SimulatedUnavailable(&'static str),
+    #[cfg(test)]
+    SimulatedWriteUnavailable {
+        map: Mutex<HashMap<String, Vec<u8>>>,
+        reason: &'static str,
+    },
 }
 
-pub struct TauriKeyStore {
+pub struct DesktopKeyStore {
     backend: KeyStoreBackend,
     dpop_tokens: Mutex<HashMap<String, (String, i64)>>,
 }
 
-impl TauriKeyStore {
+impl DesktopKeyStore {
     pub fn new_os_keyring() -> Self {
         Self {
             backend: KeyStoreBackend::OsKeyring,
@@ -66,6 +75,20 @@ impl TauriKeyStore {
     pub fn new_simulated_unavailable(reason: &'static str) -> Self {
         Self {
             backend: KeyStoreBackend::SimulatedUnavailable(reason),
+            dpop_tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_simulated_write_unavailable(
+        initial: HashMap<String, Vec<u8>>,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            backend: KeyStoreBackend::SimulatedWriteUnavailable {
+                map: Mutex::new(initial),
+                reason,
+            },
             dpop_tokens: Mutex::new(HashMap::new()),
         }
     }
@@ -102,6 +125,13 @@ impl TauriKeyStore {
             KeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
                 "OS keyring read failed for `{label}` (refusing ephemeral fallback): {reason}"
             ))),
+            #[cfg(test)]
+            KeyStoreBackend::SimulatedWriteUnavailable { map, .. } => {
+                let guard = map
+                    .lock()
+                    .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
+                Ok(guard.get(label).cloned())
+            }
         }
     }
 
@@ -129,9 +159,12 @@ impl TauriKeyStore {
                 Ok(())
             }
             #[cfg(test)]
-            KeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
-                "OS keyring write failed for `{label}` (refusing ephemeral fallback): {reason}"
-            ))),
+            KeyStoreBackend::SimulatedUnavailable(reason)
+            | KeyStoreBackend::SimulatedWriteUnavailable { reason, .. } => {
+                Err(MLSError::Internal(format!(
+                    "OS keyring write failed for `{label}` (refusing ephemeral fallback): {reason}"
+                )))
+            }
         }
     }
 
@@ -159,20 +192,40 @@ impl TauriKeyStore {
                 Ok(())
             }
             #[cfg(test)]
-            KeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
-                "OS keyring delete failed for `{label}`: {reason}"
-            ))),
+            KeyStoreBackend::SimulatedUnavailable(reason)
+            | KeyStoreBackend::SimulatedWriteUnavailable { reason, .. } => Err(MLSError::Internal(
+                format!("OS keyring delete failed for `{label}`: {reason}"),
+            )),
         }
+    }
+
+    /// Atomically replaces `db-key:<did_hash>` and deletes `sig:mls-signer:<did_hash>`
+    /// for a one-time v1→v3 clean-slate reset. Fails closed before any files are
+    /// deleted if the OS keyring is locked or unwritable, and never touches OAuth
+    /// keyring entries under service `"catmos"`.
+    pub(crate) fn replace_keys_for_clean_slate_reset(
+        &self,
+        account_did_hash: &str,
+    ) -> Result<(), MLSError> {
+        let mut fresh = vec![0u8; 32];
+        getrandom::fill(&mut fresh)
+            .map_err(|e| MLSError::Internal(format!("generate 32-byte DB key: {e}")))?;
+        self.write_secret(&format!("db-key:{account_did_hash}"), &fresh)?;
+        self.delete_secret(&format!("sig:mls-signer:{account_did_hash}"))?;
+        if let Ok(mut dpop) = self.dpop_tokens.lock() {
+            dpop.remove(account_did_hash);
+        }
+        Ok(())
     }
 }
 
-impl PlatformKeyStore for TauriKeyStore {
+impl PlatformKeyStore for DesktopKeyStore {
     fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         let label = format!("db-key:{account_did_hash}");
-        if let Some(existing) = self.read_secret(&label)? {
-            if existing.len() == 32 {
-                return Ok(existing);
-            }
+        if let Some(existing) = self.read_secret(&label)?
+            && existing.len() == 32
+        {
+            return Ok(existing);
         }
         let mut fresh = vec![0u8; 32];
         getrandom::fill(&mut fresh)
@@ -242,14 +295,14 @@ fn percent_decode_query_param(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         if bytes[i] == b'+' {
             out.push(b' ');
@@ -448,7 +501,7 @@ async fn resolve_did_pds_endpoint(client: &reqwest::Client, did: &str) -> Result
         .ok_or_else(|| MLSError::invalid_input(format!("DID document for {did} missing PDS")))
 }
 
-/// Persistent multi-threaded Tokio runtime dedicated to `TauriTransport`'s
+/// Persistent multi-threaded Tokio runtime dedicated to `DesktopTransport`'s
 /// `reqwest::Client` pools.
 ///
 /// Driving a shared `reqwest::Client` on ephemeral per-request runtimes kills
@@ -457,7 +510,7 @@ async fn resolve_did_pds_endpoint(client: &reqwest::Client, did: &str) -> Result
 /// to fail immediately with `error sending request for url (...)`. Keeping one
 /// process-global runtime avoids both dead pooled connections and Tokio's
 /// drop-in-async-context panic.
-fn tauri_http_runtime() -> &'static tokio::runtime::Runtime {
+fn desktop_http_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -465,7 +518,7 @@ fn tauri_http_runtime() -> &'static tokio::runtime::Runtime {
             .thread_name("catmos-http")
             .enable_all()
             .build()
-            .expect("build persistent TauriTransport HTTP runtime")
+            .expect("build persistent DesktopTransport HTTP runtime")
     })
 }
 
@@ -531,7 +584,7 @@ struct WarmSendServiceAuth {
     minted_at: std::time::Instant,
 }
 
-pub struct TauriTransport {
+pub struct DesktopTransport {
     client: reqwest::Client,
     direct_client: reqwest::Client,
     account_auth: RwLock<Option<Arc<dyn AccountAuth>>>,
@@ -546,7 +599,7 @@ pub struct TauriTransport {
     warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl TauriTransport {
+impl DesktopTransport {
     pub fn new(offline_pds_spaces_override: Option<bool>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -606,16 +659,14 @@ impl TauriTransport {
         let audience = format!("{home_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
         let auth_ptr = Arc::as_ptr(&auth) as *const () as usize;
 
-        if let Ok(guard) = self.warm_send_auth.lock() {
-            if let Some(existing) = guard.as_ref() {
-                if existing.account_did == account_did
-                    && existing.audience == audience
-                    && existing.auth_ptr == auth_ptr
-                    && existing.minted_at.elapsed() < std::time::Duration::from_secs(30)
-                {
-                    return Ok(true);
-                }
-            }
+        if let Ok(guard) = self.warm_send_auth.lock()
+            && let Some(existing) = guard.as_ref()
+            && existing.account_did == account_did
+            && existing.audience == audience
+            && existing.auth_ptr == auth_ptr
+            && existing.minted_at.elapsed() < std::time::Duration::from_secs(30)
+        {
+            return Ok(true);
         }
         if self.warming_send_auth.swap(true, Ordering::AcqRel) {
             return Ok(false);
@@ -754,12 +805,12 @@ impl TauriTransport {
             "com.atproto.space.getSpace" => Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.labyrinth.ownerMailbox/self\"}".to_vec(),
+                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.partridge.mailbox/self\"}".to_vec(),
             }),
             "com.atproto.space.createSpace" => Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.labyrinth.ownerMailbox/self\"}".to_vec(),
+                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.partridge.mailbox/self\"}".to_vec(),
             }),
             "com.atproto.space.putRecord" => {
                 let parsed: serde_json::Value = serde_json::from_slice(
@@ -935,6 +986,7 @@ impl TauriTransport {
             }
             "com.atproto.space.deleteSpace"
             | "com.atproto.space.deleteRecord"
+            | "blue.catbird.partridge.deleteAccountData"
             | "blue.catbird.labyrinth.deleteAccountData"
             | "blue.catbird.chat.deleteChatDevice"
             | "com.atproto.repo.deleteRecord" => {
@@ -942,16 +994,16 @@ impl TauriTransport {
                     if let Ok(mut store) = self.offline_space_records.lock() {
                         store.clear();
                     }
-                } else if nsid == "com.atproto.space.deleteRecord" {
-                    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(
+                } else if nsid == "com.atproto.space.deleteRecord"
+                    && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(
                         request.body.as_deref().unwrap_or(b"{}"),
-                    ) {
-                        let space = parsed["space"].as_str().unwrap_or_default().to_string();
-                        let col = parsed["collection"].as_str().unwrap_or_default().to_string();
-                        let rkey = parsed["rkey"].as_str().unwrap_or_default().to_string();
-                        if let Ok(mut store) = self.offline_space_records.lock() {
-                            store.remove(&(space, col, rkey));
-                        }
+                    )
+                {
+                    let space = parsed["space"].as_str().unwrap_or_default().to_string();
+                    let col = parsed["collection"].as_str().unwrap_or_default().to_string();
+                    let rkey = parsed["rkey"].as_str().unwrap_or_default().to_string();
+                    if let Ok(mut store) = self.offline_space_records.lock() {
+                        store.remove(&(space, col, rkey));
                     }
                 }
                 Ok(PlatformHttpResponse {
@@ -990,12 +1042,12 @@ impl TauriTransport {
     }
 }
 
-impl PlatformTransport for TauriTransport {
+impl PlatformTransport for DesktopTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
-        if let Ok(guard) = self.offline_pds_spaces_override.read() {
-            if let Some(supports) = *guard {
-                return self.handle_offline_xrpc(supports, &request);
-            }
+        if let Ok(guard) = self.offline_pds_spaces_override.read()
+            && let Some(supports) = *guard
+        {
+            return self.handle_offline_xrpc(supports, &request);
         }
 
         let client = self.client.clone();
@@ -1038,7 +1090,7 @@ impl PlatformTransport for TauriTransport {
         );
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        tauri_http_runtime().spawn(async move {
+        desktop_http_runtime().spawn(async move {
             let outcome: Result<(PlatformHttpResponse, Option<(String, String)>), MLSError> =
                 async move {
                     let method =
@@ -1081,6 +1133,7 @@ impl PlatformTransport for TauriTransport {
                         req_origin.is_some()
                             && req_origin == origin_key(&home_ds_endpoint)
                             && (nsid.starts_with("blue.catbird.chat.")
+                                || nsid.starts_with("blue.catbird.partridge.")
                                 || nsid.starts_with("blue.catbird.labyrinth."))
                     });
                     let account_auth = account_auth.filter(|_| !has_auth);
@@ -1149,28 +1202,23 @@ impl PlatformTransport for TauriTransport {
                         }
                     };
 
-                    if matches!(response.status, 404 | 501) {
-                        if let Some(fallback_url) = home_ds_did_fallback_url {
-                            if let Ok(fb_resp) = direct_client.get(&fallback_url).send().await {
-                                if fb_resp.status().is_success() {
-                                    if let Ok(fallback) = platform_response(fb_resp).await {
-                                        let id_matches =
-                                            serde_json::from_slice::<serde_json::Value>(
-                                                &fallback.body,
-                                            )
-                                            .ok()
-                                            .and_then(|v| {
-                                                v.get("id")
-                                                    .and_then(|id| id.as_str())
-                                                    .map(|id| id == home_ds_did)
-                                            })
-                                            .unwrap_or(false);
-                                        if id_matches {
-                                            return Ok((fallback, resolved_pds_update));
-                                        }
-                                    }
-                                }
-                            }
+                    if matches!(response.status, 404 | 501)
+                        && let Some(fallback_url) = home_ds_did_fallback_url
+                        && let Ok(fb_resp) = direct_client.get(&fallback_url).send().await
+                        && fb_resp.status().is_success()
+                        && let Ok(fallback) = platform_response(fb_resp).await
+                    {
+                        let id_matches =
+                            serde_json::from_slice::<serde_json::Value>(&fallback.body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("id")
+                                        .and_then(|id| id.as_str())
+                                        .map(|id| id == home_ds_did)
+                                })
+                                .unwrap_or(false);
+                        if id_matches {
+                            return Ok((fallback, resolved_pds_update));
                         }
                     }
                     Ok((response, resolved_pds_update))
@@ -1181,10 +1229,10 @@ impl PlatformTransport for TauriTransport {
         let (response, resolved_pds_update) = rx
             .recv()
             .map_err(|_| MLSError::Internal("HTTP transport worker panicked".to_string()))??;
-        if let Some((did, pds)) = resolved_pds_update {
-            if let Ok(mut cache) = self.resolved_pds_cache.write() {
-                cache.insert(did, pds);
-            }
+        if let Some((did, pds)) = resolved_pds_update
+            && let Ok(mut cache) = self.resolved_pds_cache.write()
+        {
+            cache.insert(did, pds);
         }
         Ok(response)
     }
@@ -1202,36 +1250,42 @@ impl PlatformTransport for TauriTransport {
     }
 }
 
-pub struct TauriChangeObserver {
-    app_handle: RwLock<Option<AppHandle>>,
+pub struct DesktopChangeObserver {
+    event_tx: RwLock<Option<broadcast::Sender<DesktopEvent>>>,
 }
 
-impl Default for TauriChangeObserver {
+impl Default for DesktopChangeObserver {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TauriChangeObserver {
+impl DesktopChangeObserver {
     pub fn new() -> Self {
         Self {
-            app_handle: RwLock::new(None),
+            event_tx: RwLock::new(None),
         }
     }
 
-    pub fn set_app_handle(&self, handle: AppHandle) {
-        if let Ok(mut guard) = self.app_handle.write() {
-            *guard = Some(handle);
+    pub fn with_sender(event_tx: broadcast::Sender<DesktopEvent>) -> Self {
+        Self {
+            event_tx: RwLock::new(Some(event_tx)),
+        }
+    }
+
+    pub fn set_event_sender(&self, sender: broadcast::Sender<DesktopEvent>) {
+        if let Ok(mut guard) = self.event_tx.write() {
+            *guard = Some(sender);
         }
     }
 }
 
-impl PlatformChangeObserver for TauriChangeObserver {
+impl PlatformChangeObserver for DesktopChangeObserver {
     fn on_change(&self, event: PlatformChangeEvent) {
-        if let Ok(guard) = self.app_handle.read() {
-            if let Some(ref app) = *guard {
-                let _ = app.emit("mls://platform-change", &event);
-            }
+        if let Ok(guard) = self.event_tx.read()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(DesktopEvent::PlatformChange(event));
         }
     }
 }
@@ -1277,26 +1331,28 @@ fn collect_archive_candidate_conversation_ids(
     ids.into_iter().collect()
 }
 
-pub struct TauriMlsManager {
+pub struct DesktopMlsManager {
     data_dir: PathBuf,
-    keystore: Arc<TauriKeyStore>,
-    transport: Arc<TauriTransport>,
-    observer: Arc<TauriChangeObserver>,
+    keystore: Arc<DesktopKeyStore>,
+    transport: Arc<DesktopTransport>,
+    observer: Arc<DesktopChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    open_attempts: AtomicUsize,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
 
-impl TauriMlsManager {
-    pub fn new(data_dir: PathBuf) -> Self {
+impl DesktopMlsManager {
+    pub fn new(data_dir: PathBuf, event_tx: broadcast::Sender<DesktopEvent>) -> Self {
         Self {
             data_dir,
-            keystore: Arc::new(TauriKeyStore::new_os_keyring()),
-            transport: Arc::new(TauriTransport::new(None)),
-            observer: Arc::new(TauriChangeObserver::new()),
+            keystore: Arc::new(DesktopKeyStore::new_os_keyring()),
+            transport: Arc::new(DesktopTransport::new(None)),
+            observer: Arc::new(DesktopChangeObserver::with_sender(event_tx)),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            open_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1306,11 +1362,31 @@ impl TauriMlsManager {
     pub fn new_for_testing(data_dir: PathBuf, pds_supports_spaces: bool) -> Self {
         Self {
             data_dir,
-            keystore: Arc::new(TauriKeyStore::new_in_memory()),
-            transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
-            observer: Arc::new(TauriChangeObserver::new()),
+            keystore: Arc::new(DesktopKeyStore::new_in_memory()),
+            transport: Arc::new(DesktopTransport::new(Some(pds_supports_spaces))),
+            observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            open_attempts: AtomicUsize::new(0),
+            #[cfg(test)]
+            live_test_transport: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_with_keystore_for_testing(
+        data_dir: PathBuf,
+        keystore: Arc<DesktopKeyStore>,
+        pds_supports_spaces: bool,
+    ) -> Self {
+        Self {
+            data_dir,
+            keystore,
+            transport: Arc::new(DesktopTransport::new(Some(pds_supports_spaces))),
+            observer: Arc::new(DesktopChangeObserver::new()),
+            clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
+            open_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1326,13 +1402,14 @@ impl TauriMlsManager {
     ) -> Self {
         Self {
             data_dir,
-            keystore: Arc::new(TauriKeyStore::new_in_memory()),
-            transport: Arc::new(TauriTransport::new(None)),
-            observer: Arc::new(TauriChangeObserver::new()),
+            keystore: Arc::new(DesktopKeyStore::new_in_memory()),
+            transport: Arc::new(DesktopTransport::new(None)),
+            observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            open_attempts: AtomicUsize::new(0),
             live_test_transport: Some((
-                transport,
+                catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
                 home_ds_endpoint.into(),
                 home_ds_did.into(),
@@ -1340,8 +1417,13 @@ impl TauriMlsManager {
         }
     }
 
-    pub fn attach_app_handle(&self, handle: AppHandle) {
-        self.observer.set_app_handle(handle);
+    #[cfg(test)]
+    pub(crate) fn open_attempts(&self) -> usize {
+        self.open_attempts.load(Ordering::SeqCst)
+    }
+
+    pub fn attach_event_sender(&self, sender: broadcast::Sender<DesktopEvent>) {
+        self.observer.set_event_sender(sender);
     }
 
     /// Binds the transport to the signed-in account: its own server and the
@@ -1419,17 +1501,102 @@ impl TauriMlsManager {
         let dir = self.data_dir.join("mls-opt-in");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{did_hash}.device"));
-        if let Ok(existing) = std::fs::read_to_string(&path) {
-            if let Some(valid) = uuid::Uuid::parse_str(existing.trim())
+        if let Ok(existing) = std::fs::read_to_string(&path)
+            && let Some(valid) = uuid::Uuid::parse_str(existing.trim())
                 .ok()
                 .filter(|u| u.get_version_num() == 4)
-            {
-                return Ok(valid.hyphenated().to_string());
-            }
+        {
+            return Ok(valid.hyphenated().to_string());
         }
         let dev_id = uuid::Uuid::new_v4().hyphenated().to_string();
         std::fs::write(&path, dev_id.as_bytes()).map_err(|e| e.to_string())?;
         Ok(dev_id)
+    }
+
+    fn open_client_once(
+        &self,
+        normalized: &str,
+        device_id: &str,
+        home_ds_did: &str,
+        home_ds_endpoint: &str,
+        pds_endpoint: &str,
+    ) -> Result<Arc<CatbirdMlsClient>, MLSError> {
+        self.open_attempts.fetch_add(1, Ordering::SeqCst);
+        let observer: Arc<dyn PlatformChangeObserver> =
+            Arc::clone(&self.observer) as Arc<dyn PlatformChangeObserver>;
+
+        #[cfg(test)]
+        if let Some((live_tx, pds_url, ds_url, ds_did)) = &self.live_test_transport {
+            let live_cfg = CatbirdMlsClientConfig {
+                storage_root: self.data_dir.to_string_lossy().to_string(),
+                account_did: normalized.to_string(),
+                device_id: device_id.to_string(),
+                home_ds_did: ds_did.clone(),
+                home_ds_endpoint: ds_url.clone(),
+                pds_endpoint: pds_url.clone(),
+            };
+            return CatbirdMlsClient::open(
+                live_cfg,
+                Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
+                Arc::clone(live_tx),
+                Some(observer),
+            );
+        }
+
+        let cfg = CatbirdMlsClientConfig {
+            storage_root: self.data_dir.to_string_lossy().to_string(),
+            account_did: normalized.to_string(),
+            device_id: device_id.to_string(),
+            home_ds_did: home_ds_did.to_string(),
+            home_ds_endpoint: home_ds_endpoint.to_string(),
+            pds_endpoint: pds_endpoint.to_string(),
+        };
+        // Unit tests drive Space-only flows over the offline test transport, so they open
+        // catbird-mls's explicit offline archive harness; every other build opens the live client.
+        #[cfg(test)]
+        let open = CatbirdMlsClient::open_offline_archive_for_test;
+        #[cfg(not(test))]
+        let open = CatbirdMlsClient::open;
+        open(
+            cfg,
+            Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
+            Arc::clone(&self.transport) as Arc<dyn PlatformTransport>,
+            Some(observer),
+        )
+    }
+
+    /// One-time clean-slate local DB reset for pre-`0x0010` (DB v1 → v3) upgrades.
+    ///
+    /// Fails closed before deleting any files if `DesktopKeyStore` cannot write.
+    /// Removes only `<did_hash>.db{,-wal,-shm}`, `<did_hash>.device`,
+    /// `db-key:<did_hash>`, and `sig:mls-signer:<did_hash>`, preserving OAuth
+    /// keyring entries (`"catmos"`/`"oauth_store_key"`), Petrel `"catmos-desktop"`,
+    /// and `<did_hash>.enabled`.
+    fn perform_clean_slate_local_reset(&self, did_hash: &str) -> Result<(), String> {
+        self.keystore
+            .replace_keys_for_clean_slate_reset(did_hash)
+            .map_err(|e| e.to_string())?;
+
+        let db_dir = self.data_dir.join("catbird-mls");
+        let files_to_remove = [
+            db_dir.join(format!("{did_hash}.db")),
+            db_dir.join(format!("{did_hash}.db-wal")),
+            db_dir.join(format!("{did_hash}.db-shm")),
+            self.data_dir
+                .join("mls-opt-in")
+                .join(format!("{did_hash}.device")),
+        ];
+        for path in files_to_remove {
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "Failed to remove outdated local MLS artifact {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn open_or_get_client(&self, did: &str) -> Result<Arc<CatbirdMlsClient>, String> {
@@ -1455,51 +1622,33 @@ impl TauriMlsManager {
             .configure_endpoints(&pds_endpoint, &home_ds_endpoint, &home_ds_did);
         self.transport.set_account_did(Some(normalized.clone()));
 
-        #[cfg(test)]
-        if let Some((ref live_tx, ref pds_url, ref ds_url, ref ds_did)) = self.live_test_transport {
-            let live_cfg = CatbirdMlsClientConfig {
-                storage_root: self.data_dir.to_string_lossy().to_string(),
-                account_did: normalized,
-                device_id,
-                home_ds_did: ds_did.clone(),
-                home_ds_endpoint: ds_url.clone(),
-                pds_endpoint: pds_url.clone(),
-            };
-            let observer: Arc<dyn PlatformChangeObserver> =
-                Arc::clone(&self.observer) as Arc<dyn PlatformChangeObserver>;
-            let client = CatbirdMlsClient::open(
-                live_cfg,
-                Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
-                Arc::clone(live_tx),
-                Some(observer),
-            )
-            .map_err(|e| e.to_string())?;
-            guard.insert(did_hash, Arc::clone(&client));
-            return Ok(client);
-        }
-        let cfg = CatbirdMlsClientConfig {
-            storage_root: self.data_dir.to_string_lossy().to_string(),
-            account_did: normalized,
-            device_id,
-            home_ds_did,
-            home_ds_endpoint,
-            pds_endpoint,
+        let client = match self.open_client_once(
+            &normalized,
+            &device_id,
+            &home_ds_did,
+            &home_ds_endpoint,
+            &pds_endpoint,
+        ) {
+            Ok(client) => client,
+            Err(MLSError::LocalStateFormatUnsupported { found, required }) => {
+                tracing::warn!(
+                    found,
+                    required,
+                    "Local MLS database format is unsupported; performing one-time clean-slate reset while preserving OAuth and opt-in"
+                );
+                self.perform_clean_slate_local_reset(&did_hash)?;
+                let fresh_device_id = self.load_or_create_device_id(&did_hash)?;
+                self.open_client_once(
+                    &normalized,
+                    &fresh_device_id,
+                    &home_ds_did,
+                    &home_ds_endpoint,
+                    &pds_endpoint,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
         };
-        let observer: Arc<dyn PlatformChangeObserver> =
-            Arc::clone(&self.observer) as Arc<dyn PlatformChangeObserver>;
-        // Unit tests drive Space-only flows over the offline test transport, so they open
-        // catbird-mls's explicit offline archive harness; every other build opens the live client.
-        #[cfg(test)]
-        let open = CatbirdMlsClient::open_offline_archive_for_test;
-        #[cfg(not(test))]
-        let open = CatbirdMlsClient::open;
-        let client = open(
-            cfg,
-            Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
-            Arc::clone(&self.transport) as Arc<dyn PlatformTransport>,
-            Some(observer),
-        )
-        .map_err(|e| e.to_string())?;
 
         guard.insert(did_hash, Arc::clone(&client));
         Ok(client)
@@ -1515,11 +1664,9 @@ impl TauriMlsManager {
         let use_offline_override = self.live_test_transport.is_none();
         #[cfg(not(test))]
         let use_offline_override = true;
-        if use_offline_override {
-            if let Some(supports) = pds_supports_spaces {
-                self.transport
-                    .set_offline_pds_spaces_override(Some(supports));
-            }
+        if use_offline_override && let Some(supports) = pds_supports_spaces {
+            self.transport
+                .set_offline_pds_spaces_override(Some(supports));
         }
         let scopes = granted_scopes.unwrap_or_else(|| {
             REQUIRED_LABYRINTH_OAUTH_SCOPES
@@ -1888,20 +2035,19 @@ impl TauriMlsManager {
         conversation_id: &str,
     ) -> Result<LeaveConversationOutcome, String> {
         let client = self.open_or_get_client(did)?;
-        if let Ok(requests) = client.list_requests(None) {
-            if let Some(pending) = requests
+        if let Ok(requests) = client.list_requests(None)
+            && let Some(pending) = requests
                 .into_iter()
                 .find(|r| r.request_id == conversation_id || r.conversation_id == conversation_id)
-            {
-                client
-                    .decline_direct_request(&pending.request_id)
-                    .map_err(|e| e.to_string())?;
-                return Ok(LeaveConversationOutcome {
-                    left_immediately: true,
-                    leave_request_id: None,
-                    rearchived_messages: 0,
-                });
-            }
+        {
+            client
+                .decline_direct_request(&pending.request_id)
+                .map_err(|e| e.to_string())?;
+            return Ok(LeaveConversationOutcome {
+                left_immediately: true,
+                leave_request_id: None,
+                rearchived_messages: 0,
+            });
         }
         client
             .leave_conversation(conversation_id)
@@ -1939,7 +2085,10 @@ impl TauriMlsManager {
         }
         let space = attachment_space(space_raw)
             .map_err(|e| format!("invalid Space attachment URI `{space_raw}`: {e}"))?;
-        if space.space_type().as_str() != "blue.catbird.labyrinth.conversation" {
+        if !matches!(
+            space.space_type().as_str(),
+            "blue.catbird.partridge.conversation" | "blue.catbird.labyrinth.conversation"
+        ) {
             return Err(format!(
                 "unsupported attachment Space type: {}",
                 space.space_type()
@@ -2149,12 +2298,11 @@ impl TauriMlsManager {
     ) -> Result<MailboxReadStateRecord, String> {
         let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
         let wm_key = (normalized, conversation_id.to_owned());
-        if let Ok(wm) = self.read_state_watermarks.lock() {
-            if let Some(cached) = wm.get(&wm_key) {
-                if candidate_seq <= cached.read_through_seq {
-                    return Ok(cached.clone());
-                }
-            }
+        if let Ok(wm) = self.read_state_watermarks.lock()
+            && let Some(cached) = wm.get(&wm_key)
+            && candidate_seq <= cached.read_through_seq
+        {
+            return Ok(cached.clone());
         }
         let client = self.open_or_get_client(did)?;
         let out = client
@@ -2352,7 +2500,7 @@ impl TauriMlsManager {
         // Replenish the 1-slot pre-warmed `sendMessage` service-auth token (`WP-4`) and flush
         // queued Labyrinth archive records asynchronously off the send IPC critical path.
         let transport_for_warm = self.transport.clone();
-        tauri_http_runtime().spawn(async move {
+        desktop_http_runtime().spawn(async move {
             let _ = transport_for_warm.warm_send_service_auth_async().await;
         });
         std::thread::spawn(move || {
@@ -2366,7 +2514,7 @@ impl TauriMlsManager {
             return Ok(false);
         }
         let transport = self.transport.clone();
-        tauri_http_runtime()
+        desktop_http_runtime()
             .spawn(async move { transport.warm_send_service_auth_async().await })
             .await
             .map_err(|e| format!("warm_send_service_auth join error: {e}"))?
@@ -2545,10 +2693,10 @@ mod tests {
                 if line.is_empty() {
                     break;
                 }
-                if let Some((key, value)) = line.split_once(':') {
-                    if key.eq_ignore_ascii_case("authorization") {
-                        authorization = value.trim().to_owned();
-                    }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = value.trim().to_owned();
                 }
             }
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
@@ -2558,7 +2706,7 @@ mod tests {
 
     #[test]
     fn backup_rpc_uses_a_service_token_even_when_the_origins_match() {
-        let method = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+        let method = "blue.catbird.partridge.getRecoveryShareCapabilities";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mock = serve_once(listener);
@@ -2566,7 +2714,7 @@ mod tests {
         let auth = Arc::new(FixtureAuth {
             seen: Mutex::new(Vec::new()),
         });
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         transport.configure_endpoints(&endpoint, &endpoint, LIVE_DS_DID);
         transport.set_account_auth(Some(auth.clone()));
         let response = transport
@@ -2594,7 +2742,7 @@ mod tests {
         let auth = Arc::new(FixtureAuth {
             seen: Mutex::new(Vec::new()),
         });
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         transport.configure_endpoints(LIVE_PDS_URL, LIVE_DS_URL, LIVE_DS_DID);
         transport.set_account_auth(Some(auth.clone()));
         let url = format!("{LIVE_PDS_URL}/xrpc/com.atproto.repo.getRecord?repo=did%3Aplc%3Aabc");
@@ -2616,7 +2764,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mock = serve_once(listener);
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         transport.configure_endpoints(&endpoint, &endpoint, LIVE_DS_DID);
         transport
             .execute_http(PlatformHttpRequest {
@@ -2653,7 +2801,7 @@ mod tests {
                     seen.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
                 }
             }
-            let body = r#"{"value":{"$type":"blue.catbird.labyrinth.epoch"}}"#;
+            let body = r#"{"value":{"$type":"blue.catbird.partridge.epoch"}}"#;
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2664,7 +2812,7 @@ mod tests {
             (start, seen)
         });
 
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         transport.configure_endpoints(
             "https://api.catbird.blue",
             "https://chat.catbird.blue",
@@ -2673,7 +2821,7 @@ mod tests {
         transport.set_account_did(Some(account_did.into()));
         transport.set_resolved_pds_for_testing(account_did, &direct_pds_url);
 
-        let query = "space=at%3A%2F%2Fdid%3Aplc%3Adirectspaceread123%2Fspace%2Fblue.catbird.labyrinth.mailbox%2Fself&repo=did%3Aplc%3Adirectspaceread123&collection=blue.catbird.labyrinth.epoch&rkey=000000000000";
+        let query = "space=at%3A%2F%2Fdid%3Aplc%3Adirectspaceread123%2Fspace%2Fblue.catbird.partridge.mailbox%2Fself&repo=did%3Aplc%3Adirectspaceread123&collection=blue.catbird.partridge.epoch&rkey=000000000000";
         let response = transport
             .execute_http(PlatformHttpRequest {
                 method: "GET".into(),
@@ -2919,7 +3067,8 @@ mod tests {
                     "blue.catbird.chat.replenishKeyPackages" => {
                         Self::ok_json(serde_json::json!({ "acceptedCount": 4 }))
                     }
-                    "blue.catbird.labyrinth.publishEpochHead" => {
+                    "blue.catbird.partridge.publishEpochHead"
+                    | "blue.catbird.labyrinth.publishEpochHead" => {
                         let epoch = body["epoch"].clone();
                         let n = epoch["epochNumber"].as_u64();
                         let list = st.heads.entry(self.did.clone()).or_default();
@@ -2928,7 +3077,8 @@ mod tests {
                         list.sort_by_key(|e| e["epochNumber"].as_u64());
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.labyrinth.getEpochHead" => {
+                    "blue.catbird.partridge.getEpochHead"
+                    | "blue.catbird.labyrinth.getEpochHead" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let seq = q.get("epochNumber").and_then(|s| s.parse::<u64>().ok());
                         let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -2961,7 +3111,8 @@ mod tests {
                             None => Self::err_json(404, "EpochNotFound"),
                         }
                     }
-                    "blue.catbird.labyrinth.deleteAccountData" => {
+                    "blue.catbird.partridge.deleteAccountData"
+                    | "blue.catbird.labyrinth.deleteAccountData" => {
                         if self.delete_fault.load(Ordering::SeqCst) {
                             return Self::err_json(500, "InternalServerError");
                         }
@@ -2969,7 +3120,9 @@ mod tests {
                         st.chat_keys.remove(&self.did);
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.labyrinth.getChatDeviceKeys"
+                    "blue.catbird.partridge.getChatDeviceKeys"
+                    | "blue.catbird.partridge.getMemberDevices"
+                    | "blue.catbird.labyrinth.getChatDeviceKeys"
                     | "blue.catbird.labyrinth.getMemberDevices" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let items: Vec<serde_json::Value> = st
@@ -2999,7 +3152,7 @@ mod tests {
     #[test]
     fn fresh_login_is_opted_out_and_creates_zero_mls_db_files_ctl2() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
         let did = "did:plc:catmostaurictl2user01";
 
         assert!(!mgr.is_opted_in(did));
@@ -3013,7 +3166,7 @@ mod tests {
     #[test]
     fn enable_and_enroll_opens_hashed_db_and_rotates_recovery_and_otc_epochs() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
         let did = "did:plc:catmostauriuser000001";
         let did_hash = account_did_hash_hex(did).expect("did hash");
 
@@ -3077,17 +3230,18 @@ mod tests {
 
         mgr.sign_out_and_wipe(did).expect("sign out and wipe");
         assert!(!mgr.is_opted_in(did));
-        assert!(!tmp
-            .path()
-            .join("catbird-mls")
-            .join(format!("{did_hash}.db"))
-            .exists());
+        assert!(
+            !tmp.path()
+                .join("catbird-mls")
+                .join(format!("{did_hash}.db"))
+                .exists()
+        );
     }
 
     #[test]
     fn spaces_gate_blocks_enrollment_when_pds_lacks_spaces_i15() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), false);
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), false);
         let did = "did:plc:catmosnospacesuser001";
 
         let err = mgr
@@ -3103,7 +3257,7 @@ mod tests {
         let did = "did:plc:catmosdfailclosedaaaaaaa";
         let did_hash = account_did_hash_hex(did).expect("did hash");
         let live_tx = FaultableLiveTransport::new(did);
-        let mgr = TauriMlsManager::new_with_live_transport_for_testing(
+        let mgr = DesktopMlsManager::new_with_live_transport_for_testing(
             tmp.path().to_path_buf(),
             Arc::clone(&live_tx) as Arc<dyn PlatformTransport>,
             LIVE_PDS_URL,
@@ -3146,7 +3300,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let did = "did:plc:catmosreadcircleaaaaaaaa";
         let live_tx = FaultableLiveTransport::new(did);
-        let mgr = TauriMlsManager::new_with_live_transport_for_testing(
+        let mgr = DesktopMlsManager::new_with_live_transport_for_testing(
             tmp.path().to_path_buf(),
             Arc::clone(&live_tx) as Arc<dyn PlatformTransport>,
             LIVE_PDS_URL,
@@ -3158,10 +3312,11 @@ mod tests {
             .expect("enroll should succeed");
 
         let convo_id = "01900000-0000-7000-8000-0000000000aa";
-        assert!(mgr
-            .get_read_state(did, convo_id)
-            .expect("initial get")
-            .is_none());
+        assert!(
+            mgr.get_read_state(did, convo_id)
+                .expect("initial get")
+                .is_none()
+        );
 
         let r5 = mgr
             .advance_read_state(did, convo_id, 5)
@@ -3232,17 +3387,262 @@ mod tests {
     }
 
     #[test]
-    fn tauri_keystore_fails_closed_when_os_keyring_unavailable() {
-        let store = TauriKeyStore::new_simulated_unavailable("Secret Service locked");
+    fn desktop_keystore_fails_closed_when_os_keyring_unavailable() {
+        let store = DesktopKeyStore::new_simulated_unavailable("Secret Service locked");
         let err = store
             .load_or_create_db_key("a".repeat(64))
             .expect_err("locked OS keyring must fail closed without RAM fallback");
         assert!(err.to_string().contains("refusing ephemeral fallback"));
-        assert!(store
-            .store_signature_keypair("key-1".to_string(), vec![1u8; 32])
-            .is_err());
+        assert!(
+            store
+                .store_signature_keypair("key-1".to_string(), vec![1u8; 32])
+                .is_err()
+        );
         assert!(store.load_signature_keypair("key-1".to_string()).is_err());
         assert!(store.delete_account_keys("a".repeat(64)).is_err());
+    }
+
+    fn seed_v1_sqlcipher_db(db_path: &Path, db_key: &[u8; 32]) {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir catbird-mls");
+        }
+        let key_spec = catbird_mls::storage::driver_native::derive_sqlcipher_96hex_key_spec(db_key);
+        let conn = rusqlite::Connection::open(db_path).expect("open v1 db");
+        conn.execute_batch(&format!(
+            "PRAGMA key = \"{key_spec}\";\n\
+             PRAGMA cipher_plaintext_header_size = 32;\n\
+             PRAGMA journal_mode = WAL;\n"
+        ))
+        .expect("configure sqlcipher");
+        conn.execute_batch(catbird_mls::storage::schema::UNIFIED_SCHEMA_DDL)
+            .expect("init v1 unified schema");
+        conn.execute(
+            "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, ?2, 0)",
+            [catbird_mls::storage::schema::LOCAL_STATE_FORMAT_KEY, "1"],
+        )
+        .expect("stamp v1 format version");
+    }
+
+    #[test]
+    fn v1_db_triggers_single_clean_slate_reset_preserving_oauth_and_opt_in() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosv1resettest000001";
+        let did_hash = account_did_hash_hex(did).expect("did hash");
+
+        // Seed v1 DB, old .device UUIDv4, .enabled opt-in marker, and OAuth store files/key.
+        let old_db_key = [0x42u8; 32];
+        let old_signer_key = vec![0x99u8; 64];
+        let old_device_id = uuid::Uuid::new_v4().hyphenated().to_string();
+
+        let keystore = Arc::new(DesktopKeyStore::new_in_memory());
+        keystore
+            .write_secret(&format!("db-key:{did_hash}"), &old_db_key)
+            .expect("seed old db key");
+        keystore
+            .store_signature_keypair(format!("mls-signer:{did_hash}"), old_signer_key.clone())
+            .expect("seed old signer key");
+        // Sentinel simulating unrelated OAuth key material that must never be touched.
+        keystore
+            .write_secret("oauth_store_key", b"preserved-oauth-key")
+            .expect("seed oauth sentinel");
+
+        let db_path = tmp
+            .path()
+            .join("catbird-mls")
+            .join(format!("{did_hash}.db"));
+        seed_v1_sqlcipher_db(&db_path, &old_db_key);
+
+        let opt_dir = tmp.path().join("mls-opt-in");
+        std::fs::create_dir_all(&opt_dir).expect("mkdir mls-opt-in");
+        let enabled_path = opt_dir.join(format!("{did_hash}.enabled"));
+        let device_path = opt_dir.join(format!("{did_hash}.device"));
+        std::fs::write(&enabled_path, b"1").expect("seed .enabled");
+        std::fs::write(&device_path, old_device_id.as_bytes()).expect("seed old .device");
+
+        let oauth_dir = tmp.path().join("oauth");
+        std::fs::create_dir_all(&oauth_dir).expect("mkdir oauth");
+        let oauth_store_file = oauth_dir.join("catmos-desktop.enc");
+        std::fs::write(&oauth_store_file, b"encrypted-session").expect("seed oauth store");
+
+        let mgr = DesktopMlsManager::new_with_keystore_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::clone(&keystore),
+            true,
+        );
+
+        let client = mgr
+            .open_or_get_client(did)
+            .expect("v1 DB should trigger one clean-slate reset and reopen as v3");
+        assert_eq!(
+            mgr.open_attempts(),
+            2,
+            "open_or_get_client must retry at most once (initial open + 1 retry)"
+        );
+
+        // Verify reopened DB is format version 3 with active generation stamp.
+        let (fmt_ver, generation) = client
+            .db()
+            .read_tx(|tx| {
+                Ok((
+                    tx.get_account_meta(catbird_mls::storage::schema::LOCAL_STATE_FORMAT_KEY)?,
+                    tx.get_account_meta(catbird_mls::storage::schema::CHAT_DATA_GENERATION_KEY)?,
+                ))
+            })
+            .expect("read reopened account_meta");
+        assert_eq!(
+            fmt_ver.as_deref(),
+            Some("3"),
+            "reopened DB must be format version 3"
+        );
+        assert_eq!(
+            generation.as_deref(),
+            Some(catbird_mls::storage::schema::CHAT_DATA_GENERATION)
+        );
+
+        // Verify fresh UUIDv4 .device and rotated MLS keys.
+        let new_device_id = mgr
+            .current_device_id(did)
+            .expect("read new device id")
+            .expect("device id present");
+        assert_ne!(
+            new_device_id, old_device_id,
+            "clean-slate reset must mint a fresh UUIDv4 device ID"
+        );
+        let new_db_key = keystore
+            .read_secret(&format!("db-key:{did_hash}"))
+            .expect("read new db key")
+            .expect("new db key present");
+        assert_eq!(new_db_key.len(), 32);
+        assert_ne!(
+            new_db_key.as_slice(),
+            &old_db_key,
+            "clean-slate reset must replace old db-key"
+        );
+        assert!(
+            keystore
+                .load_signature_keypair(format!("mls-signer:{did_hash}"))
+                .expect("read signer key")
+                .is_none(),
+            "clean-slate reset must remove old sig:mls-signer key"
+        );
+
+        // Verify OAuth session & opt-in marker were completely preserved.
+        assert!(enabled_path.exists(), ".enabled opt-in marker must remain");
+        assert_eq!(
+            std::fs::read(&oauth_store_file).expect("read oauth store"),
+            b"encrypted-session"
+        );
+        assert_eq!(
+            keystore
+                .read_secret("oauth_store_key")
+                .expect("read oauth sentinel")
+                .as_deref(),
+            Some(b"preserved-oauth-key".as_slice())
+        );
+    }
+
+    #[test]
+    fn v1_reset_fails_closed_without_wiping_oauth_or_looping_when_keyring_unavailable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosv1lockedkey000001";
+        let did_hash = account_did_hash_hex(did).expect("did hash");
+
+        let old_db_key = [0x55u8; 32];
+        let db_path = tmp
+            .path()
+            .join("catbird-mls")
+            .join(format!("{did_hash}.db"));
+        seed_v1_sqlcipher_db(&db_path, &old_db_key);
+
+        let opt_dir = tmp.path().join("mls-opt-in");
+        std::fs::create_dir_all(&opt_dir).expect("mkdir mls-opt-in");
+        let enabled_path = opt_dir.join(format!("{did_hash}.enabled"));
+        let device_path = opt_dir.join(format!("{did_hash}.device"));
+        let old_device_id = uuid::Uuid::new_v4().hyphenated().to_string();
+        std::fs::write(&enabled_path, b"1").expect("seed .enabled");
+        std::fs::write(&device_path, old_device_id.as_bytes()).expect("seed .device");
+
+        let oauth_dir = tmp.path().join("oauth");
+        std::fs::create_dir_all(&oauth_dir).expect("mkdir oauth");
+        let oauth_store_file = oauth_dir.join("catmos-desktop.enc");
+        std::fs::write(&oauth_store_file, b"encrypted-session").expect("seed oauth store");
+
+        // Case 1: Keyring locked on open — fails closed immediately without retry or file wipes.
+        let locked_store = Arc::new(DesktopKeyStore::new_simulated_unavailable("locked"));
+        let mgr_locked = DesktopMlsManager::new_with_keystore_for_testing(
+            tmp.path().to_path_buf(),
+            locked_store,
+            true,
+        );
+        let err = mgr_locked
+            .open_or_get_client(did)
+            .err()
+            .expect("locked keyring must fail closed");
+        assert!(
+            err.to_ascii_lowercase().contains("keyring"),
+            "error must mention keyring: {err}"
+        );
+        assert!(
+            mgr_locked.open_attempts() <= 1,
+            "locked keyring must not retry/loop (attempts={})",
+            mgr_locked.open_attempts()
+        );
+        assert!(db_path.exists());
+        assert!(enabled_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&device_path).expect("read .device"),
+            old_device_id
+        );
+        assert_eq!(
+            std::fs::read(&oauth_store_file).expect("read oauth store"),
+            b"encrypted-session"
+        );
+
+        // Case 2: Keyring readable on initial open (so v1 triggers LocalStateFormatUnsupported),
+        // then refuses writes during clean-slate reset — must fail closed BEFORE deleting DB,
+        // .device, .enabled, or OAuth files and retry 0 times.
+        let mut seeded_keys = HashMap::new();
+        seeded_keys.insert(format!("db-key:{did_hash}"), old_db_key.to_vec());
+        seeded_keys.insert(format!("sig:mls-signer:{did_hash}"), vec![0x77u8; 64]);
+        seeded_keys.insert(
+            "oauth_store_key".to_string(),
+            b"preserved-oauth-key".to_vec(),
+        );
+        let write_locked_store = Arc::new(DesktopKeyStore::new_simulated_write_unavailable(
+            seeded_keys,
+            "locked during reset",
+        ));
+        let mgr_write_locked = DesktopMlsManager::new_with_keystore_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::clone(&write_locked_store),
+            true,
+        );
+        let err = mgr_write_locked
+            .open_or_get_client(did)
+            .err()
+            .expect("write-locked keyring during v1 reset must fail closed");
+        assert!(
+            err.to_ascii_lowercase().contains("keyring"),
+            "error must mention keyring: {err}"
+        );
+        assert_eq!(
+            mgr_write_locked.open_attempts(),
+            1,
+            "write-locked keyring must fail before retrying open"
+        );
+        assert!(
+            db_path.exists(),
+            "v1 DB must not be deleted when keyring write fails"
+        );
+        assert!(enabled_path.exists(), ".enabled marker must remain");
+        assert_eq!(
+            std::fs::read_to_string(&device_path).expect("read .device"),
+            old_device_id
+        );
+        assert_eq!(
+            std::fs::read(&oauth_store_file).expect("read oauth store"),
+            b"encrypted-session"
+        );
     }
 
     #[test]
@@ -3272,7 +3672,7 @@ mod tests {
     }
 
     #[test]
-    fn tauri_transport_reuses_pooled_keepalive_connections_across_sequential_calls() {
+    fn desktop_transport_reuses_pooled_keepalive_connections_across_sequential_calls() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3310,7 +3710,7 @@ mod tests {
             }
         });
 
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         // First 2 requests from a plain thread, next 2 from inside an active Tokio runtime.
         for i in 0..2usize {
             let resp = transport
@@ -3412,7 +3812,8 @@ mod tests {
     }
 
     #[test]
-    fn tauri_transport_warm_send_service_auth_is_single_use_and_respects_opt_in_and_invalidation() {
+    fn desktop_transport_warm_send_service_auth_is_single_use_and_respects_opt_in_and_invalidation()
+    {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3446,7 +3847,8 @@ mod tests {
 
         // ctl #2: Un-opted-in accounts must NEVER mint service tokens on warmSendServiceAuth.
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mgr = TauriMlsManager::new(tmp.path().to_path_buf());
+        let (event_tx, _) = broadcast::channel(16);
+        let mgr = DesktopMlsManager::new(tmp.path().to_path_buf(), event_tx);
         let opt_out_calls = Arc::new(AtomicUsize::new(0));
         mgr.set_account_did(Some("did:plc:alicewarmtest00000000001".to_string()));
         mgr.set_account_auth(Some((
@@ -3455,7 +3857,7 @@ mod tests {
                 calls: opt_out_calls.clone(),
             }),
         )));
-        let opted_out_res = tauri_http_runtime()
+        let opted_out_res = desktop_http_runtime()
             .block_on(mgr.warm_send_service_auth("did:plc:alicewarmtest00000000001"))
             .expect("warm_send_service_auth on opted-out account");
         assert!(!opted_out_res);
@@ -3488,7 +3890,7 @@ mod tests {
         });
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let transport = TauriTransport::new(None);
+        let transport = DesktopTransport::new(None);
         let ds_url = format!("http://{addr}");
         transport.configure_endpoints(
             "https://pds.example.test",
@@ -3501,12 +3903,16 @@ mod tests {
         })));
 
         // Warm + duplicate warm (<30s) -> exactly 1 service_token call.
-        assert!(tauri_http_runtime()
-            .block_on(transport.warm_send_service_auth_async())
-            .unwrap());
-        assert!(tauri_http_runtime()
-            .block_on(transport.warm_send_service_auth_async())
-            .unwrap());
+        assert!(
+            desktop_http_runtime()
+                .block_on(transport.warm_send_service_auth_async())
+                .unwrap()
+        );
+        assert!(
+            desktop_http_runtime()
+                .block_on(transport.warm_send_service_auth_async())
+                .unwrap()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let send_req = || PlatformHttpRequest {
@@ -3538,9 +3944,11 @@ mod tests {
         );
 
         // Account change immediately invalidates any staged warm token.
-        assert!(tauri_http_runtime()
-            .block_on(transport.warm_send_service_auth_async())
-            .unwrap());
+        assert!(
+            desktop_http_runtime()
+                .block_on(transport.warm_send_service_auth_async())
+                .unwrap()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         transport.set_account_did(Some("did:plc:bobwarmtest0000000000002".to_string()));
         assert!(transport.warm_send_auth.lock().unwrap().is_none());

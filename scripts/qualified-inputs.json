@@ -1,18 +1,26 @@
 {
-  "sources": {
-    "catbird-mls": "e413ad287bce20eab478592526c75c8e67155e24",
-    "catbird-mls-web": "7777c23dcb5681a0b15b217e42dd17d238565eb1",
-    "catbird-atproto": "8089d162141807a62887bf76c93943dc2de78808",
-    "labyrinth": "c1885b97e26b6309ed33a8de3481c8a88d983c9c",
-    "Petrel": "0e6e0af40d13d0e5961434b94b120fba45bb3251",
-    "PetrelCatbird": "517014dc51bab44dc5e6db959269205ca1bf8612"
+  "desktop": {
+    "sources": {
+      "catbird-mls": "8afb4a2f980d34e611ee224a6c44a0a95500c396",
+      "catbird-atproto": "7d447c5e792f75066d8cc602fbc031d3709d6be0",
+      "labyrinth": "7ad95a9377639fdf16d98b5523077114d1b0b8d3",
+      "Petrel": "2087fcbac06b77adaadf316750ae376260d2aed0",
+      "PetrelCatbird": "36e08ff2270b1d47f177c00d418f394f32af70b1"
+    },
+    "sha256": {
+      "Cargo.lock": "a93e83484e8ed4c09b82a0fe4781e3993a578519554e270ba509fae7cf6f84f8"
+    }
   },
-  "sha256": {
-    "src-tauri/Cargo.lock": "8e00ce8ed80b81436276e96ba37f0ac98a151db2080bbf8252c2f48bda54f795",
-    "package-lock.json": "2fb26658d64a5cd7343c207579c274c2863d188030cb02aec414c131096b7034",
-    "../catbird-mls-web/pkg/catbird_mls_web.js": "94286426994048970c7b5a613b0a0ff5539b23f2e2156ffd1b60f5b206355a81",
-    "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "e263d7fb69e8bb3e1ca324a97dd5595a5d11ec6f8490ccd28bc72fbb69807505",
-    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "98144824816665b0340c3f4163aa1c3ea2f8071c61e251673a3389cb4f077fed",
-    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts": "063199e9c745296d5633517c0756bab2b90270646a0a405d780f4717d4bf731b"
+  "web": {
+    "sources": {
+      "catbird-mls-web": "7777c23dcb5681a0b15b217e42dd17d238565eb1"
+    },
+    "sha256": {
+      "package-lock.json": "2fb26658d64a5cd7343c207579c274c2863d188030cb02aec414c131096b7034",
+      "../catbird-mls-web/pkg/catbird_mls_web.js": "94286426994048970c7b5a613b0a0ff5539b23f2e2156ffd1b60f5b206355a81",
+      "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "e263d7fb69e8bb3e1ca324a97dd5595a5d11ec6f8490ccd28bc72fbb69807505",
+      "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "98144824816665b0340c3f4163aa1c3ea2f8071c61e251673a3389cb4f077fed",
+      "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts": "063199e9c745296d5633517c0756bab2b90270646a0a405d780f4717d4bf731b"
+    }
   }
 }

@@ -6,7 +6,7 @@
 //! `petrel-oauth-server-example` and `petrel-cab-server`. Without it the test
 //! reports that it was skipped.
 
-use std::future::{ready, Future};
+use std::future::{Future, ready};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -21,8 +21,8 @@ use petrel::rt::BoxFuture;
 use petrel::storage::{MemorySecretStore, SessionStore};
 use petrel_core::{Did, Handle};
 use petrel_e2e::{
-    headless_approve, CabClient, ExampleServer, FakePlc, ServerBins, CAB_CLIENT_ID, CAB_REDIRECT,
-    DEMO_DID, DEMO_HANDLE, DEMO_SCOPE,
+    CAB_CLIENT_ID, CAB_REDIRECT, CabClient, DEMO_DID, DEMO_HANDLE, DEMO_SCOPE, ExampleServer,
+    FakePlc, ServerBins, headless_approve,
 };
 
 use super::{DesktopAuth, SessionSigner};
@@ -125,8 +125,8 @@ async fn desktop_sign_in_through_a_client_assertion_backend() {
         .expect("approve the sign-in on the Swift server");
     let query = callback.query().expect("callback query").to_owned();
     assert_eq!(
-        crate::commands::classify_callback_query(&query, &flow.state),
-        crate::commands::CallbackQuery::Answer { denied: false }
+        crate::service::classify_callback_query(&query, &flow.state),
+        crate::service::CallbackQuery::Answer { denied: false }
     );
     let signed_in = auth.finish_login(&query).await.unwrap();
     assert_eq!(signed_in.did, DEMO_DID);

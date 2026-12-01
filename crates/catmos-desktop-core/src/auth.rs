@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response};
 use petrel::identity::{HickoryResolver, IdentityOptions, IdentityResolver};
@@ -50,7 +50,8 @@ const EXTRA_SCOPES: [&str; 2] = [
 ];
 
 /// The whole scope Catmos asks for at sign-in. `static/oauth/client-metadata.json`
-/// must declare exactly this string; a test holds the two together.
+/// must declare every token requested here (plus legacy `blue.catbird.labyrinth.*`
+/// tokens for the untouched web client); a test holds the two together.
 pub(crate) fn oauth_scope(delivery_service_did: &str) -> String {
     let mut scopes: Vec<String> = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
@@ -549,14 +550,47 @@ mod tests {
     #[test]
     fn published_client_metadata_declares_the_requested_scope() {
         let metadata: serde_json::Value =
-            serde_json::from_str(include_str!("../../static/oauth/client-metadata.json")).unwrap();
-        assert_eq!(metadata["scope"], oauth_scope(HOME_DS));
+            serde_json::from_str(include_str!("../../../static/oauth/client-metadata.json"))
+                .unwrap();
+        let declared_raw = metadata["scope"]
+            .as_str()
+            .expect("client-metadata.json scope string");
+        let declared: Vec<&str> = declared_raw.split_ascii_whitespace().collect();
+        let declared_set: std::collections::HashSet<&str> = declared.iter().copied().collect();
+        assert_eq!(
+            declared.len(),
+            declared_set.len(),
+            "client-metadata.json scope must not contain duplicate tokens"
+        );
+        assert_eq!(declared.first().copied(), Some("atproto"));
+        assert!(!declared_set.contains("transition:generic"));
+
+        let requested = oauth_scope(HOME_DS);
+        let requested_set: std::collections::HashSet<&str> =
+            requested.split_ascii_whitespace().collect();
+        for scope in &requested_set {
+            assert!(
+                declared_set.contains(scope),
+                "client-metadata.json is missing required desktop scope `{scope}`"
+            );
+        }
+        // Any extra declared tokens beyond the desktop set must only be the legacy
+        // `blue.catbird.labyrinth.*` tokens kept for the untouched web client.
+        for extra in declared_set.difference(&requested_set) {
+            assert!(
+                extra.contains("blue.catbird.labyrinth."),
+                "unexpected undeclared extra scope in client-metadata.json: `{extra}`"
+            );
+        }
+
         assert_eq!(metadata["client_id"], DEFAULT_CLIENT_ID);
-        assert!(metadata["redirect_uris"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|uri| uri == DEFAULT_REDIRECT_URI));
+        assert!(
+            metadata["redirect_uris"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|uri| uri == DEFAULT_REDIRECT_URI)
+        );
         assert_eq!(
             metadata["jwks_uri"],
             format!("{DEFAULT_CAB_URL}/.well-known/jwks.json")
@@ -581,9 +615,11 @@ mod tests {
     #[test]
     fn scope_grants_only_the_delivery_service_and_drops_the_generic_grant() {
         let scope = oauth_scope(HOME_DS);
-        assert!(scope
-            .split(' ')
-            .any(|s| s == "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls"));
+        assert!(
+            scope
+                .split(' ')
+                .any(|s| s == "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls")
+        );
         assert!(!scope.contains("transition:generic"));
         assert!(scope.split(' ').next() == Some("atproto"));
     }

@@ -1,6 +1,6 @@
 name: Desktop sign-in
 
-# Builds the Tauri backend against its sibling checkouts and signs the desktop
+# Builds catmos-desktop-core against its sibling checkouts and signs the desktop
 # auth module in against Petrel's Swift OAuth example server and client
 # assertion backend (CAB), run locally in the job. The sign-in test fails
 # rather than skips here (PETREL_E2E_REQUIRED=1).
@@ -19,14 +19,15 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Sibling checkouts the backend builds against (src-tauri/Cargo.toml path
+  # Sibling checkouts the desktop workspace builds against (catmos/Cargo.toml path
   # dependencies). Move these together when a dependency changes.
-  PETREL_REF: 0e6e0af40d13d0e5961434b94b120fba45bb3251
-  PETREL_CATBIRD_REF: 517014dc51bab44dc5e6db959269205ca1bf8612
-  CATBIRD_MLS_REF: e413ad287bce20eab478592526c75c8e67155e24
-  CATBIRD_ATPROTO_REF: 8089d162141807a62887bf76c93943dc2de78808
-  LABYRINTH_REF: c1885b97e26b6309ed33a8de3481c8a88d983c9c
+  PETREL_REF: 2087fcbac06b77adaadf316750ae376260d2aed0
+  PETREL_CATBIRD_REF: 36e08ff2270b1d47f177c00d418f394f32af70b1
+  CATBIRD_MLS_REF: 8afb4a2f980d34e611ee224a6c44a0a95500c396
+  CATBIRD_ATPROTO_REF: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+  LABYRINTH_REF: 7ad95a9377639fdf16d98b5523077114d1b0b8d3
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  LIBOPUS_NO_PKG: '1'
 
 jobs:
   rust:
@@ -47,14 +48,12 @@ jobs:
       GIT_HTTP_LOW_SPEED_TIME: '60'
     steps:
       - name: Install system dependencies
-        # The Swift image ships without the Tauri (WebKitGTK) and SQLCipher
-        # build dependencies. Same resolver retry as Petrel's Rust workflow.
+        # Pure-Rust catmos-desktop-core needs zero WebKitGTK / GTK3 / libsoup /
+        # appindicator / libsecret headers; only C/CMake/OpenSSL + Python 3.
         run: |
           for attempt in 1 2 3 4 5 6; do
             if apt-get update && apt-get install -y --no-install-recommends \
-                build-essential cmake curl git pkg-config libssl-dev \
-                libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-                libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev libglib2.0-dev; then
+                build-essential cmake curl git pkg-config libssl-dev python3; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 15))s"
@@ -114,21 +113,24 @@ jobs:
           path: |
             ${{ env.CARGO_HOME }}/registry
             ${{ env.CARGO_HOME }}/git
-            catmos/src-tauri/target
-          key: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
-          restore-keys: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
+            catmos/target
+          key: desktop-auth-${{ hashFiles('catmos/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
+          restore-keys: desktop-auth-${{ hashFiles('catmos/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
+      - name: Verify qualified desktop inputs
+        working-directory: catmos
+        run: python3 scripts/verify-qualified-inputs.py --target desktop
       - name: Check formatting
-        working-directory: catmos/src-tauri
+        working-directory: catmos
         run: cargo fmt --check
       - name: Run the backend tests, including desktop sign-in
-        working-directory: catmos/src-tauri
-        run: cargo test --locked --lib
+        working-directory: catmos
+        run: cargo test --locked -p catmos-desktop-core --lib
       - name: Confirm the sign-in test ran
         # The test reports "skipped" instead of failing when the servers are
         # missing; PETREL_E2E_REQUIRED turns that into a failure, and this
         # step checks the test name ran at all.
-        working-directory: catmos/src-tauri
+        working-directory: catmos
         run: |
-          cargo test --locked --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
+          cargo test --locked -p catmos-desktop-core --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
           grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' sign-in.log
           ! grep -q '^skipped' sign-in.log

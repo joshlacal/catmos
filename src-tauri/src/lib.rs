@@ -1,112 +1,43 @@
-mod auth;
-mod commands;
-pub mod mls;
-#[cfg(test)]
-#[rustfmt::skip]
-#[path = "../../../catbird-mls/tests/support/native_archive_auth.rs"]
-pub(crate) mod native_archive_auth;
-mod native_keyring;
-mod recovery;
+//! Thin Tauri 2 adapter forwarding IPC commands and [`DesktopEvent`]s to
+//! `catmos-desktop-core`.
 
-use std::collections::HashMap;
+mod commands;
+
 use std::sync::{Arc, RwLock};
 
-use tauri::Manager;
-use tokio::sync::Mutex;
+use catmos_desktop_core::{
+    resolve_data_dir, BrowserOpener, DesktopEngine, DesktopEvent, SystemBrowserOpener,
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_shell::ShellExt;
 
-fn resolve_data_dir() -> std::path::PathBuf {
-    #[cfg(target_os = "android")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home).join("files").join("catmos");
-        }
-        return std::path::PathBuf::from("/data/local/tmp").join("catmos");
-    }
-
-    if let Some(path) = dirs::data_local_dir() {
-        return path.join("catmos");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return std::path::PathBuf::from(home).join(".catmos");
-    }
-    std::env::temp_dir().join("catmos")
+struct TauriBrowserOpener {
+    app_handle: RwLock<Option<AppHandle>>,
 }
 
-/// Per-conversation or global sync subscription handle.
-pub struct WsHandle {
-    pub shutdown: tokio::sync::watch::Sender<bool>,
-}
-
-impl WsHandle {
-    pub(crate) fn owns(&self, sender: &tokio::sync::watch::Sender<bool>) -> bool {
-        self.shutdown.same_channel(sender)
-    }
-}
-
-pub struct AppState {
-    pub mls_manager: Arc<mls::TauriMlsManager>,
-    /// DID of the signed-in account.
-    pub(crate) session_did: RwLock<Option<String>>,
-    /// The OAuth client, opened on first use because it needs the OS keyring.
-    auth: std::sync::Mutex<Option<Arc<auth::DesktopAuth>>>,
-    pub ws_handles: Arc<Mutex<HashMap<String, WsHandle>>>,
-    pub kp_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub sync_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub data_dir: std::path::PathBuf,
-    /// Bumped whenever a pending desktop sign-in stops being the current one:
-    /// a new sign-in, Cancel, or sign-out. A flow only finishes, emits or
-    /// activates its account while the generation it started with is current.
-    pub(crate) login_generation: tokio::sync::watch::Sender<u64>,
-    /// Held while a flow checks that it is current and activates its account,
-    /// and while Cancel or sign-out invalidates it, so the two cannot interleave.
-    pub(crate) login_gate: Mutex<()>,
-    /// Held by a flow from its last currency check through the token exchange
-    /// and any cleanup, so a replaced flow's cleanup never runs after the flow
-    /// that replaced it has stored a session for the same account.
-    pub(crate) login_completion: Mutex<()>,
-}
-
-impl AppState {
-    /// Makes any pending desktop sign-in stale. The caller holds `login_gate`
-    /// when the invalidation must not race an activation.
-    pub(crate) fn invalidate_pending_login(&self) -> u64 {
-        self.login_generation
-            .send_modify(|generation| *generation += 1);
-        *self.login_generation.borrow()
-    }
-
-    pub(crate) fn set_session_did(&self, did: String) {
-        if let Ok(mut guard) = self.session_did.write() {
-            *guard = Some(did);
+impl TauriBrowserOpener {
+    fn new() -> Self {
+        Self {
+            app_handle: RwLock::new(None),
         }
     }
 
-    pub(crate) fn clear_session_auth(&self) {
-        if let Ok(mut guard) = self.session_did.write() {
-            *guard = None;
+    fn set_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.write() {
+            *guard = Some(handle);
         }
     }
+}
 
-    pub(crate) fn current_did(&self) -> Option<String> {
-        self.session_did.read().ok().and_then(|g| g.clone())
-    }
-
-    /// The desktop OAuth client. Fails, without signing anyone out, while
-    /// the OS keyring cannot be reached.
-    pub(crate) fn auth(&self) -> Result<Arc<auth::DesktopAuth>, String> {
-        let mut guard = self
-            .auth
-            .lock()
-            .map_err(|_| "sign-in state is unavailable".to_string())?;
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
+impl BrowserOpener for TauriBrowserOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        if let Ok(guard) = self.app_handle.read() {
+            if let Some(app) = guard.as_ref() {
+                #[allow(deprecated)]
+                return app.shell().open(url, None).map_err(|e| e.to_string());
+            }
         }
-        let opened = Arc::new(auth::DesktopAuth::open(
-            &self.data_dir,
-            &mls::TauriMlsManager::home_ds_did(),
-        )?);
-        *guard = Some(Arc::clone(&opened));
-        Ok(opened)
+        SystemBrowserOpener.open_url(url)
     }
 }
 
@@ -123,23 +54,12 @@ pub fn run() {
         )
     });
 
-    let mls_manager = Arc::new(mls::TauriMlsManager::new(data_dir.clone()));
-    let app_state = AppState {
-        mls_manager,
-        session_did: RwLock::new(None),
-        auth: std::sync::Mutex::new(None),
-        ws_handles: Arc::new(Mutex::new(HashMap::new())),
-        kp_monitor: Mutex::new(None),
-        sync_loop: Mutex::new(None),
-        data_dir,
-        login_generation: tokio::sync::watch::Sender::new(0),
-        login_gate: Mutex::new(()),
-        login_completion: Mutex::new(()),
-    };
+    let browser = Arc::new(TauriBrowserOpener::new());
+    let engine = DesktopEngine::new(data_dir, Arc::clone(&browser) as Arc<dyn BrowserOpener>);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(app_state)
+        .manage(engine)
         .invoke_handler(tauri::generate_handler![
             commands::start_login,
             commands::cancel_login,
@@ -213,10 +133,51 @@ pub fn run() {
             commands::labyrinth_clear_circle_acl_tombstone,
             commands::labyrinth_list_circle_owner_states,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
-            let state = app.state::<AppState>();
-            state.mls_manager.attach_app_handle(app_handle);
+            browser.set_app_handle(app_handle.clone());
+            let mut rx = app.state::<Arc<DesktopEngine>>().subscribe_events();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(DesktopEvent::OAuthSignedIn(resp)) => {
+                            let _ = app_handle.emit("oauth-signed-in", &resp);
+                        }
+                        Ok(DesktopEvent::OAuthError(err)) => {
+                            let _ = app_handle.emit("oauth-error", &err);
+                        }
+                        Ok(DesktopEvent::IncomingMessage(msg)) => {
+                            let _ = app_handle.emit("mls-incoming-message", &msg);
+                        }
+                        Ok(DesktopEvent::RefreshGroup { conversation_id }) => {
+                            let _ = app_handle.emit("mls-refresh-group", &conversation_id);
+                        }
+                        Ok(DesktopEvent::PlatformChange(event)) => {
+                            let _ = app_handle.emit("mls://platform-change", &event);
+                        }
+                        Ok(DesktopEvent::ConnectionStatus(status)) => {
+                            let _ = app_handle.emit("mls-connection-status", &status);
+                        }
+                        Ok(DesktopEvent::Reaction(ev)) => {
+                            let _ = app_handle.emit("mls-reaction", &ev);
+                        }
+                        Ok(DesktopEvent::Typing(ev)) => {
+                            let _ = app_handle.emit("mls-typing", &ev);
+                        }
+                        Ok(DesktopEvent::GroupReset(ev)) => {
+                            let _ = app_handle.emit("mls-group-reset", &ev);
+                        }
+                        Ok(DesktopEvent::QuarantineEntered(ev)) => {
+                            let _ = app_handle.emit("mls-quarantine-entered", &ev);
+                        }
+                        Ok(DesktopEvent::QuarantineCleared(ev)) => {
+                            let _ = app_handle.emit("mls-quarantine-cleared", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())

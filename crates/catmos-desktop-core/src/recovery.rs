@@ -126,7 +126,7 @@ pub(crate) fn parse_category(error: &str) -> RecoveryCategory {
 
 #[cfg(test)]
 mod tests {
-    use super::{actionable_error, classify_error, parse_category, RecoveryCategory};
+    use super::{RecoveryCategory, actionable_error, classify_error, parse_category};
 
     #[test]
     fn categories_map_to_one_recoverable_action() {
