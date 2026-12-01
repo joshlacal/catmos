@@ -277,6 +277,57 @@ describe('ensureChatEnrolled state matrix', () => {
 		assert.equal(result.state, 'needs_restore');
 	});
 
+	it('a pending device with no other device to approve it is told to unlock or start fresh', async () => {
+		const own = '11111111-1111-4111-8111-111111111111';
+		installWorker({
+			spaces: true,
+			enroll: async () => ({ ...STATUS, active_device_ids: [], current_device_id: own }),
+			extra: {
+				labyrinthStatus: (async () => ({
+					...STATUS,
+					active_device_ids: [],
+					current_device_id: own
+				})) as unknown as WorkerApi['labyrinthStatus'],
+				isDevicePendingApproval: (async () => true) as unknown as WorkerApi['isDevicePendingApproval'],
+				listRegisteredDevices: (async () => [
+					{ device_id: own, status: 'pending_approval', pending_approval: true, is_current_device: true },
+					// A signed-out (revoked) earlier device is listed too and cannot approve.
+					{ device_id: '33333333-3333-4333-8333-333333333333', status: 'revoked' }
+				]) as unknown as WorkerApi['listRegisteredDevices']
+			}
+		});
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'needs_restore');
+		assert.equal(result.approverAvailable, false);
+		assert.match(result.message ?? '', /sign out and sign back in/i);
+		assert.doesNotMatch(result.message ?? '', /found an encrypted backup/i);
+	});
+
+	it('a pending device with an active sibling is asked to approve from it', async () => {
+		const own = '11111111-1111-4111-8111-111111111111';
+		const sibling = '22222222-2222-4222-8222-222222222222';
+		installWorker({
+			spaces: true,
+			enroll: async () => ({ ...STATUS, active_device_ids: [sibling], current_device_id: own }),
+			extra: {
+				labyrinthStatus: (async () => ({
+					...STATUS,
+					active_device_ids: [sibling],
+					current_device_id: own
+				})) as unknown as WorkerApi['labyrinthStatus'],
+				isDevicePendingApproval: (async () => true) as unknown as WorkerApi['isDevicePendingApproval'],
+				listRegisteredDevices: (async () => [
+					{ device_id: own, status: 'pending_approval', pending_approval: true, is_current: true },
+					{ device_id: sibling, status: 'dormant' }
+				]) as unknown as WorkerApi['listRegisteredDevices']
+			}
+		});
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'needs_restore');
+		assert.equal(result.approverAvailable, true);
+		assert.match(result.message ?? '', /approve this one/i);
+	});
+
 	it('a device already enrolled before this sign-in skips the welcome flow (flag backfilled)', async () => {
 		setMlsOptedInForDid(DID, true);
 		installWorker({ spaces: true });

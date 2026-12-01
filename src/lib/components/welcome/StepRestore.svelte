@@ -10,11 +10,14 @@
 	let {
 		did,
 		passkeyOffered,
+		approverAvailable = true,
 		onNext,
 		onSignOut
 	}: {
 		did: string;
 		passkeyOffered: boolean;
+		/** Another device on the account can approve this one. False hides pairing. */
+		approverAvailable?: boolean;
 		onNext: () => void;
 		onSignOut?: () => void;
 	} = $props();
@@ -46,10 +49,19 @@
 
 <div class="wl-step wl-rise">
 	<div class="wl-head">
-		<h1 class="wl-title" tabindex="-1" data-step-heading>Welcome back</h1>
-		<p class="wl-lede">
-			Your chats are backed up. Unlock them on this device to pick up where you left off.
-		</p>
+		{#if approverAvailable}
+			<h1 class="wl-title" tabindex="-1" data-step-heading>Approve this device</h1>
+			<p class="wl-lede">
+				Catbird Chat is set up on another of your devices. Approve this one from there, or unlock
+				your backup with your recovery code.
+			</p>
+		{:else}
+			<h1 class="wl-title" tabindex="-1" data-step-heading>Unlock your chats</h1>
+			<p class="wl-lede">
+				This account used Catbird Chat on a device that is now signed out. If you saved a recovery
+				code or set up a passkey, use it to unlock your backup here.
+			</p>
+		{/if}
 	</div>
 
 	{#if busy}
@@ -61,6 +73,12 @@
 
 	{#if mode === 'choose'}
 		<div class="wl-actions">
+			{#if approverAvailable}
+				<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('pair')}>
+					<Icon name="users" size={20} />
+					<span>Approve from another device<small>Pair with a device you already use</small></span>
+				</button>
+			{/if}
 			{#if passkeyOffered}
 				<button
 					type="button"
@@ -76,14 +94,19 @@
 				<Icon name="lock" size={20} />
 				<span>Enter recovery code<small>The 40-character code you saved</small></span>
 			</button>
-			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('pair')}>
-				<Icon name="users" size={20} />
-				<span>Pair with another device<small>Link with a device you already use</small></span>
-			</button>
 			{#if onSignOut}
-				<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={onSignOut}>
-					Sign out
-				</button>
+				{#if approverAvailable}
+					<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={onSignOut}>
+						Sign out
+					</button>
+				{:else}
+					<button type="button" class="wl-choice" disabled={busy} onclick={onSignOut}>
+						<Icon name="refresh" size={20} />
+						<span
+							>Start fresh<small>Never set up a backup? Sign out, then sign back in</small></span
+						>
+					</button>
+				{/if}
 			{/if}
 		</div>
 	{:else if mode === 'code'}
