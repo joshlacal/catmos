@@ -2146,9 +2146,14 @@ export async function enableMlsAndEnroll(
 		throw new Error(gate.message);
 	}
 	cancelDeviceRecordRetry();
+	// Sign-out moves the epoch on and clears the marker before it retires and wipes this
+	// device; an enrollment that finishes after that must not write the marker back.
+	const epoch = getEnrollmentEpoch();
+	const signedOutSince = (): boolean => getEnrollmentEpoch() !== epoch;
 	try {
 		const w = await ensureUnifiedBrowserClientOpen(accountDid);
 		await w.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
+		if (signedOutSince()) throw new StaleEnrollmentError();
 		// The marker means "enrolled on this browser", and a set marker skips enrollment on the
 		// next load. Write it only once enrollment has succeeded: a tab closed mid-enrollment
 		// must leave it unset so the next load enrolls again (enrollDevice resumes a half-done
@@ -2158,6 +2163,7 @@ export async function enableMlsAndEnroll(
 		await w.startBackgroundTasks(30_000);
 		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
 	} catch (err) {
+		if (signedOutSince()) throw err;
 		// The chat service already holds this device: dropping the opt-in would strand it there
 		// with no PDS record, and phone approval would keep failing. Keep it and keep retrying.
 		if (await deviceRecordPending(accountDid)) {

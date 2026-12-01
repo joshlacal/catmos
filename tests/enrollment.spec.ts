@@ -210,6 +210,27 @@ describe('ensureChatEnrolled state matrix', () => {
 		assert.equal(isMlsOptedInForDid(DID), true);
 	});
 
+	it('an enrollment that finishes after sign-out does not write the marker back', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		let entered!: () => void;
+		const inEnroll = new Promise<void>((r) => (entered = r));
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				entered();
+				await gate;
+				return STATUS;
+			}
+		});
+		const flight = ensureChatEnrolled(DID, FULL);
+		await inEnroll;
+		await logout();
+		release();
+		assert.equal((await flight).state, 'idle');
+		assert.equal(isMlsOptedInForDid(DID), false, 'sign-out cleared the marker; a late success must not restore it');
+	});
+
 	it('a first enrollment cut off by a reload enrolls again on the next load', async () => {
 		// First load: the tab goes away while the device is being registered.
 		let entered!: () => void;
