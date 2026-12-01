@@ -78,6 +78,7 @@ import {
 } from './stores/enrollment.ts';
 import { setWelcomeDone } from './onboarding.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -2358,12 +2359,29 @@ function forgetChatEnrollment(did: string): void {
 
 /** Publishes `next` unless the store was reset (sign-out) or moved to another DID meanwhile. */
 function publishEnrollment(next: ChatEnrollment): ChatEnrollment {
-	if (getChatEnrollment().did === next.did) setChatEnrollment(next);
-	return next;
+	const normalized = scopeRefusalAsSignInAgain(next);
+	if (getChatEnrollment().did === normalized.did) setChatEnrollment(normalized);
+	return normalized;
+}
+
+/**
+ * An `error` whose message is the core's scope refusal is really "sign in again": republish it
+ * as `blocked_scopes`, whichever call produced it, so the raw refusal never reaches a screen.
+ */
+export function scopeRefusalAsSignInAgain(next: ChatEnrollment): ChatEnrollment {
+	if (next.state !== 'error' || !isScopeRefusal(next.message)) return next;
+	return {
+		did: next.did,
+		state: 'blocked_scopes',
+		message: SCOPE_REFUSAL_MESSAGE,
+		missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
+	};
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return humanizeWasmError(err);
+	return isWasmTrap(err)
+		? humanizeWasmError(err)
+		: userFacingError(err, 'We could not finish setting up Catbird Chat. Try again.');
 }
 
 const NEEDS_RESTORE_MESSAGE =
@@ -2557,13 +2575,13 @@ async function runEnrollment(
  * still means "sign in again to approve backups", so show the sign-in-again card, not an error.
  */
 export function enrollmentFailure(accountDid: string, err: unknown): ChatEnrollment {
-	const text = err instanceof Error ? err.message : String(err);
-	if (/Re-authentication is required to grant ATProto Spaces/i.test(text)) {
+	// Tauri IPC rejects with the bare `Insufficient permissions: …` string, the browser worker
+	// with an Error: `isScopeRefusal` reads both.
+	if (isScopeRefusal(err)) {
 		return {
 			did: accountDid,
 			state: 'blocked_scopes',
-			message:
-				'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.',
+			message: SCOPE_REFUSAL_MESSAGE,
 			missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
 		};
 	}
@@ -2789,10 +2807,14 @@ export async function revokeLabyrinthDevice(
 	return (await w.revokeLabyrinthDevice(targetDeviceId)) as LabyrinthRevocationOutcomeView;
 }
 
+/**
+ * catbird-mls `OtcInitiatedSession`, as both Tauri and the browser worker return it. It does not
+ * echo the six-digit code: the caller generated that code and must keep it.
+ */
 export interface LiveOtcInitiationView {
 	session_id_hex: string;
-	formatted_code: string;
-	six_digit_code: string;
+	expires_at_ms?: number;
+	initiator_mlkem768_ek_len?: number;
 }
 
 export interface ReadStateView {
