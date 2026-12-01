@@ -1,8 +1,8 @@
 /**
- * Labyrinth 1.1 & Spaces eligibility UI helpers (`I15`, `I16`, `ctl #2`, `modern-web-guidance: passkey-registration`).
+ * Labyrinth 1.1 & Spaces eligibility UI helpers (`I15`, `I16`, `modern-web-guidance: passkey-registration`).
  *
  * Enforces:
- * - `ctl #2`: Chat/Spaces off by default on fresh sign-in (zero DB opens, zero PDS/DS calls,
+ * - Enrolled-on-this-device marker: records that this browser profile finished enrolling for an account
  *   and zero KeyPackage uploads until explicit user opt-in).
  * - `I15`: Spaces-required gate (`pdsSupportsSpaces` + explicit Space & create-only repo scopes).
  * - WebAuthn capability probing, Passkey PRF assertion restore, and multi-device self-revoke guards.
@@ -85,8 +85,8 @@ function optInPrefKey(did: string): string {
 }
 
 /**
- * Returns `true` ONLY if the user has explicitly opted into encrypted Chat / Spaces
- * on this browser profile (`ctl #2`: always `false` on a fresh sign-in).
+ * Returns `true` ONLY once this device has finished enrolling for encrypted chat / Spaces
+ * on this browser profile (the enrolled-on-this-device marker; `false` until enrollment finishes).
  */
 export function isMlsOptedInForDid(
 	did: string,
@@ -337,7 +337,7 @@ export function evaluateSpacesGateForUi(
 			eligible: false,
 			missingScopes,
 			message:
-				'Your Personal Data Server (PDS) does not advertise ATProto Spaces support yet. Encrypted Chat and Labyrinth history require a Spaces-enabled PDS.'
+				"Your Bluesky server doesn't support ATProto Spaces yet. Catbird Chat keeps your encrypted backup in Spaces on your own server, so it needs a server with ATProto Spaces."
 		};
 	}
 
@@ -345,14 +345,14 @@ export function evaluateSpacesGateForUi(
 		return {
 			eligible: false,
 			missingScopes,
-			message: `Grant required OAuth scopes (${missingScopes.join(', ')}) to enable Spaces-backed encrypted Chat.`
+			message: 'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.'
 		};
 	}
 
 	return {
 		eligible: true,
 		missingScopes: [],
-		message: 'Your PDS supports ATProto Spaces and all Labyrinth OAuth scopes are active.'
+		message: 'Encrypted backup on ATProto Spaces is on.'
 	};
 }
 
@@ -370,7 +370,7 @@ export function resolveLabyrinthPasskeyRpId(
 		host.endsWith('.' + LABYRINTH_PASSKEY_RP_ID) ||
 		host === 'catmos.catbird.blue'
 	)) return LABYRINTH_PASSKEY_RP_ID;
-	throw new Error('Open Catmos in its supported web origin to use a recovery passkey, or use a recovery code here.');
+	throw new Error('Passkeys work in the Catbird Chat web app; on this device use a recovery code.');
 }
 
 export async function requireBackupEligiblePasskey(
@@ -384,11 +384,11 @@ export async function requireBackupEligiblePasskey(
 	// Registration also carries the attested credential data flag.
 	const requiredFlags = ceremony === 'registration' ? 0x4d : 0x0d;
 	if (!bytes || bytes.length < 37 || (bytes[32] & requiredFlags) !== requiredFlags) {
-		throw new Error('Use a backup-eligible passkey with user verification, or use a recovery code.');
+		throw new Error('Use a passkey that syncs across your devices, or use a recovery code.');
 	}
 	const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rpId)));
 	if (!rpHash.every((byte, index) => bytes[index] === byte)) {
-		throw new Error('The passkey belongs to a different recovery domain.');
+		throw new Error("This passkey wasn't made for Catbird Chat.");
 	}
 }
 
@@ -463,7 +463,7 @@ export async function performPasskeyPrfAssertion(params: {
 	})) as PublicKeyCredential | null;
 
 	if (!assertion) {
-		throw new Error('Passkey verification returned no credential.');
+		throw new Error("The passkey didn't respond. Try again.");
 	}
 
 	await requireBackupEligiblePasskey(
@@ -475,7 +475,7 @@ export async function performPasskeyPrfAssertion(params: {
 	const firstOut = ext.prf?.results?.first;
 	if (!firstOut) {
 		throw new Error(
-			'This authenticator did not return a 32-byte WebAuthn PRF output. Restore with your 40-character recovery code instead.'
+			"This passkey can't unlock your backup. Use your recovery code instead."
 		);
 	}
 
@@ -486,7 +486,7 @@ export async function performPasskeyPrfAssertion(params: {
 				? new Uint8Array(firstOut.buffer, firstOut.byteOffset, firstOut.byteLength)
 				: new Uint8Array(0);
 	if (prfOutput32.byteLength !== 32) {
-		throw new Error(`Invalid Passkey PRF output length (${prfOutput32.byteLength}); expected 32 bytes.`);
+		throw new Error("This passkey can't unlock your backup. Use your recovery code instead.");
 	}
 
 	return {
@@ -562,7 +562,7 @@ export function normalizeLabyrinthDeviceList(
 
 		byId.set(deviceId.toLowerCase(), {
 			deviceId,
-			deviceName: rawName || (isCurrent ? 'Current Browser / App' : `Device ${deviceId.slice(0, 8)}`),
+			deviceName: rawName || (isCurrent ? 'This device' : 'Another device'),
 			isCurrent,
 			status: lifecycle,
 			lastActiveAt,
@@ -579,7 +579,7 @@ export function normalizeLabyrinthDeviceList(
 		const isCurrent = isCurrentLabyrinthDevice(deviceId, currentDeviceId);
 		byId.set(key, {
 			deviceId,
-			deviceName: isCurrent ? 'Current Browser / App' : `Device ${deviceId.slice(0, 8)}`,
+			deviceName: isCurrent ? 'This device' : 'Another device',
 			isCurrent,
 			status: 'active',
 			lastActiveAt: null,
@@ -598,7 +598,7 @@ export function normalizeLabyrinthDeviceList(
 			deviceId,
 			deviceName:
 				existing?.deviceName ??
-				(isCurrent ? 'Current Browser / App' : `Device ${deviceId.slice(0, 8)}`),
+				(isCurrent ? 'This device' : 'Another device'),
 			isCurrent,
 			status: 'pending_approval',
 			lastActiveAt: existing?.lastActiveAt ?? null,
@@ -674,7 +674,7 @@ export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfil
 			syncedBatchCount,
 			totalBatchCount,
 			lastSyncedAt,
-			label: `Backfilling sibling Space history (${progress})`
+			label: `Backing up your history (${progress})`
 		};
 	}
 
@@ -684,7 +684,7 @@ export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfil
 			syncedBatchCount,
 			totalBatchCount,
 			lastSyncedAt,
-			label: 'Backfill paused — retry to pull remaining sibling Space batches'
+			label: 'Backup paused. Try again to finish.'
 		};
 	}
 
@@ -700,8 +700,8 @@ export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfil
 			lastSyncedAt,
 			label:
 				syncedBatchCount > 0
-					? `Up to date (${syncedBatchCount} history batches verified)`
-					: 'Up to date with Labyrinth Space'
+					? 'Backed up'
+					: 'Up to date'
 		};
 	}
 
@@ -710,7 +710,7 @@ export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfil
 		syncedBatchCount,
 		totalBatchCount,
 		lastSyncedAt,
-		label: 'Waiting for Labyrinth enrollment'
+		label: 'Setting up your backup…'
 	};
 }
 
@@ -738,7 +738,7 @@ export async function detectPasskeyPrfCapability(
 	if (!pkc || typeof pkc.getClientCapabilities !== 'function') {
 		return {
 			canRegisterPasskeyPrf: false,
-			reason: 'This browser does not support WebAuthn client capability detection for Passkey PRF.'
+			reason: "This browser can't use passkeys for backup. Use a recovery code."
 		};
 	}
 
@@ -750,7 +750,7 @@ export async function detectPasskeyPrfCapability(
 			return {
 				canRegisterPasskeyPrf: false,
 				reason:
-					'A platform passkey authenticator with conditional mediation is unavailable on this device. Use a 40-character recovery code instead.'
+					"Passkeys aren't available on this device. Use a recovery code instead."
 			};
 		}
 		return {
@@ -760,7 +760,7 @@ export async function detectPasskeyPrfCapability(
 	} catch {
 		return {
 			canRegisterPasskeyPrf: false,
-			reason: 'Unable to query platform passkey capabilities in this browser.'
+			reason: "Couldn't check passkey support. Use a recovery code instead."
 		};
 	}
 }
@@ -773,13 +773,13 @@ export function mapWebAuthnErrorToMessage(err: unknown): string {
 			: '';
 	switch (name) {
 		case 'InvalidStateError':
-			return 'A Labyrinth passkey is already registered on this authenticator.';
+			return 'You already added a passkey here.';
 		case 'NotAllowedError':
 			return 'Passkey prompt was cancelled or denied.';
 		case 'SecurityError':
-			return 'Passkey operation requires a secure HTTPS origin matching the RP ID.';
+			return "Passkeys only work on Catbird Chat's official web address.";
 		case 'AbortError':
-			return 'Passkey ceremony was superseded by a newer request.';
+			return 'Another passkey request replaced this one. Try again.';
 		default: {
 			// The WASM client throws plain strings, and a failure after the passkey prompt
 			// (saving the recovery key to the PDS) arrives here too. Show what it said.

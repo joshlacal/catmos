@@ -1,7 +1,9 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import BrandMark from '#lib/components/BrandMark.svelte';
 	import { auth } from '#lib/stores/auth.ts';
-	import { isMlsOptedInForDid } from '#lib/labyrinth-ui.ts';
+	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
+	import * as api from '#lib/wasm.ts';
 
 	let {
 		onOpenNewConversation,
@@ -13,62 +15,66 @@
 
 	const isApple =
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
-	const shortcutLabel = isApple ? '⌘K' : 'Ctrl+K';
+	const shortcutLabel = isApple ? '\u2318K' : 'Ctrl+K';
 
-	const isDemoMode = $derived(
-		import.meta.env.DEV &&
-			typeof document !== 'undefined' &&
-			document.documentElement.dataset.catmosDemo === 'true'
+	const enrollState = $derived($chatEnrollment.state);
+	const needsFinish = $derived(
+		enrollState === 'needs_restore' || enrollState.startsWith('blocked_')
 	);
+	const showProtect = $derived(chatUsable($chatEnrollment) && !$chatEnrollment.protected);
+	let retrying = $state(false);
 
-	// ctl #2: Encrypted Chat & Labyrinth Backup are off by default on fresh sign-in
-	const needsMlsOptIn = $derived(
-		!isDemoMode && Boolean($auth.user?.did && !isMlsOptedInForDid($auth.user.did))
-	);
+	async function retryEnrollment() {
+		const user = $auth.user;
+		if (!user?.did || retrying) return;
+		retrying = true;
+		try {
+			await api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+		} finally {
+			retrying = false;
+		}
+	}
 </script>
 
 <section class="empty-workspace" aria-labelledby="empty-workspace-heading">
 	<div class="empty-inner">
-		<span class="empty-mark squircle" aria-hidden="true">
-			<Icon name="catbird" size={26} />
-		</span>
+		<BrandMark size={72} tile />
 
 		<p class="encryption-note">
 			<Icon name="shield" size={16} class="shield-glyph" />
-			<span>End-to-end encrypted with MLS</span>
+			<span>End-to-end encrypted</span>
 		</p>
 
-		{#if needsMlsOptIn}
-			<h1 id="empty-workspace-heading" class="empty-heading">Welcome to Catmos</h1>
-			<p class="empty-subtitle">
-				Encrypted Chat and Labyrinth Backup are off by default on fresh sign-in. Enable them to
-				sync conversations and restore your encrypted PDS history.
-			</p>
+		<h1 id="empty-workspace-heading" class="empty-heading">Select a conversation</h1>
+		<p class="empty-subtitle">Pick a chat from the sidebar, or say hi to someone new.</p>
 
-			<div class="empty-actions">
-				<a href="/settings/labyrinth" class="catmos-btn-primary primary-cta opt-in-cta">
-					Set Up Encrypted Chat &amp; Restore History
-				</a>
-			</div>
-		{:else}
-			<h1 id="empty-workspace-heading" class="empty-heading">Select a conversation</h1>
-			<p class="empty-subtitle">
-				Pick a chat from the sidebar or start a new encrypted message.
-			</p>
-
-			<div class="empty-actions">
-				<button type="button" class="catmos-btn-primary primary-cta" onclick={onOpenNewConversation}>
-					<Icon name="plus" size={16} />
-					<span>New conversation</span>
+		{#if enrollState === 'enrolling'}
+			<p class="empty-status" role="status">Setting up encryption…</p>
+		{:else if enrollState === 'error'}
+			<p class="empty-status" role="alert">
+				{$chatEnrollment.message ?? 'Encryption setup hit a snag.'}
+				<button type="button" class="catmos-btn-secondary" disabled={retrying} onclick={retryEnrollment}>
+					Retry
 				</button>
-
-				<button type="button" class="catmos-btn-ghost secondary-cta" onclick={onOpenCommandPalette}>
-					<Icon name="search" size={16} />
-					<span>Search messages</span>
-					<span class="shortcut-hint tabular-nums" aria-hidden="true">{shortcutLabel}</span>
-				</button>
-			</div>
+			</p>
+		{:else if needsFinish}
+			<p class="empty-status"><a href="/welcome">Finish setting up</a></p>
+		{:else if showProtect}
+			<p class="empty-status"><a href="/welcome?step=protect">Protect your history</a></p>
 		{/if}
+
+		<div class="empty-actions">
+			<button type="button" class="catmos-btn-primary primary-cta" onclick={onOpenNewConversation}>
+				<Icon name="plus" size={16} />
+				<span>New conversation</span>
+			</button>
+
+			<button type="button" class="catmos-btn-ghost secondary-cta" onclick={onOpenCommandPalette}>
+				<Icon name="search" size={16} />
+				<span>Search messages</span>
+				<span class="shortcut-hint tabular-nums" aria-hidden="true">{shortcutLabel}</span>
+			</button>
+		</div>
 	</div>
 </section>
 
@@ -90,17 +96,6 @@
 		align-items: center;
 		text-align: center;
 		gap: var(--space-3);
-	}
-
-	.empty-mark {
-		inline-size: 2.75rem;
-		block-size: 2.75rem;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		background: var(--brand-gradient);
-		border-radius: var(--radius-sm);
-		margin-block-end: var(--space-1);
 	}
 
 	.encryption-note {
@@ -132,6 +127,19 @@
 		max-inline-size: 40ch;
 	}
 
+	.empty-status {
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.empty-status a {
+		color: var(--text-primary);
+		font-weight: 600;
+	}
+
 	.empty-actions {
 		margin-block-start: var(--space-3);
 		display: flex;
@@ -144,11 +152,6 @@
 	.primary-cta {
 		min-inline-size: 13.5rem;
 		min-block-size: 2.75rem;
-	}
-
-	.opt-in-cta {
-		padding-inline: var(--space-5);
-		text-align: center;
 	}
 
 	.secondary-cta {

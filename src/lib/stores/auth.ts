@@ -11,6 +11,7 @@ import { quarantine } from './quarantine.ts';
 import { connection } from './connection.ts';
 import { drafts } from './drafts.ts';
 import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
+import { resetChatEnrollment } from './enrollment.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -91,7 +92,13 @@ function syncUserScope(user: AuthState | null) {
 	setPreferencesActiveDid(accountDid);
 }
 
+/** Starts Catbird Chat enrollment in the background; sign-in never waits on it or fails because of it. */
+function startChatEnrollment(user: AuthState) {
+	void api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+}
+
 function resetClientStores() {
+	resetChatEnrollment();
 	conversations.reset();
 	messages.setAccount(undefined);
 	profiles.reset();
@@ -164,6 +171,7 @@ function createAuthStore() {
 							await fetchOwnProfile(user);
 							syncUserScope(user);
 							set({ user, loading: false, error: null, waitingForOAuth: false });
+							startChatEnrollment(user);
 						} catch (e) {
 							set({
 								user: null,
@@ -231,6 +239,7 @@ function createAuthStore() {
 					await fetchOwnProfile(user);
 					syncUserScope(user);
 					set({ user, loading: false, error: null, waitingForOAuth: false });
+					startChatEnrollment(user);
 				} else {
 					syncUserScope(null);
 					set({ ...initialState, loading: false });
@@ -250,7 +259,7 @@ function createAuthStore() {
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */
 		async upgradeScopes(
 			_scopes: readonly string[] = REQUIRED_LABYRINTH_OAUTH_SCOPES,
-			returnTo = '/settings/labyrinth'
+			returnTo = '/welcome'
 		) {
 			const current = get({ subscribe });
 			if (!current.user?.did) {
@@ -278,6 +287,7 @@ function createAuthStore() {
 				await fetchOwnProfile(user);
 				syncUserScope(user);
 				set({ user, loading: false, error: null, waitingForOAuth: false });
+				startChatEnrollment(user);
 				return user;
 			} catch (e) {
 				const message = e instanceof Error ? e.message : String(e);

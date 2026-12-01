@@ -45,7 +45,7 @@
 				}
 				phase = 'error';
 				errorMessage =
-					'This sign-in was started from an older cached version of Catmos or has expired. Go back to sign in again.';
+					'This sign-in was started from an older cached version of Catbird Chat or has expired. Go back to sign in again.';
 				return;
 			}
 
@@ -74,7 +74,7 @@
 </script>
 
 <svelte:head>
-	<title>Completing sign in · Catmos</title>
+	<title>Completing sign in · Catbird Chat</title>
 </svelte:head>
 
 <main id="main-thread" class="callback-shell">

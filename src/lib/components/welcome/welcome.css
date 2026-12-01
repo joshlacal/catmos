@@ -1,0 +1,199 @@
+/* Shared styles for the /welcome flow. Everything is prefixed `wl-`; colors come from app tokens
+   so Light, Dim and Black all work. Motion is tiny and switched off for reduced-motion. */
+
+.wl-step {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-5);
+}
+
+.wl-head {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+}
+
+.wl-title {
+	font-family: var(--font-display);
+	font-size: 1.625rem;
+	font-weight: 750;
+	letter-spacing: -0.025em;
+	line-height: 1.2;
+	color: var(--text-primary);
+	text-wrap: balance;
+	outline: none;
+}
+
+.wl-lede {
+	font-size: var(--text-body);
+	line-height: 1.55;
+	color: var(--text-secondary);
+	max-inline-size: 60ch;
+	text-wrap: pretty;
+}
+
+.wl-note {
+	font-size: var(--text-sm);
+	line-height: 1.5;
+	color: var(--text-muted);
+}
+
+.wl-actions {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+}
+
+.wl-actions > :is(button, a) {
+	inline-size: 100%;
+	min-block-size: 2.75rem;
+}
+
+.wl-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-2);
+}
+
+.wl-row > :is(button, a) {
+	flex: 1 1 8rem;
+	min-block-size: 2.75rem;
+}
+
+.wl-error {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--space-2);
+	padding: var(--space-3);
+	border-radius: var(--radius-sm);
+	background: var(--danger-bg);
+	border: 1px solid var(--danger-text);
+	color: var(--danger-text);
+	font-size: var(--text-sm);
+	line-height: 1.45;
+}
+
+.wl-progress {
+	display: flex;
+	align-items: center;
+	gap: var(--space-3);
+	font-size: var(--text-sm);
+	color: var(--text-secondary);
+}
+
+.wl-progress .catmos-progress {
+	flex: 0 0 5rem;
+}
+
+.wl-field {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-1);
+}
+
+.wl-label {
+	font-size: var(--text-sm);
+	font-weight: 600;
+	color: var(--text-primary);
+}
+
+.wl-input {
+	inline-size: 100%;
+	min-block-size: 2.75rem;
+	padding: var(--space-2) var(--space-3);
+	background: var(--bg-input);
+	border: 1.5px solid var(--border-input);
+	border-radius: var(--radius-sm);
+	color: var(--text-primary);
+	font-size: var(--text-body);
+	font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+	letter-spacing: 0.06em;
+}
+
+.wl-input:focus-visible {
+	border-color: var(--accent-fill);
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 2px;
+}
+
+.wl-check {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--space-3);
+	min-block-size: 2.75rem;
+	padding-block: var(--space-2);
+	font-size: var(--text-body);
+	color: var(--text-primary);
+	cursor: pointer;
+}
+
+.wl-check input {
+	inline-size: 1.25rem;
+	block-size: 1.25rem;
+	margin-block-start: 0.125rem;
+	flex-shrink: 0;
+	accent-color: var(--accent-fill);
+}
+
+.wl-check input:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 2px;
+}
+
+.wl-choice {
+	display: flex;
+	align-items: center;
+	gap: var(--space-3);
+	inline-size: 100%;
+	min-block-size: 3.5rem;
+	padding: var(--space-3) var(--space-4);
+	text-align: start;
+	background: var(--bg-app);
+	color: var(--text-primary);
+	border: 1px solid var(--border-strong);
+	border-radius: var(--radius-sm);
+	font-size: var(--text-body);
+	font-weight: 600;
+	transition:
+		background-color var(--dur-fast) var(--ease-out),
+		border-color var(--dur-fast) var(--ease-out);
+}
+
+.wl-choice:hover:not(:disabled) {
+	background: var(--bg-hover);
+	border-color: var(--accent-fill);
+}
+
+.wl-choice:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 2px;
+}
+
+.wl-choice small {
+	display: block;
+	font-weight: 400;
+	font-size: var(--text-sm);
+	color: var(--text-secondary);
+}
+
+.wl-choice svg {
+	flex-shrink: 0;
+	color: var(--accent-fill);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.wl-rise {
+		animation: wl-rise 280ms var(--ease-out) both;
+	}
+}
+
+@keyframes wl-rise {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}

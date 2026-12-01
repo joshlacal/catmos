@@ -416,13 +416,13 @@
 								{#if isTauri}
 									Desktop notifications are managed by your operating system settings.
 								{:else if notificationPermission === 'granted'}
-									Browser notifications are allowed for Catmos.
+									Browser notifications are allowed for Catbird Chat.
 								{:else if notificationPermission === 'denied'}
 									Browser notifications are blocked in your browser site settings.
 								{:else if notificationPermission === 'unsupported'}
 									This browser does not support desktop notifications.
 								{:else}
-									Enable browser notifications to get alerts when Catmos is in the background.
+									Enable browser notifications to get alerts when Catbird Chat is in the background.
 								{/if}
 							</span>
 						</div>
@@ -519,27 +519,26 @@
 								<span class="shield-wrap" aria-hidden="true">
 									<Icon name="shield" size={15} />
 								</span>
-								<span>End-to-end encrypted with MLS</span>
+								<span>End-to-end encrypted</span>
 							</dd>
 						</div>
 					</dl>
 
 					<div class="labyrinth-section">
 						<div class="danger-text-block">
-							<span class="setting-title">Labyrinth backup and recovery</span>
+							<span class="setting-title">Encrypted backup</span>
 							<span class="setting-desc">
-								Manage encrypted history backup, linked devices, passkey recovery, and recovery
-								codes.
+								Back up your history, link devices, and add a passkey or recovery code.
 							</span>
 						</div>
 						<div class="account-actions">
 							<a
-								href="/settings/labyrinth"
+								href="/settings/backup"
 								class="catmos-btn-secondary"
 								onclick={() => onClose()}
 							>
 								<Icon name="shield" size={16} />
-								<span>Labyrinth Backup, Devices &amp; Recovery</span>
+								<span>Backup and devices</span>
 							</a>
 						</div>
 					</div>
@@ -548,8 +547,7 @@
 						<div class="danger-text-block">
 							<span class="setting-title">Encrypted account data</span>
 							<span class="setting-desc">
-								Permanently delete your encrypted chat history, Labyrinth backup, and local MLS keys
-								on this device, then sign out.
+								Permanently delete your chat history, your backup, and the keys on this device. Then sign out.
 							</span>
 						</div>
 						<div class="account-actions">
@@ -602,8 +600,8 @@
 	<div class="confirm-body">
 		<h1>Delete all encrypted account data?</h1>
 		<p class="confirm-copy">
-			This permanently removes your encrypted Labyrinth backup, server mailbox keys, and local MLS
-			database on this device, and signs you out. Your Bluesky account stays intact.
+			This permanently removes your encrypted backup, its keys, and your chats on this
+			device, and signs you out. Your Bluesky account stays intact.
 		</p>
 		{#if resetError}
 			<p class="confirm-error" role="alert">{resetError}</p>

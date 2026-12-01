@@ -200,6 +200,89 @@ export const DEMO_OPT_IN_MAP: Record<string, boolean> = {
 	'did:plc:tessa0007': false
 };
 
+/** Accounts the demo user "follows" for the /welcome onboarding scenarios. */
+export interface DemoFollowFixture {
+	did: string;
+	handle: string;
+	displayName: string;
+	avatar: string;
+	/** True when this account has an active chat device (presence resolves as "on Catbird Chat"). */
+	onChat: boolean;
+}
+
+const FOLLOW_SEED: Array<[string, string, string, string, string, boolean]> = [
+	['wren0101', 'wren.bsky.social', 'Wren Alder', '#2F6FB5', '#8CC1F2', true],
+	['juno0102', 'juno.makes.art', 'Juno Park', '#7B4FB5', '#C5A8E5', false],
+	['otis0103', 'otis.codes', 'Otis Bell', '#117A78', '#30B0AE', true],
+	['lena0104', 'lena.bsky.social', 'Lena Hoff', '#B03A6B', '#D66091', false],
+	['theo0105', 'theo.fm', 'Theo Marsh', '#B84A14', '#FF955E', true],
+	['ines0106', 'ines.bsky.social', 'Ines Duarte', '#3154A5', '#7490C9', false],
+	['kofi0107', 'kofi.garden', 'Kofi Mensah', '#4A48C4', '#9A98EA', true],
+	['mira0108', 'mira.bsky.social', 'Mira Volkov', '#2E8B57', '#7FD1A0', false],
+	['sage0109', 'sage.notes', 'Sage Whitlock', '#8A5A2B', '#D9A66B', true],
+	['nico0110', 'nico.bsky.social', 'Nico Ferrer', '#A63D40', '#E58A8C', false]
+];
+
+export const DEMO_FOLLOWS: DemoFollowFixture[] = FOLLOW_SEED.map(
+	([id, handle, displayName, c1, c2, onChat]) => ({
+		did: `did:plc:${id}`,
+		handle,
+		displayName,
+		avatar: makeAvatarSvg(
+			displayName
+				.split(' ')
+				.map((w) => w[0])
+				.join(''),
+			c1,
+			c2
+		),
+		onChat
+	})
+);
+
+export const DEMO_FOLLOW_OPT_IN: Record<string, boolean> = Object.fromEntries(
+	DEMO_FOLLOWS.map((f) => [f.did, f.onChat])
+);
+
+/** Response body for `app.bsky.graph.getFollows` (one page, no cursor). */
+export function demoGetFollowsResponse(subject: ProfileView): {
+	subject: ProfileView;
+	follows: Array<{ did: string; handle: string; displayName: string; avatar: string }>;
+} {
+	return {
+		subject,
+		follows: DEMO_FOLLOWS.map(({ did, handle, displayName, avatar }) => ({
+			did,
+			handle,
+			displayName,
+			avatar
+		}))
+	};
+}
+
+/** Response body for `blue.catbird.chat.getDevices`: a device for each requested account on chat. */
+export function demoGetDevicesResponse(userDids: string[]): {
+	devices: Array<{
+		userDid: string;
+		deviceId: string;
+		keyId: string;
+		capability: string;
+		availablePackageCount: number;
+	}>;
+} {
+	return {
+		devices: userDids
+			.filter((did) => DEMO_FOLLOW_OPT_IN[did] ?? DEMO_OPT_IN_MAP[did] ?? false)
+			.map((userDid) => ({
+				userDid,
+				deviceId: DEMO_DEVICE_ID,
+				keyId: `demo-key-${userDid.slice(-6)}`,
+				capability: 'addressable',
+				availablePackageCount: 8
+			}))
+	};
+}
+
 export interface DemoBlueskyPostFixture {
 	uri: string;
 	author: {
@@ -393,7 +476,7 @@ export function createDemoDataset(options?: {
 			displayName: 'Releases',
 			description: 'Automated build and TestFlight release alerts',
 			members: ['did:plc:alice0001', 'did:plc:soren0006', 'did:plc:marcus0003'],
-			lastMessage: 'Catmos desktop 0.9.4 notarized and signed.',
+			lastMessage: 'Catbird Chat desktop 0.9.4 notarized and signed.',
 			lastMessageAt: d2,
 			unreadCount: 0,
 			isGroup: true,
@@ -614,7 +697,7 @@ export function createDemoDataset(options?: {
 					url: 'https://catbird.blue/docs/mls-protocol',
 					title: 'Catbird MLS Client Protocol Specification',
 					description:
-						'End-to-end encrypted group messaging with OpenMLS, Labyrinth history sync, and ATProto Spaces.',
+						'End-to-end encrypted group messaging with OpenMLS, encrypted backups, and ATProto Spaces.',
 					domain: 'catbird.blue'
 				}
 			}
@@ -659,7 +742,7 @@ export function createDemoDataset(options?: {
 			conversationId: DEMO_CONVO_IDS.maya,
 			senderDid: 'did:plc:alice0001',
 			senderHandle: 'alice.bsky.social',
-			content: 'Have you had a chance to look at the updated Catmos theme tokens?',
+			content: 'Have you had a chance to look at the updated Catbird Chat theme tokens?',
 			timestamp: makeDayTimestamp(0, 9, 4),
 			sequenceNumber: 1,
 			status: 'read',
@@ -725,7 +808,7 @@ export function createDemoDataset(options?: {
 			conversationId: DEMO_CONVO_IDS.releases,
 			senderDid: 'did:plc:soren0006',
 			senderHandle: 'soren.security',
-			content: 'Catmos desktop 0.9.4 notarized and signed.',
+			content: 'Catbird Chat desktop 0.9.4 notarized and signed.',
 			timestamp: d2,
 			sequenceNumber: 1,
 			status: 'read',
@@ -869,7 +952,7 @@ export function createDemoWorkerFactory(
 		devices: [
 			{
 				device_id: DEMO_DEVICE_ID,
-				device_name: 'Catmos Web (This browser)',
+				device_name: 'Catbird Chat Web (This browser)',
 				status: 'active',
 				is_current: true,
 				last_active_at: new Date().toISOString()
@@ -1343,7 +1426,7 @@ export function createDemoWorkerFactory(
 				const bare = stripDidFragment(did);
 				return {
 					did: bare || did,
-					optedIn: DEMO_OPT_IN_MAP[bare] ?? true
+					optedIn: DEMO_OPT_IN_MAP[bare] ?? DEMO_FOLLOW_OPT_IN[bare] ?? true
 				};
 			}),
 

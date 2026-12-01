@@ -1,7 +1,8 @@
 {
   "client_id": "https://catmos.catbird.blue/oauth/client-metadata.json",
-  "client_name": "Catmos",
+  "client_name": "Catbird Chat",
   "client_uri": "https://catmos.catbird.blue",
+  "logo_uri": "https://catmos.catbird.blue/icon-512.png",
   "application_type": "web",
   "redirect_uris": [
     "https://catmos.catbird.blue/auth/callback",

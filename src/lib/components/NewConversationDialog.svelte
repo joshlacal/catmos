@@ -244,7 +244,7 @@
 				</label>
 				<p class="field-hint">
 					{#if mode === 'direct'}
-						Search for a Bluesky handle to start a private MLS chat.
+						Search people on Bluesky to start an encrypted chat.
 					{:else}
 						Search and select Bluesky accounts to invite.
 					{/if}
@@ -255,6 +255,7 @@
 					inputId="new-convo-user-search"
 					placeholder="Search by Bluesky name or handle..."
 					excludeDids={excludedDids}
+					followsDid={$auth.user?.did ? stripDidFragment($auth.user.did) : null}
 				/>
 				{#if membersError}
 					<p class="field-error" role="alert">{membersError}</p>

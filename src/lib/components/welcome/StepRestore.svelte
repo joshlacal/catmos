@@ -1,0 +1,127 @@
+<script lang="ts">
+	import Icon from '#lib/components/Icon.svelte';
+	import PairingPanel from './PairingPanel.svelte';
+	import {
+		plainBackupMessage,
+		restoreWithBackupPasskey,
+		restoreWithRecoveryCode
+	} from '#lib/backup-actions.ts';
+
+	let {
+		did,
+		passkeyOffered,
+		onNext,
+		onSignOut
+	}: {
+		did: string;
+		passkeyOffered: boolean;
+		onNext: () => void;
+		onSignOut?: () => void;
+	} = $props();
+
+	type Mode = 'choose' | 'code' | 'pair';
+	let mode = $state<Mode>('choose');
+	let busy = $state(false);
+	let error = $state('');
+	let code = $state('');
+
+	async function run(fn: () => Promise<unknown>) {
+		busy = true;
+		error = '';
+		try {
+			await fn();
+			onNext();
+		} catch (e) {
+			error = plainBackupMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function goto(next: Mode) {
+		mode = next;
+		error = '';
+	}
+</script>
+
+<div class="wl-step wl-rise">
+	<div class="wl-head">
+		<h1 class="wl-title" tabindex="-1" data-step-heading>Welcome back</h1>
+		<p class="wl-lede">
+			Your chats are backed up. Unlock them on this device to pick up where you left off.
+		</p>
+	</div>
+
+	{#if busy}
+		<div class="wl-progress" role="status" aria-live="polite">
+			<progress class="catmos-progress" aria-label="Restoring"></progress>
+			<span>Restoring your chats…</span>
+		</div>
+	{/if}
+
+	{#if mode === 'choose'}
+		<div class="wl-actions">
+			{#if passkeyOffered}
+				<button
+					type="button"
+					class="wl-choice"
+					disabled={busy}
+					onclick={() => run(() => restoreWithBackupPasskey(did))}
+				>
+					<Icon name="shield" size={20} />
+					<span>Use your passkey<small>Unlock with this device</small></span>
+				</button>
+			{/if}
+			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
+				<Icon name="lock" size={20} />
+				<span>Enter recovery code<small>The 40-character code you saved</small></span>
+			</button>
+			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('pair')}>
+				<Icon name="users" size={20} />
+				<span>Pair with another device<small>Link with a device you already use</small></span>
+			</button>
+			{#if onSignOut}
+				<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={onSignOut}>
+					Sign out
+				</button>
+			{/if}
+		</div>
+	{:else if mode === 'code'}
+		<form
+			class="wl-step"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void run(() => restoreWithRecoveryCode(did, code));
+			}}
+		>
+			<div class="wl-field">
+				<label class="wl-label" for="welcome-recovery-code">Recovery code</label>
+				<input
+					id="welcome-recovery-code"
+					class="wl-input"
+					bind:value={code}
+					autocomplete="off"
+					autocapitalize="characters"
+					spellcheck="false"
+					placeholder="XXXX XXXX XXXX …"
+				/>
+			</div>
+			<div class="wl-actions">
+				<button type="submit" class="catmos-btn-primary" disabled={busy || !code.trim()}>
+					Restore
+				</button>
+				<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={() => goto('choose')}>
+					Back
+				</button>
+			</div>
+		</form>
+	{:else}
+		<PairingPanel {did} onDone={onNext} onCancel={() => goto('choose')} />
+	{/if}
+
+	<div role="status" aria-live="polite">
+		{#if error && mode !== 'pair'}
+			<p class="wl-error"><Icon name="alert-triangle" size={16} /> <span>{error}</span></p>
+		{/if}
+	</div>
+</div>

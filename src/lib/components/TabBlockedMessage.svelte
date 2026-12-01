@@ -12,9 +12,8 @@
 		<h1 id="tab-blocked-heading" class="tab-blocked-heading">{TAB_WAITING_MESSAGE}</h1>
 
 		<p class="tab-blocked-body">
-			Encrypted chat uses an exclusive OPFS database handle per account. Close the other active
-			Catmos tab and this window will automatically resume without interrupting your encryption
-			state.
+			Catbird Chat can only be open in one tab at a time. Close the other Catbird Chat tab and
+			this one will pick up where you left off.
 		</p>
 
 		<button

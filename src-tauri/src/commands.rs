@@ -476,8 +476,8 @@ fn classify_pds_spaces_probe_response(status: u16, body: &[u8]) -> bool {
     status == 200 || status == 400
 }
 
-const CALLBACK_PAGE_SIGNED_IN: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Almost there</h1><p>You can close this tab and return to Catmos.</p></div></body></html>"#;
-const CALLBACK_PAGE_CANCELLED: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Sign-in cancelled</h1><p>You can close this tab and return to Catmos.</p></div></body></html>"#;
+const CALLBACK_PAGE_SIGNED_IN: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Almost there</h1><p>You can close this tab and return to Catbird Chat.</p></div></body></html>"#;
+const CALLBACK_PAGE_CANCELLED: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Sign-in cancelled</h1><p>You can close this tab and return to Catbird Chat.</p></div></body></html>"#;
 
 /// What the callback listener makes of one request line's query string.
 #[derive(Debug, PartialEq, Eq)]
@@ -719,12 +719,24 @@ pub async fn labyrinth_probe_pds_spaces(state: State<'_, AppState>) -> Result<bo
         .await
     {
         Ok(response) => response,
-        Err(_) => return Ok(false),
+        // Couldn't ask: report an error so the app offers Retry instead of
+        // calling the server unsupported.
+        Err(e) => {
+            return Err(format!(
+                "Could not reach your server to check Spaces support: {e}"
+            ))
+        }
     };
-    Ok(classify_pds_spaces_probe_response(
-        response.status().as_u16(),
-        response.body(),
-    ))
+    let status = response.status().as_u16();
+    if classify_pds_spaces_probe_response(status, response.body()) {
+        return Ok(true);
+    }
+    if status == 401 || status == 429 || status >= 500 {
+        return Err(format!(
+            "Your server could not answer the Spaces check (HTTP {status})."
+        ));
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -1677,60 +1689,52 @@ pub async fn check_opt_in_status(
     state: State<'_, AppState>,
     dids: Vec<String>,
 ) -> Result<Vec<OptInStatusResult>, String> {
-    use petrel_api::generated::com::atproto::repo::list_records::{ListRecords, Parameters};
     use petrel_catbird::generated::blue::catbird::chat::get_devices;
 
-    if dids.is_empty() {
+    // The delivery service wants 1 to 5 bare DIDs, strictly ascending by
+    // bytes, plus the caller's own device id.
+    let mut targets: Vec<String> = dids
+        .iter()
+        .map(|d| d.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
         return Ok(vec![]);
     }
     let (auth, own_did) = require_session(&state)?;
-    let parsed_dids = dids
-        .iter()
-        .map(|did| crate::auth::parse_did(did))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let (ds, options) = delivery_service_call(&auth, &own_did, get_devices::NSID).await?;
-    let response = ds
-        .query(
-            get_devices::NSID,
-            parsed_dids.iter().map(|did| ("userDids", did.as_str())),
-            &options,
-        )
+    let mgr = state.mls_manager.clone();
+    let device_did = own_did.clone();
+    let device_id = tokio::task::spawn_blocking(move || mgr.current_device_id(&device_did))
         .await
-        .map_err(|e| format!("Opt-in check failed: {e}"))?;
-    let output: get_devices::Output =
-        petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
+        .map_err(|e| format!("task join error: {e}"))??;
+    // This device is not enrolled yet, so nobody is reachable from here.
+    let Some(device_id) = device_id else {
+        return Ok(vec![]);
+    };
 
-    let mut active_dids: std::collections::HashSet<String> = output
-        .devices
-        .iter()
-        .map(|d| d.user_did.as_str().to_string())
-        .collect();
-
-    let pds = auth.pds_client(&own_did)?;
-    let collection: petrel_core::Nsid = "blue.catbird.chat.device"
-        .parse()
-        .map_err(|_| "invalid collection".to_string())?;
-    for did in &parsed_dids {
-        if active_dids.contains(did.as_str()) {
-            continue;
-        }
-        let mut parameters = Parameters::new(
-            petrel_core::AtIdentifier::Did(did.clone()),
-            collection.clone(),
-        );
-        parameters.limit = 1;
-        if let Ok(page) = pds
-            .send::<ListRecords>(parameters, (), &CallOptions::default())
+    let mut active_dids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in targets.chunks(5) {
+        let parsed = chunk
+            .iter()
+            .map(|did| crate::auth::parse_did(did))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (ds, options) = delivery_service_call(&auth, &own_did, get_devices::NSID).await?;
+        let query = std::iter::once(("actorDeviceId", device_id.as_str()))
+            .chain(parsed.iter().map(|did| ("userDids", did.as_str())));
+        let response = ds
+            .query(get_devices::NSID, query, &options)
             .await
-        {
-            if !page.records.is_empty() {
-                active_dids.insert(did.as_str().to_string());
-            }
+            .map_err(|e| format!("Chat availability check failed: {e}"))?;
+        let output: get_devices::Output =
+            petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
+        for device in &output.devices {
+            active_dids.insert(device.user_did.as_str().to_string());
         }
     }
 
-    Ok(dids
+    Ok(targets
         .into_iter()
         .map(|did| {
             let opted_in = active_dids.contains(did.as_str());
@@ -1746,9 +1750,7 @@ pub async fn promote_member(
     target_did: String,
 ) -> Result<(), String> {
     let _ = (&conversation_id, &target_did);
-    Err(actionable_error(
-        "Admin role mutation is not supported in clean-slate MLS v1",
-    ))
+    Err(actionable_error("Changing admin roles isn't supported yet"))
 }
 
 #[tauri::command]
@@ -1758,9 +1760,7 @@ pub async fn demote_member(
     target_did: String,
 ) -> Result<(), String> {
     let _ = (&conversation_id, &target_did);
-    Err(actionable_error(
-        "Admin role mutation is not supported in clean-slate MLS v1",
-    ))
+    Err(actionable_error("Changing admin roles isn't supported yet"))
 }
 
 #[tauri::command]
@@ -1993,7 +1993,7 @@ pub async fn reset_group(
 ) -> Result<serde_json::Value, String> {
     let _ = (&conversation_id, &reason);
     Err(actionable_error(
-        "Manual group reset is replaced by Labyrinth Space history re-indexing in clean-slate MLS",
+        "Group reset isn't needed. Use Verify and re-index in Backup settings instead",
     ))
 }
 
@@ -2266,7 +2266,7 @@ pub async fn labyrinth_approve_device(
     tokio::task::spawn_blocking(move || {
         mgr.approve_device(&did, &target_device_id)?;
         mgr.status(&did)?
-            .ok_or_else(|| "Labyrinth status unavailable after device approval".to_string())
+            .ok_or_else(|| "Backup status isn't available after approving the device".to_string())
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?

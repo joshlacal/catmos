@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
 	import AuthScreen from '#lib/components/AuthScreen.svelte';
 	import ChatHeader from '#lib/components/ChatHeader.svelte';
@@ -15,10 +16,11 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
-	import { isMlsOptedInForDid } from '#lib/labyrinth-ui.ts';
+	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
+	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import {
 		conversations,
 		reconcileBlockedConversations,
@@ -385,7 +387,7 @@
 			bootstrappedGroupIds.clear();
 			await auth.logout();
 			resetUi();
-			announce('Signed out of Catmos');
+			announce('Signed out of Catbird Chat');
 		} catch (err) {
 			showToast({
 				message: err instanceof Error ? err.message : 'Could not sign out cleanly.',
@@ -536,8 +538,8 @@
 			blockReconcileRan = false;
 			return;
 		}
-		// ctl #2: never spawn browser MLS worker or call DS until user opts in
-		if (!isTauri && !isMlsOptedInForDid(activeDid)) {
+		// Wait for automatic enrollment (web and desktop); `chatUsable` flips when it finishes.
+		if (!chatUsable($chatEnrollment) || $chatEnrollment.did !== activeDid) {
 			return;
 		}
 		if (lastInitializedDid === activeDid) return;
@@ -557,10 +559,23 @@
 		});
 	});
 
+	// First run, or a state that needs the user (no Spaces, missing scopes, restore): welcome flow.
+	$effect(() => {
+		const activeDid = $auth.user?.did;
+		if (!activeDid) return;
+		if (isDemoActive() && document.documentElement.dataset.catmosWelcomeDemo !== 'true') return;
+		const state = $chatEnrollment.state;
+		const needsUser =
+			state === 'blocked_spaces' || state === 'blocked_scopes' || state === 'needs_restore';
+		if (!isWelcomeDone(activeDid) || needsUser) {
+			void goto('/welcome', { replaceState: true });
+		}
+	});
+
 	// Window title (zero em-dashes)
 	$effect(() => {
 		if (typeof document === 'undefined') return;
-		document.title = currentConversation ? `${currentDisplayName} · Catmos` : 'Catmos';
+		document.title = currentConversation ? `${currentDisplayName} · Catbird Chat` : 'Catbird Chat';
 	});
 
 	// Drop stale reply context if the target message leaves the visible window
@@ -808,7 +823,7 @@
 		onclose={handleSignOutDialogClose}
 	>
 		<div class="dialog-inner">
-			<h1 class="dialog-title">Sign out of Catmos?</h1>
+			<h1 class="dialog-title">Sign out of Catbird Chat?</h1>
 			<p class="dialog-copy">
 				You will need to sign in with Bluesky again to read or send encrypted messages on this
 				device.
