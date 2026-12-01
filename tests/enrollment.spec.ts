@@ -9,7 +9,7 @@ import type { Remote } from 'comlink';
 
 import { isMlsOptedInForDid, REQUIRED_LABYRINTH_OAUTH_SCOPES, setMlsOptedInForDid } from '../src/lib/labyrinth-ui.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
-import { getChatEnrollment } from '../src/lib/stores/enrollment.ts';
+import { getChatEnrollment, resetChatEnrollment } from '../src/lib/stores/enrollment.ts';
 import {
 	__setDeviceRecordRetryDelaysForTests,
 	__setWorkerFactoryForTests,
@@ -187,6 +187,72 @@ describe('ensureChatEnrolled state matrix', () => {
 		assert.equal(result.state, 'error');
 		assert.match(result.message ?? '', /refused/);
 		assert.equal(isMlsOptedInForDid(DID), false);
+	});
+
+	it('the marker is written only after enrollUnifiedDevice succeeds', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		let entered!: () => void;
+		const inEnroll = new Promise<void>((r) => (entered = r));
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				entered();
+				await gate;
+				return STATUS;
+			}
+		});
+		const flight = ensureChatEnrolled(DID, FULL);
+		await inEnroll;
+		assert.equal(isMlsOptedInForDid(DID), false, 'no marker while the device is still being registered');
+		release();
+		assert.equal((await flight).state, 'active');
+		assert.equal(isMlsOptedInForDid(DID), true);
+	});
+
+	it('an enrollment that finishes after sign-out does not write the marker back', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		let entered!: () => void;
+		const inEnroll = new Promise<void>((r) => (entered = r));
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				entered();
+				await gate;
+				return STATUS;
+			}
+		});
+		const flight = ensureChatEnrolled(DID, FULL);
+		await inEnroll;
+		await logout();
+		release();
+		assert.equal((await flight).state, 'idle');
+		assert.equal(isMlsOptedInForDid(DID), false, 'sign-out cleared the marker; a late success must not restore it');
+	});
+
+	it('a first enrollment cut off by a reload enrolls again on the next load', async () => {
+		// First load: the tab goes away while the device is being registered.
+		let entered!: () => void;
+		const inEnroll = new Promise<void>((r) => (entered = r));
+		installWorker({
+			spaces: true,
+			enroll: async () => {
+				entered();
+				return new Promise(() => {});
+			}
+		});
+		void ensureChatEnrolled(DID, FULL);
+		await inEnroll;
+		// Reload: only localStorage survives. A new epoch stands in for the fresh module state.
+		resetChatEnrollment();
+		assert.equal(isMlsOptedInForDid(DID), false, 'an interrupted enrollment leaves no marker');
+		const c = installWorker({ spaces: true });
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+		assert.equal(c.probes, 1, 'the full path runs, not the enrolled fast path');
+		assert.equal(c.enrolls, 1, 'enrollUnifiedDevice runs again');
+		assert.equal(isMlsOptedInForDid(DID), true);
 	});
 
 	it('marker set and nothing owed activates without calling enrollUnifiedDevice or probing', async () => {
