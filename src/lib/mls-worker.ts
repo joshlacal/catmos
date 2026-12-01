@@ -1352,6 +1352,26 @@ const api = {
 				accountDidHash: unifiedClient.accountDidHash()
 			};
 		}),
+	resetLocalDatabase: async (accountDid: string) =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			const normalizedTarget = accountDid.trim().toLowerCase();
+			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				try {
+					unifiedClient.close();
+				} catch {
+					// Ignore prior handle close
+				}
+				unifiedClient = null;
+				unifiedDeviceId = null;
+			}
+			resetReadStateWatermarks();
+			await wasm.WasmMlsClient.resetLocalDatabase(accountDid);
+		}),
+	chatDataGeneration: async () => {
+		await wasmReady;
+		return wasm.catbird_mls_chat_data_generation();
+	},
 	currentDeviceId: async () => {
 		await wasmReady;
 		if (unifiedClient) {

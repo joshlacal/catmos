@@ -76,12 +76,62 @@ export interface PasskeyPrfAssertionResult {
 	prfOutput32: Uint8Array;
 }
 
+export const CHAT_DATA_GENERATION = '2026-12-pq0010';
+
 function defaultPrefStorage(): KeyValueStorageLike | null {
 	return typeof localStorage !== 'undefined' ? localStorage : null;
 }
 
 function optInPrefKey(did: string): string {
 	return `catbird:mls_opted_in:${tryNormalizeAccountDid(did)}`;
+}
+
+function dataGenerationPrefKey(did: string): string {
+	return `catbird:chat_data_generation:${tryNormalizeAccountDid(did)}`;
+}
+
+export function getChatDataGenerationForDid(
+	did: string,
+	storage: KeyValueStorageLike | null = defaultPrefStorage()
+): string | null {
+	const trimmed = tryNormalizeAccountDid(did);
+	if (!trimmed || !storage) return null;
+	const value = storage.getItem(dataGenerationPrefKey(trimmed))?.trim();
+	return value ? value : null;
+}
+
+export function setChatDataGenerationForDid(
+	did: string,
+	generation: string,
+	storage: KeyValueStorageLike | null = defaultPrefStorage()
+): void {
+	const trimmed = tryNormalizeAccountDid(did);
+	if (!trimmed || !storage) return;
+	storage.setItem(dataGenerationPrefKey(trimmed), generation);
+}
+
+export function clearChatDataGenerationForDid(
+	did: string,
+	storage: KeyValueStorageLike | null = defaultPrefStorage()
+): void {
+	const trimmed = tryNormalizeAccountDid(did);
+	if (!trimmed || !storage) return;
+	storage.removeItem(dataGenerationPrefKey(trimmed));
+}
+
+export function isUnsupportedDataGenerationError(err: unknown): boolean {
+	const msg =
+		err instanceof Error
+			? err.message
+			: typeof err === 'string'
+				? err
+				: err && typeof err === 'object' && 'message' in err
+					? String((err as { message?: unknown }).message ?? '')
+					: String(err ?? '');
+	return (
+		msg.includes('Unsupported local chat data generation') ||
+		msg.includes('LocalStateFormatUnsupported')
+	);
 }
 
 /**

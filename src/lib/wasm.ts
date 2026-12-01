@@ -64,9 +64,14 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	assertCanRevokeLabyrinthDevice,
+	CHAT_DATA_GENERATION,
+	clearChatDataGenerationForDid,
 	evaluateSpacesGateForUi,
+	getChatDataGenerationForDid,
+	isUnsupportedDataGenerationError,
 	REQUIRED_LABYRINTH_OAUTH_SCOPES,
 	isMlsOptedInForDid,
+	setChatDataGenerationForDid,
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
 import {
@@ -1252,6 +1257,7 @@ export async function deleteAccountData(
 		await tauriInvoke('delete_account_data', targetDid ? { did: targetDid } : undefined);
 		if (targetDid) {
 			setMlsOptedInForDid(targetDid, false);
+			clearChatDataGenerationForDid(targetDid);
 		}
 		return;
 	}
@@ -1317,6 +1323,7 @@ export async function deleteAccountData(
 	}
 
 	if (targetDid) {
+		clearChatDataGenerationForDid(targetDid);
 		const didHash = await accountDidHashHex(targetDid);
 		wipeBrowserDeviceId(didHash);
 		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(targetDid));
@@ -2206,6 +2213,7 @@ export async function enableMlsAndEnroll(
 		// must leave it unset so the next load enrolls again (enrollDevice resumes a half-done
 		// attempt: it adopts a device the chat service already holds and finishes its records).
 		setMlsOptedInForDid(accountDid, true);
+		setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 		startKeyPackageReplenishment();
 		await w.startBackgroundTasks(30_000);
 		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
@@ -2581,6 +2589,25 @@ async function backfillWelcomeFromConversations(accountDid: string): Promise<voi
 	}
 }
 
+async function resetStaleWebChatGeneration(accountDid: string, check: () => void): Promise<void> {
+	console.warn(
+		'[catmos] resetting pre-cutover local chat database for PQ 0x0010 generation',
+		CHAT_DATA_GENERATION
+	);
+	try {
+		await getWorker().resetLocalDatabase(accountDid);
+	} catch (resetErr) {
+		console.warn('[catmos] resetLocalDatabase failed during generation cutover:', resetErr);
+	}
+	check();
+	const didHash = await accountDidHashHex(accountDid);
+	check();
+	wipeBrowserDeviceId(didHash);
+	setMlsOptedInForDid(accountDid, false);
+	setWelcomeDone(accountDid, false);
+	setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
+}
+
 async function runEnrollment(
 	accountDid: string,
 	scopes: readonly string[],
@@ -2604,16 +2631,34 @@ async function runEnrollment(
 	}
 
 	if (isMlsOptedInForDid(accountDid)) {
-		// Fast path: already enrolled on this browser. No probe, no enrollment call.
-		const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
-		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
-		await activateWebClient(accountDid, check);
-		void resumePendingDeviceRecord(accountDid, scopes);
-		const owed = await deviceRecordPending(accountDid);
-		check();
-		const result = await classifyEnrollment(accountDid, owed);
-		check();
-		return publishEnrollment(result);
+		const recordedGeneration = getChatDataGenerationForDid(accountDid);
+		if (recordedGeneration && recordedGeneration !== CHAT_DATA_GENERATION) {
+			await resetStaleWebChatGeneration(accountDid, check);
+		} else {
+			// Fast path: already enrolled on this browser. No probe, no enrollment call.
+			const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
+			if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
+			let resetForGeneration = false;
+			try {
+				await activateWebClient(accountDid, check);
+			} catch (err) {
+				if (isUnsupportedDataGenerationError(err)) {
+					await resetStaleWebChatGeneration(accountDid, check);
+					resetForGeneration = true;
+				} else {
+					throw err;
+				}
+			}
+			if (!resetForGeneration) {
+				setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
+				void resumePendingDeviceRecord(accountDid, scopes);
+				const owed = await deviceRecordPending(accountDid);
+				check();
+				const result = await classifyEnrollment(accountDid, owed);
+				check();
+				return publishEnrollment(result);
+			}
+		}
 	}
 
 	const probe = await probePdsSpacesSupportDetailed();

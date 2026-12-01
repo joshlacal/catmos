@@ -1036,7 +1036,7 @@
 				</dl>
 			{/if}
 			<p class="hint">
-				Crypto: MLS_256_XWING messages, Labyrinth 1.1 history, CPace + ML-KEM-768 device linking.
+				Crypto: MLS_128_MLKEM768X25519_AES128GCM (0x0010) messages, Labyrinth 1.1 history, CPace + ML-KEM-768 device linking.
 			</p>
 			<form class="inline-form" onsubmit={handleVerifyAndReindexHistory}>
 				<label for="reindex-convo-input">Conversation ID</label>

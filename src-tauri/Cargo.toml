@@ -23,7 +23,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 futures-util = "0.3.34"
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.29.0", features = ["v4"] }
-rusqlite = { version = "=0.37.0", default-features = false }
+rusqlite = { version = "0.41", default-features = false, features = ["cache", "fallible_uint"] }
 base64 = "0.23.1"
 async-trait = "0.1.92"
 tracing = "0.1.44"
@@ -63,10 +63,10 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 serde_ipld_dagcbor = "0.6"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
