@@ -216,10 +216,13 @@ function randomSixDigitCode(): string {
 /** Start linking this device to one you already use. Show `code`; finish with `completeDevicePairing`. */
 export async function startDevicePairing(did: string): Promise<DevicePairingOffer> {
 	try {
-		const started = await startLiveLabyrinthOtcPairing(did, randomSixDigitCode());
+		// The core does not echo the code back (`OtcInitiatedSession` has only the session), so the
+		// offer shows the code generated here. Reading it from the response left it undefined.
+		const code = randomSixDigitCode();
+		const started = await startLiveLabyrinthOtcPairing(did, code);
 		return {
-			code: started.six_digit_code,
-			formattedCode: started.formatted_code,
+			code,
+			formattedCode: `${code.slice(0, 3)} ${code.slice(3)}`,
 			sessionIdHex: started.session_id_hex
 		};
 	} catch (liveErr) {
