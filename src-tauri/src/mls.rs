@@ -238,8 +238,10 @@ impl PlatformKeyStore for TauriKeyStore {
     }
 }
 
+#[cfg(test)]
 type SpaceRecordKey = (String, String, String);
 
+#[cfg(test)]
 fn percent_decode_query_param(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -285,6 +287,7 @@ fn extract_xrpc_nsid(url_str: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn store_seq_hash(space: &str, col: &str, rkey: &str, val: Option<&serde_json::Value>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -543,14 +546,16 @@ pub struct TauriTransport {
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
+    #[cfg(test)]
     offline_pds_spaces_override: RwLock<Option<bool>>,
+    #[cfg(test)]
     offline_space_records: Mutex<std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>>,
     warm_send_auth: Arc<Mutex<Option<WarmSendServiceAuth>>>,
     warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TauriTransport {
-    pub fn new(offline_pds_spaces_override: Option<bool>) -> Self {
+    pub fn new(#[cfg(test)] offline_pds_spaces_override: Option<bool>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(60))
@@ -571,7 +576,9 @@ impl TauriTransport {
             pds_endpoint: RwLock::new(String::new()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
+            #[cfg(test)]
             offline_pds_spaces_override: RwLock::new(offline_pds_spaces_override),
+            #[cfg(test)]
             offline_space_records: Mutex::new(std::collections::BTreeMap::new()),
             warm_send_auth: Arc::new(Mutex::new(None)),
             warming_send_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -588,6 +595,7 @@ impl TauriTransport {
     /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token (`WP-4`).
     pub async fn warm_send_service_auth_async(&self) -> Result<bool, String> {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
         if self
             .offline_pds_spaces_override
             .read()
@@ -720,12 +728,14 @@ impl TauriTransport {
         }
     }
 
+    #[cfg(test)]
     pub fn set_offline_pds_spaces_override(&self, value: Option<bool>) {
         if let Ok(mut guard) = self.offline_pds_spaces_override.write() {
             *guard = value;
         }
     }
 
+    #[cfg(test)]
     fn handle_offline_xrpc(
         &self,
         supports: bool,
@@ -995,6 +1005,7 @@ impl TauriTransport {
 
 impl PlatformTransport for TauriTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        #[cfg(test)]
         if let Ok(guard) = self.offline_pds_spaces_override.read() {
             if let Some(supports) = *guard {
                 return self.handle_offline_xrpc(supports, &request);
@@ -1291,12 +1302,62 @@ pub struct TauriMlsManager {
     live_test_transport: Option<LiveTestTransportOverride>,
 }
 
+fn derive_caller_member_role_from_metadata_json(
+    metadata_json: &str,
+    normalized_self_did: &str,
+) -> catbird_mls::groups::lifecycle::MemberRole {
+    use catbird_mls::groups::lifecycle::MemberRole;
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
+        return MemberRole::Member;
+    };
+    if let Some(roster) = parsed.get("roster").and_then(|v| v.as_object()) {
+        for (member_did, entry) in roster {
+            if member_did.trim().eq_ignore_ascii_case(normalized_self_did) {
+                let status = entry
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active");
+                let role = entry.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if status.eq_ignore_ascii_case("active")
+                    && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
+                {
+                    return MemberRole::Admin;
+                }
+                return MemberRole::Member;
+            }
+        }
+    }
+    for key in ["admin_dids", "admins"] {
+        if let Some(arr) = parsed.get(key).and_then(|v| v.as_array()) {
+            if arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(normalized_self_did))
+            }) {
+                return MemberRole::Admin;
+            }
+        }
+    }
+    if parsed
+        .get("creator_did")
+        .or_else(|| parsed.get("creatorDid"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(normalized_self_did))
+    {
+        return MemberRole::Admin;
+    }
+    MemberRole::Member
+}
+
 impl TauriMlsManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        #[cfg(test)]
+        let transport = Arc::new(TauriTransport::new(None));
+        #[cfg(not(test))]
+        let transport = Arc::new(TauriTransport::new());
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_os_keyring()),
-            transport: Arc::new(TauriTransport::new(None)),
+            transport,
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
@@ -1511,19 +1572,8 @@ impl TauriMlsManager {
     pub fn enable_and_enroll(
         &self,
         did: &str,
-        pds_supports_spaces: Option<bool>,
         granted_scopes: Option<Vec<String>>,
     ) -> Result<LabyrinthBackupStatus, String> {
-        #[cfg(test)]
-        let use_offline_override = self.live_test_transport.is_none();
-        #[cfg(not(test))]
-        let use_offline_override = true;
-        if use_offline_override {
-            if let Some(supports) = pds_supports_spaces {
-                self.transport
-                    .set_offline_pds_spaces_override(Some(supports));
-            }
-        }
         let scopes = granted_scopes.unwrap_or_else(|| {
             REQUIRED_LABYRINTH_OAUTH_SCOPES
                 .iter()
@@ -1540,6 +1590,22 @@ impl TauriMlsManager {
         }
         self.set_opted_in(did, true)?;
         client.labyrinth_status().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn enable_and_enroll_for_test(
+        &self,
+        did: &str,
+        pds_supports_spaces: Option<bool>,
+        granted_scopes: Option<Vec<String>>,
+    ) -> Result<LabyrinthBackupStatus, String> {
+        if self.live_test_transport.is_none() {
+            if let Some(supports) = pds_supports_spaces {
+                self.transport
+                    .set_offline_pds_spaces_override(Some(supports));
+            }
+        }
+        self.enable_and_enroll(did, granted_scopes)
     }
 
     pub fn status(&self, did: &str) -> Result<Option<LabyrinthBackupStatus>, String> {
@@ -1931,7 +1997,17 @@ impl TauriMlsManager {
         key: &[u8],
         iv: &[u8],
         expected_sha256_hex: &str,
+        declared_size: Option<u64>,
     ) -> Result<Vec<u8>, String> {
+        const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+        const AEAD_OVERHEAD_BYTES: usize = 64;
+        if let Some(sz) = declared_size.filter(|s| *s > 0) {
+            if sz > (MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES) as u64 {
+                return Err(format!(
+                    "attachment declared size ({sz} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)"
+                ));
+            }
+        }
         let (space_raw, repo_did, cid) = split_attachment_locator(locator).ok_or_else(|| {
             format!(
                 "invalid Space attachment locator `{locator}`: expected \"{{spaceURI}}|{{repoDID}}|{{cid}}\" or \"{{spaceURI}}/{{repoDID}}#{{cid}}\""
@@ -2067,8 +2143,38 @@ impl TauriMlsManager {
             ));
         }
 
-        decrypt_blob(&blob_resp.body, key, iv, expected_sha256_hex)
-            .map_err(|e| format!("decrypt Space attachment failed: {e}"))
+        if blob_resp.body.len() > MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES {
+            return Err(format!(
+                "attachment ciphertext ({} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)",
+                blob_resp.body.len()
+            ));
+        }
+        if let Some(sz) = declared_size.filter(|s| *s > 0) {
+            if blob_resp.body.len() as u64 > sz.saturating_add(AEAD_OVERHEAD_BYTES as u64) {
+                return Err(format!(
+                    "attachment ciphertext ({} bytes) exceeds declared size ({sz} bytes)",
+                    blob_resp.body.len()
+                ));
+            }
+        }
+
+        let plaintext = decrypt_blob(&blob_resp.body, key, iv, expected_sha256_hex)
+            .map_err(|e| format!("decrypt Space attachment failed: {e}"))?;
+        if plaintext.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "decrypted attachment ({} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)",
+                plaintext.len()
+            ));
+        }
+        if let Some(sz) = declared_size.filter(|s| *s > 0) {
+            if plaintext.len() as u64 > sz {
+                return Err(format!(
+                    "decrypted attachment ({} bytes) exceeds declared size ({sz} bytes)",
+                    plaintext.len()
+                ));
+            }
+        }
+        Ok(plaintext)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2414,12 +2520,16 @@ impl TauriMlsManager {
         target_did: &str,
     ) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
+        let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let caller_role = match client.get_group_metadata(conversation_id) {
+            Ok(Some(meta_row)) => derive_caller_member_role_from_metadata_json(
+                &meta_row.metadata_json,
+                &normalized_self,
+            ),
+            _ => catbird_mls::groups::lifecycle::MemberRole::Member,
+        };
         client
-            .remove_group_member(
-                catbird_mls::groups::lifecycle::MemberRole::Admin,
-                conversation_id,
-                target_did,
-            )
+            .remove_group_member(caller_role, conversation_id, target_did)
             .map_err(|e| e.to_string())
     }
 
@@ -3315,7 +3425,7 @@ mod tests {
         .expect("seed legacy device file");
 
         let status = mgr
-            .enable_and_enroll(did, Some(true), None)
+            .enable_and_enroll_for_test(did, Some(true), None)
             .expect("enroll should succeed when Spaces + scopes are available");
         assert!(mgr.is_opted_in(did));
         assert!(status.backup_enabled);
@@ -3379,7 +3489,7 @@ mod tests {
         let did = "did:plc:catmosnospacesuser001";
 
         let err = mgr
-            .enable_and_enroll(did, Some(false), None)
+            .enable_and_enroll_for_test(did, Some(false), None)
             .expect_err("PDS without Spaces must reject enrollment");
         assert!(err.contains("Spaces"));
         assert!(!mgr.is_opted_in(did));
@@ -3399,7 +3509,7 @@ mod tests {
             LIVE_DS_DID,
         );
 
-        mgr.enable_and_enroll(did, None, None)
+        mgr.enable_and_enroll(did, None)
             .expect("enroll should succeed");
         assert!(mgr.is_opted_in(did));
         let db_path = tmp
@@ -3442,7 +3552,7 @@ mod tests {
             LIVE_DS_DID,
         );
 
-        mgr.enable_and_enroll(did, None, None)
+        mgr.enable_and_enroll(did, None)
             .expect("enroll should succeed");
 
         let convo_id = "01900000-0000-7000-8000-0000000000aa";
@@ -3900,5 +4010,40 @@ mod attachment_locator_tests {
             split_attachment_locator(&format!("{SPACE}/did:plc:writer#")),
             None
         );
+    }
+
+    #[test]
+    fn derives_caller_role_from_stored_roster_and_rejects_oversized_declared_attachment() {
+        use catbird_mls::groups::lifecycle::MemberRole;
+        let roster_json = r#"{"roster":{"did:plc:alice":{"status":"active","role":"admin"},"did:plc:bob":{"status":"active","role":"member"}}}"#;
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json(roster_json, "did:plc:alice"),
+            MemberRole::Admin
+        );
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json(roster_json, "did:plc:bob"),
+            MemberRole::Member
+        );
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json("{}", "did:plc:alice"),
+            MemberRole::Member
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::TauriMlsManager::new(tmp.path().to_path_buf());
+        let err = mgr
+            .download_conversation_attachment(
+                "did:plc:alice",
+                &format!(
+                    "{}|did:plc:writer|bafkreicid",
+                    "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/abc"
+                ),
+                &[0x11; 32],
+                &[0x22; 12],
+                &"aa".repeat(32),
+                Some(20 * 1024 * 1024),
+            )
+            .expect_err("declared size above 15 MiB must fail before network I/O");
+        assert!(err.contains("exceeds maximum allowed"));
     }
 }

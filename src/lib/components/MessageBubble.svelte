@@ -48,6 +48,7 @@
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { normalizeLinkEmbed } from '#lib/message-embed.ts';
 	import { formatClockTime } from '#lib/utils/time.ts';
 	import {
 		positionPopoverAtPoint,
@@ -187,26 +188,8 @@
 	);
 
 	let linkEmbed = $derived.by(() => {
-		if (embed?.type !== 'link' || typeof embed.data.url !== 'string') return null;
-		if (!/^https?:\/\//i.test(embed.data.url)) return null;
-		const d = embed.data;
-		let domain = typeof d.domain === 'string' ? d.domain.trim() : '';
-		if (!domain) {
-			try {
-				domain = new URL(d.url as string).hostname;
-			} catch {
-				domain = '';
-			}
-		}
-		return {
-			url: d.url as string,
-			title: typeof d.title === 'string' && d.title.trim() ? d.title.trim() : null,
-			description:
-				typeof d.description === 'string' && d.description.trim()
-					? d.description.trim()
-					: null,
-			domain
-		};
+		if (embed?.type !== 'link') return null;
+		return normalizeLinkEmbed(embed.data);
 	});
 
 	let gifEmbed = $derived.by(() => {
@@ -583,7 +566,7 @@
 								<span class="link-card-desc">{linkEmbed.description}</span>
 							{/if}
 							<span class="link-card-footer">
-								<span class="link-card-domain">{linkEmbed.domain || linkEmbed.url}</span>
+								<span class="link-card-domain">{linkEmbed.domain}</span>
 								<Icon name="external-link" size={14} />
 							</span>
 						</a>
