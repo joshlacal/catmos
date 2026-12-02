@@ -176,9 +176,6 @@
 		if (splitPlan) {
 			const directCount = splitPlan.direct.length;
 			const scopedCount = splitPlan.scopedLink.length;
-			if (directCount === 0 && scopedCount === 0) {
-				return 'Create empty group & get link';
-			}
 			if (scopedCount > 0) {
 				return directCount > 0
 					? 'Create group & invite link'
@@ -254,10 +251,7 @@
 					onCreated?.(existingId);
 					return;
 				}
-				const created = await conversations.createGroup(
-					recipient.displayName || recipient.handle,
-					[recipientDid]
-				);
+				const created = await conversations.createGroup('', [recipientDid]);
 				creating = false;
 				closeWithReset(dialogEl, 'created');
 				showToast({ message: `Started chat with ${recipientName}`, tone: 'success' });
@@ -286,6 +280,11 @@
 			const directDids = plan ? plan.direct.map((c) => c.did) : [];
 			const scopedCandidates = plan ? plan.scopedLink : [];
 			const scopedDids = scopedCandidates.map((c) => c.did);
+			if (selectedMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
+				membersError = 'Select someone who accepts invites, or remove the contacts to create an empty group.';
+				creating = false;
+				return;
+			}
 			const excludedCount = plan
 				? plan.excludedBlocked.length + plan.excludedNotAccepting.length
 				: 0;
@@ -299,6 +298,7 @@
 
 			// Case 1: Solo creation (0 direct, 0 scoped) -> auto-mint default open invite link + in-thread banner
 			if (directDids.length === 0 && scopedDids.length === 0) {
+				let linkCreated = false;
 				try {
 					const openLink = await api.createInviteLink({
 						conversationId: created.id,
@@ -308,14 +308,17 @@
 						inviterHandle: inviterHandle ?? null
 					});
 					inviteLinksUi.setSoloBanner(created.id, effectiveTitle, openLink);
+					linkCreated = Boolean(openLink.inviteUrl);
 				} catch (linkErr) {
 					console.warn('[catmos] auto-mint solo invite link warning:', linkErr);
 				}
 				creating = false;
 				closeWithReset(dialogEl, 'created');
 				showToast({
-					message: `Created "${effectiveTitle}" with an invite link.`,
-					tone: 'success'
+					message: linkCreated
+						? `Created "${effectiveTitle}" with an invite link.`
+						: `Created "${effectiveTitle}". Create an invite link from Group Settings.`,
+					tone: linkCreated ? 'success' : 'info'
 				});
 				onCreated?.(created.id);
 				return;
@@ -333,8 +336,17 @@
 					previewTitle: effectiveTitle,
 					previewDescription: trimmedDesc ?? null,
 					inviterHandle: inviterHandle ?? null
-				});
+				}).catch(() => null);
 				creating = false;
+				if (!scopedLink?.inviteUrl) {
+					closeWithReset(dialogEl, 'created');
+					showToast({
+						message: `Created "${effectiveTitle}", but the private invite link could not be shared.`,
+						tone: 'error'
+					});
+					onCreated?.(created.id);
+					return;
+				}
 				handoff = {
 					conversationId: created.id,
 					groupTitle: effectiveTitle,

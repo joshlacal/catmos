@@ -77,6 +77,7 @@ function createConversationsStore() {
 		error: null
 	});
 
+	let loadRevision = 0;
 	let currentState: ConversationsStore = {
 		items: [],
 		selectedId: null,
@@ -100,9 +101,11 @@ function createConversationsStore() {
 			return match?.id ?? null;
 		},
 		async load() {
+			const revision = ++loadRevision;
 			update((s) => ({ ...s, loading: true, error: null }));
 			try {
 				const raw = await api.getConversations();
+				if (revision !== loadRevision) return;
 				const seen = new Set<string>();
 				const items: Conversation[] = raw
 					.filter((c) => {
@@ -116,7 +119,7 @@ function createConversationsStore() {
 					}));
 				const awaitingMap = get(inviteLinksUi).awaitingWelcome;
 				for (const item of items) {
-					if (item.id in awaitingMap) {
+					if (!item.awaitingLeaf && item.id in awaitingMap) {
 						inviteLinksUi.clearAwaitingWelcome(item.id);
 					}
 				}
@@ -138,6 +141,7 @@ function createConversationsStore() {
 				}
 				update((s) => ({ ...s, items, loading: false, error: null }));
 			} catch (err) {
+				if (revision !== loadRevision) return;
 				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
 				const message = userFacingError(err, 'Unable to load conversations.');
 				update((s) => ({ ...s, loading: false, error: message }));
@@ -233,6 +237,7 @@ function createConversationsStore() {
 			}));
 		},
 		reset() {
+			loadRevision += 1;
 			set({ items: [], selectedId: null, loading: false, error: null });
 		}
 	};

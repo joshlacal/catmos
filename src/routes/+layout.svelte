@@ -11,6 +11,7 @@
 	import { connection } from '#lib/stores/connection.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
+	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import { applyPreferencesToDom, preferences } from '#lib/stores/preferences.ts';
 	import { acquireTabLock, type TabLockStatus } from '#lib/stores/tab-lock.ts';
 	import {
@@ -36,6 +37,18 @@
 	let releaseTabLock: (() => void) | undefined = undefined;
 	let tabSessionBootstrapped = false;
 	let demoActive = false;
+	let disposed = false;
+	let unlistenInviteChanges: (() => void) | undefined;
+	let unlistenTauriChanges: (() => void) | undefined;
+
+	type InvitePlatformChange = {
+		InviteLinksUpdated?: { conversation_id: string };
+		JoinRequestsUpdated?: {
+			conversation_id: string;
+			kind: string;
+			join_request_id: string;
+		};
+	};
 
 	const isSettingsRoute = $derived(page.url.pathname.startsWith('/settings/'));
 
@@ -167,6 +180,35 @@
 
 	onMount(async () => {
 		applyPreferencesToDom();
+		const offInvite = api.onInviteLinksUpdated(({ conversationId }) => {
+			inviteLinksUi.bumpConversationRevision(conversationId);
+		});
+		const offRequest = api.onJoinRequestsUpdated(({ conversationId }) => {
+			inviteLinksUi.bumpConversationRevision(conversationId);
+		});
+		unlistenInviteChanges = () => {
+			offInvite();
+			offRequest();
+		};
+		if (isTauri) {
+			void api.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
+				if (typeof event === 'string') return;
+				if (event.InviteLinksUpdated) {
+					api.emitInviteLinksUpdated({ conversationId: event.InviteLinksUpdated.conversation_id });
+				}
+				if (event.JoinRequestsUpdated) {
+					const request = event.JoinRequestsUpdated;
+					api.emitJoinRequestsUpdated({
+						conversationId: request.conversation_id,
+						kind: request.kind,
+						joinRequestId: request.join_request_id
+					});
+				}
+			}).then((unlisten) => {
+				if (disposed) unlisten();
+				else unlistenTauriChanges = unlisten;
+			}).catch((err) => console.warn('[catmos] invite change listener failed:', err));
+		}
 		window.addEventListener('keydown', handleGlobalKeydown);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
 
@@ -225,6 +267,9 @@
 	});
 
 	onDestroy(() => {
+		disposed = true;
+		unlistenInviteChanges?.();
+		unlistenTauriChanges?.();
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('keydown', handleGlobalKeydown);
 		}

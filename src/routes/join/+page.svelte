@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { get } from 'svelte/store';
 	import Icon from '#lib/components/Icon.svelte';
 	import WelcomeShell from '#lib/components/welcome/WelcomeShell.svelte';
 	import BlockedCard from '#lib/components/welcome/BlockedCard.svelte';
@@ -33,6 +34,7 @@
 
 	let rawInviteInput = $state<string | null>(null);
 	let parseError = $state<string | null>(null);
+	let previewRevision = 0;
 	let previewLoading = $state(true);
 	let preview = $state<InviteLinkPreviewInfo | null>(null);
 	let previewError = $state<string | null>(null);
@@ -59,6 +61,8 @@
 	let alreadyInGroupId = $state<string | null>(null);
 
 	let ownRequestsLoadedFor = '';
+	let disposed = false;
+	let checkingOwnRequests = false;
 	let autoRedeemTriggered = false;
 	let unlistenJoinReq: (() => void) | null = null;
 
@@ -98,14 +102,11 @@
 		if (hash && hash.length > 1) {
 			return hash.slice(1);
 		}
-		const linkParam = new URLSearchParams(window.location.search).get('link')?.trim();
-		if (linkParam) {
-			return linkParam;
-		}
 		return readPendingInviteLink();
 	}
 
 	async function loadPreview(raw: string) {
+		const revision = ++previewRevision;
 		previewLoading = true;
 		previewError = null;
 		try {
@@ -113,85 +114,94 @@
 			// handles both authenticated and public previews. On web before sign-in,
 			// `fetchAndDecryptPublicInvitePreview` decrypts locally with Web Crypto without
 			// requiring an active OAuth session or OPFS client.
-			if (isDemoActive() || isTauri) {
-				preview = await api.previewInviteLink(raw);
-			} else {
-				preview = await fetchAndDecryptPublicInvitePreview(raw);
-			}
+			const result = isDemoActive() || isTauri
+				? await api.previewInviteLink(raw)
+				: await fetchAndDecryptPublicInvitePreview(raw);
+			if (!disposed && revision === previewRevision) preview = result;
 		} catch (err) {
-			preview = null;
-			previewError = describeInviteLinkError(err).message;
+			if (!disposed && revision === previewRevision) {
+				preview = null;
+				previewError = describeInviteLinkError(err).message;
+			}
 		} finally {
-			previewLoading = false;
+			if (!disposed && revision === previewRevision) previewLoading = false;
 		}
 	}
 
-	async function checkExistingMembershipAndRequests() {
-		if (!user || !readyToJoin || !preview?.active) return;
-		const key = `${user.did}:${preview.inviteLinkId}`;
-		if (ownRequestsLoadedFor === key) return;
+	async function checkExistingMembershipAndRequests(force = false) {
+		const did = user?.did;
+		const currentPreview = preview;
+		if (!did || !readyToJoin || !currentPreview || checkingOwnRequests) return;
+		const key = `${did}:${currentPreview.inviteLinkId}`;
+		if (!force && ownRequestsLoadedFor === key) return;
 		ownRequestsLoadedFor = key;
 
-		if (preview.conversationId) {
-			const existingConvo = $conversations.items.find((c) => c.id === preview?.conversationId);
-			if (existingConvo && !existingConvo.awaitingLeaf) {
-				alreadyInGroupId = existingConvo.id;
-				return;
-			}
+		const existingConvo = get(conversations).items.find((c) => c.id === currentPreview.conversationId);
+		if (existingConvo && !existingConvo.awaitingLeaf) {
+			pendingRequest = null;
+			alreadyInGroupId = existingConvo.id;
+			return;
 		}
 
+		checkingOwnRequests = true;
 		try {
 			const ownRequests = await api.listOwnJoinRequests(true);
-			const match = ownRequests.find(
-				(r) =>
-					r.status === 'pending' &&
-					(r.inviteLinkId === preview?.inviteLinkId ||
-						(preview?.conversationId && r.conversationId === preview.conversationId))
-			);
-			if (match) {
-				pendingRequest = match;
-				return;
-			}
-			const approvedMatch = ownRequests.find(
-				(r) =>
-					r.status === 'approved' &&
-					(r.inviteLinkId === preview?.inviteLinkId ||
-						(preview?.conversationId && r.conversationId === preview.conversationId))
-			);
-			if (approvedMatch) {
-				await openJoinedGroup(approvedMatch.conversationId, false);
+			if (disposed || withdrawing || user?.did !== did || preview !== currentPreview) return;
+			const request = ownRequests.find((item) => item.inviteLinkId === currentPreview.inviteLinkId);
+			if (!request) return;
+			if (request.status === 'pending') {
+				pendingRequest = request;
+			} else if (request.status === 'approved') {
+				pendingRequest = null;
+				await openJoinedGroup(request.conversationId);
+			} else {
+				const wasPending = pendingRequest?.joinRequestId === request.joinRequestId;
+				pendingRequest = null;
+				if (wasPending && request.status === 'rejected') {
+					redeemError = 'A group admin declined your request to join.';
+				} else if (wasPending && request.status === 'linkRevoked') {
+					redeemError = 'This invite link was revoked before your request was approved.';
+				}
 			}
 		} catch {
-			// Non-fatal: user can still explicitly tap Join / Request to Join
+			// Explicit join remains available when status lookup fails.
+		} finally {
+			checkingOwnRequests = false;
 		}
 	}
 
-	async function openJoinedGroup(conversationId: string, awaitingLeaf: boolean) {
-		clearPendingInviteLink();
-		if (user) {
-			setWelcomeDone(user.did, true);
+	async function openJoinedGroup(conversationId: string, awaitingLeaf = false) {
+		const did = user?.did;
+		if (!did || disposed) return;
+		if (!awaitingLeaf) {
+			await conversations.load();
+			if (disposed || user?.did !== did) return;
 		}
-		if (awaitingLeaf) {
+		clearPendingInviteLink();
+		setWelcomeDone(did, true);
+		if (awaitingLeaf || !get(conversations).items.some((item) => item.id === conversationId)) {
 			conversations.upsertAwaitingConversation(
 				conversationId,
 				groupDisplayName,
 				preview?.description ?? undefined
 			);
-			void conversations.load();
 		} else {
-			await conversations.load();
 			conversations.select(conversationId);
 		}
 		await goto('/', { replace: true });
 	}
 
 	async function handleRedeem() {
-		if (!rawInviteInput || !preview?.active || redeeming || !readyToJoin) return;
+		const raw = rawInviteInput;
+		const did = user?.did;
+		if (!raw || !did || !preview?.active || redeeming || !readyToJoin) return;
+		const isCurrent = () => !disposed && rawInviteInput === raw && user?.did === did;
 		redeeming = true;
 		redeemError = null;
 		redeemErrorCode = null;
 		try {
-			const result = await api.redeemInviteLink(rawInviteInput);
+			const result = await api.redeemInviteLink(raw);
+			if (!isCurrent()) return;
 			if (result.outcome === 'alreadyParticipant') {
 				showToast({ message: `Opened "${groupDisplayName}".`, tone: 'info' });
 				await openJoinedGroup(result.conversationId, false);
@@ -218,6 +228,7 @@
 				announce(`Request sent to join ${groupDisplayName}`);
 			}
 		} catch (err) {
+			if (!isCurrent()) return;
 			const desc = describeInviteLinkError(err);
 			if (desc.code === 'DevicePendingApproval') {
 				forceInlineRestore = true;
@@ -354,9 +365,11 @@
 	}
 
 	$effect(() => {
-		if (!readyToJoin || !preview?.active) return;
+		if (!readyToJoin || !preview) return;
 		void checkExistingMembershipAndRequests().then(() => {
 			if (
+				preview?.active &&
+				!disposed &&
 				autoRedeemQueued &&
 				!autoRedeemTriggered &&
 				!pendingRequest &&
@@ -371,6 +384,12 @@
 		});
 	});
 
+	$effect(() => {
+		if (!readyToJoin || !pendingRequest) return;
+		const timer = setInterval(() => void checkExistingMembershipAndRequests(true), 10_000);
+		return () => clearInterval(timer);
+	});
+
 	onMount(() => {
 		if (!isTauri) {
 			void detectPasskeyPrfCapability()
@@ -381,7 +400,33 @@
 		}
 
 		autoRedeemQueued = consumePendingInviteAutoRedeem();
+		readInviteFromLocation();
+		window.addEventListener('hashchange', handleInviteHashChange);
 
+		unlistenJoinReq = api.onJoinRequestsUpdated((event) => {
+			if (pendingRequest?.joinRequestId === event.joinRequestId) {
+				void checkExistingMembershipAndRequests(true);
+			}
+		});
+	});
+
+	function handleInviteHashChange() {
+		if (window.location.hash === '#main-thread') return;
+		autoRedeemQueued = false;
+		autoRedeemTriggered = false;
+		readInviteFromLocation();
+	}
+
+	function readInviteFromLocation() {
+		previewRevision += 1;
+		preview = null;
+		parseError = null;
+		previewError = null;
+		pendingRequest = null;
+		alreadyInGroupId = null;
+		redeemError = null;
+		redeemErrorCode = null;
+		ownRequestsLoadedFor = '';
 		const candidate = extractInviteFromLocation();
 		if (!candidate) {
 			parseError = 'No invite link was found in this address.';
@@ -402,26 +447,13 @@
 			previewLoading = false;
 		}
 
-		unlistenJoinReq = api.onJoinRequestsUpdated((ev) => {
-			if (
-				pendingRequest &&
-				ev.joinRequestId === pendingRequest.joinRequestId
-			) {
-				if (ev.kind === 'approved') {
-					showToast({ message: `You were approved to join "${groupDisplayName}"!`, tone: 'success' });
-					void openJoinedGroup(pendingRequest.conversationId, false);
-				} else if (ev.kind === 'rejected') {
-					pendingRequest = null;
-					redeemError = 'A group admin declined your request to join.';
-				} else if (ev.kind === 'linkRevoked') {
-					pendingRequest = null;
-					redeemError = 'This invite link was revoked before your request was approved.';
-				}
-			}
-		});
-	});
+	}
 
 	onDestroy(() => {
+		disposed = true;
+		if (typeof window !== 'undefined') {
+			window.removeEventListener('hashchange', handleInviteHashChange);
+		}
 		unlistenJoinReq?.();
 		unlistenJoinReq = null;
 	});

@@ -2554,22 +2554,21 @@ impl TauriMlsManager {
             )
         };
         let client = transport.client.clone();
-        let (status, bytes) = tauri_http_runtime()
-            .block_on(async move {
-                let resp = client
-                    .get(&url)
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                    .map_err(|e| format!("GET getInviteLinkPreview failed: {e}"))?;
-                let status = resp.status().as_u16();
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("read getInviteLinkPreview body: {e}"))?
-                    .to_vec();
-                Ok::<_, String>((status, body))
-            })?;
+        let (status, bytes) = tauri_http_runtime().block_on(async move {
+            let resp = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("GET getInviteLinkPreview failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read getInviteLinkPreview body: {e}"))?
+                .to_vec();
+            Ok::<_, String>((status, body))
+        })?;
         if !(200..300).contains(&status) {
             return Err(format!(
                 "GET blue.catbird.chat.getInviteLinkPreview returned HTTP {status}: {}",
@@ -2600,16 +2599,17 @@ impl TauriMlsManager {
                 restricted_by_allowlist: false,
             });
         }
-        let decode_json_bytes = |v: Option<&serde_json::Value>, field: &str| -> Result<Vec<u8>, String> {
-            let v = v.ok_or_else(|| format!("active preview missing {field}"))?;
-            let b64 = v
-                .as_str()
-                .or_else(|| v.get("$bytes").and_then(serde_json::Value::as_str))
-                .ok_or_else(|| format!("active preview invalid {field}"))?;
-            BASE64_STANDARD
-                .decode(b64)
-                .map_err(|e| format!("decode {field} base64: {e}"))
-        };
+        let decode_json_bytes =
+            |v: Option<&serde_json::Value>, field: &str| -> Result<Vec<u8>, String> {
+                let v = v.ok_or_else(|| format!("active preview missing {field}"))?;
+                let b64 = v
+                    .as_str()
+                    .or_else(|| v.get("$bytes").and_then(serde_json::Value::as_str))
+                    .ok_or_else(|| format!("active preview invalid {field}"))?;
+                BASE64_STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode {field} base64: {e}"))
+            };
         let ct = decode_json_bytes(val.get("encryptedPreview"), "encryptedPreview")?;
         let nonce = decode_json_bytes(val.get("previewNonce"), "previewNonce")?;
         let decrypted = invite_link::decrypt_invite_preview(

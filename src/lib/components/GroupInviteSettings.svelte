@@ -137,7 +137,7 @@
 		return Math.min(100, parsed);
 	}
 
-	function formatExpiryLabel(iso?: string): string {
+	function formatExpiryLabel(iso?: string | null): string {
 		if (!iso) return 'Never expires';
 		const ms = Date.parse(iso);
 		if (!Number.isFinite(ms)) return 'Expires soon';
@@ -165,7 +165,7 @@
 		return `${base}${frag.slice(0, 10)}...${frag.slice(-4)}`;
 	}
 
-	function scopedTargetSummary(allowedDids: string[] | undefined): string {
+	function scopedTargetSummary(allowedDids: string[] | null | undefined): string {
 		if (!allowedDids || allowedDids.length === 0) return 'Restricted link';
 		const names = allowedDids.slice(0, 2).map((did) => resolveProfileName($profiles.cache, did));
 		const rest = allowedDids.length - names.length;
@@ -236,7 +236,7 @@
 			}
 		} catch (err) {
 			if (seq !== loadSeq || conversation.id !== targetConvoId) return;
-			loadError = describeInviteLinkError(err) || 'Could not load invite settings.';
+			loadError = describeInviteLinkError(err).message;
 		} finally {
 			if (seq === loadSeq) {
 				loading = false;
@@ -282,17 +282,18 @@
 				inviteLinksUi.dismissSoloBanner(convoId);
 				showToast({ message: 'Invite link turned off.', tone: 'info' });
 			} else {
-				await api.createInviteLink(convoId, {
+				await api.createInviteLink({
+				conversationId: convoId,
 					mode: 'open',
-					groupTitle: conversation.displayName.trim() || 'Encrypted Group',
-					groupDescription: conversation.description?.trim() || undefined,
-					inviterHandleHint: buildInviterHandleHint()
+					previewTitle: conversation.displayName.trim() || 'Encrypted Group',
+					previewDescription: conversation.description?.trim() || undefined,
+					inviterHandle: buildInviterHandleHint()
 				});
 				showToast({ message: 'Invite link created.', tone: 'success' });
 			}
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
@@ -308,13 +309,14 @@
 		confirmingReset = false;
 		busyAction = 'toggle-approval';
 		try {
-			await api.createInviteLink(convoId, {
+			await api.createInviteLink({
+				conversationId: convoId,
 				mode: nextMode,
 				maxUses: generalLink.maxUses,
 				expiresAt: generalLink.expiresAt,
-				groupTitle: conversation.displayName.trim() || 'Encrypted Group',
-				groupDescription: conversation.description?.trim() || undefined,
-				inviterHandleHint: buildInviterHandleHint(),
+				previewTitle: conversation.displayName.trim() || 'Encrypted Group',
+				previewDescription: conversation.description?.trim() || undefined,
+				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
 			showToast({
@@ -326,7 +328,7 @@
 			});
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
@@ -341,13 +343,14 @@
 		confirmingReset = false;
 		busyAction = 'apply-options';
 		try {
-			await api.createInviteLink(convoId, {
+			await api.createInviteLink({
+				conversationId: convoId,
 				mode: generalLink.mode,
 				maxUses: computeMaxUses(maxUsesPreset, customMaxUses),
 				expiresAt: computeExpiresAt(expiryPreset),
-				groupTitle: conversation.displayName.trim() || 'Encrypted Group',
-				groupDescription: conversation.description?.trim() || undefined,
-				inviterHandleHint: buildInviterHandleHint(),
+				previewTitle: conversation.displayName.trim() || 'Encrypted Group',
+				previewDescription: conversation.description?.trim() || undefined,
+				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
 			showToast({
@@ -356,7 +359,7 @@
 			});
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
@@ -369,13 +372,14 @@
 		actionError = null;
 		busyAction = 'reset-link';
 		try {
-			const replaced = await api.createInviteLink(convoId, {
+			const replaced = await api.createInviteLink({
+				conversationId: convoId,
 				mode: generalLink.mode,
 				maxUses: generalLink.maxUses,
 				expiresAt: generalLink.expiresAt,
-				groupTitle: conversation.displayName.trim() || 'Encrypted Group',
-				groupDescription: conversation.description?.trim() || undefined,
-				inviterHandleHint: buildInviterHandleHint(),
+				previewTitle: conversation.displayName.trim() || 'Encrypted Group',
+				previewDescription: conversation.description?.trim() || undefined,
+				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
 			confirmingReset = false;
@@ -388,7 +392,7 @@
 			});
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
@@ -405,7 +409,7 @@
 			showToast({ message: 'Scoped invite link revoked.', tone: 'info' });
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
@@ -434,14 +438,14 @@
 			}
 			await loadData(convoId);
 		} catch (err) {
-			actionError = describeInviteLinkError(err);
+			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
 		} finally {
 			busyAction = null;
 		}
 	}
 
-	async function handleCopyUrl(url: string | undefined) {
+	async function handleCopyUrl(url?: string | null) {
 		if (!url) return;
 		try {
 			await navigator.clipboard.writeText(url);
@@ -451,7 +455,7 @@
 		}
 	}
 
-	async function handleShareUrl(url: string | undefined) {
+	async function handleShareUrl(url?: string | null) {
 		if (!url || !canWebShare) return;
 		try {
 			await navigator.share({
@@ -875,8 +879,8 @@
 
 	<InviteQrDialog
 		open={qrOpen}
-		inviteUrl={qrLink?.inviteUrl ?? ''}
-		groupTitle={conversation.displayName || 'Encrypted Group'}
+		url={qrLink?.inviteUrl ?? ''}
+		title={conversation.displayName || 'Encrypted Group'}
 		subtitle={qrSubtitle}
 		onClose={() => {
 			qrOpen = false;

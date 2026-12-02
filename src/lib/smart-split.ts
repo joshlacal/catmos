@@ -6,7 +6,7 @@
  *    (`allowIncoming === 'following'` && target follows viewer) or policy unavailable when capable).
  * 2. `scopedLink`: not blocked, not `allowIncoming === 'none'`, and either not on Catbird Chat yet
  *    OR (`allowIncoming === 'following'` && target does NOT follow viewer).
- * 3. `excludedNotAccepting`: capable AND `allowIncoming === 'none'` — strictly excluded (`2a`).
+ * 3. `excludedNotAccepting`: `allowIncoming === 'none'` — strictly excluded (`2a`).
  * 4. `excludedBlocked`: any block edge (`blocking` / `blockedBy` / list blocks / own blocks).
  */
 
@@ -86,7 +86,7 @@ export function classifySmartSplitCandidate(input: CandidateEligibilityInput): {
 			reason: 'Blocked'
 		};
 	}
-	if (input.capable && input.allowIncoming === 'none') {
+	if (input.allowIncoming === 'none') {
 		return {
 			bucket: 'excludedNotAccepting',
 			reason: 'Not accepting encrypted group invites'

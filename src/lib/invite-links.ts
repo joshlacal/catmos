@@ -656,6 +656,9 @@ export function clearPendingInviteLink(
 	try {
 		storage.removeItem(PENDING_INVITE_LINK_KEY);
 		storage.removeItem(PENDING_INVITE_AUTO_REDEEM_KEY);
+		if (storage.getItem(OAUTH_RETURN_TO_KEY) === '/join') {
+			storage.removeItem(OAUTH_RETURN_TO_KEY);
+		}
 	} catch {
 		// Ignore storage failures
 	}
@@ -697,7 +700,7 @@ export function resolveOAuthCallbackDestination(
 	try {
 		const savedReturn = storage.getItem(OAUTH_RETURN_TO_KEY);
 		storage.removeItem(OAUTH_RETURN_TO_KEY);
-		if (savedReturn && savedReturn.startsWith('/') && !savedReturn.startsWith('//')) {
+		if (savedReturn === '/join' || savedReturn === '/welcome') {
 			return savedReturn;
 		}
 		// Fallback: if a pending invite link is still staged across OAuth, resume `/join`.

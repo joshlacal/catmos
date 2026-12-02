@@ -6,6 +6,7 @@
 	 * 3. Admin pending-knocks pill ("N people requested to join · Review")
 	 */
 	import { dedupeAccountDids } from '#lib/did.ts';
+	import { listJoinRequests } from '#lib/wasm.ts';
 	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import type { Conversation } from '#lib/wasm.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
@@ -15,6 +16,7 @@
 	let {
 		conversation,
 		isAdmin = false,
+		refreshPending = false,
 		checkingWelcome = false,
 		onCheckWelcome,
 		onReviewRequests,
@@ -22,6 +24,7 @@
 	}: {
 		conversation: Conversation;
 		isAdmin?: boolean;
+		refreshPending?: boolean;
 		checkingWelcome?: boolean;
 		onCheckWelcome?: () => void;
 		onReviewRequests?: () => void;
@@ -43,8 +46,25 @@
 	const awaitingEntry = $derived($inviteLinksUi.awaitingWelcome[conversation.id] ?? null);
 	const showAwaitingBanner = $derived(Boolean(conversation.awaitingLeaf || awaitingEntry));
 
+	const conversationRevision = $derived($inviteLinksUi.revisionByConvo[conversation.id] ?? 0);
 	const pendingCount = $derived($inviteLinksUi.pendingJoinRequestCounts[conversation.id] ?? 0);
 	const showPendingPill = $derived(Boolean(conversation.isGroup && isAdmin && pendingCount > 0));
+
+	$effect(() => {
+		if (!isAdmin || !refreshPending) return;
+		const id = conversation.id;
+		void conversationRevision;
+		let active = true;
+		void listJoinRequests(id).then((requests) => {
+			if (active) {
+				inviteLinksUi.setPendingJoinRequestCount(
+					id,
+					requests.filter((request) => request.status === 'pending').length
+				);
+			}
+		}).catch(() => {});
+		return () => { active = false; };
+	});
 
 	async function handleCopySoloLink() {
 		const url = soloBanner?.link.inviteUrl;
@@ -185,8 +205,8 @@
 
 	<InviteQrDialog
 		open={qrOpen}
-		inviteUrl={soloBanner.link.inviteUrl ?? ''}
-		groupTitle={conversation.displayName || 'Encrypted Group'}
+		url={soloBanner.link.inviteUrl ?? ''}
+		title={conversation.displayName || 'Encrypted Group'}
 		subtitle="Scan to join this encrypted group"
 		onClose={() => {
 			qrOpen = false;

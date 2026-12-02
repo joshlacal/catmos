@@ -58,7 +58,8 @@
 		focusSection = null,
 		onClose,
 		onLeftConversation,
-		onStartGroupWith
+		onStartGroupWith,
+		onInviteAdminChange
 	}: {
 		conversation: Conversation;
 		open?: boolean;
@@ -67,6 +68,7 @@
 		onClose: () => void;
 		onLeftConversation?: (convoId: string) => void;
 		onStartGroupWith?: (peer: SearchResult) => void;
+		onInviteAdminChange?: (id: string | null) => void;
 	} = $props();
 
 	type ConfirmKind =
@@ -236,9 +238,14 @@
 		return shortDid(otherDmDid);
 	});
 
+	let membersForConversation = $state<string | null>(null);
 	const isCurrentUserAdmin = $derived.by(() => {
-		if (!conversation.isGroup || !myDid) return false;
+		if (!conversation.isGroup || !myDid || membersForConversation !== conversation.id) return false;
 		return members.some((m) => isSameAccountDid(m.did, myDid) && isAdminRole(m.role));
+	});
+
+	$effect(() => {
+		onInviteAdminChange?.(isCurrentUserAdmin ? conversation.id : null);
 	});
 
 	const activeQuarantine = $derived(quarantineState ?? $quarantine[conversation.id] ?? null);
@@ -273,6 +280,7 @@
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
 			const folded = foldGroupMembersByAccount(fetched);
 			members = folded;
+			membersForConversation = targetConvoId;
 			const dids = folded.map((m) => m.did).filter(Boolean);
 			if (dids.length > 0) {
 				profiles.resolveProfiles(dids);
@@ -308,7 +316,7 @@
 			closeWithReset(addMembersDialog);
 		}
 
-		if (isGroup && convoId) {
+		if (isGroup && convoId && !conversation.awaitingLeaf) {
 			void loadMembers(convoId);
 		} else {
 			loadMembersSeq += 1;
