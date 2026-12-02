@@ -2495,6 +2495,15 @@ pub async fn labyrinth_list_circle_owner_states(
 }
 
 #[tauri::command]
+pub async fn get_contact_invite_policy(
+    state: State<'_, AppState>,
+    did: String,
+) -> Result<Option<String>, String> {
+    require_authenticated_did(&state)?;
+    state.mls_manager.contact_invite_policy(&did).await
+}
+
+#[tauri::command]
 pub async fn parse_invite_link_url(
     raw_url_or_fragment: String,
 ) -> Result<catbird_mls::client::ParsedInviteLinkDto, String> {

@@ -212,6 +212,7 @@ pub fn run() {
             commands::labyrinth_merge_circle_owner_state,
             commands::labyrinth_clear_circle_acl_tombstone,
             commands::labyrinth_list_circle_owner_states,
+            commands::get_contact_invite_policy,
             commands::parse_invite_link_url,
             commands::create_invite_link,
             commands::revoke_invite_link,

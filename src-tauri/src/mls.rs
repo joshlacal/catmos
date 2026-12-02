@@ -2484,6 +2484,49 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn contact_invite_policy(&self, did: &str) -> Result<Option<String>, String> {
+        let client = &self.transport.direct_client;
+        let pds = resolve_did_pds_endpoint(client, did)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut response = client
+            .get(format!(
+                "{}/xrpc/com.atproto.repo.getRecord",
+                pds.trim_end_matches('/')
+            ))
+            .query(&[
+                ("repo", did),
+                ("collection", "blue.catbird.chat.declaration"),
+                ("rkey", "self"),
+            ])
+            .send()
+            .await
+            .map_err(|_| "Could not read the contact's invite settings.")?;
+        if matches!(response.status().as_u16(), 400 | 404) {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err("Could not read the contact's invite settings.".into());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Could not read the contact's invite settings.")?
+        {
+            if body.len() + chunk.len() > 16 * 1024 {
+                return Err("Contact invite settings exceeded the response limit.".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let record: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| "Could not parse the contact's invite settings.")?;
+        Ok(record["value"]["allowIncoming"]
+            .as_str()
+            .filter(|value| matches!(*value, "all" | "none" | "following"))
+            .map(str::to_owned))
+    }
+
     pub fn parse_invite_link_url(raw_url_or_fragment: &str) -> Result<ParsedInviteLinkDto, String> {
         parse_invite_link_url(raw_url_or_fragment).map_err(|e| e.to_string())
     }

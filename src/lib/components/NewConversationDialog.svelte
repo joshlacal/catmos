@@ -97,6 +97,7 @@
 	// Run viewer-aware Smart Split whenever selected members change in group mode (`2a`).
 	$effect(() => {
 		if (!open || mode !== 'group') {
+			splitSeq += 1;
 			splitPlan = null;
 			splitLoading = false;
 			return;
@@ -109,6 +110,7 @@
 			return;
 		}
 		const seq = ++splitSeq;
+		splitPlan = null;
 		splitLoading = true;
 		const viewerDid = $auth.user?.did;
 		void resolveSmartSplitPlan(viewerDid, currentMembers)
@@ -225,7 +227,7 @@
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (creating) return;
+		if (creating || (mode === 'group' && splitLoading)) return;
 
 		membersError = '';
 		submitError = '';
@@ -268,19 +270,21 @@
 		// Group mode (`Spec §7.1`): 0-member solo creation, optional name, Smart Split `2a`
 		creating = true;
 		try {
+			const groupMembers = [...selectedMembers];
+			const title = groupName.trim();
 			const trimmedDesc = groupDescription.trim() || undefined;
 			const inviterHandle = $auth.user?.handle?.replace(/^@/, '') || undefined;
 
 			// Compute authoritative Smart Split plan if members are selected
 			const plan =
-				selectedMembers.length > 0
-					? (splitPlan ?? (await resolveSmartSplitPlan($auth.user?.did, selectedMembers)))
+				groupMembers.length > 0
+					? await resolveSmartSplitPlan($auth.user?.did, groupMembers)
 					: null;
 
 			const directDids = plan ? plan.direct.map((c) => c.did) : [];
 			const scopedCandidates = plan ? plan.scopedLink : [];
 			const scopedDids = scopedCandidates.map((c) => c.did);
-			if (selectedMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
+			if (groupMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
 				membersError = 'Select someone who accepts invites, or remove the contacts to create an empty group.';
 				creating = false;
 				return;
@@ -292,7 +296,7 @@
 			const eligibleMembers = plan
 				? [...plan.direct.map((c) => c.user), ...plan.scopedLink.map((c) => c.user)]
 				: [];
-			const effectiveTitle = groupName.trim() || generateAutoGroupTitle(eligibleMembers);
+			const effectiveTitle = title || generateAutoGroupTitle(eligibleMembers);
 
 			const created = await conversations.createGroup(effectiveTitle, directDids, trimmedDesc);
 
@@ -654,6 +658,9 @@
 			</div>
 
 			<footer class="dialog-footer">
+				{#if !creating}
+					<a class="catmos-btn-ghost invite-link-entry" href="/join">Join with an invite link</a>
+				{/if}
 				<button
 					type="button"
 					class="catmos-btn-secondary"
@@ -665,7 +672,7 @@
 				<button
 					type="submit"
 					class="catmos-btn-primary"
-					disabled={creating}
+					disabled={creating || (mode === 'group' && splitLoading)}
 					data-testid="new-convo-submit"
 				>
 					{#if creating}
@@ -1021,6 +1028,10 @@
 		padding: var(--space-4) var(--space-5);
 		border-block-start: 1px solid var(--border);
 		flex-shrink: 0;
+	}
+
+	.invite-link-entry {
+		margin-inline-end: auto;
 	}
 
 	.btn-progress {

@@ -35,6 +35,8 @@
 	let rawInviteInput = $state<string | null>(null);
 	let parseError = $state<string | null>(null);
 	let previewRevision = 0;
+	let enteredInviteLink = $state('');
+	let enteredInviteError = $state<string | null>(null);
 	let previewLoading = $state(true);
 	let preview = $state<InviteLinkPreviewInfo | null>(null);
 	let previewError = $state<string | null>(null);
@@ -73,7 +75,7 @@
 		Boolean(user) && (enrollment.state === 'needs_restore' || forceInlineRestore)
 	);
 	const readyToJoin = $derived(
-		Boolean(user) && chatUsable(enrollment) && !forceInlineRestore
+		Boolean(user && enrollment.did === user.did) && chatUsable(enrollment) && !forceInlineRestore
 	);
 	const enrollmentPending = $derived(
 		Boolean(user) &&
@@ -359,6 +361,18 @@
 		}
 	}
 
+	function handlePasteInvite(event: SubmitEvent) {
+		event.preventDefault();
+		try {
+			const decoded = decodeInviteLinkInput(enteredInviteLink);
+			enteredInviteLink = '';
+			enteredInviteError = null;
+			window.location.hash = decoded.fragment;
+		} catch {
+			enteredInviteError = 'Enter a Catbird group invite link.';
+		}
+	}
+
 	function handleDismissInvite() {
 		clearPendingInviteLink();
 		void goto('/', { replace: true });
@@ -419,6 +433,7 @@
 
 	function readInviteFromLocation() {
 		previewRevision += 1;
+		rawInviteInput = null;
 		preview = null;
 		parseError = null;
 		previewError = null;
@@ -429,7 +444,6 @@
 		ownRequestsLoadedFor = '';
 		const candidate = extractInviteFromLocation();
 		if (!candidate) {
-			parseError = 'No invite link was found in this address.';
 			previewLoading = false;
 			return;
 		}
@@ -466,17 +480,36 @@
 </svelte:head>
 
 <WelcomeShell>
-	{#if parseError}
-		<div class="wl-step wl-rise" data-testid="join-invalid-link">
+	{#if parseError || (!previewLoading && !rawInviteInput)}
+		<div class="wl-step wl-rise" data-testid="join-invite-entry">
 			<div class="wl-head">
-				<h1 class="wl-title">Invalid invite link</h1>
-				<p class="wl-lede">{parseError}</p>
+				<h1 class="wl-title">{parseError ? 'Invalid invite link' : 'Join an encrypted group'}</h1>
+				{#if parseError}<p class="wl-lede">{parseError}</p>{/if}
 			</div>
-			<div class="wl-actions">
-				<button type="button" class="catmos-btn-primary" onclick={handleDismissInvite}>
-					Go to Catbird Chat
-				</button>
-			</div>
+			<form class="join-signin-form" onsubmit={handlePasteInvite} novalidate>
+				<div class="wl-field">
+					<label class="wl-label" for="group-invite-link">Invite link</label>
+					<input
+						id="group-invite-link"
+						class="wl-input"
+						autocomplete="off"
+						spellcheck="false"
+						bind:value={enteredInviteLink}
+						oninput={() => { enteredInviteError = null; }}
+						aria-invalid={Boolean(enteredInviteError)}
+						aria-describedby={enteredInviteError ? 'group-invite-error' : undefined}
+					/>
+					{#if enteredInviteError}
+						<p class="wl-error" id="group-invite-error" role="alert">{enteredInviteError}</p>
+					{/if}
+				</div>
+				<div class="wl-actions">
+					<button type="submit" class="catmos-btn-primary">Continue</button>
+					<button type="button" class="catmos-btn-secondary" onclick={handleDismissInvite}>
+						Back to Catbird Chat
+					</button>
+				</div>
+			</form>
 		</div>
 	{:else if previewLoading}
 		<div class="wl-step wl-rise" data-testid="join-loading">

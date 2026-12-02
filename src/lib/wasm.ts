@@ -3272,6 +3272,12 @@ async function ensureActiveWorkerForInviteOps(): Promise<Remote<WorkerApi>> {
 	return ensureUnifiedBrowserClientOpen(saved.did);
 }
 
+export async function getDesktopContactInvitePolicy(
+	did: string
+): Promise<'all' | 'none' | 'following' | null> {
+	return tauriInvoke('get_contact_invite_policy', { did });
+}
+
 export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<ParsedInviteLink> {
 	if (isTauri) {
 		return tauriInvoke('parse_invite_link_url', { rawUrlOrFragment });

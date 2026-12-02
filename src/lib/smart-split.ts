@@ -160,6 +160,12 @@ async function fetchDeclarationAllowIncomingDefault(
 	if (cached && cached.expires > now) {
 		return cached.value;
 	}
+	const platform = await import('./wasm.ts');
+	if (platform.isTauri) {
+		const value = await platform.getDesktopContactInvitePolicy(did);
+		declarationCache.set(did, { value, expires: now + DECLARATION_CACHE_TTL_MS });
+		return value;
+	}
 	const pds = await resolveDidPdsEndpoint(did, fetchFn);
 	if (!pds) return null;
 	try {
