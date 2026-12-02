@@ -181,6 +181,11 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
+		if (event.key === 'Escape' && replyTo && !event.isComposing) {
+			event.preventDefault();
+			onCancelReply();
+			return;
+		}
 		if (event.key === 'Enter' && !event.shiftKey) {
 			event.preventDefault();
 			if (event.isComposing || event.keyCode === 229) return;
@@ -561,150 +566,173 @@
 		</div>
 	{/if}
 
-	{#if replyTo}
-		<ReplyPreview message={replyTo} onCancel={onCancelReply} />
-	{/if}
-
-	{#if pendingImage}
-		<div class="pending-attachment" role="region" aria-label="Staged image attachment">
-			<img
-				src={pendingImage.previewUrl}
-				alt={pendingImage.altText || 'Pending image attachment'}
-				class="pending-thumb"
+	<div class="composer-inner">
+		{#if isRecordingVoice && !disabled}
+			<VoiceRecorder
+				autoStart={true}
+				onRecorded={handleVoiceRecorded}
+				onCancel={() => {
+					isRecordingVoice = false;
+				}}
+				onError={handleVoiceError}
 			/>
-			<div class="pending-meta">
-				<label for="composer-alt-input" class="visually-hidden">Image alt text</label>
-				<input
-					id="composer-alt-input"
-					type="text"
-					class="pending-alt-input"
-					bind:value={pendingImage.altText}
-					placeholder="Add alt text (optional)"
-					disabled={disabled || sending}
-				/>
+		{:else}
+			<div class="composer-dock" class:has-top-strip={Boolean(replyTo || pendingImage)}>
+				{#if replyTo}
+					<ReplyPreview message={replyTo} onCancel={onCancelReply} />
+				{/if}
+
+				{#if pendingImage}
+					<div class="pending-attachment" role="region" aria-label="Staged image attachment">
+						<img
+							src={pendingImage.previewUrl}
+							alt={pendingImage.altText || 'Pending image attachment'}
+							class="pending-thumb"
+						/>
+						<div class="pending-meta">
+							<label for="composer-alt-input" class="visually-hidden">Image alt text</label>
+							<input
+								id="composer-alt-input"
+								type="text"
+								class="pending-alt-input"
+								bind:value={pendingImage.altText}
+								placeholder="Add alt text (optional)"
+								disabled={disabled || sending}
+							/>
+						</div>
+						<button
+							type="button"
+							class="pending-remove-btn"
+							onclick={clearPendingImage}
+							aria-label="Remove image"
+							title="Remove image"
+							disabled={sending}
+						>
+							<Icon name="x" size={16} />
+						</button>
+					</div>
+				{/if}
+
+				<form bind:this={formEl} class="composer-form" onsubmit={handleSubmit}>
+					<input
+						bind:this={fileInputEl}
+						type="file"
+						accept="image/*"
+						class="visually-hidden"
+						tabindex="-1"
+						aria-hidden="true"
+						onchange={handleFileChange}
+						disabled={disabled || sending}
+					/>
+
+					<button
+						type="button"
+						class="composer-btn icon-action"
+						onclick={() => fileInputEl?.click()}
+						aria-label="Attach image"
+						title="Attach image"
+						disabled={disabled || sending}
+					>
+						<Icon name="paperclip" size={18} />
+					</button>
+
+					<button
+						type="button"
+						class="composer-btn icon-action"
+						onclick={handleStartVoice}
+						aria-label="Record voice message"
+						title="Record voice message"
+						disabled={disabled || sending || Boolean(pendingImage)}
+					>
+						<Icon name="mic" size={18} />
+					</button>
+
+					<label for="composer-input" class="visually-hidden">Message</label>
+					<textarea
+						id="composer-input"
+						bind:this={inputEl}
+						bind:value={text}
+						onfocus={handleFocus}
+						oninput={handleInput}
+						onkeydown={handleKeydown}
+						onpaste={handlePaste}
+						placeholder={disabled
+							? (disabledReason ?? 'Sending is disabled in this conversation.')
+							: pendingImage
+								? 'Add a caption (optional)...'
+								: 'Message...'}
+						rows="1"
+						disabled={disabled}
+						aria-disabled={disabled}
+					></textarea>
+
+					<button
+						type="submit"
+						class="composer-btn send-btn"
+						disabled={!canSend}
+						aria-label="Send message"
+						title="Send message"
+					>
+						<Icon name="send" size={17} />
+					</button>
+				</form>
 			</div>
-			<button
-				type="button"
-				class="pending-remove-btn"
-				onclick={clearPendingImage}
-				aria-label="Remove image"
-				title="Remove image"
-				disabled={sending}
-			>
-				<Icon name="x" size={16} />
-			</button>
-		</div>
-	{/if}
+		{/if}
 
-	{#if isRecordingVoice && !disabled}
-		<VoiceRecorder
-			autoStart={true}
-			onRecorded={handleVoiceRecorded}
-			onCancel={() => {
-				isRecordingVoice = false;
-			}}
-			onError={handleVoiceError}
-		/>
-	{:else}
-		<form bind:this={formEl} class="composer-form" onsubmit={handleSubmit}>
-			<input
-				bind:this={fileInputEl}
-				type="file"
-				accept="image/*"
-				class="visually-hidden"
-				tabindex="-1"
-				aria-hidden="true"
-				onchange={handleFileChange}
-				disabled={disabled || sending}
-			/>
-
-			<button
-				type="button"
-				class="composer-btn icon-action"
-				onclick={() => fileInputEl?.click()}
-				aria-label="Attach image"
-				title="Attach image"
-				disabled={disabled || sending}
-			>
-				<Icon name="paperclip" size={18} />
-			</button>
-
-			<button
-				type="button"
-				class="composer-btn icon-action"
-				onclick={handleStartVoice}
-				aria-label="Record voice message"
-				title="Record voice message"
-				disabled={disabled || sending || Boolean(pendingImage)}
-			>
-				<Icon name="mic" size={18} />
-			</button>
-
-			<label for="composer-input" class="visually-hidden">Message</label>
-			<textarea
-				id="composer-input"
-				bind:this={inputEl}
-				bind:value={text}
-				onfocus={handleFocus}
-				oninput={handleInput}
-				onkeydown={handleKeydown}
-				onpaste={handlePaste}
-				placeholder={disabled
-					? (disabledReason ?? 'Sending is disabled in this conversation.')
-					: pendingImage
-						? 'Add a caption (optional)...'
-						: 'Message...'}
-				rows="1"
-				disabled={disabled}
-				aria-disabled={disabled}
-			></textarea>
-
-			<button
-				type="submit"
-				class="composer-btn send-btn"
-				disabled={!canSend}
-				aria-label="Send message"
-				title="Send message"
-			>
-				<Icon name="send" size={17} />
-			</button>
-		</form>
-	{/if}
-
-	{#if uploadError}
-		<p class="composer-error" role="alert">{uploadError}</p>
-	{/if}
+		{#if uploadError}
+			<p class="composer-error" role="alert">{uploadError}</p>
+		{/if}
+	</div>
 </div>
 
 <style>
 	.composer {
 		position: relative;
-		padding-block-start: var(--space-2);
+		padding-block-start: var(--space-1);
 		padding-block-end: var(--space-4);
 		padding-inline: var(--space-5);
 		flex-shrink: 0;
 		background: var(--bg-chat);
 	}
 
+	.composer-inner {
+		inline-size: 100%;
+		max-inline-size: var(--thread-max-width);
+		margin-inline: auto;
+	}
+
+	.composer-dock {
+		background: var(--bg-input);
+		border: 1px solid var(--border);
+		border-radius: 1.5rem;
+		box-shadow: var(--shadow-sm);
+		overflow: hidden;
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			box-shadow var(--dur-fast) var(--ease-out);
+	}
+
+	.composer-dock.has-top-strip {
+		border-radius: var(--radius-lg);
+	}
+
+	.composer-dock:focus-within {
+		border-color: var(--focus-ring);
+		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
+	}
+
+	.composer.disabled .composer-dock {
+		opacity: 0.72;
+		box-shadow: none;
+		border-color: var(--border);
+	}
+
 	.composer-form {
 		display: flex;
 		align-items: flex-end;
 		gap: var(--space-1);
-		background: var(--bg-input);
-		border: 1px solid var(--border-input);
-		border-radius: var(--radius-lg);
-		padding-block: var(--space-1);
-		padding-inline: var(--space-2);
-		transition: border-color var(--dur-fast) var(--ease-out);
-	}
-
-	.composer-form:focus-within {
-		border-color: var(--focus-ring);
-	}
-
-	.composer.disabled .composer-form {
-		opacity: 0.72;
-		border-color: var(--border);
+		padding-block: 5px;
+		padding-inline: 6px;
 	}
 
 	textarea {
@@ -718,7 +746,7 @@
 		line-height: 1.48;
 		font-size: var(--text-body);
 		color: var(--text-primary);
-		padding-block: 0.375rem;
+		padding-block: 0.4375rem;
 		padding-inline: var(--space-2);
 	}
 
@@ -745,6 +773,7 @@
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
 			color var(--dur-fast) var(--ease-out),
+			transform var(--dur-fast) var(--ease-out),
 			opacity var(--dur-fast) var(--ease-out);
 	}
 
@@ -771,28 +800,31 @@
 		background: var(--accent-fill-hover);
 	}
 
+	.send-btn:active:not(:disabled) {
+		transform: scale(0.95);
+	}
+
 	.send-btn:disabled {
-		background: var(--bg-surface);
+		background: var(--bg-hover);
 		color: var(--text-muted);
 		cursor: not-allowed;
 	}
 
-	/* Pre-send staged attachment preview strip */
+	/* Pre-send staged attachment preview strip (docked inside composer-dock) */
 	.pending-attachment {
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
-		padding: var(--space-2);
-		margin-block-end: var(--space-2);
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
+		padding-block: var(--space-2);
+		padding-inline: var(--space-3);
+		background: color-mix(in oklab, var(--bg-surface) 60%, transparent);
+		border-block-end: 1px solid var(--border);
 	}
 
 	.pending-thumb {
-		inline-size: 3.5rem;
-		block-size: 3.5rem;
-		border-radius: var(--radius-xs);
+		inline-size: 3.25rem;
+		block-size: 3.25rem;
+		border-radius: var(--radius-sm);
 		object-fit: cover;
 		flex-shrink: 0;
 		background: var(--bg-elevated);
@@ -830,7 +862,7 @@
 		justify-content: center;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		flex-shrink: 0;
 		transition:

@@ -127,7 +127,10 @@
 		</div>
 
 		<details class="banner-details">
-			<summary class="details-summary">Technical details</summary>
+			<summary class="details-summary">
+				<Icon name="chevron-right" size={14} class="details-chevron" />
+				<span>Technical details</span>
+			</summary>
 			<div class="details-body">
 				<p class="reason-copy">{quarantineReasonCopy(quarantineState.reasonTag)}</p>
 				<dl class="details-grid">
@@ -266,13 +269,13 @@
 		justify-content: center;
 		flex-shrink: 0;
 		min-block-size: max(2.25rem, var(--touch-min));
-		padding-inline: var(--space-3);
+		padding-inline: var(--space-4);
 		padding-block: var(--space-2);
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		background: var(--warning-btn-bg);
 		color: var(--warning-btn-fg);
 		font-size: var(--text-sm);
-		font-weight: 650;
+		font-weight: 600;
 		line-height: 1.2;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -302,11 +305,19 @@
 		font-weight: 600;
 		color: var(--warning-text);
 		cursor: pointer;
-		list-style: disclosure-closed;
+		list-style: none;
 	}
 
-	.banner-details[open] > .details-summary {
-		list-style: disclosure-open;
+	.details-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.details-summary :global(.details-chevron) {
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.banner-details[open] > .details-summary :global(.details-chevron) {
+		transform: rotate(90deg);
 	}
 
 	.details-summary:hover {

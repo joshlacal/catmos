@@ -38,15 +38,16 @@
 
 <section class="empty-workspace" aria-labelledby="empty-workspace-heading">
 	<div class="empty-inner">
-		<BrandMark size={72} tile />
+		<BrandMark size={64} tile />
 
-		<p class="encryption-note">
-			<Icon name="shield" size={16} class="shield-glyph" />
-			<span>End-to-end encrypted</span>
+		<h1 id="empty-workspace-heading" class="empty-heading">Start a conversation</h1>
+		<p class="empty-subtitle">
+			Private messages for the people you follow on Bluesky.
 		</p>
-
-		<h1 id="empty-workspace-heading" class="empty-heading">Select a conversation</h1>
-		<p class="empty-subtitle">Pick a chat from the sidebar, or say hi to someone new.</p>
+		<p class="empty-e2e">
+			<Icon name="shield-filled" size={13} class="shield-glyph" />
+			<span>End-to-end encrypted with MLS</span>
+		</p>
 
 		{#if enrollState === 'enrolling'}
 			<p class="empty-status" role="status">Setting up encryption…</p>
@@ -70,9 +71,9 @@
 			</button>
 
 			<button type="button" class="catmos-btn-ghost secondary-cta" onclick={onOpenCommandPalette}>
-				<Icon name="search" size={16} />
+				<Icon name="search" size={15} />
 				<span>Search messages</span>
-				<span class="shortcut-hint tabular-nums" aria-hidden="true">{shortcutLabel}</span>
+				<kbd class="shortcut-hint tabular-nums" aria-hidden="true">{shortcutLabel}</kbd>
 			</button>
 		</div>
 	</div>
@@ -90,41 +91,43 @@
 
 	.empty-inner {
 		inline-size: 100%;
-		max-inline-size: 25rem;
+		max-inline-size: 23rem;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		text-align: center;
-		gap: var(--space-3);
-	}
-
-	.encryption-note {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1);
-		font-size: var(--text-sm);
-		font-weight: 500;
-		color: var(--text-secondary);
-	}
-
-	.encryption-note :global(.shield-glyph) {
-		color: var(--shield);
+		gap: var(--space-2);
 	}
 
 	.empty-heading {
-		font-size: var(--text-heading);
+		font-size: 1.125rem;
 		font-weight: 650;
 		letter-spacing: -0.015em;
 		line-height: 1.3;
 		color: var(--text-primary);
-		margin-block-start: var(--space-1);
+		margin-block-start: var(--space-3);
 	}
 
 	.empty-subtitle {
 		font-size: var(--text-sm);
 		line-height: 1.48;
 		color: var(--text-secondary);
-		max-inline-size: 40ch;
+		max-inline-size: 32ch;
+		text-wrap: balance;
+	}
+
+	.empty-e2e {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+	}
+
+	.empty-e2e :global(.shield-glyph) {
+		color: var(--shield);
+		flex-shrink: 0;
 	}
 
 	.empty-status {
@@ -133,15 +136,16 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
+		margin-block-start: var(--space-1);
 	}
 
 	.empty-status a {
-		color: var(--text-primary);
+		color: var(--text-link);
 		font-weight: 600;
 	}
 
 	.empty-actions {
-		margin-block-start: var(--space-3);
+		margin-block-start: var(--space-4);
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -158,6 +162,8 @@
 		color: var(--text-secondary);
 		font-size: var(--text-sm);
 		font-weight: 500;
+		min-block-size: 2.25rem;
+		padding-inline: var(--space-4);
 	}
 
 	.secondary-cta:hover {
@@ -165,8 +171,14 @@
 	}
 
 	.shortcut-hint {
+		font-family: var(--font-sans);
 		color: var(--text-muted);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		padding: 1px 6px;
+		border-radius: var(--radius-xs);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
 		margin-inline-start: var(--space-1);
 	}
 </style>

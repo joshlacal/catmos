@@ -291,26 +291,33 @@
 		display: block;
 		margin-block-start: var(--space-2);
 		padding: var(--space-3);
-		background: color-mix(in oklab, var(--bg-app) 55%, transparent);
+		background: color-mix(in oklab, var(--bg-app) 64%, transparent);
+		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		text-decoration: none;
-		max-inline-size: 22rem;
-		transition: background-color var(--dur-fast) var(--ease-out);
+		inline-size: 100%;
+		max-inline-size: min(26rem, 100%);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.bsky-embed:hover {
-		background: color-mix(in oklab, var(--bg-app) 75%, transparent);
+		background: color-mix(in oklab, var(--bg-app) 84%, transparent);
+		border-color: var(--border-strong);
 		text-decoration: none;
 	}
 
 	.bsky-embed.own {
 		background: rgba(255, 255, 255, 0.14);
+		border-color: rgba(255, 255, 255, 0.22);
 		color: var(--text-on-bubble-own);
 	}
 
 	.bsky-embed.own:hover {
 		background: rgba(255, 255, 255, 0.22);
+		border-color: rgba(255, 255, 255, 0.34);
 	}
 
 	.bsky-embed-loading {
@@ -360,7 +367,7 @@
 	}
 
 	.bsky-handle {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		line-height: 1.35;
 		color: var(--text-secondary);
 		overflow: hidden;
@@ -405,7 +412,7 @@
 	}
 
 	.bsky-date {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-muted);
 	}
 
@@ -419,7 +426,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-secondary);
 	}
 

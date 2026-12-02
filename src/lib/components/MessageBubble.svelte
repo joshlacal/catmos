@@ -808,7 +808,7 @@
 		align-items: center;
 		gap: var(--space-1);
 		color: var(--text-muted);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 500;
 		user-select: text;
 	}
@@ -845,7 +845,7 @@
 		flex-direction: column;
 		align-items: flex-start;
 		min-inline-size: 0;
-		max-inline-size: min(62ch, 82%);
+		max-inline-size: min(64ch, 84%);
 	}
 
 	.message-row.own .bubble-column {
@@ -853,18 +853,18 @@
 	}
 
 	.sender-name {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		line-height: 1.35;
 		color: var(--text-secondary);
-		margin-block-end: 2px;
+		margin-block-end: 3px;
 		margin-inline-start: var(--space-3);
 	}
 
 	.bubble-line {
 		display: flex;
-		align-items: flex-end;
-		gap: var(--space-1);
+		align-items: center;
+		gap: var(--space-2);
 		max-inline-size: 100%;
 		min-inline-size: 0;
 	}
@@ -928,8 +928,14 @@
 	}
 
 	.bubble.failed {
-		outline: 1.5px solid var(--danger);
-		outline-offset: 1px;
+		opacity: 0.84;
+	}
+
+	@media (forced-colors: active) {
+		.bubble.failed {
+			outline: 1.5px dashed CanvasText;
+			outline-offset: 1px;
+		}
 	}
 
 	.bubble-text {
@@ -959,12 +965,13 @@
 		margin-block-start: var(--space-2);
 		padding-block: var(--space-2);
 		padding-inline: var(--space-3);
-		background: color-mix(in oklab, var(--bg-app) 55%, transparent);
+		background: color-mix(in oklab, var(--bg-app) 64%, transparent);
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		text-decoration: none;
-		max-inline-size: min(22rem, 100%);
+		inline-size: 100%;
+		max-inline-size: 100%;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
 			border-color var(--dur-fast) var(--ease-out);
@@ -1015,7 +1022,7 @@
 		align-items: center;
 		gap: var(--space-1);
 		margin-block-start: 2px;
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 500;
 		color: var(--text-link);
 		min-inline-size: 0;
@@ -1054,18 +1061,18 @@
 		flex-direction: column;
 		gap: 2px;
 		inline-size: 100%;
-		padding-block: var(--space-1);
-		padding-inline: var(--space-2);
+		padding-block: 6px;
+		padding-inline: var(--space-3);
 		margin-block-end: var(--space-2);
-		background: color-mix(in oklab, var(--bg-app) 45%, transparent);
-		border-inline-start: 3px solid var(--accent-fill);
-		border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+		background: color-mix(in oklab, var(--bg-app) 50%, transparent);
+		border-inline-start: 2.5px solid var(--accent-fill);
+		border-radius: var(--radius-sm);
 		text-align: start;
 		transition: background-color var(--dur-fast) var(--ease-out);
 	}
 
 	.reply-quote:hover {
-		background: color-mix(in oklab, var(--bg-app) 68%, transparent);
+		background: color-mix(in oklab, var(--bg-app) 72%, transparent);
 	}
 
 	.bubble.own .reply-quote {
@@ -1078,7 +1085,7 @@
 	}
 
 	.reply-quote-sender {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		line-height: 1.3;
 		color: var(--text-link);
@@ -1092,8 +1099,8 @@
 	}
 
 	.reply-quote-text {
-		font-size: var(--text-sm);
-		line-height: 1.35;
+		font-size: var(--text-xs);
+		line-height: 1.38;
 		color: var(--text-secondary);
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -1112,11 +1119,11 @@
 		align-items: center;
 		justify-content: flex-end;
 		gap: var(--space-1);
-		margin-block-start: var(--space-1);
+		margin-block-start: 3px;
 	}
 
 	.bubble-time {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		line-height: 1.25;
 		color: var(--text-muted);
 	}
@@ -1129,7 +1136,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 0.25rem;
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-on-bubble-own-muted);
 	}
 
@@ -1166,49 +1173,51 @@
 		color: var(--text-on-bubble-own);
 	}
 
-	/* Discoverable accessible message action bar */
+	/* Calm hover-revealed message action pill (always reachable on touch & keyboard focus) */
 	.message-actions {
 		display: inline-flex;
 		align-items: center;
-		gap: 2px;
+		gap: 1px;
 		flex-shrink: 0;
+		padding: 2px;
+		border-radius: var(--radius-full);
+		transition: opacity var(--dur-fast) var(--ease-out);
 	}
 
 	.action-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(1.875rem, var(--touch-min));
-		min-block-size: max(1.875rem, var(--touch-min));
+		min-inline-size: max(1.75rem, var(--touch-min));
+		min-block-size: max(1.75rem, var(--touch-min));
 		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out),
-			opacity var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out);
 	}
 
-	.action-btn--secondary {
-		opacity: 0.35;
-	}
+	@media (hover: hover) and (pointer: fine) {
+		.message-actions {
+			opacity: 0;
+			pointer-events: none;
+			background: var(--bg-elevated);
+			border: 1px solid var(--border);
+			box-shadow: var(--shadow-sm);
+		}
 
-	.action-btn--more {
-		opacity: 0.65;
-	}
-
-	.message-row:hover .action-btn--secondary,
-	.message-row:focus-within .action-btn--secondary,
-	.message-row.popover-open .action-btn--secondary,
-	.message-row:hover .action-btn--more,
-	.message-row:focus-within .action-btn--more,
-	.message-row.popover-open .action-btn--more {
-		opacity: 1;
+		.message-row:hover .message-actions,
+		.message-row:focus-within .message-actions,
+		.message-row.popover-open .message-actions {
+			opacity: 1;
+			pointer-events: auto;
+		}
 	}
 
 	@media (pointer: coarse), (hover: none) {
-		.action-btn--secondary,
-		.action-btn--more {
+		.message-actions {
 			opacity: 1;
+			pointer-events: auto;
 		}
 	}
 
@@ -1332,25 +1341,26 @@
 		display: inline-flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: var(--space-2);
-		margin-block-start: var(--space-1);
-		font-size: var(--text-sm);
+		gap: var(--space-1);
+		margin-block-start: 4px;
+		font-size: var(--text-xs);
 	}
 
 	.failed-label {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.25rem;
+		gap: 4px;
 		font-weight: 600;
 		color: var(--danger-text);
+		margin-inline-end: var(--space-1);
 	}
 
 	.failed-action {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
-		min-block-size: max(1.75rem, var(--touch-min));
+		min-block-size: max(1.625rem, var(--touch-min));
 		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		transition: background-color var(--dur-fast) var(--ease-out);
 	}
 

@@ -128,13 +128,13 @@
 		margin: 0;
 		padding: var(--space-4);
 		text-align: center;
-		font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-		font-size: 2.5rem;
+		font-family: var(--font-mono);
+		font-size: 2.25rem;
 		font-weight: 700;
 		letter-spacing: 0.12em;
 		color: var(--text-primary);
 		background: var(--bg-app);
-		border: 1px solid var(--border-strong);
-		border-radius: var(--radius-lg);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
 	}
 </style>

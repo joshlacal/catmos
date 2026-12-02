@@ -89,9 +89,9 @@
 		list-style: none;
 		background: var(--bg-app);
 		border: 1px dashed var(--border-strong);
-		border-radius: var(--radius-sm);
-		font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-		font-size: 1.0625rem;
+		border-radius: var(--radius-md);
+		font-family: var(--font-mono);
+		font-size: 1rem;
 		letter-spacing: 0.08em;
 		text-align: center;
 		color: var(--text-primary);

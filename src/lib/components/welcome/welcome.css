@@ -15,7 +15,7 @@
 
 .wl-title {
 	font-family: var(--font-display);
-	font-size: 1.625rem;
+	font-size: 1.5rem;
 	font-weight: 750;
 	letter-spacing: -0.025em;
 	line-height: 1.2;
@@ -26,15 +26,15 @@
 
 .wl-lede {
 	font-size: var(--text-body);
-	line-height: 1.55;
+	line-height: 1.52;
 	color: var(--text-secondary);
-	max-inline-size: 60ch;
+	max-inline-size: 56ch;
 	text-wrap: pretty;
 }
 
 .wl-note {
 	font-size: var(--text-sm);
-	line-height: 1.5;
+	line-height: 1.48;
 	color: var(--text-muted);
 }
 
@@ -65,9 +65,9 @@
 	align-items: flex-start;
 	gap: var(--space-2);
 	padding: var(--space-3);
-	border-radius: var(--radius-sm);
+	border-radius: var(--radius-md);
 	background: var(--danger-bg);
-	border: 1px solid var(--danger-text);
+	border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
 	color: var(--danger-text);
 	font-size: var(--text-sm);
 	line-height: 1.45;
@@ -76,19 +76,24 @@
 .wl-progress {
 	display: flex;
 	align-items: center;
-	gap: var(--space-3);
+	gap: var(--space-2);
 	font-size: var(--text-sm);
 	color: var(--text-secondary);
 }
 
+.wl-progress .wl-ready-shield {
+	color: var(--shield);
+	flex-shrink: 0;
+}
+
 .wl-progress .catmos-progress {
-	flex: 0 0 5rem;
+	flex: 0 0 auto;
 }
 
 .wl-field {
 	display: flex;
 	flex-direction: column;
-	gap: var(--space-1);
+	gap: var(--space-2);
 }
 
 .wl-label {
@@ -102,18 +107,21 @@
 	min-block-size: 2.75rem;
 	padding: var(--space-2) var(--space-3);
 	background: var(--bg-input);
-	border: 1.5px solid var(--border-input);
-	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
 	color: var(--text-primary);
 	font-size: var(--text-body);
-	font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+	font-family: var(--font-mono);
 	letter-spacing: 0.06em;
+	transition:
+		border-color var(--dur-fast) var(--ease-out),
+		box-shadow var(--dur-fast) var(--ease-out);
 }
 
-.wl-input:focus-visible {
-	border-color: var(--accent-fill);
-	outline: 2px solid var(--focus-ring);
-	outline-offset: 2px;
+.wl-input:focus {
+	border-color: var(--focus-ring);
+	box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
+	outline: none;
 }
 
 .wl-check {
@@ -145,13 +153,13 @@
 	align-items: center;
 	gap: var(--space-3);
 	inline-size: 100%;
-	min-block-size: 3.5rem;
+	min-block-size: 3.625rem;
 	padding: var(--space-3) var(--space-4);
 	text-align: start;
-	background: var(--bg-app);
+	background: var(--bg-elevated);
 	color: var(--text-primary);
-	border: 1px solid var(--border-strong);
-	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
 	font-size: var(--text-body);
 	font-weight: 600;
 	transition:
@@ -161,7 +169,7 @@
 
 .wl-choice:hover:not(:disabled) {
 	background: var(--bg-hover);
-	border-color: var(--accent-fill);
+	border-color: var(--border-strong);
 }
 
 .wl-choice:focus-visible {
@@ -169,16 +177,27 @@
 	outline-offset: 2px;
 }
 
+.wl-choice > span {
+	flex: 1;
+	min-inline-size: 0;
+}
+
 .wl-choice small {
 	display: block;
 	font-weight: 400;
 	font-size: var(--text-sm);
 	color: var(--text-secondary);
+	margin-block-start: 1px;
 }
 
 .wl-choice svg {
 	flex-shrink: 0;
-	color: var(--accent-fill);
+	color: var(--text-link);
+}
+
+.wl-choice .wl-choice-chevron {
+	color: var(--text-muted);
+	margin-inline-start: auto;
 }
 
 @media (prefers-reduced-motion: no-preference) {

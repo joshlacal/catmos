@@ -388,11 +388,8 @@
 				/>
 				<h2 class="empty-title">{conversationTitle}</h2>
 				<p class="empty-encryption">
-					<Icon name="shield" size={16} class="empty-shield" />
-					<span>
-						Messages in this chat are end-to-end encrypted with MLS. Only members here can read
-						them.
-					</span>
+					<Icon name="shield-filled" size={15} class="empty-shield" />
+					<span>End-to-end encrypted with MLS. Only members here can read these messages.</span>
 				</p>
 			</div>
 		{:else if list.length > 0}
@@ -513,12 +510,15 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
+		inline-size: 100%;
+		max-inline-size: var(--thread-max-width);
+		margin-inline: auto;
 		padding-block: var(--space-3);
 		padding-inline: var(--space-4);
 		margin-block-end: var(--space-3);
 		border-radius: var(--radius-md);
 		background: var(--danger-bg);
-		border: 1px solid var(--danger);
+		border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
 		color: var(--danger-text);
 		font-size: var(--text-sm);
 	}
@@ -595,8 +595,11 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--density-cluster-gap);
+		inline-size: 100%;
+		max-inline-size: var(--thread-max-width);
+		margin-inline: auto;
 		margin-block-start: auto;
-		padding-block-end: 3.5rem;
+		padding-block-end: 2rem;
 	}
 
 	.load-older-row {
@@ -610,14 +613,14 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
-		min-block-size: max(2.125rem, var(--touch-min));
+		min-block-size: max(2rem, var(--touch-min));
 		padding-block: var(--space-1);
 		padding-inline: var(--space-4);
 		border-radius: var(--radius-full);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		color: var(--text-secondary);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -648,7 +651,7 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
-		padding-block: var(--space-3);
+		padding-block: var(--space-3) var(--space-2);
 	}
 
 	.divider-line {
@@ -658,7 +661,7 @@
 	}
 
 	.divider-label {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 500;
 		color: var(--text-muted);
 		flex-shrink: 0;
@@ -667,13 +670,17 @@
 	.unread-line {
 		flex: 1;
 		block-size: 1px;
-		background: var(--accent-fill);
+		background: color-mix(in oklab, var(--accent-fill) 32%, transparent);
 	}
 
 	.unread-label {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		color: var(--text-link);
+		background: var(--bg-selected);
+		padding-block: 2px;
+		padding-inline: 10px;
+		border-radius: var(--radius-full);
 		flex-shrink: 0;
 	}
 
@@ -692,6 +699,9 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
+		inline-size: 100%;
+		max-inline-size: var(--thread-max-width);
+		margin-inline: auto;
 		padding-block: var(--space-2);
 		padding-inline: var(--space-3);
 	}
@@ -760,7 +770,9 @@
 		padding-block: var(--space-1);
 		padding-inline: var(--space-4);
 		border-radius: var(--radius-full);
-		background: var(--bg-elevated);
+		background: var(--glass-bg);
+		backdrop-filter: var(--glass-filter);
+		-webkit-backdrop-filter: var(--glass-filter);
 		border: 1px solid var(--border-strong);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
@@ -769,15 +781,19 @@
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
 			border-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out),
+			transform var(--dur-fast) var(--ease-out);
 	}
 
 	.jump-latest-btn:hover {
-		background: var(--bg-hover);
+		background: var(--bg-elevated);
+		transform: translateY(-1px);
 	}
 
 	.jump-latest-btn.has-unread {
 		background: var(--accent-fill);
+		backdrop-filter: none;
+		-webkit-backdrop-filter: none;
 		border-color: transparent;
 		color: var(--text-on-accent);
 	}

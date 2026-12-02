@@ -2,6 +2,7 @@
 	export const ICON_NAMES = [
 		'catbird',
 		'shield',
+		'shield-filled',
 		'search',
 		'plus',
 		'settings',
@@ -115,6 +116,12 @@
 	>
 		{#if name === 'shield'}
 			<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+		{:else if name === 'shield-filled'}
+			<path
+				d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"
+				fill="currentColor"
+				stroke="none"
+			/>
 		{:else if name === 'search'}
 			<circle cx="11" cy="11" r="8" />
 			<path d="m21 21-4.3-4.3" />
