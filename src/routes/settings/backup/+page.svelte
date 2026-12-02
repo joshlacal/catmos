@@ -1202,9 +1202,9 @@
 		min-block-size: var(--header-height);
 		display: flex;
 		align-items: center;
-		background: var(--bg-glass);
-		backdrop-filter: blur(20px);
-		-webkit-backdrop-filter: blur(20px);
+		background: var(--glass-bg);
+		backdrop-filter: var(--glass-filter);
+		-webkit-backdrop-filter: var(--glass-filter);
 		border-block-end: 1px solid var(--border);
 	}
 

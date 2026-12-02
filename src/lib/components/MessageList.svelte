@@ -770,9 +770,9 @@
 		padding-block: var(--space-1);
 		padding-inline: var(--space-4);
 		border-radius: var(--radius-full);
-		background: var(--bg-glass);
-		backdrop-filter: blur(16px);
-		-webkit-backdrop-filter: blur(16px);
+		background: var(--glass-bg);
+		backdrop-filter: var(--glass-filter);
+		-webkit-backdrop-filter: var(--glass-filter);
 		border: 1px solid var(--border-strong);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
