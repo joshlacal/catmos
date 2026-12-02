@@ -32,20 +32,91 @@ function rawMessage(err: unknown): string {
 export function chatErrorCode(err: unknown): string | null {
 	const text = rawMessage(err);
 	const marker = text.indexOf(' returned HTTP ');
-	if (marker === -1) return null;
-	const bodyStart = text.indexOf('{', marker);
-	if (bodyStart === -1) return null;
-	try {
-		const body: unknown = JSON.parse(text.slice(bodyStart));
-		if (body && typeof body === 'object' && 'error' in body) {
-			const code = (body as { error?: unknown }).error;
-			if (typeof code === 'string' && /^[A-Za-z]+$/.test(code)) return code;
+	if (marker !== -1) {
+		const bodyStart = text.indexOf('{', marker);
+		if (bodyStart !== -1) {
+			try {
+				const body: unknown = JSON.parse(text.slice(bodyStart));
+				if (body && typeof body === 'object' && 'error' in body) {
+					const code = (body as { error?: unknown }).error;
+					if (typeof code === 'string' && /^[A-Za-z]+$/.test(code)) return code;
+				}
+			} catch {
+				// Not JSON: fall through to the pattern below.
+			}
 		}
-	} catch {
-		// Not JSON: fall through to the pattern below.
+		const match = /"error"\s*:\s*"([A-Za-z]+)"/.exec(text.slice(marker));
+		if (match) return match[1];
 	}
-	const match = /"error"\s*:\s*"([A-Za-z]+)"/.exec(text.slice(marker));
-	return match ? match[1] : null;
+	const knownDirectCodes = [
+		'NotAllowedByInviteLink',
+		'BlockedRelationship',
+		'RemovedFromConversation',
+		'GroupFull',
+		'InviteLinkRevoked',
+		'InviteLinkExpired',
+		'InviteLinkExhausted',
+		'InviteLinkNotFound',
+		'InviteLinkLimitReached',
+		'DevicePendingApproval',
+		'JoinRequestNotFound',
+		'DirectParticipantMutationForbidden'
+	];
+	for (const code of knownDirectCodes) {
+		if (text.includes(code)) return code;
+	}
+	return null;
+}
+
+function inviteErrorMessageForCode(code: string): string | null {
+	switch (code) {
+		case 'NotAllowedByInviteLink':
+			return 'This invite link is restricted to specific accounts and cannot be used with your signed-in account.';
+		case 'BlockedRelationship':
+			return 'You cannot join this group because of a block between your account and a member.';
+		case 'RemovedFromConversation':
+			return 'You were previously removed from this group and cannot rejoin using this invite link. Ask an admin to send a new link.';
+		case 'GroupFull':
+			return 'This group has reached its maximum size of 100 members.';
+		case 'InviteLinkRevoked':
+			return 'This invite link has been revoked by a group admin.';
+		case 'InviteLinkExpired':
+			return 'This invite link has expired. Ask a group admin for a new link.';
+		case 'InviteLinkExhausted':
+			return 'This invite link has already reached its maximum number of uses.';
+		case 'InviteLinkNotFound':
+			return 'This invite link is no longer active or could not be found.';
+		case 'InviteLinkLimitReached':
+			return 'This group already has the maximum of 10 active invite links. Revoke an unused link first.';
+		case 'DevicePendingApproval':
+			return 'Approve this device from another device or unlock your encrypted backup before joining.';
+		case 'JoinRequestNotFound':
+			return 'This join request is no longer pending.';
+		case 'DirectParticipantMutationForbidden':
+			return 'Invite links are only available for group conversations.';
+		case 'RateLimited':
+			return 'Too many requests in a short time. Wait a moment, then try again.';
+		case 'CapacityUnavailable':
+		case 'RelationshipPolicyUnavailable':
+			return 'The chat service is temporarily busy. Try again in a moment.';
+		default:
+			return null;
+	}
+}
+
+/** Plain-language description for invite-link and join-request errors. */
+export function describeInviteLinkError(err: unknown): ChatErrorDescription {
+	const code = chatErrorCode(err);
+	if (code) {
+		const message = inviteErrorMessageForCode(code);
+		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
+	}
+	const raw = rawMessage(err).replace(/^(?:Internal error|Invalid state|Invalid input):\s*/i, '');
+	return {
+		code,
+		message: raw || 'Could not complete this invite link action.',
+		retryable: false
+	};
 }
 
 function messageForCode(code: string, kind: ConversationKind): string | null {

@@ -9,6 +9,7 @@
 	import ConnectionStatus from '#lib/components/ConnectionStatus.svelte';
 	import ConversationInspector from '#lib/components/ConversationInspector.svelte';
 	import EmptyWorkspace from '#lib/components/EmptyWorkspace.svelte';
+	import GroupThreadBanners from '#lib/components/GroupThreadBanners.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageList from '#lib/components/MessageList.svelte';
 	import NewConversationDialog from '#lib/components/NewConversationDialog.svelte';
@@ -27,6 +28,7 @@
 		selectedConversation
 	} from '#lib/stores/conversations.ts';
 	import { getCursor, saveCursor } from '#lib/stores/cursors.ts';
+	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
@@ -51,6 +53,7 @@
 		QuarantineClearedEvent,
 		QuarantineEnteredEvent,
 		ReactionEvent,
+		SearchResult,
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
@@ -65,6 +68,8 @@
 	let replyingTo = $state<Message | null>(null);
 	let signOutDialog = $state<HTMLDialogElement | null>(null);
 	let signingOut = $state(false);
+	let currentIsGroupAdmin = $state(false);
+	let checkingWelcome = $state(false);
 
 	let unlistenMessage: (() => void) | null = null;
 	let unlistenMessagesChanged: (() => void) | null = null;
@@ -87,6 +92,13 @@
 	const currentConversation = $derived($selectedConversation);
 	const currentQuarantine = $derived(
 		currentConversation ? ($quarantine[currentConversation.id] ?? null) : null
+	);
+	const currentAwaitingWelcome = $derived(
+		currentConversation
+			? Boolean(
+					currentConversation.awaitingLeaf || $inviteLinksUi.awaitingWelcome[currentConversation.id]
+				)
+			: false
 	);
 	const currentMessages = $derived(
 		currentConversation
@@ -260,6 +272,32 @@
 							const reason = e.reason ?? 'unknown';
 							console.warn(`[catmos] WS decrypt failed (${reason}), fetching via HTTP`);
 							messages.fetchFromServer(convoId);
+						} else if (e?.type === 'inviteLinksUpdated') {
+							const payload = (e.data as { conversationId?: string } | null) ?? {};
+							const targetId = payload.conversationId || convoId;
+							api.emitInviteLinksUpdated({ conversationId: targetId });
+							inviteLinksUi.bumpConversationRevision(targetId);
+						} else if (e?.type === 'joinRequestsUpdated') {
+							const payload =
+								(e.data as {
+									conversationId?: string;
+									kind?: string;
+									joinRequestId?: string;
+								} | null) ?? {};
+							const targetId = payload.conversationId || convoId;
+							const kind = payload.kind ?? 'requested';
+							api.emitJoinRequestsUpdated({
+								conversationId: targetId,
+								kind,
+								joinRequestId: payload.joinRequestId ?? ''
+							});
+							inviteLinksUi.bumpConversationRevision(targetId);
+							if (kind === 'approved') {
+								void conversations.load();
+							}
+							if (targetId === get(conversations).selectedId && currentIsGroupAdmin) {
+								void refreshAdminJoinRequests(targetId);
+							}
 						}
 					},
 					(rawStatus) => {
@@ -339,6 +377,62 @@
 		} catch {
 			bootstrappedGroupIds.delete(convo.groupId);
 		}
+	}
+
+	async function refreshAdminJoinRequests(convoId: string) {
+		try {
+			const reqs = await api.listJoinRequests(convoId);
+			const pendingCount = reqs.filter((r) => r.status === 'pending').length;
+			inviteLinksUi.setPendingJoinRequestCount(convoId, pendingCount);
+		} catch {
+			// Non-admin or transient fetch error; keep current count.
+		}
+	}
+
+	async function syncGroupAdminStatus(convoId: string, switchToken: number) {
+		const convo = get(conversations).items.find((c) => c.id === convoId);
+		const myDid = stripDidFragment(get(auth).user?.did);
+		if (!convo || !convo.isGroup || !myDid) {
+			currentIsGroupAdmin = false;
+			return;
+		}
+		try {
+			const members = await api.getGroupMembers(convoId);
+			if (switchToken !== activeSwitchToken) return;
+			const isAdmin = members.some(
+				(m) =>
+					isSameAccountDid(m.did, myDid) &&
+					Boolean(m.role && m.role.toLowerCase().includes('admin'))
+			);
+			currentIsGroupAdmin = isAdmin;
+			if (isAdmin) {
+				await refreshAdminJoinRequests(convoId);
+			}
+		} catch {
+			if (switchToken === activeSwitchToken) {
+				currentIsGroupAdmin = false;
+			}
+		}
+	}
+
+	async function handleCheckWelcome() {
+		const convo = currentConversation;
+		if (!convo || checkingWelcome) return;
+		checkingWelcome = true;
+		try {
+			await conversations.load();
+			await messages.fetchFromServer(convo.id);
+		} finally {
+			checkingWelcome = false;
+		}
+	}
+
+	function handleStartGroupWith(peer: SearchResult) {
+		setShowInspector(false);
+		openNewConversation({
+			mode: 'group',
+			members: [peer]
+		});
 	}
 
 	async function handleQuarantineReset(convoId: string) {
@@ -439,16 +533,44 @@
 			unlistenMessage = unlisten;
 		});
 
-		listenForEvent<'ConversationsUpdated' | { MessagesUpdated?: { conversation_id: string } }>(
-			'mls://platform-change',
-			(event) => {
-				if (event === 'ConversationsUpdated') {
-					void messages.refreshCached(get(selectedConversation)?.id);
-				} else if (typeof event === 'object' && event.MessagesUpdated) {
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+		listenForEvent<
+			| 'ConversationsUpdated'
+			| {
+					MessagesUpdated?: { conversation_id: string };
+					InviteLinksUpdated?: { conversation_id: string };
+					JoinRequestsUpdated?: {
+						conversation_id: string;
+						kind: string;
+						join_request_id: string;
+					};
+			  }
+		>('mls://platform-change', (event) => {
+			if (event === 'ConversationsUpdated') {
+				void conversations.load();
+				void messages.refreshCached(get(selectedConversation)?.id);
+			} else if (typeof event === 'object' && event.MessagesUpdated) {
+				void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+			} else if (typeof event === 'object' && event.InviteLinksUpdated) {
+				const targetId = event.InviteLinksUpdated.conversation_id;
+				api.emitInviteLinksUpdated({ conversationId: targetId });
+				inviteLinksUi.bumpConversationRevision(targetId);
+			} else if (typeof event === 'object' && event.JoinRequestsUpdated) {
+				const targetId = event.JoinRequestsUpdated.conversation_id;
+				const kind = event.JoinRequestsUpdated.kind;
+				api.emitJoinRequestsUpdated({
+					conversationId: targetId,
+					kind,
+					joinRequestId: event.JoinRequestsUpdated.join_request_id
+				});
+				inviteLinksUi.bumpConversationRevision(targetId);
+				if (kind === 'approved') {
+					void conversations.load();
+				}
+				if (targetId === get(conversations).selectedId && currentIsGroupAdmin) {
+					void refreshAdminJoinRequests(targetId);
 				}
 			}
-		).then((unlisten) => {
+		}).then((unlisten) => {
 			if (!mounted) {
 				unlisten();
 				return;
@@ -616,6 +738,9 @@
 			await serverCatchup;
 			if (!active || switchToken !== activeSwitchToken) return;
 
+			await syncGroupAdminStatus(selectedId, switchToken);
+			if (!active || switchToken !== activeSwitchToken) return;
+
 			if (!demo) {
 				await quarantine.refresh(selectedId);
 				if (!active || switchToken !== activeSwitchToken) return;
@@ -632,6 +757,17 @@
 				void api.unsubscribeConversation(prev).catch(() => {});
 			}
 		};
+	});
+
+	// Periodically poll for MLS Welcome while viewing a zero-leaf joined group so banner auto-clears
+	$effect(() => {
+		const convoId = currentConversation?.id;
+		const awaiting = currentAwaitingWelcome;
+		if (!convoId || !awaiting || isDemoActive()) return;
+		const timer = setInterval(() => {
+			void conversations.load();
+		}, 5000);
+		return () => clearInterval(timer);
 	});
 
 	// Auto-clear search highlight after animation window so repeated jumps work cleanly
@@ -716,6 +852,15 @@
 							/>
 						{/if}
 
+						<GroupThreadBanners
+							conversation={currentConversation}
+							isAdmin={currentIsGroupAdmin}
+							{checkingWelcome}
+							onCheckWelcome={handleCheckWelcome}
+							onReviewRequests={() => setShowInspector(true, 'join-requests')}
+							onOpenInviteSettings={() => setShowInspector(true, 'invite-links')}
+						/>
+
 						<MessageList
 							conversation={currentConversation}
 							highlightMessageId={$ui.highlightMessageId}
@@ -727,10 +872,12 @@
 						<Composer
 							conversationId={currentConversation.id}
 							replyTo={replyingTo}
-							disabled={Boolean(currentQuarantine)}
+							disabled={Boolean(currentQuarantine || currentAwaitingWelcome)}
 							disabledReason={currentQuarantine
 								? 'This conversation is paused until its encryption session is reset.'
-								: null}
+								: currentAwaitingWelcome
+									? "Waiting for another member's device to finish setting up encryption before you can send messages."
+									: null}
 							onCancelReply={() => {
 								replyingTo = null;
 							}}
@@ -740,8 +887,10 @@
 					<ConversationInspector
 						conversation={currentConversation}
 						open={$ui.showInspector}
+						focusSection={$ui.inspectorFocusSection}
 						onClose={() => setShowInspector(false)}
 						onLeftConversation={handleLeftConversation}
+						onStartGroupWith={handleStartGroupWith}
 					/>
 				</div>
 			{:else}
@@ -771,6 +920,7 @@
 
 	<NewConversationDialog
 		open={$ui.showNewConversation}
+		initialConfig={$ui.newConversationInitial}
 		onClose={closeNewConversation}
 		onCreated={(id: string) => {
 			handleSelectConvo(id);

@@ -12,16 +12,24 @@ import type { WorkerApi } from '#lib/mls-worker.ts';
 import type {
 	AuthState,
 	Conversation,
+	CreateInviteLinkInput,
 	GroupMember,
 	GroupMetadataView,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	JoinRequestInfo,
 	LabyrinthBackupStatusView,
 	Message,
 	OptInStatus,
+	OwnJoinRequestInfo,
 	ProfileView,
 	QuarantineState,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
 	SearchResult
 } from '#lib/wasm.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+import { decodeInviteLinkInput } from '#lib/invite-links.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
 
 // ---------------------------------------------------------------------------
@@ -187,6 +195,12 @@ export const DEMO_PROFILES: ProfileView[] = [
 		handle: 'tessa.bsky.social',
 		displayName: 'Tessa Okafor',
 		avatar: makeAvatarSvg('TO', '#4A48C4', '#9A98EA')
+	},
+	{
+		did: 'did:plc:noah0008',
+		handle: 'noah.example',
+		displayName: 'Noah Chen',
+		avatar: makeAvatarSvg('NC', '#6D4C41', '#A1887F')
 	}
 ];
 
@@ -197,7 +211,48 @@ export const DEMO_OPT_IN_MAP: Record<string, boolean> = {
 	'did:plc:priya0004': true,
 	'did:plc:devon0005': true,
 	'did:plc:soren0006': true,
-	'did:plc:tessa0007': false
+	'did:plc:tessa0007': false,
+	'did:plc:noah0008': true
+};
+
+/** Demo `blue.catbird.chat.declaration` `allowIncoming` policies for Smart Split `2a` demos. */
+export const DEMO_ALLOW_INCOMING_MAP: Record<string, 'all' | 'following' | 'none'> = {
+	'did:plc:maya0002': 'all',
+	'did:plc:marcus0003': 'all',
+	'did:plc:priya0004': 'all',
+	'did:plc:devon0005': 'following',
+	'did:plc:soren0006': 'none',
+	'did:plc:noah0008': 'all'
+};
+
+export const DEMO_FOLLOWED_BY_MAP: Record<string, boolean> = {
+	'did:plc:maya0002': true,
+	'did:plc:marcus0003': true,
+	'did:plc:priya0004': true,
+	'did:plc:devon0005': false,
+	'did:plc:soren0006': true,
+	'did:plc:tessa0007': false,
+	'did:plc:noah0008': false
+};
+
+export const DEMO_BLOCKED_DIDS = new Set<string>(['did:plc:noah0008']);
+
+/** Golden manifest `fragment-did-web` & `preview-full` fixtures (real AES-256-GCM ciphertext). */
+export const DEMO_INVITE_LINK_ID = '11111111-2222-4333-8444-555555555555';
+export const DEMO_INVITE_FRAGMENT =
+	'pGFpUBEREREiIkMzhERVVVVVVVVha1ggAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9hc3gZZGlkOndlYjpjaGF0LmNhdGJpcmQuYmx1ZWF2AQ';
+export const DEMO_INVITE_URL = `https://catbird.blue/join#${DEMO_INVITE_FRAGMENT}`;
+
+export const DEMO_INVITE_PREVIEW_WIRE = {
+	active: true,
+	mode: 'open' as 'open' | 'approvalRequired',
+	encryptedPreview:
+		'0cb+yUYhACb8jQ+wT/6we9+9ddzkD79+K/v2seZFWLeVu9uZ5st4mS38SpdFPqXqfJX4po/SqAeGzejyhnDA/5jroK9DNlySP9VtFX4Tx6TEBDy7HUem5JP/6aKTK++CB9xh6VNCsocvPsmpoAEtr/ubqAX1OMrOyccEACw/ejc3xYI8e+HTM/oFg8A8YNWCBP2UsqzDMYBS03yw15T8K91W0GqnpJ8NtVuc+20KSxI1PnCAaFgQi0Mm8OVi3LDbXsk0UDxn87fPFX1Cf9jq3HGhdrr4am9Fit1ctg==',
+	previewNonce: 'oaKjpKWmp6ipqqus',
+	previewSha256: 'b4fc477dc783fc02e13cb4958e206b1da35245697dda74abe68859c4e43e851e',
+	memberCount: 5,
+	expiresAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
+	restrictedByAllowlist: false
 };
 
 /** Accounts the demo user "follows" for the /welcome onboarding scenarios. */
@@ -359,6 +414,9 @@ export interface DemoFixtureDataset {
 	membersByConvo: Map<string, GroupMember[]>;
 	metadataByConvo: Map<string, GroupMetadataView>;
 	quarantineByConvo: Map<string, QuarantineState>;
+	inviteLinksByConvo: Map<string, InviteLinkInfo[]>;
+	joinRequestsByConvo: Map<string, JoinRequestInfo[]>;
+	ownJoinRequests: OwnJoinRequestInfo[];
 	blobs: Map<string, Uint8Array>;
 	imageUrls: Map<string, string>;
 }
@@ -396,6 +454,9 @@ export function createDemoDataset(options?: {
 			membersByConvo: new Map(),
 			metadataByConvo: new Map(),
 			quarantineByConvo: new Map(),
+			inviteLinksByConvo: new Map(),
+			joinRequestsByConvo: new Map(),
+			ownJoinRequests: [],
 			blobs,
 			imageUrls
 		};
@@ -876,6 +937,82 @@ export function createDemoDataset(options?: {
 		});
 	}
 
+	const inviteLinksByConvo = new Map<string, InviteLinkInfo[]>([
+		[
+			DEMO_CONVO_IDS.eng,
+			[
+				{
+					inviteLinkId: DEMO_INVITE_LINK_ID,
+					conversationId: DEMO_CONVO_IDS.eng,
+					sequencerDid: 'did:web:chat.catbird.blue',
+					generation: 0,
+					createdSeq: 12,
+					createdByDid: DEMO_CURRENT_USER.did,
+					createdByDeviceId: DEMO_DEVICE_ID,
+					inviteKeyId: '9uSSgAE3LpxuA2Yn2jxUOISa-m2CpjLqQR6xbBAl1No',
+					mode: 'approvalRequired',
+					allowedDids: null,
+					maxUses: 25,
+					useCount: 3,
+					expiresAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
+					status: 'active',
+					createdAt: makeDayTimestamp(1, 12, 0),
+					inviteUrl: DEMO_INVITE_URL
+				},
+				{
+					inviteLinkId: '77777777-8888-4999-8aaa-bbbbbbbbbbbb',
+					conversationId: DEMO_CONVO_IDS.eng,
+					sequencerDid: 'did:web:chat.catbird.blue',
+					generation: 0,
+					createdSeq: 14,
+					createdByDid: DEMO_CURRENT_USER.did,
+					createdByDeviceId: DEMO_DEVICE_ID,
+					inviteKeyId: 'cfMS-cLlagDZXH83n0KlaJd8WTq-rIaG6BLCoEn_Z6w',
+					mode: 'open',
+					allowedDids: ['did:plc:tessa0007', 'did:plc:priya0004'],
+					maxUses: 2,
+					useCount: 0,
+					expiresAt: new Date(Date.now() + 14 * 24 * 3_600_000).toISOString(),
+					status: 'active',
+					createdAt: makeDayTimestamp(0, 8, 30),
+					inviteUrl: `https://catbird.blue/join#pGFpUGZmZmZ3d0iImZmqqqqqqqpha1gg8OHSw7Sllod4aVpLPC0eDwESIzRFVmd4iZqrvM3e7_Bhc3ggZGlkOnBsYzp6NzJpN2hkeW5tazZyMjJ6MjdoNnR2dXJhdgE`
+				}
+			]
+		]
+	]);
+
+	const joinRequestsByConvo = new Map<string, JoinRequestInfo[]>([
+		[
+			DEMO_CONVO_IDS.eng,
+			[
+				{
+					joinRequestId: 'req-demo-tessa-1',
+					conversationId: DEMO_CONVO_IDS.eng,
+					inviteLinkId: DEMO_INVITE_LINK_ID,
+					requesterDid: 'did:plc:tessa0007',
+					requesterDeviceId: 'dev-tessa-1',
+					recoveryRequestId: 'rec-tessa-1',
+					status: 'pending',
+					requestedAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+					expiresAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
+					verifiedRedemption: true
+				},
+				{
+					joinRequestId: 'req-demo-priya-2',
+					conversationId: DEMO_CONVO_IDS.eng,
+					inviteLinkId: DEMO_INVITE_LINK_ID,
+					requesterDid: 'did:plc:priya0004',
+					requesterDeviceId: 'dev-priya-1',
+					recoveryRequestId: 'rec-priya-2',
+					status: 'pending',
+					requestedAt: new Date(Date.now() - 42 * 60 * 1000).toISOString(),
+					expiresAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
+					verifiedRedemption: true
+				}
+			]
+		]
+	]);
+
 	return {
 		user: { ...DEMO_CURRENT_USER },
 		profiles: profilesMap,
@@ -886,6 +1023,9 @@ export function createDemoDataset(options?: {
 		membersByConvo,
 		metadataByConvo,
 		quarantineByConvo,
+		inviteLinksByConvo,
+		joinRequestsByConvo,
+		ownJoinRequests: [],
 		blobs,
 		imageUrls
 	};
@@ -911,6 +1051,15 @@ function extractPlainText(raw: string): string {
 
 export interface DemoWorkerOptions {
 	connectionMode?: 'connected' | 'reconnecting' | 'offline' | 'reauth';
+	inviteRedeemMode?:
+		| 'open'
+		| 'approval'
+		| 'already'
+		| 'NotAllowedByInviteLink'
+		| 'BlockedRelationship'
+		| 'RemovedFromConversation'
+		| 'GroupFull'
+		| 'DevicePendingApproval';
 }
 
 export function createDemoWorkerFactory(
@@ -1118,7 +1267,7 @@ export function createDemoWorkerFactory(
 			const uniqueMembers = Array.from(
 				new Set([dataset.user.did, ...memberDids.map((d) => stripDidFragment(d)).filter(Boolean)])
 			);
-			const isGroup = uniqueMembers.length > 2 || Boolean(name.trim());
+			const isGroup = uniqueMembers.length !== 2 || Boolean(name.trim());
 			const id = `convo-demo-${nextId++}`;
 			const peerDid = uniqueMembers.find((d) => !isSameAccountDid(d, dataset.user.did));
 			const peerProfile = peerDid ? dataset.profiles.get(peerDid) : undefined;
@@ -1461,7 +1610,229 @@ export function createDemoWorkerFactory(
 		},
 
 		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null
+		republishMetadataAfterReset: async () => null,
+
+		// Group Invite Links & Join Requests (`Spec §5.1–§5.6`)
+		parseInviteLinkUrl: async (rawUrlOrFragment: string) => {
+			const decoded = decodeInviteLinkInput(rawUrlOrFragment);
+			return {
+				inviteLinkId: decoded.inviteLinkId,
+				sequencerDid: decoded.sequencerDid,
+				canonicalUrl: decoded.canonicalUrl
+			};
+		},
+
+		createInviteLink: async (input: CreateInviteLinkInput): Promise<InviteLinkInfo> => {
+			const list = dataset.inviteLinksByConvo.get(input.conversationId) ?? [];
+			const linkId = `44444444-5555-4666-8777-${String(nextId++).padStart(12, '0')}`;
+			if (input.replaceInviteLinkId) {
+				for (const existing of list) {
+					if (existing.inviteLinkId === input.replaceInviteLinkId) {
+						existing.status = 'revoked';
+						existing.revokedAt = new Date().toISOString();
+						existing.revokedByDid = dataset.user.did;
+						existing.replacedByInviteLinkId = linkId;
+					}
+				}
+			}
+			const created: InviteLinkInfo = {
+				inviteLinkId: linkId,
+				conversationId: input.conversationId,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				generation: 0,
+				createdSeq: ++nextSeq,
+				createdByDid: dataset.user.did,
+				createdByDeviceId: DEMO_DEVICE_ID,
+				inviteKeyId: '9uSSgAE3LpxuA2Yn2jxUOISa-m2CpjLqQR6xbBAl1No',
+				mode: input.mode,
+				allowedDids: input.allowedDids ?? null,
+				maxUses: input.maxUses ?? null,
+				useCount: 0,
+				expiresAt: input.expiresAt ?? null,
+				status: 'active',
+				createdAt: new Date().toISOString(),
+				inviteUrl: DEMO_INVITE_URL
+			};
+			dataset.inviteLinksByConvo.set(input.conversationId, [created, ...list]);
+			return { ...created };
+		},
+
+		revokeInviteLink: async (conversationId: string, inviteLinkId: string) => {
+			const list = dataset.inviteLinksByConvo.get(conversationId) ?? [];
+			for (const item of list) {
+				if (item.inviteLinkId === inviteLinkId) {
+					item.status = 'revoked';
+					item.revokedAt = new Date().toISOString();
+					item.revokedByDid = dataset.user.did;
+				}
+			}
+		},
+
+		previewInviteLink: async (rawUrlOrFragment: string): Promise<InviteLinkPreviewInfo> => {
+			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
+			return {
+				inviteLinkId: parsed.inviteLinkId,
+				sequencerDid: parsed.sequencerDid,
+				active: true,
+				mode: options.inviteRedeemMode === 'approval' ? 'approvalRequired' : 'open',
+				conversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+				title: 'Weekend Trip 🏔️',
+				description: 'Planning our cabin weekend and carpool details.',
+				inviterHandle: 'alice.bsky.social',
+				memberCount: 5,
+				expiresAt: DEMO_INVITE_PREVIEW_WIRE.expiresAt,
+				restrictedByAllowlist: options.inviteRedeemMode === 'NotAllowedByInviteLink'
+			};
+		},
+
+		listInviteLinks: async (
+			conversationId: string,
+			includeRevoked = false
+		): Promise<InviteLinkInfo[]> => {
+			const list = dataset.inviteLinksByConvo.get(conversationId) ?? [];
+			return list
+				.filter((item) => includeRevoked || item.status === 'active')
+				.map((item) => ({ ...item }));
+		},
+
+		redeemInviteLink: async (rawUrlOrFragment: string): Promise<RedeemInviteLinkResult> => {
+			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
+			const mode = options.inviteRedeemMode ?? 'open';
+			if (
+				mode === 'NotAllowedByInviteLink' ||
+				mode === 'BlockedRelationship' ||
+				mode === 'RemovedFromConversation' ||
+				mode === 'GroupFull' ||
+				mode === 'DevicePendingApproval'
+			) {
+				throw new Error(`${mode}: demo rejection`);
+			}
+			const convoId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+			if (mode === 'already') {
+				return {
+					outcome: 'alreadyParticipant',
+					conversationId: DEMO_CONVO_IDS.eng,
+					sequencerDid: parsed.sequencerDid,
+					inviteLinkId: parsed.inviteLinkId
+				};
+			}
+			if (mode === 'approval') {
+				const joinRequestId = `jr-demo-${nextId++}`;
+				const req: JoinRequestInfo = {
+					joinRequestId,
+					conversationId: convoId,
+					inviteLinkId: parsed.inviteLinkId,
+					requesterDid: dataset.user.did,
+					requesterDeviceId: DEMO_DEVICE_ID,
+					recoveryRequestId: `rec-${joinRequestId}`,
+					status: 'pending',
+					requestedAt: new Date().toISOString(),
+					expiresAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
+					verifiedRedemption: true
+				};
+				dataset.ownJoinRequests = [
+					{
+						joinRequestId,
+						conversationId: convoId,
+						sequencerDid: parsed.sequencerDid,
+						inviteLinkId: parsed.inviteLinkId,
+						status: 'pending',
+						requestedAt: req.requestedAt
+					},
+					...dataset.ownJoinRequests.filter((r) => r.inviteLinkId !== parsed.inviteLinkId)
+				];
+				return {
+					outcome: 'joinRequested',
+					conversationId: convoId,
+					sequencerDid: parsed.sequencerDid,
+					inviteLinkId: parsed.inviteLinkId,
+					joinRequest: req
+				};
+			}
+			if (!dataset.conversations.some((c) => c.id === convoId)) {
+				const joinedConvo: Conversation = {
+					id: convoId,
+					groupId: 'demo-joined-weekend-trip',
+					displayName: 'Weekend Trip 🏔️',
+					description: 'Planning our cabin weekend and carpool details.',
+					members: [dataset.user.did, 'did:plc:maya0002', 'did:plc:marcus0003'],
+					lastMessageAt: new Date().toISOString(),
+					unreadCount: 0,
+					isGroup: true,
+					awaitingLeaf: true
+				};
+				dataset.conversations = [joinedConvo, ...dataset.conversations];
+				dataset.messagesByConvo.set(convoId, []);
+				dataset.membersByConvo.set(convoId, [
+					{
+						did: dataset.user.did,
+						handle: dataset.user.handle,
+						displayName: dataset.user.displayName,
+						role: 'member'
+					}
+				]);
+			}
+			return {
+				outcome: 'joinedAwaitingLeaf',
+				conversationId: convoId,
+				sequencerDid: parsed.sequencerDid,
+				inviteLinkId: parsed.inviteLinkId,
+				recoveryRequestId: `rec-open-${nextId++}`
+			};
+		},
+
+		resolveJoinRequest: async (
+			conversationId: string,
+			joinRequestId: string,
+			approve: boolean
+		): Promise<ResolveJoinRequestResult> => {
+			const list = dataset.joinRequestsByConvo.get(conversationId) ?? [];
+			const found = list.find((r) => r.joinRequestId === joinRequestId);
+			if (!found) {
+				throw new Error('JoinRequestNotFound: request not found');
+			}
+			found.status = approve ? 'approved' : 'rejected';
+			found.resolvedAt = new Date().toISOString();
+			found.resolvedByDid = dataset.user.did;
+			if (approve) {
+				await demoWorker.addGroupMembers(conversationId, [found.requesterDid]);
+			}
+			return {
+				joinRequest: { ...found },
+				approved: approve,
+				fulfilledWelcome: approve
+			};
+		},
+
+		withdrawJoinRequest: async (
+			conversationId: string,
+			sequencerDid: string,
+			joinRequestId: string
+		): Promise<OwnJoinRequestInfo> => {
+			const match = dataset.ownJoinRequests.find((r) => r.joinRequestId === joinRequestId);
+			if (match) {
+				match.status = 'withdrawn';
+				match.resolvedAt = new Date().toISOString();
+				return { ...match };
+			}
+			return {
+				joinRequestId,
+				conversationId,
+				sequencerDid,
+				inviteLinkId: DEMO_INVITE_LINK_ID,
+				status: 'withdrawn',
+				requestedAt: new Date().toISOString(),
+				resolvedAt: new Date().toISOString()
+			};
+		},
+
+		listJoinRequests: async (conversationId: string): Promise<JoinRequestInfo[]> =>
+			(dataset.joinRequestsByConvo.get(conversationId) ?? []).map((r) => ({ ...r })),
+
+		listOwnJoinRequests: async (includeResolved = false): Promise<OwnJoinRequestInfo[]> =>
+			dataset.ownJoinRequests
+				.filter((r) => includeResolved || r.status === 'pending')
+				.map((r) => ({ ...r }))
 	};
 
 	return () => ({

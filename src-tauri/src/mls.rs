@@ -17,12 +17,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    account_did_hash_hex, normalize_account_did, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CircleOwnerStateDto, DeviceRevocationReport, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
-    RegisteredDeviceInfo, UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    account_did_hash_hex, invite_link, normalize_account_did, parse_invite_link_url,
+    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, CreateInviteLinkInput,
+    DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo,
+    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OwnJoinRequestInfo, ParsedInviteLinkDto, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
+    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
 use catbird_mls::MLSError;
@@ -2478,6 +2481,248 @@ impl TauriMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .acknowledge_entries_up_to(conversation_id, up_to_seq)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn parse_invite_link_url(raw_url_or_fragment: &str) -> Result<ParsedInviteLinkDto, String> {
+        parse_invite_link_url(raw_url_or_fragment).map_err(|e| e.to_string())
+    }
+
+    pub fn create_invite_link(
+        &self,
+        did: &str,
+        input: CreateInviteLinkInput,
+    ) -> Result<InviteLinkInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client.create_invite_link(input).map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_invite_link(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        invite_link_id: &str,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .revoke_invite_link(conversation_id, invite_link_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn preview_invite_link(
+        &self,
+        did: Option<&str>,
+        raw_url_or_fragment: &str,
+    ) -> Result<InviteLinkPreviewInfo, String> {
+        if let Some(account_did) = did {
+            if self.is_opted_in(account_did) {
+                if let Ok(client) = self.open_or_get_client(account_did) {
+                    return client
+                        .preview_invite_link(raw_url_or_fragment)
+                        .map_err(|e| e.to_string());
+                }
+            }
+        }
+        Self::preview_invite_link_public(&self.transport, raw_url_or_fragment)
+    }
+
+    fn preview_invite_link_public(
+        transport: &TauriTransport,
+        raw_url_or_fragment: &str,
+    ) -> Result<InviteLinkPreviewInfo, String> {
+        let trimmed = raw_url_or_fragment.trim();
+        let parsed = if trimmed.contains("://") {
+            invite_link::decode_invite_link_url(trimmed)
+        } else {
+            invite_link::decode_invite_link_fragment(trimmed)
+        }
+        .map_err(|e| e.to_string())?;
+        let keys = invite_link::derive_invite_link_keys(&parsed.invite_secret);
+        let url = if let Some(host) = parsed.sequencer_did.strip_prefix("did:web:") {
+            let host_decoded = host.replace("%3A", ":").replace("%3a", ":");
+            format!(
+                "https://{host_decoded}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
+                urlencoding::encode(&parsed.invite_link_id)
+            )
+        } else {
+            let base = Self::home_ds_endpoint();
+            format!(
+                "{}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}&sequencerDid={}",
+                base.trim_end_matches('/'),
+                urlencoding::encode(&parsed.invite_link_id),
+                urlencoding::encode(&parsed.sequencer_did)
+            )
+        };
+        let client = transport.client.clone();
+        let (status, bytes) = tauri_http_runtime().block_on(async move {
+            let resp = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("GET getInviteLinkPreview failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read getInviteLinkPreview body: {e}"))?
+                .to_vec();
+            Ok::<_, String>((status, body))
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "GET blue.catbird.chat.getInviteLinkPreview returned HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse getInviteLinkPreview response: {e}"))?;
+        let active = val["active"]
+            .as_bool()
+            .ok_or_else(|| "getInviteLinkPreview missing active boolean".to_string())?;
+        if !active {
+            return Ok(InviteLinkPreviewInfo {
+                invite_link_id: parsed.invite_link_id,
+                sequencer_did: parsed.sequencer_did,
+                active: false,
+                inactive_reason: val
+                    .get("inactiveReason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                mode: None,
+                conversation_id: None,
+                title: None,
+                description: None,
+                inviter_handle: None,
+                member_count: None,
+                expires_at: None,
+                restricted_by_allowlist: false,
+            });
+        }
+        let decode_json_bytes =
+            |v: Option<&serde_json::Value>, field: &str| -> Result<Vec<u8>, String> {
+                let v = v.ok_or_else(|| format!("active preview missing {field}"))?;
+                let b64 = v
+                    .as_str()
+                    .or_else(|| v.get("$bytes").and_then(serde_json::Value::as_str))
+                    .ok_or_else(|| format!("active preview invalid {field}"))?;
+                BASE64_STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode {field} base64: {e}"))
+            };
+        let ct = decode_json_bytes(val.get("encryptedPreview"), "encryptedPreview")?;
+        let nonce = decode_json_bytes(val.get("previewNonce"), "previewNonce")?;
+        let decrypted = invite_link::decrypt_invite_preview(
+            &keys.preview_key,
+            &nonce,
+            &parsed.invite_link_id,
+            &parsed.sequencer_did,
+            &ct,
+        )
+        .map_err(|e| e.to_string())?;
+        let mode = val
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .map(invite_link::InviteLinkMode::from_wire_str)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .map(InviteLinkModeDto::from);
+        let member_count = val
+            .get("memberCount")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let expires_at = val
+            .get("expiresAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let restricted_by_allowlist = val
+            .get("restrictedByAllowlist")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        Ok(InviteLinkPreviewInfo {
+            invite_link_id: parsed.invite_link_id,
+            sequencer_did: parsed.sequencer_did,
+            active: true,
+            inactive_reason: None,
+            mode,
+            conversation_id: Some(decrypted.conversation_id),
+            title: Some(decrypted.title),
+            description: decrypted.description,
+            inviter_handle: decrypted.inviter_handle,
+            member_count,
+            expires_at,
+            restricted_by_allowlist,
+        })
+    }
+
+    pub fn list_invite_links(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<InviteLinkInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_invite_links(conversation_id, include_revoked)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn redeem_invite_link(
+        &self,
+        did: &str,
+        raw_url_or_fragment: &str,
+    ) -> Result<RedeemInviteLinkResult, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .redeem_invite_link(raw_url_or_fragment)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_join_request(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        join_request_id: &str,
+        approve: bool,
+    ) -> Result<ResolveJoinRequestResult, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .resolve_join_request(conversation_id, join_request_id, approve)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn withdraw_join_request(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        sequencer_did: &str,
+        join_request_id: &str,
+    ) -> Result<OwnJoinRequestInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .withdraw_join_request(conversation_id, sequencer_did, join_request_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_join_requests(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<JoinRequestInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_join_requests(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_own_join_requests(
+        &self,
+        did: &str,
+        include_resolved: bool,
+    ) -> Result<Vec<OwnJoinRequestInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_own_join_requests(include_resolved)
             .map_err(|e| e.to_string())
     }
 

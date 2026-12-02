@@ -212,6 +212,16 @@ pub fn run() {
             commands::labyrinth_merge_circle_owner_state,
             commands::labyrinth_clear_circle_acl_tombstone,
             commands::labyrinth_list_circle_owner_states,
+            commands::parse_invite_link_url,
+            commands::create_invite_link,
+            commands::revoke_invite_link,
+            commands::preview_invite_link,
+            commands::list_invite_links,
+            commands::redeem_invite_link,
+            commands::resolve_join_request,
+            commands::withdraw_join_request,
+            commands::list_join_requests,
+            commands::list_own_join_requests,
         ])
         .setup(|app| {
             let app_handle = app.handle().clone();

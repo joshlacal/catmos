@@ -34,6 +34,7 @@ import { goto } from '$app/navigation';
 import { auth } from '#lib/stores/auth.ts';
 import { setChatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
 import { conversations } from '#lib/stores/conversations.ts';
+import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 import { messages } from '#lib/stores/messages.ts';
 import { profiles } from '#lib/stores/profiles.ts';
 import { quarantine } from '#lib/stores/quarantine.ts';
@@ -63,17 +64,26 @@ import {
 import {
 	createDemoDataset,
 	createDemoWorkerFactory,
+	DEMO_ALLOW_INCOMING_MAP,
+	DEMO_BLOCKED_DIDS,
 	DEMO_BLUESKY_POSTS,
 	DEMO_CONVO_IDS,
 	DEMO_CURRENT_USER,
+	DEMO_FOLLOWED_BY_MAP,
+	DEMO_INVITE_FRAGMENT,
+	DEMO_INVITE_LINK_ID,
+	DEMO_INVITE_PREVIEW_WIRE,
+	DEMO_INVITE_URL,
 	DEMO_MUTED_IDS,
 	DEMO_PINNED_IDS,
+	DEMO_PROFILES,
 	DEMO_QUARANTINE_STATE,
 	DEMO_SAVED_DRAFT,
 	DEMO_SESSION_ID,
 	demoGetDevicesResponse,
 	demoGetFollowsResponse,
-	type DemoFixtureDataset
+	type DemoFixtureDataset,
+	type DemoWorkerOptions
 } from './fixtures.ts';
 
 export interface DemoBootResult {
@@ -131,7 +141,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function installDemoFetchInterceptor(
 	dataset: DemoFixtureDataset,
-	options: { authError?: string } = {}
+	options: { authError?: string; previewMode?: 'open' | 'approvalRequired' } = {}
 ): void {
 	if (!import.meta.env.DEV || typeof window === 'undefined') return;
 	if (!originalFetch) {
@@ -219,6 +229,49 @@ function installDemoFetchInterceptor(
 				}
 				return jsonResponse({ error: 'NotFound' }, 404);
 			}
+
+			if (parsed.pathname.endsWith('/app.bsky.graph.getRelationships')) {
+				const others = parsed.searchParams.getAll('others');
+				return jsonResponse({
+					actor: parsed.searchParams.get('actor') ?? dataset.user.did,
+					relationships: others.map((did) => ({
+						did,
+						following: DEMO_FOLLOWED_BY_MAP[did] ? 'at://demo/follow' : undefined,
+						followedBy: DEMO_FOLLOWED_BY_MAP[did] ? 'at://demo/followedBy' : undefined,
+						blocking: DEMO_BLOCKED_DIDS.has(did) ? 'at://demo/block' : undefined,
+						blockedBy: undefined
+					}))
+				});
+			}
+		}
+
+		// PLC directory & demo PDS declaration lookups (for Smart Split `2a` offline demos)
+		if (parsed.hostname === 'plc.directory') {
+			const did = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
+			return jsonResponse({
+				id: did,
+				service: [
+					{
+						id: '#atproto_pds',
+						type: 'AtprotoPersonalDataServer',
+						serviceEndpoint: 'https://demo-pds.catbird.invalid'
+					}
+				]
+			});
+		}
+
+		if (parsed.hostname === 'demo-pds.catbird.invalid') {
+			if (parsed.pathname.endsWith('/com.atproto.repo.getRecord')) {
+				const repo = parsed.searchParams.get('repo') ?? '';
+				const allowIncoming = DEMO_ALLOW_INCOMING_MAP[repo];
+				if (allowIncoming) {
+					return jsonResponse({
+						uri: `at://${repo}/blue.catbird.chat.declaration/self`,
+						value: { allowIncoming }
+					});
+				}
+				return jsonResponse({ error: 'RecordNotFound' }, 404);
+			}
 		}
 
 		// Nest BFF gateway endpoints (keep demo 100% offline-safe)
@@ -249,6 +302,12 @@ function installDemoFetchInterceptor(
 
 		// Chat delivery service endpoints
 		if (parsed.hostname === 'chat.catbird.blue') {
+			if (parsed.pathname.endsWith('/blue.catbird.chat.getInviteLinkPreview')) {
+				return jsonResponse({
+					...DEMO_INVITE_PREVIEW_WIRE,
+					mode: options.previewMode ?? DEMO_INVITE_PREVIEW_WIRE.mode
+				});
+			}
 			if (parsed.pathname.endsWith('/blue.catbird.chat.reportSpam')) {
 				return jsonResponse({});
 			}
@@ -270,6 +329,7 @@ function resetAllDemoStores(): void {
 	messages.reset();
 	profiles.reset();
 	quarantine.reset();
+	inviteLinksUi.reset();
 	connection.reset();
 	drafts.reset();
 	resetUi();
@@ -281,17 +341,20 @@ async function seedAuthenticatedWorkspace(options: {
 	selectedConvoId?: string | null;
 	quarantineEng?: boolean;
 	connectionMode?: 'connected' | 'reconnecting' | 'offline' | 'reauth';
-}): Promise<void> {
+	inviteRedeemMode?: DemoWorkerOptions['inviteRedeemMode'];
+	previewMode?: 'open' | 'approvalRequired';
+}): Promise<DemoFixtureDataset> {
 	const optedIn = options.optedIn ?? true;
 	const dataset = createDemoDataset({
 		empty: options.empty || !optedIn,
 		quarantineEng: options.quarantineEng
 	});
 
-	installDemoFetchInterceptor(dataset);
+	installDemoFetchInterceptor(dataset, { previewMode: options.previewMode });
 	__setWorkerFactoryForTests(
 		createDemoWorkerFactory(dataset, {
-			connectionMode: options.connectionMode ?? 'connected'
+			connectionMode: options.connectionMode ?? 'connected',
+			inviteRedeemMode: options.inviteRedeemMode
 		})
 	);
 
@@ -358,6 +421,7 @@ async function seedAuthenticatedWorkspace(options: {
 			'Your Bluesky session expired. Sign in again to resume encrypted sync.'
 		);
 	}
+	return dataset;
 }
 
 function welcomeEnrollment(scenario: string): ChatEnrollment {
@@ -514,7 +578,161 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 
 		case 'new-group': {
 			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
-			openNewConversation();
+			openNewConversation({ mode: 'group', members: [] });
+			return { active: true, scenario };
+		}
+
+		case 'new-group-smart-split': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			const smartMembers = [
+				'did:plc:maya0002',
+				'did:plc:tessa0007',
+				'did:plc:devon0005',
+				'did:plc:soren0006',
+				'did:plc:noah0008'
+			]
+				.map((did) => DEMO_PROFILES.find((p) => p.did === did))
+				.filter((p): p is NonNullable<typeof p> => Boolean(p))
+				.map((p) => ({
+					did: p.did,
+					handle: p.handle,
+					displayName: p.displayName,
+					avatar: p.avatar
+				}));
+			openNewConversation({ mode: 'group', members: smartMembers, groupName: '' });
+			return { active: true, scenario };
+		}
+
+		case 'group-invite-settings': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			inviteLinksUi.setPendingJoinRequestCount(DEMO_CONVO_IDS.eng, 2);
+			setShowInspector(true);
+			return { active: true, scenario };
+		}
+
+		case 'solo-group': {
+			const dataset = await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			const soloId = 'convo-demo-solo';
+			const soloConvo = {
+				id: soloId,
+				groupId: 'demo-solo-group',
+				displayName: 'New Group',
+				members: [DEMO_CURRENT_USER.did],
+				lastMessageAt: new Date().toISOString(),
+				unreadCount: 0,
+				isGroup: true,
+				awaitingLeaf: false
+			};
+			dataset.conversations = [soloConvo, ...dataset.conversations];
+			dataset.messagesByConvo.set(soloId, []);
+			dataset.membersByConvo.set(soloId, [
+				{
+					did: DEMO_CURRENT_USER.did,
+					handle: DEMO_CURRENT_USER.handle,
+					displayName: DEMO_CURRENT_USER.displayName,
+					role: 'admin'
+				}
+			]);
+			await conversations.load();
+			inviteLinksUi.setSoloBanner(soloId, 'New Group', {
+				inviteLinkId: DEMO_INVITE_LINK_ID,
+				conversationId: soloId,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				generation: 0,
+				createdSeq: 1,
+				createdByDid: DEMO_CURRENT_USER.did,
+				createdByDeviceId: '22222222-2222-4222-8222-222222222222',
+				inviteKeyId: '9uSSgAE3LpxuA2Yn2jxUOISa-m2CpjLqQR6xbBAl1No',
+				mode: 'open',
+				useCount: 0,
+				status: 'active',
+				createdAt: new Date().toISOString(),
+				inviteUrl: DEMO_INVITE_URL
+			});
+			conversations.select(soloId);
+			return { active: true, scenario };
+		}
+
+		case 'waiting-welcome': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			const waitId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+			conversations.upsertAwaitingConversation(
+				waitId,
+				'Weekend Trip 🏔️',
+				'Planning our cabin weekend and carpool details.'
+			);
+			return { active: true, scenario };
+		}
+
+		case 'join-preview': {
+			const dataset = createDemoDataset();
+			installDemoFetchInterceptor(dataset, { previewMode: 'open' });
+			__setWorkerFactoryForTests(createDemoWorkerFactory(dataset, { inviteRedeemMode: 'open' }));
+			clearBrowserAuth();
+			setMlsOptedInForDid(DEMO_CURRENT_USER.did, false);
+			resetAllDemoStores();
+			await goto(`/join#${DEMO_INVITE_FRAGMENT}`, { replaceState: true });
+			return { active: true, scenario };
+		}
+
+		case 'join-signed-in':
+		case 'join-approval':
+		case 'join-pending-approval':
+		case 'join-blocked-spaces':
+		case 'join-requested':
+		case 'join-error-not-allowed':
+		case 'join-error-full': {
+			const redeemMode: DemoWorkerOptions['inviteRedeemMode'] =
+				scenario === 'join-approval' || scenario === 'join-requested'
+					? 'approval'
+					: scenario === 'join-error-not-allowed'
+						? 'NotAllowedByInviteLink'
+						: scenario === 'join-error-full'
+							? 'GroupFull'
+							: 'open';
+			const previewMode =
+				scenario === 'join-approval' || scenario === 'join-requested'
+					? 'approvalRequired'
+					: 'open';
+			const dataset = await seedAuthenticatedWorkspace({
+				selectedConvoId: DEMO_CONVO_IDS.eng,
+				inviteRedeemMode: redeemMode,
+				previewMode
+			});
+			if (scenario === 'join-requested') {
+				dataset.ownJoinRequests = [
+					{
+						joinRequestId: 'jr-demo-reload-1',
+						conversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+						sequencerDid: 'did:web:chat.catbird.blue',
+						inviteLinkId: DEMO_INVITE_LINK_ID,
+						status: 'pending',
+						requestedAt: new Date(Date.now() - 4 * 60 * 1000).toISOString()
+					}
+				];
+			}
+			if (scenario === 'join-pending-approval') {
+				setChatEnrollment({
+					did: DEMO_CURRENT_USER.did,
+					state: 'needs_restore',
+					firstDevice: false,
+					protected: true
+				});
+			} else if (scenario === 'join-blocked-spaces') {
+				setChatEnrollment({
+					did: DEMO_CURRENT_USER.did,
+					state: 'blocked_spaces',
+					message: 'The PDS at demo-pds.example.com does not support ATProto Spaces.'
+				});
+			} else {
+				setChatEnrollment({
+					did: DEMO_CURRENT_USER.did,
+					state: 'active',
+					firstDevice: true,
+					protected: true
+				});
+			}
+			await goto(`/join#${DEMO_INVITE_FRAGMENT}`, { replaceState: true });
 			return { active: true, scenario };
 		}
 
