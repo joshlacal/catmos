@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
 	CANONICAL_INVITE_URL_PREFIX,
+	OAUTH_RETURN_TO_KEY,
 	canonicalUuidToBytes,
 	clearPendingInviteLink,
 	consumePendingInviteAutoRedeem,
@@ -57,6 +58,13 @@ describe('group invite continuity', () => {
 		clearPendingInviteLink(storage);
 		assert.equal(readPendingInviteLink(storage), null);
 		assert.equal(resolveOAuthCallbackDestination(storage), '/');
+	});
+
+	it('returns to backup settings after its permission upgrade', () => {
+		const storage = memoryStorage();
+		savePendingInviteLink(inviteUrl, storage);
+		storage.setItem(OAUTH_RETURN_TO_KEY, '/settings/backup');
+		assert.equal(resolveOAuthCallbackDestination(storage), '/settings/backup');
 	});
 
 	it('clears an unconsumed OAuth return when the invite is dismissed', () => {

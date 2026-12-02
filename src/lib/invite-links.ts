@@ -700,7 +700,7 @@ export function resolveOAuthCallbackDestination(
 	try {
 		const savedReturn = storage.getItem(OAUTH_RETURN_TO_KEY);
 		storage.removeItem(OAUTH_RETURN_TO_KEY);
-		if (savedReturn === '/join' || savedReturn === '/welcome') {
+		if (savedReturn === '/join' || savedReturn === '/welcome' || savedReturn === '/settings/backup') {
 			return savedReturn;
 		}
 		// Fallback: if a pending invite link is still staged across OAuth, resume `/join`.
