@@ -21,10 +21,10 @@ concurrency:
 env:
   # Sibling checkouts the backend builds against (src-tauri/Cargo.toml path
   # dependencies). Move these together when a dependency changes.
-  PETREL_REF: f91538565ddb99797fd869c0065c8b809372f0e7
-  PETREL_CATBIRD_REF: e1e2368f99d160113d915e387a86efbca26e31cf
-  CATBIRD_MLS_REF: 786edfa61e9b9565779301c20bb50d7beedc1e5b
-  CATBIRD_ATPROTO_REF: 8089d162141807a62887bf76c93943dc2de78808
+  PETREL_REF: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+  PETREL_CATBIRD_REF: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+  CATBIRD_MLS_REF: 6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a
+  CATBIRD_ATPROTO_REF: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
   LABYRINTH_REF: e1feeec7ba04448f0ca50481f585ce1b71ff8250
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 

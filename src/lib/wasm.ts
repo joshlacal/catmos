@@ -34,7 +34,19 @@ export type {
 	QuarantineExitTag,
 	QuarantineEnteredEvent,
 	QuarantineClearedEvent,
-	QuarantineState
+	QuarantineState,
+	InviteLinkMode,
+	ParsedInviteLink,
+	CreateInviteLinkInput,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	RedeemInviteLinkOutcome,
+	JoinRequestInfo,
+	OwnJoinRequestInfo,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
+	InviteLinksUpdatedEvent,
+	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 import { createReplenishGate } from './key-package-replenish.ts';
 
@@ -50,7 +62,17 @@ import type {
 	SearchResult,
 	SearchHit,
 	OptInStatus,
-	GroupMetadataView
+	GroupMetadataView,
+	ParsedInviteLink,
+	CreateInviteLinkInput,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	JoinRequestInfo,
+	OwnJoinRequestInfo,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
+	InviteLinksUpdatedEvent,
+	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 
 import { wrap, proxy, type Remote } from 'comlink';
@@ -3194,4 +3216,207 @@ export async function listCircleOwnerStates(did: string): Promise<CircleOwnerSta
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.listCircleOwnerStates()) as CircleOwnerStateView[];
+}
+
+// ---------------------------------------------------------------------------
+// First-Class Group Invite Links & Join Requests (`Spec §5.1–§5.6`)
+// ---------------------------------------------------------------------------
+
+const _inviteLinkListeners = new Set<(event: InviteLinksUpdatedEvent) => void>();
+const _joinRequestListeners = new Set<(event: JoinRequestsUpdatedEvent) => void>();
+
+export function emitInviteLinksUpdated(event: InviteLinksUpdatedEvent): void {
+	for (const listener of _inviteLinkListeners) {
+		try {
+			listener(event);
+		} catch (err) {
+			console.warn('[catmos] inviteLinksUpdated listener error:', err);
+		}
+	}
+}
+
+export function emitJoinRequestsUpdated(event: JoinRequestsUpdatedEvent): void {
+	for (const listener of _joinRequestListeners) {
+		try {
+			listener(event);
+		} catch (err) {
+			console.warn('[catmos] joinRequestsUpdated listener error:', err);
+		}
+	}
+}
+
+export function onInviteLinksUpdated(
+	listener: (event: InviteLinksUpdatedEvent) => void
+): () => void {
+	_inviteLinkListeners.add(listener);
+	return () => {
+		_inviteLinkListeners.delete(listener);
+	};
+}
+
+export function onJoinRequestsUpdated(
+	listener: (event: JoinRequestsUpdatedEvent) => void
+): () => void {
+	_joinRequestListeners.add(listener);
+	return () => {
+		_joinRequestListeners.delete(listener);
+	};
+}
+
+async function ensureActiveWorkerForInviteOps(): Promise<Remote<WorkerApi>> {
+	if (_worker && _workerDid) return _worker;
+	const saved = readBrowserAuth();
+	if (!saved?.did) {
+		throw new Error('Not authenticated');
+	}
+	return ensureUnifiedBrowserClientOpen(saved.did);
+}
+
+export async function getDesktopContactInvitePolicy(
+	did: string
+): Promise<'all' | 'none' | 'following' | null> {
+	return tauriInvoke('get_contact_invite_policy', { did });
+}
+
+export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<ParsedInviteLink> {
+	if (isTauri) {
+		return tauriInvoke('parse_invite_link_url', { rawUrlOrFragment });
+	}
+	const w = getWorker();
+	return (await w.parseInviteLinkUrl(rawUrlOrFragment)) as ParsedInviteLink;
+}
+
+export async function createInviteLink(input: CreateInviteLinkInput): Promise<InviteLinkInfo> {
+	const result = isTauri
+		? await tauriInvoke<InviteLinkInfo>('create_invite_link', { input })
+		: ((await (await ensureActiveWorkerForInviteOps()).createInviteLink(input)) as InviteLinkInfo);
+	emitInviteLinksUpdated({ conversationId: result.conversationId });
+	return result;
+}
+
+export async function revokeInviteLink(
+	conversationId: string,
+	inviteLinkId: string
+): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('revoke_invite_link', { conversationId, inviteLinkId });
+	} else {
+		const w = await ensureActiveWorkerForInviteOps();
+		await w.revokeInviteLink(conversationId, inviteLinkId);
+	}
+	emitInviteLinksUpdated({ conversationId });
+}
+
+export async function previewInviteLink(rawUrlOrFragment: string): Promise<InviteLinkPreviewInfo> {
+	if (isTauri) {
+		return tauriInvoke('preview_invite_link', { rawUrlOrFragment });
+	}
+	if (_worker && _workerDid) {
+		return (await _worker.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+	}
+	const saved = readBrowserAuth();
+	if (saved?.did && isMlsOptedInForDid(saved.did)) {
+		const w = await ensureUnifiedBrowserClientOpen(saved.did);
+		return (await w.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+	}
+	const { fetchAndDecryptPublicInvitePreview } = await import('./invite-links.ts');
+	return fetchAndDecryptPublicInvitePreview(rawUrlOrFragment);
+}
+
+export async function listInviteLinks(
+	conversationId: string,
+	includeRevoked = false
+): Promise<InviteLinkInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_invite_links', { conversationId, includeRevoked });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listInviteLinks(conversationId, includeRevoked)) as InviteLinkInfo[];
+}
+
+export async function redeemInviteLink(
+	rawUrlOrFragment: string
+): Promise<RedeemInviteLinkResult> {
+	const result = isTauri
+		? await tauriInvoke<RedeemInviteLinkResult>('redeem_invite_link', { rawUrlOrFragment })
+		: ((await (await ensureActiveWorkerForInviteOps()).redeemInviteLink(
+				rawUrlOrFragment
+			)) as RedeemInviteLinkResult);
+	if (result.outcome === 'joinRequested' && result.joinRequest) {
+		emitJoinRequestsUpdated({
+			conversationId: result.conversationId,
+			kind: 'requested',
+			joinRequestId: result.joinRequest.joinRequestId
+		});
+	}
+	return result;
+}
+
+export async function resolveJoinRequest(
+	conversationId: string,
+	joinRequestId: string,
+	approve: boolean
+): Promise<ResolveJoinRequestResult> {
+	const result = isTauri
+		? await tauriInvoke<ResolveJoinRequestResult>('resolve_join_request', {
+				conversationId,
+				joinRequestId,
+				approve
+			})
+		: ((await (await ensureActiveWorkerForInviteOps()).resolveJoinRequest(
+				conversationId,
+				joinRequestId,
+				approve
+			)) as ResolveJoinRequestResult);
+	emitJoinRequestsUpdated({
+		conversationId,
+		kind: approve ? 'approved' : 'rejected',
+		joinRequestId
+	});
+	if (approve) {
+		emitInviteLinksUpdated({ conversationId });
+	}
+	return result;
+}
+
+export async function withdrawJoinRequest(
+	conversationId: string,
+	sequencerDid: string,
+	joinRequestId: string
+): Promise<OwnJoinRequestInfo> {
+	const result = isTauri
+		? await tauriInvoke<OwnJoinRequestInfo>('withdraw_join_request', {
+				conversationId,
+				sequencerDid,
+				joinRequestId
+			})
+		: ((await (await ensureActiveWorkerForInviteOps()).withdrawJoinRequest(
+				conversationId,
+				sequencerDid,
+				joinRequestId
+			)) as OwnJoinRequestInfo);
+	emitJoinRequestsUpdated({
+		conversationId,
+		kind: 'withdrawn',
+		joinRequestId
+	});
+	return result;
+}
+
+export async function listJoinRequests(conversationId: string): Promise<JoinRequestInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_join_requests', { conversationId });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listJoinRequests(conversationId)) as JoinRequestInfo[];
+}
+
+export async function listOwnJoinRequests(
+	includeResolved = false
+): Promise<OwnJoinRequestInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_own_join_requests', { includeResolved });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listOwnJoinRequests(includeResolved)) as OwnJoinRequestInfo[];
 }

@@ -9,6 +9,7 @@
 	import ConnectionStatus from '#lib/components/ConnectionStatus.svelte';
 	import ConversationInspector from '#lib/components/ConversationInspector.svelte';
 	import EmptyWorkspace from '#lib/components/EmptyWorkspace.svelte';
+	import GroupThreadBanners from '#lib/components/GroupThreadBanners.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageList from '#lib/components/MessageList.svelte';
 	import NewConversationDialog from '#lib/components/NewConversationDialog.svelte';
@@ -47,6 +48,8 @@
 	import type {
 		Conversation,
 		GroupResetEvent,
+		InviteLinksUpdatedEvent,
+		JoinRequestsUpdatedEvent,
 		Message,
 		QuarantineClearedEvent,
 		QuarantineEnteredEvent,
@@ -65,6 +68,8 @@
 	let replyingTo = $state<Message | null>(null);
 	let signOutDialog = $state<HTMLDialogElement | null>(null);
 	let signingOut = $state(false);
+	let checkingWelcome = $state(false);
+	let inviteAdminConversationId = $state<string | null>(null);
 
 	let unlistenMessage: (() => void) | null = null;
 	let unlistenMessagesChanged: (() => void) | null = null;
@@ -85,6 +90,7 @@
 	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
+	const awaitingWelcome = $derived(Boolean(currentConversation?.awaitingLeaf));
 	const currentQuarantine = $derived(
 		currentConversation ? ($quarantine[currentConversation.id] ?? null) : null
 	);
@@ -254,6 +260,10 @@
 							messages.applyReaction(e.data as ReactionEvent);
 						} else if (e?.type === 'typing') {
 							messages.applyTyping(e.data as TypingEvent);
+						} else if (e?.type === 'inviteLinksUpdated') {
+							api.emitInviteLinksUpdated(e.data as InviteLinksUpdatedEvent);
+						} else if (e?.type === 'joinRequestsUpdated') {
+							api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 						} else if (e?.type === 'messagesChanged') {
 							void messages.refreshCached(convoId);
 						} else if (e?.type === 'fetchNeeded') {
@@ -338,6 +348,16 @@
 			});
 		} catch {
 			bootstrappedGroupIds.delete(convo.groupId);
+		}
+	}
+
+	async function checkWelcome() {
+		if (checkingWelcome) return;
+		checkingWelcome = true;
+		try {
+			await conversations.load();
+		} finally {
+			checkingWelcome = false;
 		}
 	}
 
@@ -443,7 +463,9 @@
 			'mls://platform-change',
 			(event) => {
 				if (event === 'ConversationsUpdated') {
-					void messages.refreshCached(get(selectedConversation)?.id);
+					const current = get(selectedConversation);
+					if (current?.awaitingLeaf) void checkWelcome();
+					else void messages.refreshCached(current?.id);
 				} else if (typeof event === 'object' && event.MessagesUpdated) {
 					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
 				}
@@ -591,7 +613,7 @@
 		const activeDid = $auth.user?.did;
 		replyingTo = null;
 
-		if (!activeDid || !selectedId) {
+		if (!activeDid || !selectedId || awaitingWelcome) {
 			activeSwitchToken += 1;
 			return;
 		}
@@ -632,6 +654,13 @@
 				void api.unsubscribeConversation(prev).catch(() => {});
 			}
 		};
+	});
+
+
+	$effect(() => {
+		if (!$auth.user || !awaitingWelcome) return;
+		const timer = setInterval(() => void checkWelcome(), 10_000);
+		return () => clearInterval(timer);
 	});
 
 	// Auto-clear search highlight after animation window so repeated jumps work cleanly
@@ -708,6 +737,16 @@
 							onToggleInspector={toggleInspector}
 						/>
 
+						<GroupThreadBanners
+							conversation={currentConversation}
+							isAdmin={inviteAdminConversationId === currentConversation.id}
+							refreshPending={!$ui.showInspector}
+							{checkingWelcome}
+							onCheckWelcome={checkWelcome}
+							onReviewRequests={() => setShowInspector(true, 'join-requests')}
+							onOpenInviteSettings={() => setShowInspector(true, 'invite-links')}
+						/>
+
 						{#if currentQuarantine}
 							<QuarantineBanner
 								conversationId={currentConversation.id}
@@ -727,8 +766,10 @@
 						<Composer
 							conversationId={currentConversation.id}
 							replyTo={replyingTo}
-							disabled={Boolean(currentQuarantine)}
-							disabledReason={currentQuarantine
+							disabled={awaitingWelcome || Boolean(currentQuarantine)}
+							disabledReason={awaitingWelcome
+								? 'You can send messages after encryption setup finishes.'
+								: currentQuarantine
 								? 'This conversation is paused until its encryption session is reset.'
 								: null}
 							onCancelReply={() => {
@@ -740,6 +781,9 @@
 					<ConversationInspector
 						conversation={currentConversation}
 						open={$ui.showInspector}
+						focusSection={$ui.inspectorFocusSection}
+						onInviteAdminChange={(id) => { inviteAdminConversationId = id; }}
+						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
 						onClose={() => setShowInspector(false)}
 						onLeftConversation={handleLeftConversation}
 					/>
@@ -771,6 +815,7 @@
 
 	<NewConversationDialog
 		open={$ui.showNewConversation}
+		initialConfig={$ui.newConversationInitial}
 		onClose={closeNewConversation}
 		onCreated={(id: string) => {
 			handleSelectConvo(id);

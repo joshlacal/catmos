@@ -12,6 +12,7 @@ import { connection } from './connection.ts';
 import { drafts } from './drafts.ts';
 import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
 import { resetChatEnrollment } from './enrollment.ts';
+import { inviteLinksUi } from './invite-links.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -111,6 +112,7 @@ function resetClientStores() {
 	quarantine.reset();
 	connection.reset();
 	drafts.reset();
+	inviteLinksUi.reset();
 	setPreferencesActiveDid(null);
 	void api.unsubscribeAllEvents().catch(() => {});
 }

@@ -1,47 +1,81 @@
 <script lang="ts">
 	import { describeCreateConversationError } from '#lib/chat-errors.ts';
-	import type { SearchResult } from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import {
+		generateAutoGroupTitle,
+		resolveSmartSplitPlan,
+		type SmartSplitPlan
+	} from '#lib/smart-split.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
-	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
+	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
+	import type { NewConversationInitialConfig } from '#lib/stores/ui.ts';
+	import type { InviteLinkInfo, SearchResult } from '#lib/wasm.ts';
+	import * as api from '#lib/wasm.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { closeWithReset, useDialogLightDismiss } from '#lib/utils/dialog.ts';
 	import Icon from './Icon.svelte';
+	import InviteQrDialog from './InviteQrDialog.svelte';
 	import UserSearch from './UserSearch.svelte';
 
 	type CreationMode = 'direct' | 'group';
 
+	interface ScopedInviteHandoff {
+		conversationId: string;
+		groupTitle: string;
+		directCount: number;
+		scopedRecipients: SearchResult[];
+		excludedCount: number;
+		link: InviteLinkInfo;
+	}
+
 	let {
 		open = false,
+		initialConfig = null,
 		onClose,
 		onCreated
 	}: {
 		open: boolean;
+		initialConfig?: NewConversationInitialConfig | null;
 		onClose: () => void;
 		onCreated?: (convoId: string) => void;
 	} = $props();
 
 	let dialogEl: HTMLDialogElement | null = $state(null);
-	let groupNameInputEl: HTMLInputElement | null = $state(null);
 
 	let mode = $state<CreationMode>('direct');
 	let groupName = $state('');
 	let groupDescription = $state('');
 	let selectedMembers = $state<SearchResult[]>([]);
 	let creating = $state(false);
-	let nameError = $state('');
 	let membersError = $state('');
 	let submitError = $state('');
 
+	// Viewer-aware Smart Split (`2a`) live state
+	let splitLoading = $state(false);
+	let splitPlan = $state<SmartSplitPlan<SearchResult> | null>(null);
+	let splitSeq = 0;
+
+	// Post-creation handoff state for `allowedDids`-scoped invite links (`Spec §7.1`)
+	let handoff = $state<ScopedInviteHandoff | null>(null);
+	let qrOpen = $state(false);
+
+	const canWebShare = $derived(
+		typeof navigator !== 'undefined' && typeof navigator.share === 'function'
+	);
+
 	function resetForm() {
-		mode = 'direct';
-		groupName = '';
+		mode = initialConfig?.mode ?? 'direct';
+		groupName = initialConfig?.groupName ?? '';
 		groupDescription = '';
-		selectedMembers = [];
+		selectedMembers = initialConfig?.members ? [...initialConfig.members] : [];
 		creating = false;
-		nameError = '';
 		membersError = '';
 		submitError = '';
+		splitLoading = false;
+		splitPlan = null;
+		handoff = null;
+		qrOpen = false;
 	}
 
 	$effect(() => {
@@ -60,9 +94,43 @@
 		}
 	});
 
+	// Run viewer-aware Smart Split whenever selected members change in group mode (`2a`).
+	$effect(() => {
+		if (!open || mode !== 'group') {
+			splitSeq += 1;
+			splitPlan = null;
+			splitLoading = false;
+			return;
+		}
+		const currentMembers = [...selectedMembers];
+		if (currentMembers.length === 0) {
+			splitSeq += 1;
+			splitPlan = null;
+			splitLoading = false;
+			return;
+		}
+		const seq = ++splitSeq;
+		splitPlan = null;
+		splitLoading = true;
+		const viewerDid = $auth.user?.did;
+		void resolveSmartSplitPlan(viewerDid, currentMembers)
+			.then((plan) => {
+				if (seq !== splitSeq) return;
+				splitPlan = plan;
+			})
+			.catch(() => {
+				if (seq !== splitSeq) return;
+				splitPlan = null;
+			})
+			.finally(() => {
+				if (seq === splitSeq) {
+					splitLoading = false;
+				}
+			});
+	});
+
 	function handleModeChange(nextMode: CreationMode) {
 		mode = nextMode;
-		nameError = '';
 		membersError = '';
 		submitError = '';
 		if (nextMode === 'direct' && selectedMembers.length > 1) {
@@ -81,41 +149,101 @@
 
 	function requestClose() {
 		if (creating) return;
+		if (handoff) {
+			const convoId = handoff.conversationId;
+			handoff = null;
+			closeWithReset(dialogEl, 'created');
+			onCreated?.(convoId);
+			return;
+		}
 		closeWithReset(dialogEl, 'cancel');
+	}
+
+	const excludedDids = $derived(
+		$auth.user?.did ? [stripDidFragment($auth.user.did)].filter(Boolean) : []
+	);
+
+	const previewAutoTitle = $derived.by(() => {
+		if (groupName.trim()) return groupName.trim();
+		const eligibleUsers = splitPlan
+			? [...splitPlan.direct.map((c) => c.user), ...splitPlan.scopedLink.map((c) => c.user)]
+			: selectedMembers;
+		return generateAutoGroupTitle(eligibleUsers);
+	});
+
+	const groupPrimaryCta = $derived.by(() => {
+		if (selectedMembers.length === 0) {
+			return 'Create empty group & get link';
+		}
+		if (splitPlan) {
+			const directCount = splitPlan.direct.length;
+			const scopedCount = splitPlan.scopedLink.length;
+			if (scopedCount > 0) {
+				return directCount > 0
+					? 'Create group & invite link'
+					: 'Create group & get private link';
+			}
+		}
+		return 'Create group';
+	});
+
+	function memberDisplayLabel(user: SearchResult): string {
+		return user.displayName?.trim() || `@${user.handle}`;
+	}
+
+	async function copyHandoffLink() {
+		const url = handoff?.link.inviteUrl;
+		if (!url) return;
+		try {
+			await navigator.clipboard.writeText(url);
+			showToast({ message: 'Private invite link copied.', tone: 'success' });
+		} catch {
+			showToast({ message: 'Could not copy invite link.', tone: 'error' });
+		}
+	}
+
+	async function shareHandoffLink() {
+		const current = handoff;
+		const url = current?.link.inviteUrl;
+		if (!current || !url || !canWebShare) return;
+		try {
+			await navigator.share({
+				title: `Join "${current.groupTitle}" on Catbird Chat`,
+				text: `Join our encrypted group "${current.groupTitle}" on Catbird Chat:`,
+				url
+			});
+		} catch {
+			// User cancelled native share sheet
+		}
+	}
+
+	function finishHandoff() {
+		if (!handoff) return;
+		const convoId = handoff.conversationId;
+		handoff = null;
+		closeWithReset(dialogEl, 'created');
+		onCreated?.(convoId);
 	}
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (creating) return;
+		if (creating || (mode === 'group' && splitLoading)) return;
 
-		nameError = '';
 		membersError = '';
 		submitError = '';
 
-		if (mode === 'group' && !groupName.trim()) {
-			nameError = 'Enter a group name.';
-			groupNameInputEl?.focus();
-			return;
-		}
-
-		if (selectedMembers.length === 0) {
-			membersError =
-				mode === 'direct'
-					? 'Select a Bluesky account to start a direct message.'
-					: 'Select at least one member for this group.';
-			const searchInput = dialogEl?.querySelector<HTMLInputElement>('#new-convo-user-search');
-			searchInput?.focus();
-			return;
-		}
-
-		creating = true;
-		try {
-			const memberDids = selectedMembers.map((m) => stripDidFragment(m.did) || m.did);
-
-			if (mode === 'direct') {
+		if (mode === 'direct') {
+			if (selectedMembers.length === 0) {
+				membersError = 'Select a Bluesky account to start a direct message.';
+				const searchInput = dialogEl?.querySelector<HTMLInputElement>('#new-convo-user-search');
+				searchInput?.focus();
+				return;
+			}
+			creating = true;
+			try {
 				const recipient = selectedMembers[0];
 				const recipientDid = stripDidFragment(recipient.did) || recipient.did;
-				const recipientName = recipient.displayName || `@${recipient.handle}`;
+				const recipientName = memberDisplayLabel(recipient);
 				const existingId = conversations.findDirectConversation(recipientDid);
 				if (existingId) {
 					conversations.select(existingId);
@@ -125,34 +253,127 @@
 					onCreated?.(existingId);
 					return;
 				}
-				const created = await conversations.createGroup(
-					recipient.displayName || recipient.handle,
-					[recipientDid]
-				);
+				const created = await conversations.createGroup('', [recipientDid]);
 				creating = false;
 				closeWithReset(dialogEl, 'created');
 				showToast({ message: `Started chat with ${recipientName}`, tone: 'success' });
 				onCreated?.(created.id);
 				return;
+			} catch (err) {
+				creating = false;
+				console.error('[catmos] create direct conversation failed', err);
+				submitError = describeCreateConversationError(err, 'direct').message;
+				return;
+			}
+		}
+
+		// Group mode (`Spec §7.1`): 0-member solo creation, optional name, Smart Split `2a`
+		creating = true;
+		try {
+			const groupMembers = [...selectedMembers];
+			const title = groupName.trim();
+			const trimmedDesc = groupDescription.trim() || undefined;
+			const inviterHandle = $auth.user?.handle?.replace(/^@/, '') || undefined;
+
+			// Compute authoritative Smart Split plan if members are selected
+			const plan =
+				groupMembers.length > 0
+					? await resolveSmartSplitPlan($auth.user?.did, groupMembers)
+					: null;
+
+			const directDids = plan ? plan.direct.map((c) => c.did) : [];
+			const scopedCandidates = plan ? plan.scopedLink : [];
+			const scopedDids = scopedCandidates.map((c) => c.did);
+			if (groupMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
+				membersError = 'Select someone who accepts invites, or remove the contacts to create an empty group.';
+				creating = false;
+				return;
+			}
+			const excludedCount = plan
+				? plan.excludedBlocked.length + plan.excludedNotAccepting.length
+				: 0;
+
+			const eligibleMembers = plan
+				? [...plan.direct.map((c) => c.user), ...plan.scopedLink.map((c) => c.user)]
+				: [];
+			const effectiveTitle = title || generateAutoGroupTitle(eligibleMembers);
+
+			const created = await conversations.createGroup(effectiveTitle, directDids, trimmedDesc);
+
+			// Case 1: Solo creation (0 direct, 0 scoped) -> auto-mint default open invite link + in-thread banner
+			if (directDids.length === 0 && scopedDids.length === 0) {
+				let linkCreated = false;
+				try {
+					const openLink = await api.createInviteLink({
+						conversationId: created.id,
+						mode: 'open',
+						previewTitle: effectiveTitle,
+						previewDescription: trimmedDesc ?? null,
+						inviterHandle: inviterHandle ?? null
+					});
+					inviteLinksUi.setSoloBanner(created.id, effectiveTitle, openLink);
+					linkCreated = Boolean(openLink.inviteUrl);
+				} catch (linkErr) {
+					console.warn('[catmos] auto-mint solo invite link warning:', linkErr);
+				}
+				creating = false;
+				closeWithReset(dialogEl, 'created');
+				showToast({
+					message: linkCreated
+						? `Created "${effectiveTitle}" with an invite link.`
+						: `Created "${effectiveTitle}". Create an invite link from Group Settings.`,
+					tone: linkCreated ? 'success' : 'info'
+				});
+				onCreated?.(created.id);
+				return;
 			}
 
-			const trimmedName = groupName.trim();
-			const trimmedDesc = groupDescription.trim() || undefined;
-			const created = await conversations.createGroup(trimmedName, memberDids, trimmedDesc);
+			// Case 2: >=1 scoped invite link recipients -> mint allowedDids-scoped open link (+14d, maxUses = count)
+			if (scopedDids.length > 0) {
+				const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+				const scopedLink = await api.createInviteLink({
+					conversationId: created.id,
+					mode: 'open',
+					allowedDids: scopedDids,
+					maxUses: scopedDids.length,
+					expiresAt,
+					previewTitle: effectiveTitle,
+					previewDescription: trimmedDesc ?? null,
+					inviterHandle: inviterHandle ?? null
+				}).catch(() => null);
+				creating = false;
+				if (!scopedLink?.inviteUrl) {
+					closeWithReset(dialogEl, 'created');
+					showToast({
+						message: `Created "${effectiveTitle}", but the private invite link could not be shared.`,
+						tone: 'error'
+					});
+					onCreated?.(created.id);
+					return;
+				}
+				handoff = {
+					conversationId: created.id,
+					groupTitle: effectiveTitle,
+					directCount: directDids.length,
+					scopedRecipients: scopedCandidates.map((c) => c.user),
+					excludedCount,
+					link: scopedLink
+				};
+				announce(`Created "${effectiveTitle}" and private invite link.`);
+				return;
+			}
+
+			// Case 3: All eligible contacts in Direct Native Invite
 			creating = false;
 			closeWithReset(dialogEl, 'created');
-			showToast({ message: `Created group "${trimmedName}"`, tone: 'success' });
+			showToast({ message: `Created group "${effectiveTitle}"`, tone: 'success' });
 			onCreated?.(created.id);
 		} catch (err) {
 			creating = false;
-			console.error('[catmos] create conversation failed', err);
-			submitError = describeCreateConversationError(err, mode).message;
+			console.error('[catmos] create group failed', err);
+			submitError = describeCreateConversationError(err, 'group').message;
 		}
 	}
-
-	const excludedDids = $derived(
-		$auth.user?.did ? [stripDidFragment($auth.user.did)].filter(Boolean) : []
-	);
 </script>
 
 <dialog
@@ -165,7 +386,9 @@
 	onclose={handleDialogClose}
 >
 	<header class="dialog-header">
-		<h1 id="new-convo-heading">New conversation</h1>
+		<h1 id="new-convo-heading">
+			{handoff ? 'Share private invite link' : 'New conversation'}
+		</h1>
 		<button
 			type="button"
 			class="dialog-close-btn"
@@ -177,89 +400,68 @@
 		</button>
 	</header>
 
-	<form class="dialog-form" onsubmit={handleSubmit} novalidate>
-		<div class="dialog-scroll">
-			<fieldset class="catmos-segmented mode-switch">
-				<legend class="visually-hidden">Conversation type</legend>
-				<label>
-					<input
-						type="radio"
-						name="new-convo-mode"
-						value="direct"
-						checked={mode === 'direct'}
-						onchange={() => handleModeChange('direct')}
-					/>
-					<span>Direct message</span>
-				</label>
-				<label>
-					<input
-						type="radio"
-						name="new-convo-mode"
-						value="group"
-						checked={mode === 'group'}
-						onchange={() => handleModeChange('group')}
-					/>
-					<span>Group chat</span>
-				</label>
-			</fieldset>
-
-			{#if mode === 'group'}
-				<div class="field-group">
-					<label for="new-group-name" class="field-label">Group name</label>
-					<input
-						bind:this={groupNameInputEl}
-						id="new-group-name"
-						type="text"
-						class="field-input"
-						bind:value={groupName}
-						oninput={() => {
-							if (nameError && groupName.trim()) nameError = '';
-						}}
-						required
-						maxlength={100}
-						placeholder="Design review"
-						aria-invalid={nameError ? 'true' : 'false'}
-						aria-describedby={nameError ? 'new-group-name-error' : undefined}
-					/>
-					{#if nameError}
-						<p id="new-group-name-error" class="field-error" role="alert">{nameError}</p>
-					{/if}
+	{#if handoff}
+		<div class="dialog-scroll" data-testid="scoped-invite-handoff">
+			<div class="handoff-summary">
+				<span class="handoff-icon" aria-hidden="true">
+					<Icon name="link" size={18} />
+				</span>
+				<div class="handoff-summary-copy">
+					<strong>{handoff.groupTitle} is ready</strong>
+					<p>
+						{#if handoff.directCount > 0}
+							{handoff.directCount}
+							{handoff.directCount === 1 ? 'person was' : 'people were'} added directly.
+						{/if}
+						Share this private link with
+						{handoff.scopedRecipients.length}
+						{handoff.scopedRecipients.length === 1 ? 'person' : 'people'} — only they can redeem
+						it, and it expires in 14 days.
+					</p>
 				</div>
-
-				<div class="field-group">
-					<label for="new-group-desc" class="field-label">Description (optional)</label>
-					<input
-						id="new-group-desc"
-						type="text"
-						class="field-input"
-						bind:value={groupDescription}
-						maxlength={240}
-						placeholder="Topic or purpose for this group"
-					/>
-				</div>
-			{/if}
-
-			<div class="field-group">
-				<label for="new-convo-user-search" class="field-label">
-					{mode === 'direct' ? 'Recipient' : 'Members'}
-				</label>
-				<UserSearch
-					bind:selected={selectedMembers}
-					mode={mode === 'direct' ? 'single' : 'multiple'}
-					inputId="new-convo-user-search"
-					placeholder="Search by Bluesky name or handle..."
-					excludeDids={excludedDids}
-					followsDid={$auth.user?.did ? stripDidFragment($auth.user.did) : null}
-				/>
-				{#if membersError}
-					<p class="field-error" role="alert">{membersError}</p>
-				{/if}
 			</div>
 
-			{#if submitError}
-				<div class="submit-error" role="alert">
-					<Icon name="alert-triangle" size={16} />
-					<span>{submitError}</span>
+			<ul class="handoff-recipients" role="list" aria-label="Invited via private link">
+				{#each handoff.scopedRecipients as recipient (recipient.did)}
+					<li class="handoff-recipient-pill">
+						<span>{memberDisplayLabel(recipient)}</span>
+						<small>@{recipient.handle}</small>
+					</li>
+				{/each}
+			</ul>
+
+			{#if handoff.link.inviteUrl}
+				<div class="handoff-url-box">
+					<code class="handoff-url-code">{handoff.link.inviteUrl}</code>
+				</div>
+
+				<div class="handoff-actions">
+					<button
+						type="button"
+						class="catmos-btn-primary"
+						onclick={copyHandoffLink}
+						data-testid="handoff-copy-link"
+					>
+						<Icon name="copy" size={16} />
+						<span>Copy link</span>
+					</button>
+					<button
+						type="button"
+						class="catmos-btn-secondary"
+						onclick={() => {
+							qrOpen = true;
+						}}
+						data-testid="handoff-show-qr"
+					>
+						<Icon name="qr-code" size={16} />
+						<span>Show QR code</span>
+					</button>
+					{#if canWebShare}
+						<button type="button" class="catmos-btn-secondary" onclick={shareHandoffLink}>
+							<Icon name="share" size={16} />
+							<span>Share</span>
+						</button>
+					{/if}
 				</div>
 			{/if}
 		</div>
@@ -267,27 +469,239 @@
 		<footer class="dialog-footer">
 			<button
 				type="button"
-				class="catmos-btn-secondary"
-				onclick={requestClose}
-				disabled={creating}
+				class="catmos-btn-primary"
+				onclick={finishHandoff}
+				data-testid="handoff-open-group"
 			>
-				Cancel
-			</button>
-			<button type="submit" class="catmos-btn-primary" disabled={creating}>
-				{#if creating}
-					<progress class="catmos-progress btn-progress" aria-label="Creating conversation"></progress>
-					<span>Creating...</span>
-				{:else}
-					<span>{mode === 'direct' ? 'Start chat' : 'Create group'}</span>
-				{/if}
+				Open group
 			</button>
 		</footer>
-	</form>
+	{:else}
+		<form class="dialog-form" onsubmit={handleSubmit} novalidate>
+			<div class="dialog-scroll">
+				<fieldset class="catmos-segmented mode-switch">
+					<legend class="visually-hidden">Conversation type</legend>
+					<label>
+						<input
+							type="radio"
+							name="new-convo-mode"
+							value="direct"
+							checked={mode === 'direct'}
+							onchange={() => handleModeChange('direct')}
+						/>
+						<span>Direct message</span>
+					</label>
+					<label>
+						<input
+							type="radio"
+							name="new-convo-mode"
+							value="group"
+							checked={mode === 'group'}
+							onchange={() => handleModeChange('group')}
+						/>
+						<span>Group chat</span>
+					</label>
+				</fieldset>
+
+				{#if mode === 'group'}
+					<div class="field-group">
+						<label for="new-group-name" class="field-label">Group name (optional)</label>
+						<input
+							id="new-group-name"
+							type="text"
+							class="field-input"
+							bind:value={groupName}
+							maxlength={100}
+							placeholder={previewAutoTitle}
+						/>
+					</div>
+
+					<div class="field-group">
+						<label for="new-group-desc" class="field-label">Description (optional)</label>
+						<input
+							id="new-group-desc"
+							type="text"
+							class="field-input"
+							bind:value={groupDescription}
+							maxlength={240}
+							placeholder="Topic or purpose for this group"
+						/>
+					</div>
+				{/if}
+
+				<div class="field-group">
+					<label for="new-convo-user-search" class="field-label">
+						{mode === 'direct' ? 'Recipient' : 'Members (optional)'}
+					</label>
+					<UserSearch
+						bind:selected={selectedMembers}
+						mode={mode === 'direct' ? 'single' : 'multiple'}
+						inputId="new-convo-user-search"
+						placeholder={mode === 'group'
+							? 'Add Bluesky people, or leave blank to get a link…'
+							: 'Search by Bluesky name or handle...'}
+						excludeDids={excludedDids}
+						followsDid={$auth.user?.did ? stripDidFragment($auth.user.did) : null}
+					/>
+					{#if membersError}
+						<p class="field-error" role="alert">{membersError}</p>
+					{/if}
+				</div>
+
+				{#if mode === 'group' && selectedMembers.length === 0}
+					<div class="solo-hint" data-testid="solo-group-hint">
+						<Icon name="link" size={15} />
+						<span>
+							Start an empty encrypted group now and get a shareable invite link &amp; QR code right
+							away.
+						</span>
+					</div>
+				{:else if mode === 'group' && selectedMembers.length > 0}
+					<section
+						class="smart-split-card"
+						aria-label="Invite eligibility breakdown"
+						data-testid="smart-split-preview"
+					>
+						<div class="smart-split-header">
+							<span class="smart-split-title">How everyone will join</span>
+							{#if splitLoading}
+								<span class="smart-split-checking">Checking…</span>
+							{/if}
+						</div>
+
+						{#if splitPlan}
+							{#if splitPlan.direct.length > 0}
+								<div class="split-bucket" data-testid="split-bucket-direct">
+									<div class="split-bucket-head">
+										<span class="split-badge split-badge--direct">
+											<Icon name="check" size={12} />
+											Direct invite ({splitPlan.direct.length})
+										</span>
+									</div>
+									<ul class="split-list" role="list">
+										{#each splitPlan.direct as item (item.did)}
+											<li class="split-item">
+												<span class="split-name">{memberDisplayLabel(item.user)}</span>
+												<span class="split-reason">{item.reason}</span>
+											</li>
+										{/each}
+									</ul>
+								</div>
+							{/if}
+
+							{#if splitPlan.scopedLink.length > 0}
+								<div class="split-bucket" data-testid="split-bucket-scoped">
+									<div class="split-bucket-head">
+										<span class="split-badge split-badge--scoped">
+											<Icon name="link" size={12} />
+											Private invite link ({splitPlan.scopedLink.length})
+										</span>
+									</div>
+									<ul class="split-list" role="list">
+										{#each splitPlan.scopedLink as item (item.did)}
+											<li class="split-item">
+												<span class="split-name">{memberDisplayLabel(item.user)}</span>
+												<span class="split-reason">{item.reason}</span>
+											</li>
+										{/each}
+									</ul>
+								</div>
+							{/if}
+
+							{#if splitPlan.excludedNotAccepting.length > 0}
+								<div class="split-bucket" data-testid="split-bucket-not-accepting">
+									<div class="split-bucket-head">
+										<span class="split-badge split-badge--excluded">
+											<Icon name="shield-alert" size={12} />
+											Not accepting invites ({splitPlan.excludedNotAccepting.length})
+										</span>
+									</div>
+									<ul class="split-list" role="list">
+										{#each splitPlan.excludedNotAccepting as item (item.did)}
+											<li class="split-item split-item--muted">
+												<span class="split-name">{memberDisplayLabel(item.user)}</span>
+												<span class="split-reason">{item.reason}</span>
+											</li>
+										{/each}
+									</ul>
+								</div>
+							{/if}
+
+							{#if splitPlan.excludedBlocked.length > 0}
+								<div class="split-bucket" data-testid="split-bucket-blocked">
+									<div class="split-bucket-head">
+										<span class="split-badge split-badge--blocked">
+											<Icon name="ban" size={12} />
+											Blocked ({splitPlan.excludedBlocked.length})
+										</span>
+									</div>
+									<ul class="split-list" role="list">
+										{#each splitPlan.excludedBlocked as item (item.did)}
+											<li class="split-item split-item--muted">
+												<span class="split-name">{memberDisplayLabel(item.user)}</span>
+												<span class="split-reason">{item.reason}</span>
+											</li>
+										{/each}
+									</ul>
+								</div>
+							{/if}
+						{/if}
+					</section>
+				{/if}
+
+				{#if submitError}
+					<div class="submit-error" role="alert">
+						<Icon name="alert-triangle" size={16} />
+						<span>{submitError}</span>
+					</div>
+				{/if}
+			</div>
+
+			<footer class="dialog-footer">
+				{#if !creating}
+					<a class="catmos-btn-ghost invite-link-entry" href="/join">Join with an invite link</a>
+				{/if}
+				<button
+					type="button"
+					class="catmos-btn-secondary"
+					onclick={requestClose}
+					disabled={creating}
+				>
+					Cancel
+				</button>
+				<button
+					type="submit"
+					class="catmos-btn-primary"
+					disabled={creating || (mode === 'group' && splitLoading)}
+					data-testid="new-convo-submit"
+				>
+					{#if creating}
+						<progress class="catmos-progress btn-progress" aria-label="Creating conversation"></progress>
+						<span>Creating...</span>
+					{:else}
+						<span>{mode === 'direct' ? 'Start chat' : groupPrimaryCta}</span>
+					{/if}
+				</button>
+			</footer>
+		</form>
+	{/if}
 </dialog>
+
+{#if handoff?.link.inviteUrl}
+	<InviteQrDialog
+		open={qrOpen}
+		url={handoff.link.inviteUrl}
+		title={handoff.groupTitle}
+		subtitle={`Private link for ${handoff.scopedRecipients.length} ${handoff.scopedRecipients.length === 1 ? 'person' : 'people'}`}
+		onClose={() => {
+			qrOpen = false;
+		}}
+	/>
+{/if}
 
 <style>
 	.new-convo-dialog {
-		inline-size: min(31rem, calc(100vw - 2rem));
+		inline-size: min(33rem, calc(100vw - 2rem));
 	}
 
 	.dialog-header {
@@ -381,10 +795,6 @@
 		outline: none;
 	}
 
-	.field-input[aria-invalid='true'] {
-		border-color: var(--danger-text);
-	}
-
 	.field-input::placeholder {
 		color: var(--text-muted);
 	}
@@ -392,6 +802,210 @@
 	.field-error {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
+	}
+
+	.solo-hint {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		background: color-mix(in oklab, var(--accent-fill) 10%, var(--bg-elevated));
+		border: 1px solid color-mix(in oklab, var(--accent-fill) 24%, var(--border));
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		line-height: 1.45;
+	}
+
+	.smart-split-card {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+	}
+
+	.smart-split-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+	}
+
+	.smart-split-title {
+		font-size: var(--text-xs);
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--text-muted);
+	}
+
+	.smart-split-checking {
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+	}
+
+	.split-bucket {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+	}
+
+	.split-bucket-head {
+		display: flex;
+		align-items: center;
+	}
+
+	.split-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		padding: 0.15rem 0.55rem;
+		border-radius: var(--radius-full);
+		font-size: var(--text-xs);
+		font-weight: 600;
+	}
+
+	.split-badge--direct {
+		background: color-mix(in oklab, var(--shield, #16a34a) 16%, transparent);
+		color: var(--shield, #16a34a);
+	}
+
+	.split-badge--scoped {
+		background: color-mix(in oklab, var(--accent-fill) 16%, transparent);
+		color: var(--text-link);
+	}
+
+	.split-badge--excluded {
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+	}
+
+	.split-badge--blocked {
+		background: var(--danger-bg);
+		color: var(--danger-text);
+	}
+
+	.split-list {
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		margin: 0;
+		padding: 0;
+	}
+
+	.split-item {
+		display: flex;
+		flex-direction: column;
+		padding: 0.25rem var(--space-2);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+	}
+
+	.split-item--muted {
+		opacity: 0.72;
+	}
+
+	.split-name {
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.split-reason {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+	}
+
+	.handoff-summary {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
+		background: color-mix(in oklab, var(--accent-fill) 10%, var(--bg-elevated));
+		border: 1px solid color-mix(in oklab, var(--accent-fill) 28%, var(--border));
+	}
+
+	.handoff-icon {
+		color: var(--text-link);
+		margin-block-start: 2px;
+	}
+
+	.handoff-summary-copy {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
+
+	.handoff-summary-copy strong {
+		color: var(--text-primary);
+	}
+
+	.handoff-summary-copy p {
+		margin: 0;
+		line-height: 1.45;
+	}
+
+	.handoff-recipients {
+		list-style: none;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin: 0;
+		padding: 0;
+	}
+
+	.handoff-recipient-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		padding: 0.3rem 0.65rem;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.handoff-recipient-pill small {
+		font-weight: 400;
+		color: var(--text-secondary);
+	}
+
+	.handoff-url-box {
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-input);
+		border: 1px solid var(--border);
+		overflow: hidden;
+	}
+
+	.handoff-url-code {
+		display: block;
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.handoff-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+
+	.handoff-actions > button {
+		flex: 1 1 8rem;
+		min-block-size: 2.75rem;
 	}
 
 	.submit-error {
@@ -414,6 +1028,10 @@
 		padding: var(--space-4) var(--space-5);
 		border-block-start: 1px solid var(--border);
 		flex-shrink: 0;
+	}
+
+	.invite-link-entry {
+		margin-inline-end: auto;
 	}
 
 	.btn-progress {

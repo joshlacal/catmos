@@ -159,6 +159,7 @@
 								<span>Continue with Bluesky</span>
 							{/if}
 						</button>
+						<a class="catmos-btn-secondary full-width" href="/join">Join with an invite link</a>
 					</form>
 				{/if}
 			</section>

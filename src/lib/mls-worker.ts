@@ -378,7 +378,7 @@ function mapDetailedConversationToUi(item: any) {
 		lastMessage,
 		lastMessageAt,
 		unreadCount: Math.max(0, Number(item.unreadCount ?? 0)),
-		isGroup: members.length > 2 || Boolean(item.hasMetadata)
+		isGroup: members.length > 2 || members.length <= 1 || Boolean(item.hasMetadata)
 	};
 }
 
@@ -412,7 +412,7 @@ function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, ra
 		lastMessage,
 		lastMessageAt,
 		unreadCount: Math.max(0, Number(row.unread_count ?? 0)),
-		isGroup: members.length > 2 || meta !== null
+		isGroup: members.length > 2 || members.length <= 1 || meta !== null
 	};
 }
 
@@ -1033,6 +1033,36 @@ const api = {
 									});
 									return;
 								}
+								if (evType.endsWith('joinRequestEvent') && evCid) {
+									onEvent({
+										type: 'joinRequestsUpdated',
+										data: {
+											conversationId: evCid,
+											kind: String(outcome.joinRequestKind ?? ''),
+											joinRequestId: String(outcome.joinRequestId ?? ''),
+											requesterDid:
+												typeof outcome.requesterDid === 'string' ? outcome.requesterDid : null
+										}
+									});
+									if (Number(outcome.applied) > 0) {
+										onEvent({
+											type: 'inviteLinksUpdated',
+											data: { conversationId: evCid }
+										});
+									}
+									return;
+								}
+								if (
+									evCid &&
+									(evType.endsWith('conversationChangedEvent') ||
+										evType.endsWith('inviteLinkCreatedEntry') ||
+										evType.endsWith('inviteLinkRevokedEntry'))
+								) {
+									onEvent({
+										type: 'inviteLinksUpdated',
+										data: { conversationId: evCid }
+									});
+								}
 							})
 							.catch(() => {
 								// Fallback sync tick will reconcile any rejected/gapped hint.
@@ -1579,6 +1609,63 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		await client.declineDirectRequest(requestId);
+	},
+
+	// -----------------------------------------------------------------------
+	// First-Class Group Invite Links & Join Requests (`Spec §5.1–§5.6`)
+	// -----------------------------------------------------------------------
+	parseInviteLinkUrl: async (rawUrlOrFragment: string) => {
+		await wasmReady;
+		return plain(wasm.parseInviteLinkUrl(rawUrlOrFragment));
+	},
+	createInviteLink: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.createInviteLink(input));
+	},
+	revokeInviteLink: async (conversationId: string, inviteLinkId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		await client.revokeInviteLink(conversationId, inviteLinkId);
+	},
+	previewInviteLink: async (rawUrlOrFragment: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.previewInviteLink(rawUrlOrFragment));
+	},
+	listInviteLinks: async (conversationId: string, includeRevoked = false) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listInviteLinks(conversationId, Boolean(includeRevoked)));
+	},
+	redeemInviteLink: async (rawUrlOrFragment: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.redeemInviteLink(rawUrlOrFragment));
+	},
+	resolveJoinRequest: async (conversationId: string, joinRequestId: string, approve: boolean) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.resolveJoinRequest(conversationId, joinRequestId, Boolean(approve)));
+	},
+	withdrawJoinRequest: async (
+		conversationId: string,
+		sequencerDid: string,
+		joinRequestId: string
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.withdrawJoinRequest(conversationId, sequencerDid, joinRequestId));
+	},
+	listJoinRequests: async (conversationId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listJoinRequests(conversationId));
+	},
+	listOwnJoinRequests: async (includeResolved = false) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listOwnJoinRequests(Boolean(includeResolved)));
 	},
 	closeUnifiedClient: () =>
 		clientLifecycle(async () => {
