@@ -4,6 +4,7 @@ import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.
 import * as api from '#lib/wasm.ts';
 import { createBlock, listOwnBlocks } from '#lib/wasm.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
+import { inviteLinksUi } from './invite-links.ts';
 
 export interface ConversationsStore {
 	items: Conversation[];
@@ -103,7 +104,7 @@ function createConversationsStore() {
 			try {
 				const raw = await api.getConversations();
 				const seen = new Set<string>();
-				const items = raw
+				const items: Conversation[] = raw
 					.filter((c) => {
 						if (seen.has(c.id)) return false;
 						seen.add(c.id);
@@ -113,6 +114,28 @@ function createConversationsStore() {
 						...c,
 						lastMessage: c.lastMessage ? extractMessagePreview(c.lastMessage) : c.lastMessage
 					}));
+				const awaitingMap = get(inviteLinksUi).awaitingWelcome;
+				for (const item of items) {
+					if (item.id in awaitingMap) {
+						inviteLinksUi.clearAwaitingWelcome(item.id);
+					}
+				}
+				for (const entry of Object.values(get(inviteLinksUi).awaitingWelcome)) {
+					if (!seen.has(entry.conversationId)) {
+						seen.add(entry.conversationId);
+						items.unshift({
+							id: entry.conversationId,
+							displayName: entry.title,
+							description: entry.description,
+							members: [],
+							lastMessage: 'Waiting for encryption setup…',
+							lastMessageAt: new Date(entry.joinedAtMs).toISOString(),
+							unreadCount: 0,
+							isGroup: true,
+							awaitingLeaf: true
+						});
+					}
+				}
 				update((s) => ({ ...s, items, loading: false, error: null }));
 			} catch (err) {
 				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
@@ -149,6 +172,31 @@ function createConversationsStore() {
 				...s,
 				items: s.items.map((c) => (c.id === conversation.id ? conversation : c))
 			}));
+		},
+		upsertAwaitingConversation(conversationId: string, title: string, description?: string) {
+			inviteLinksUi.markAwaitingWelcome(conversationId, title, description);
+			update((s) => {
+				const exists = s.items.some((c) => c.id === conversationId);
+				if (exists) {
+					return { ...s, selectedId: conversationId };
+				}
+				const placeholder: Conversation = {
+					id: conversationId,
+					displayName: title.trim() || 'Encrypted Group',
+					description,
+					members: [],
+					lastMessage: 'Waiting for encryption setup…',
+					lastMessageAt: new Date().toISOString(),
+					unreadCount: 0,
+					isGroup: true,
+					awaitingLeaf: true
+				};
+				return {
+					...s,
+					items: [placeholder, ...s.items],
+					selectedId: conversationId
+				};
+			});
 		},
 		applyMessageActivity(conversationId: string, activity: MessageActivityUpdate) {
 			const preview = extractMessagePreview(activity.text);

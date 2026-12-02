@@ -48,7 +48,11 @@
 		'moon',
 		'contrast',
 		'wifi-off',
-		'arrow-down'
+		'arrow-down',
+		'link',
+		'qr-code',
+		'share',
+		'clock'
 	] as const;
 
 	export type IconName = (typeof ICON_NAMES)[number];
@@ -292,6 +296,29 @@
 		{:else if name === 'arrow-down'}
 			<path d="M12 5v14" />
 			<path d="m19 12-7 7-7-7" />
+		{:else if name === 'link'}
+			<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+			<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+		{:else if name === 'qr-code'}
+			<rect width="5" height="5" x="3" y="3" rx="1" />
+			<rect width="5" height="5" x="16" y="3" rx="1" />
+			<rect width="5" height="5" x="3" y="16" rx="1" />
+			<path d="M21 16h-3a2 2 0 0 0-2 2v3" />
+			<path d="M21 21v.01" />
+			<path d="M12 7v3a2 2 0 0 1-2 2H7" />
+			<path d="M3 12h.01" />
+			<path d="M12 3h.01" />
+			<path d="M12 16v.01" />
+			<path d="M16 12h1" />
+			<path d="M21 12v.01" />
+			<path d="M12 21v-1" />
+		{:else if name === 'share'}
+			<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+			<polyline points="16 6 12 2 8 6" />
+			<line x1="12" x2="12" y1="2" y2="15" />
+		{:else if name === 'clock'}
+			<circle cx="12" cy="12" r="10" />
+			<polyline points="12 6 12 12 16 14" />
 		{/if}
 	</svg>
 {/if}

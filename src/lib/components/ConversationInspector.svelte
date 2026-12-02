@@ -47,6 +47,7 @@
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import GroupInviteSettings from './GroupInviteSettings.svelte';
 	import Icon from './Icon.svelte';
 	import UserSearch from './UserSearch.svelte';
 
@@ -54,14 +55,18 @@
 		conversation,
 		open = false,
 		quarantineState = null,
+		focusSection = null,
 		onClose,
-		onLeftConversation
+		onLeftConversation,
+		onStartGroupWith
 	}: {
 		conversation: Conversation;
 		open?: boolean;
 		quarantineState?: QuarantineState | null;
+		focusSection?: 'join-requests' | 'invite-links' | null;
 		onClose: () => void;
 		onLeftConversation?: (convoId: string) => void;
+		onStartGroupWith?: (peer: SearchResult) => void;
 	} = $props();
 
 	type ConfirmKind =
@@ -390,6 +395,20 @@
 	}
 
 	// Preference switches
+	function handleStartGroupWithPeer() {
+		if (conversation.isGroup || !otherDmDid || !onStartGroupWith) return;
+		const bare = stripDidFragment(otherDmDid) || otherDmDid;
+		const profile = $profiles.cache.get(bare);
+		const rawHandle = profile?.handle?.trim();
+		const normalizedHandle = rawHandle ? rawHandle.replace(/^@/, '') : bare;
+		onStartGroupWith({
+			did: bare,
+			handle: normalizedHandle,
+			displayName: profile?.displayName ?? (resolvedTitle !== dmHandle ? resolvedTitle : undefined),
+			avatar: profile?.avatar ?? undefined
+		});
+	}
+
 	function handleTogglePin() {
 		const pinnedNow = togglePin(conversation.id);
 		showToast({
@@ -886,8 +905,31 @@
 						onchange={handleToggleMute}
 					/>
 				</label>
+
+				{#if !conversation.isGroup && otherDmDid && onStartGroupWith}
+					<button
+						type="button"
+						class="start-group-btn"
+						data-testid="start-group-with-peer-btn"
+						onclick={handleStartGroupWithPeer}
+					>
+						<Icon name="users" size={16} />
+						<span>Start group with {dmHandle ?? resolvedTitle}...</span>
+					</button>
+				{/if}
 			</div>
 		</section>
+
+		<!-- Group Invite Links & Join Requests (Group admins only, Spec §7.4) -->
+		{#if conversation.isGroup && isCurrentUserAdmin}
+			<GroupInviteSettings
+				{conversation}
+				{isModal}
+				isAdmin={isCurrentUserAdmin}
+				{focusSection}
+				onMembersChanged={() => loadMembers(conversation.id)}
+			/>
+		{/if}
 
 		<!-- Encryption and security section -->
 		<section class="inspector-section" aria-label="Encryption and security">
@@ -1653,6 +1695,27 @@
 		font-size: var(--text-body);
 		color: var(--text-primary);
 		min-inline-size: 0;
+	}
+
+	.start-group-btn {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		inline-size: 100%;
+		min-block-size: max(2.5rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		padding-block: var(--space-1);
+		margin-block-start: var(--space-1);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-link);
+		text-align: start;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.start-group-btn:hover {
+		background: var(--bg-hover);
 	}
 
 	/* Encryption & security */

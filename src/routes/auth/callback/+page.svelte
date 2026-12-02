@@ -4,12 +4,15 @@
 	import { page } from '$app/state';
 	import Icon from '#lib/components/Icon.svelte';
 	import { validateWebOAuthCallbackUrl } from '#lib/oauth-callback.ts';
+	import { readPendingInviteLink, resolveOAuthCallbackDestination } from '#lib/invite-links.ts';
 	import { auth } from '#lib/stores/auth.ts';
 
 	let phase = $state<'loading' | 'error'>('loading');
 	let errorMessage = $state('');
+	let hasPendingInvite = $state(false);
 
 	onMount(async () => {
+		hasPendingInvite = Boolean(readPendingInviteLink());
 		const rawHref = page.url.toString();
 		const expectedOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
 
@@ -51,18 +54,7 @@
 			}
 
 			await auth.completeOAuthCallbackUrl(rawHref);
-			let destination = '/';
-			if (typeof sessionStorage !== 'undefined') {
-				try {
-					const savedReturn = sessionStorage.getItem('catmos_oauth_return_to');
-					sessionStorage.removeItem('catmos_oauth_return_to');
-					if (savedReturn && savedReturn.startsWith('/') && !savedReturn.startsWith('//')) {
-						destination = savedReturn;
-					}
-				} catch {
-					// Ignore storage errors
-				}
-			}
+			const destination = resolveOAuthCallbackDestination();
 			await goto(destination, { replace: true });
 		} catch (e) {
 			phase = 'error';
@@ -94,7 +86,12 @@
 				<h1 class="callback-heading">Could not sign in</h1>
 				<p class="callback-error">{errorMessage}</p>
 				<div class="callback-actions">
-					<a class="catmos-btn-primary callback-link" href="/">Back to sign in</a>
+					{#if hasPendingInvite}
+						<a class="catmos-btn-primary callback-link" href="/join">Back to group invite</a>
+						<a class="catmos-btn-secondary callback-link" href="/">Back to sign in</a>
+					{:else}
+						<a class="catmos-btn-primary callback-link" href="/">Back to sign in</a>
+					{/if}
 				</div>
 			</div>
 		{/if}
