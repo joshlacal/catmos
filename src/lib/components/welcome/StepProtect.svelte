@@ -85,7 +85,7 @@
 					disabled={busy !== ''}
 					onclick={addPasskey}
 				>
-					<Icon name="shield" size={18} />
+					<Icon name="shield-filled" size={16} />
 					{busy === 'passkey' ? 'Waiting for your device…' : 'Add a passkey'}
 				</button>
 				<button
@@ -103,7 +103,7 @@
 					disabled={busy !== ''}
 					onclick={makeCode}
 				>
-					<Icon name="shield" size={18} />
+					<Icon name="shield-filled" size={16} />
 					{busy === 'code' ? 'Creating…' : 'Save a recovery code'}
 				</button>
 				<p class="wl-note">

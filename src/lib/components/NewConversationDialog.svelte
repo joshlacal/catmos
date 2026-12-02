@@ -50,6 +50,10 @@
 			if (!dialogEl.open) {
 				resetForm();
 				dialogEl.showModal();
+				requestAnimationFrame(() => {
+					const input = dialogEl?.querySelector<HTMLInputElement>('#new-convo-user-search');
+					input?.focus();
+				});
 			}
 		} else if (dialogEl.open) {
 			closeWithReset(dialogEl);
@@ -202,9 +206,6 @@
 			{#if mode === 'group'}
 				<div class="field-group">
 					<label for="new-group-name" class="field-label">Group name</label>
-					<p id="new-group-name-hint" class="field-hint">
-						Visible to everyone in this encrypted group.
-					</p>
 					<input
 						bind:this={groupNameInputEl}
 						id="new-group-name"
@@ -218,9 +219,7 @@
 						maxlength={100}
 						placeholder="Design review"
 						aria-invalid={nameError ? 'true' : 'false'}
-						aria-describedby={nameError
-							? 'new-group-name-hint new-group-name-error'
-							: 'new-group-name-hint'}
+						aria-describedby={nameError ? 'new-group-name-error' : undefined}
 					/>
 					{#if nameError}
 						<p id="new-group-name-error" class="field-error" role="alert">{nameError}</p>
@@ -244,13 +243,6 @@
 				<label for="new-convo-user-search" class="field-label">
 					{mode === 'direct' ? 'Recipient' : 'Members'}
 				</label>
-				<p class="field-hint">
-					{#if mode === 'direct'}
-						Search people on Bluesky to start an encrypted chat.
-					{:else}
-						Search and select Bluesky accounts to invite.
-					{/if}
-				</p>
 				<UserSearch
 					bind:selected={selectedMembers}
 					mode={mode === 'direct' ? 'single' : 'multiple'}
@@ -322,7 +314,7 @@
 		justify-content: center;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -367,11 +359,6 @@
 		color: var(--text-primary);
 	}
 
-	.field-hint {
-		font-size: var(--text-sm);
-		color: var(--text-secondary);
-	}
-
 	.field-input {
 		display: block;
 		width: 100%;
@@ -379,15 +366,18 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		background: var(--bg-input);
-		border: 1px solid var(--border-input);
-		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);
-		transition: border-color var(--dur-fast) var(--ease-out);
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			box-shadow var(--dur-fast) var(--ease-out);
 	}
 
 	.field-input:focus {
 		border-color: var(--focus-ring);
+		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
 		outline: none;
 	}
 

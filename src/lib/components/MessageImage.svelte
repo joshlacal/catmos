@@ -262,9 +262,9 @@
 		padding-block: var(--space-1);
 		padding-inline: var(--space-3);
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		background: var(--bg-elevated);
-		border: 1px solid var(--border-strong);
+		border: 1px solid var(--border);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -314,7 +314,7 @@
 		gap: var(--space-1);
 		min-inline-size: max(2.25rem, var(--touch-min));
 		min-block-size: max(2.25rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-primary);
@@ -325,7 +325,7 @@
 	.lightbox-action-btn {
 		padding-inline: var(--space-3);
 		background: var(--bg-surface);
-		border: 1px solid var(--border-strong);
+		border: 1px solid var(--border);
 	}
 
 	.lightbox-action-btn:hover,

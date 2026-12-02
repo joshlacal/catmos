@@ -85,6 +85,7 @@
 				resetError = '';
 				showResetConfirm = false;
 				dialogEl.showModal();
+				dialogEl.focus({ preventScroll: true });
 			}
 		} else {
 			showResetConfirm = false;
@@ -277,6 +278,7 @@
 <dialog
 	bind:this={dialogEl}
 	class="catmos-dialog settings-dialog"
+	tabindex="-1"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
@@ -340,7 +342,9 @@
 								</label>
 							{/each}
 						</div>
-						<p class="setting-caption">{systemLabel}</p>
+						{#if $preferences.scheme === 'system'}
+							<p class="setting-caption">{systemLabel}</p>
+						{/if}
 					</fieldset>
 
 					<fieldset class="setting-fieldset">
@@ -492,7 +496,7 @@
 
 					<dl class="account-meta-list">
 						<div class="meta-row">
-							<dt>Decentralized identifier (DID)</dt>
+							<dt>DID</dt>
 							<dd class="did-row">
 								<code class="mono did-value">{accountDid || 'Not signed in'}</code>
 								{#if accountDid}
@@ -509,7 +513,7 @@
 						</div>
 
 						<div class="meta-row">
-							<dt>Runtime mode</dt>
+							<dt>Runtime</dt>
 							<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
 						</div>
 
@@ -517,9 +521,9 @@
 							<dt>Encryption</dt>
 							<dd class="encryption-row">
 								<span class="shield-wrap" aria-hidden="true">
-									<Icon name="shield" size={15} />
+									<Icon name="shield-filled" size={15} />
 								</span>
-								<span>End-to-end encrypted</span>
+								<span>End-to-end encrypted with MLS</span>
 							</dd>
 						</div>
 					</dl>
@@ -528,7 +532,7 @@
 						<div class="danger-text-block">
 							<span class="setting-title">Encrypted backup</span>
 							<span class="setting-desc">
-								Back up your history, link devices, and add a passkey or recovery code.
+								Back up history, link devices, and manage passkeys or recovery codes.
 							</span>
 						</div>
 						<div class="account-actions">
@@ -537,7 +541,7 @@
 								class="catmos-btn-secondary"
 								onclick={() => onClose()}
 							>
-								<Icon name="shield" size={16} />
+								<Icon name="shield-filled" size={15} />
 								<span>Backup and devices</span>
 							</a>
 						</div>
@@ -547,13 +551,13 @@
 						<div class="danger-text-block">
 							<span class="setting-title">Encrypted account data</span>
 							<span class="setting-desc">
-								Permanently delete your chat history, your backup, and the keys on this device. Then sign out.
+								Permanently remove chat history, backups, and keys on this device, then sign out.
 							</span>
 						</div>
 						<div class="account-actions">
 							<button
 								type="button"
-								class="catmos-btn-danger"
+								class="catmos-btn-danger-soft"
 								onclick={() => {
 									resetError = '';
 									showResetConfirm = true;
@@ -640,6 +644,7 @@
 	.settings-dialog {
 		inline-size: min(44rem, calc(100vw - 2rem));
 		max-block-size: min(84svh, 42rem);
+		outline: none;
 	}
 
 	.dialog-header {
@@ -666,7 +671,7 @@
 		justify-content: center;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -773,19 +778,20 @@
 	}
 
 	.accent-grid {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(7.25rem, 1fr));
+		display: flex;
+		flex-wrap: wrap;
 		gap: var(--space-2);
 	}
 
 	.accent-option {
 		position: relative;
-		display: flex;
+		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
-		min-block-size: max(2.625rem, var(--touch-min));
-		padding: var(--space-2) var(--space-3);
-		border-radius: var(--radius-sm);
+		min-block-size: max(2.25rem, var(--touch-min));
+		padding-block: 5px;
+		padding-inline: 7px 14px;
+		border-radius: var(--radius-full);
 		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		cursor: pointer;
@@ -796,10 +802,11 @@
 
 	.accent-option:hover {
 		background: var(--bg-hover);
+		border-color: var(--border-strong);
 	}
 
 	.accent-option.is-selected {
-		border-color: var(--focus-ring);
+		border-color: var(--accent-fill);
 		background: var(--bg-selected);
 	}
 
@@ -888,10 +895,9 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
-		padding: var(--space-4);
+		padding: var(--space-3) var(--space-4);
 		border-radius: var(--radius-md);
 		background: var(--bg-surface);
-		border: 1px solid var(--border);
 	}
 
 	.account-summary-info {
@@ -1029,13 +1035,13 @@
 
 	.shortcut-kbd {
 		font-family: var(--font-sans);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
-		color: var(--text-primary);
+		color: var(--text-secondary);
 		background: var(--bg-surface);
-		border: 1px solid var(--border-strong);
-		border-radius: var(--radius-xs);
-		padding: 3px 9px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		padding: 3px 8px;
 		white-space: nowrap;
 	}
 

@@ -48,7 +48,7 @@
 		padding: var(--space-8) var(--space-6);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius-xl);
 		box-shadow: var(--shadow-md);
 	}
 

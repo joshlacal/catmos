@@ -75,8 +75,9 @@
 		<div class="wl-actions">
 			{#if approverAvailable}
 				<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('pair')}>
-					<Icon name="users" size={20} />
+					<Icon name="users" size={18} />
 					<span>Approve from another device<small>Pair with a device you already use</small></span>
+					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
 			{/if}
 			{#if passkeyOffered}
@@ -86,13 +87,15 @@
 					disabled={busy}
 					onclick={() => run(() => restoreWithBackupPasskey(did))}
 				>
-					<Icon name="shield" size={20} />
+					<Icon name="shield-filled" size={18} />
 					<span>Use your passkey<small>Unlock with this device</small></span>
+					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
 			{/if}
 			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
-				<Icon name="lock" size={20} />
+				<Icon name="lock" size={18} />
 				<span>Enter recovery code<small>The 40-character code you saved</small></span>
+				<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 			</button>
 			{#if onSignOut}
 				{#if approverAvailable}
@@ -101,10 +104,11 @@
 					</button>
 				{:else}
 					<button type="button" class="wl-choice" disabled={busy} onclick={onSignOut}>
-						<Icon name="refresh" size={20} />
+						<Icon name="refresh" size={18} />
 						<span
 							>Start fresh<small>Never set up a backup? Sign out, then sign back in</small></span
 						>
+						<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 					</button>
 				{/if}
 			{/if}

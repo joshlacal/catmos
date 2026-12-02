@@ -899,7 +899,7 @@
 
 			<div class="encryption-status">
 				<span class="shield-icon" aria-hidden="true">
-					<Icon name="shield" size={16} />
+					<Icon name="shield-filled" size={16} />
 				</span>
 				<span>End-to-end encrypted with MLS</span>
 			</div>
@@ -919,7 +919,10 @@
 			{/if}
 
 			<details class="security-details">
-				<summary class="security-summary">Security details</summary>
+				<summary class="security-summary">
+					<Icon name="chevron-right" size={14} class="details-chevron" />
+					<span>Security details</span>
+				</summary>
 				<div class="security-details-body">
 					<dl class="security-dl">
 						<dt>Group ID</dt>
@@ -1444,7 +1447,7 @@
 		justify-content: center;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -1534,8 +1537,8 @@
 		min-block-size: max(2rem, var(--touch-min));
 		padding-inline: var(--space-3);
 		padding-block: var(--space-1);
-		border-radius: var(--radius-sm);
-		border: 1px solid var(--border-strong);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
@@ -1546,7 +1549,8 @@
 	}
 
 	.edit-toggle-btn:hover {
-		background: var(--bg-active);
+		background: var(--bg-hover);
+		border-color: var(--border-strong);
 	}
 
 	.metadata-form {
@@ -1717,11 +1721,19 @@
 		font-weight: 600;
 		color: var(--text-link);
 		cursor: pointer;
-		list-style: disclosure-closed;
+		list-style: none;
 	}
 
-	.security-details[open] > .security-summary {
-		list-style: disclosure-open;
+	.security-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.security-summary :global(.details-chevron) {
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.security-details[open] > .security-summary :global(.details-chevron) {
+		transform: rotate(90deg);
 	}
 
 	.security-summary:hover {
@@ -1774,18 +1786,21 @@
 		gap: var(--space-1);
 		flex-shrink: 0;
 		min-block-size: max(1.875rem, var(--touch-min));
-		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
-		border: 1px solid var(--border-strong);
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		color: var(--text-primary);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.copy-btn:hover {
-		background: var(--bg-active);
+		background: var(--bg-hover);
+		border-color: var(--border-strong);
 	}
 
 	.muted-note {
@@ -1810,7 +1825,7 @@
 		gap: var(--space-1);
 		min-block-size: max(2rem, var(--touch-min));
 		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		color: var(--text-link);
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -1894,11 +1909,24 @@
 		flex-shrink: 0;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out),
+			opacity var(--dur-fast) var(--ease-out);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.member-more-btn {
+			opacity: 0;
+		}
+
+		.member-row:hover .member-more-btn,
+		.member-row:focus-within .member-more-btn,
+		.member-row:has(:popover-open) .member-more-btn {
+			opacity: 1;
+		}
 	}
 
 	.member-more-btn:hover {
