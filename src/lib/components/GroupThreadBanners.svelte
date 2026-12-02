@@ -6,7 +6,8 @@
 	 * 3. Admin pending-knocks pill ("N people requested to join · Review")
 	 */
 	import { dedupeAccountDids } from '#lib/did.ts';
-	import { listJoinRequests } from '#lib/wasm.ts';
+	import { get } from 'svelte/store';
+	import { listInviteLinks, listJoinRequests } from '#lib/wasm.ts';
 	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import type { Conversation } from '#lib/wasm.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
@@ -63,6 +64,15 @@
 				);
 			}
 		}).catch(() => {});
+		if (get(inviteLinksUi).soloBanners[id]) {
+			void listInviteLinks(id).then((links) => {
+				if (!active) return;
+				const current = links.find(
+					(link) => link.status === 'active' && !link.allowedDids?.length
+				);
+				inviteLinksUi.reconcileSoloBanner(id, current ?? null);
+			}).catch(() => {});
+		}
 		return () => { active = false; };
 	});
 

@@ -219,6 +219,7 @@
 					(l) => l.status === 'active' && (!l.allowedDids || l.allowedDids.length === 0)
 				) ?? null;
 			syncOptionsFromLink(activeGen);
+			inviteLinksUi.reconcileSoloBanner(targetConvoId, activeGen);
 
 			const didsToResolve = new Set<string>();
 			for (const req of pending) {
@@ -309,7 +310,7 @@
 		confirmingReset = false;
 		busyAction = 'toggle-approval';
 		try {
-			await api.createInviteLink({
+			const replacement = await api.createInviteLink({
 				conversationId: convoId,
 				mode: nextMode,
 				maxUses: generalLink.maxUses,
@@ -319,6 +320,7 @@
 				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
+			inviteLinksUi.reconcileSoloBanner(convoId, replacement);
 			showToast({
 				message:
 					nextMode === 'approvalRequired'
@@ -343,7 +345,7 @@
 		confirmingReset = false;
 		busyAction = 'apply-options';
 		try {
-			await api.createInviteLink({
+			const replacement = await api.createInviteLink({
 				conversationId: convoId,
 				mode: generalLink.mode,
 				maxUses: computeMaxUses(maxUsesPreset, customMaxUses),
@@ -353,6 +355,7 @@
 				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
+			inviteLinksUi.reconcileSoloBanner(convoId, replacement);
 			showToast({
 				message: 'Link options updated. Previous invite link was replaced.',
 				tone: 'success'
@@ -383,9 +386,7 @@
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
 			confirmingReset = false;
-			if ($inviteLinksUi.soloBanners[convoId]) {
-				inviteLinksUi.setSoloBanner(convoId, conversation.displayName, replaced);
-			}
+			inviteLinksUi.reconcileSoloBanner(convoId, replaced);
 			showToast({
 				message: 'Invite link reset. The previous link no longer works.',
 				tone: 'success'

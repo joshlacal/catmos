@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { get } from 'svelte/store';
 import {
 	CANONICAL_INVITE_URL_PREFIX,
 	OAUTH_RETURN_TO_KEY,
@@ -15,6 +16,7 @@ import {
 	type StorageLike
 } from '#lib/invite-links.ts';
 import { classifySmartSplitCandidate } from '#lib/smart-split.ts';
+import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 
 const inviteLinkId = '6b84df18-d3cc-4e62-9e95-ac6b11798810';
 const sequencerDid = 'did:web:chat.catbird.blue';
@@ -75,6 +77,39 @@ describe('group invite continuity', () => {
 		assert.equal(resolveOAuthCallbackDestination(storage), '/');
 		assert.equal(consumePendingInviteAutoRedeem(storage), false);
 	});
+});
+
+it('keeps the solo group banner on the replacement link and removes it on revocation', () => {
+	const conversationId = '6b84df18-d3cc-4e62-9e95-ac6b11798811';
+	const link = {
+		inviteLinkId,
+		conversationId,
+		sequencerDid,
+		generation: 1,
+		createdSeq: 1,
+		createdByDid: 'did:plc:7iza6de2dwap2sbkpav7c6c6',
+		createdByDeviceId: '6b84df18-d3cc-4e62-9e95-ac6b11798812',
+		inviteKeyId: 'test-key',
+		mode: 'open' as const,
+		useCount: 0,
+		status: 'active',
+		createdAt: '2026-12-02T12:00:00Z',
+		inviteUrl
+	};
+	const replacement = { ...link, inviteLinkId: conversationId, inviteUrl: inviteUrl + '-replacement' };
+
+	inviteLinksUi.setSoloBanner(conversationId, 'Trail Planning', link);
+	try {
+		inviteLinksUi.reconcileSoloBanner(conversationId, replacement);
+		const banner = get(inviteLinksUi).soloBanners[conversationId];
+		assert.equal(banner?.link.inviteUrl, replacement.inviteUrl);
+		assert.equal(banner?.title, 'Trail Planning');
+
+		inviteLinksUi.reconcileSoloBanner(conversationId, null);
+		assert.equal(get(inviteLinksUi).soloBanners[conversationId], undefined);
+	} finally {
+		inviteLinksUi.reset();
+	}
 });
 
 describe('smart split', () => {

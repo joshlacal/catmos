@@ -75,6 +75,19 @@ function createInviteLinksStore() {
 				}
 			}));
 		},
+		reconcileSoloBanner(conversationId: string, link: InviteLinkInfo | null) {
+			update((s) => {
+				const banner = s.soloBanners[conversationId];
+				if (!banner || banner.link.inviteUrl === link?.inviteUrl) return s;
+				const next = { ...s.soloBanners };
+				if (link?.inviteUrl) {
+					next[conversationId] = { ...banner, link };
+				} else {
+					delete next[conversationId];
+				}
+				return { ...s, soloBanners: next };
+			});
+		},
 		dismissSoloBanner(conversationId: string) {
 			update((s) => {
 				if (!(conversationId in s.soloBanners)) return s;
