@@ -149,9 +149,9 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
-		padding: var(--space-3) var(--space-3);
-		border-radius: var(--radius-md);
-		border: 1px solid var(--border-strong);
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-lg);
+		border: 1px solid var(--border);
 		background: var(--bg-elevated);
 		color: var(--text-primary);
 		box-shadow: var(--shadow-lg);
@@ -173,15 +173,15 @@
 	}
 
 	.toast-card--success {
-		border-color: var(--success-text);
+		border-color: color-mix(in oklab, var(--shield) 38%, var(--border));
 	}
 
 	.toast-card--success .toast-icon {
-		color: var(--success-text);
+		color: var(--shield);
 	}
 
 	.toast-card--warning {
-		border-color: var(--warning-border);
+		border-color: color-mix(in oklab, var(--warning-border) 42%, var(--border));
 	}
 
 	.toast-card--warning .toast-icon {
@@ -189,7 +189,7 @@
 	}
 
 	.toast-card--error {
-		border-color: var(--danger-text);
+		border-color: color-mix(in oklab, var(--danger) 40%, var(--border));
 	}
 
 	.toast-card--error .toast-icon {
@@ -214,7 +214,7 @@
 		flex-shrink: 0;
 		min-block-size: max(1.75rem, var(--touch-min));
 		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-link);
@@ -232,7 +232,7 @@
 		flex-shrink: 0;
 		min-inline-size: max(1.75rem, var(--touch-min));
 		min-block-size: max(1.75rem, var(--touch-min));
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),

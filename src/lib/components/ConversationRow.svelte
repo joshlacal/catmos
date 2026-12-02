@@ -48,6 +48,7 @@
 	let triggerEl: HTMLButtonElement | null = $state(null);
 	let popoverEl: HTMLDivElement | null = $state(null);
 	let anchored = $state(true);
+	let menuOpen = $state(false);
 	let openedAtPoint = false;
 
 	const safeId = $derived(conversation.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
@@ -94,6 +95,7 @@
 		if (!popoverEl) return;
 		const toggleEvent = event as ToggleEvent;
 		if (toggleEvent.newState === 'open') {
+			menuOpen = true;
 			if (!openedAtPoint) {
 				anchored = true;
 				resetInlinePosition(popoverEl);
@@ -104,6 +106,7 @@
 			const firstBtn = popoverEl.querySelector<HTMLButtonElement>('button:not([disabled])');
 			firstBtn?.focus({ preventScroll: true });
 		} else {
+			menuOpen = false;
 			openedAtPoint = false;
 			anchored = true;
 			resetInlinePosition(popoverEl);
@@ -118,7 +121,7 @@
 	}
 </script>
 
-<li class="convo-row" class:selected class:muted oncontextmenu={handleContextMenu}>
+<li class="convo-row" class:selected class:muted class:menu-open={menuOpen} oncontextmenu={handleContextMenu}>
 	<button
 		type="button"
 		class="convo-main-btn"
@@ -280,8 +283,7 @@
 		align-items: center;
 		gap: 0.625rem;
 		padding-block: var(--density-row-py);
-		padding-inline-start: 0.625rem;
-		padding-inline-end: 2px;
+		padding-inline: 0.625rem;
 		border-radius: var(--radius-md);
 		text-align: start;
 	}
@@ -298,7 +300,7 @@
 		display: flex;
 		align-items: baseline;
 		justify-content: space-between;
-		gap: 6px;
+		gap: 8px;
 	}
 
 	.convo-name-group {
@@ -335,10 +337,11 @@
 	}
 
 	.convo-time {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-muted);
 		flex-shrink: 0;
 		line-height: 1.3;
+		transition: opacity var(--dur-fast) var(--ease-out);
 	}
 
 	.convo-bottom-row {
@@ -357,7 +360,7 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
-		line-height: 1.38;
+		line-height: 1.35;
 	}
 
 	.convo-preview.unread-preview {
@@ -384,13 +387,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: 1.375rem;
-		min-block-size: 1.375rem;
+		min-inline-size: 1.25rem;
+		min-block-size: 1.25rem;
 		padding-inline: 0.375rem;
 		border-radius: var(--radius-full);
 		background: var(--accent-fill);
 		color: var(--text-on-accent);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 700;
 		line-height: 1;
 		flex-shrink: 0;
@@ -406,12 +409,10 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(1.625rem, var(--touch-min));
-		min-block-size: max(1.625rem, var(--touch-min));
-		margin-inline-end: 2px;
-		border-radius: var(--radius-sm);
+		min-inline-size: max(1.75rem, var(--touch-min));
+		min-block-size: max(1.75rem, var(--touch-min));
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
-		opacity: 0.72;
 		flex-shrink: 0;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -419,11 +420,30 @@
 			opacity var(--dur-fast) var(--ease-out);
 	}
 
-	.convo-row:hover .convo-more-btn,
-	.convo-row:focus-within .convo-more-btn,
-	.convo-row.selected .convo-more-btn,
-	.convo-more-btn:hover {
-		opacity: 1;
+	@media (hover: hover) and (pointer: fine) {
+		.convo-more-btn {
+			position: absolute;
+			inset-inline-end: 0.5rem;
+			inset-block-start: 50%;
+			transform: translateY(-50%);
+			background: var(--bg-elevated);
+			border: 1px solid var(--border);
+			box-shadow: var(--shadow-sm);
+			opacity: 0;
+			pointer-events: none;
+		}
+
+		.convo-row:hover .convo-more-btn,
+		.convo-row:focus-within .convo-more-btn,
+		.convo-row.menu-open .convo-more-btn {
+			opacity: 1;
+			pointer-events: auto;
+		}
+
+		.convo-row:hover .convo-time,
+		.convo-row.menu-open .convo-time {
+			opacity: 0;
+		}
 	}
 
 	.convo-more-btn:hover {
@@ -431,9 +451,14 @@
 		color: var(--text-primary);
 	}
 
-	@media (pointer: coarse) {
+	@media (pointer: coarse), (hover: none) {
+		.convo-main-btn {
+			padding-inline-end: 2px;
+		}
+
 		.convo-more-btn {
-			opacity: 1;
+			opacity: 0.78;
+			margin-inline-end: 4px;
 		}
 	}
 

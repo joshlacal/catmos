@@ -307,7 +307,7 @@
 				<Icon name="sidebar" size={18} />
 			</button>
 			<span class="brand-lockup">
-				<BrandMark size={28} tile />
+				<BrandMark size={26} tile />
 				<span class="brand-wordmark">Catbird Chat</span>
 			</span>
 		</div>
@@ -315,21 +315,12 @@
 		<div class="sidebar-header-actions">
 			<button
 				type="button"
-				class="icon-btn"
-				onclick={onOpenCommandPalette}
-				aria-label="Search conversations and messages"
-				title={`Search (${shortcutMod}K)`}
-			>
-				<Icon name="search" size={18} />
-			</button>
-			<button
-				type="button"
 				class="icon-btn icon-btn--new"
 				onclick={onOpenNewConversation}
 				aria-label="New conversation"
 				title={`New conversation (${shortcutMod}N)`}
 			>
-				<Icon name="plus" size={18} />
+				<Icon name="plus" size={17} />
 			</button>
 		</div>
 	</header>
@@ -343,7 +334,7 @@
 				type="search"
 				class="filter-input"
 				bind:value={filterQuery}
-				placeholder="Filter chats..."
+				placeholder="Filter chats"
 				aria-label="Filter conversations"
 				autocorrect="off"
 				autocapitalize="none"
@@ -360,6 +351,16 @@
 					aria-label="Clear filter text"
 				>
 					<Icon name="x" size={14} />
+				</button>
+			{:else}
+				<button
+					type="button"
+					class="filter-kbd-btn"
+					onclick={onOpenCommandPalette}
+					aria-label="Search conversations and messages"
+					title={`Quick search (${shortcutMod}K)`}
+				>
+					<kbd>{shortcutMod}K</kbd>
 				</button>
 			{/if}
 		</div>
@@ -499,14 +500,8 @@
 			</ul>
 		{:else if $conversations.items.length === 0 && !$conversations.error}
 			<div class="sidebar-state">
-				<span class="empty-shield" aria-hidden="true">
-					<Icon name="shield" size={24} />
-				</span>
-				<p class="state-title">Say hi to someone</p>
-				<p class="state-desc">Messages stay end-to-end encrypted on your devices.</p>
-				<button type="button" class="catmos-btn-primary state-cta" onclick={onOpenNewConversation}>
-					New conversation
-				</button>
+				<p class="state-title">No conversations yet</p>
+				<p class="state-desc">Start a chat with someone you follow on Bluesky.</p>
 				<a href="/settings/backup" class="state-secondary-link">Backup and restore</a>
 			</div>
 		{:else if hasActiveFilters}
@@ -673,12 +668,12 @@
 
 	.brand-wordmark {
 		font-family: var(--font-display);
-		font-size: 1.125rem;
+		font-size: 1rem;
 		font-weight: 800;
 		font-variation-settings:
-			'wdth' 125,
-			'wght' 900;
-		letter-spacing: -0.025em;
+			'wdth' 120,
+			'wght' 800;
+		letter-spacing: -0.02em;
 		color: var(--text-primary);
 		line-height: 1;
 		white-space: nowrap;
@@ -691,11 +686,11 @@
 		margin: 0 var(--space-3) var(--space-2);
 		padding: var(--space-2) var(--space-3);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-md);
 		background: var(--bg-surface);
 		color: var(--text-secondary);
-		font-size: 0.8125rem;
-		min-block-size: 2.75rem;
+		font-size: var(--text-sm);
+		min-block-size: 2.5rem;
 	}
 
 	.sidebar-banner.warn {
@@ -714,7 +709,8 @@
 	}
 
 	.banner-progress {
-		inline-size: 2.5rem;
+		inline-size: 1.125rem;
+		block-size: 1.125rem;
 		flex-shrink: 0;
 	}
 
@@ -722,9 +718,10 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: 2.75rem;
-		min-block-size: 2.75rem;
+		min-inline-size: max(2rem, var(--touch-min));
+		min-block-size: max(2rem, var(--touch-min));
 		margin-inline-end: calc(var(--space-2) * -1);
+		border-radius: var(--radius-full);
 		border: 0;
 		background: transparent;
 		color: var(--text-secondary);
@@ -744,13 +741,14 @@
 		justify-content: center;
 		min-inline-size: max(2.125rem, var(--touch-min));
 		min-block-size: max(2.125rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		text-decoration: none;
 		flex-shrink: 0;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out),
+			transform var(--dur-fast) var(--ease-out);
 	}
 
 	.icon-btn:hover {
@@ -769,6 +767,12 @@
 		color: var(--text-on-accent);
 	}
 
+	@media (prefers-reduced-motion: no-preference) {
+		.icon-btn--new:active {
+			transform: scale(0.94);
+		}
+	}
+
 	.sidebar-search {
 		display: flex;
 		flex-direction: column;
@@ -782,14 +786,17 @@
 	.filter-input-wrap {
 		display: flex;
 		align-items: center;
-		background: var(--bg-input);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-sm);
-		transition: border-color var(--dur-fast) var(--ease-out);
+		background: var(--bg-surface);
+		border: 1px solid transparent;
+		border-radius: var(--radius-full);
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			background-color var(--dur-fast) var(--ease-out);
 	}
 
 	.filter-input-wrap:focus-within {
 		border-color: var(--focus-ring);
+		background: var(--bg-elevated);
 	}
 
 	.filter-search-icon {
@@ -804,9 +811,9 @@
 		flex: 1;
 		min-inline-size: 0;
 		min-block-size: max(2.25rem, var(--touch-min));
-		padding-inline: var(--space-2) var(--space-3);
+		padding-inline: var(--space-2);
 		padding-block: var(--space-1);
-		font-size: var(--text-body);
+		font-size: var(--text-sm);
 		color: var(--text-primary);
 		outline: none;
 	}
@@ -819,14 +826,45 @@
 		-webkit-appearance: none;
 	}
 
+	.filter-kbd-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-block-size: max(1.625rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		margin-inline-end: 4px;
+		border-radius: var(--radius-full);
+		color: var(--text-muted);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			color var(--dur-fast) var(--ease-out);
+	}
+
+	.filter-kbd-btn:hover {
+		background: var(--bg-hover);
+		color: var(--text-primary);
+	}
+
+	.filter-kbd-btn kbd {
+		font-family: var(--font-sans);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		letter-spacing: 0.01em;
+		padding: 1px 6px;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: inherit;
+	}
+
 	.filter-clear-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		min-inline-size: max(1.75rem, var(--touch-min));
 		min-block-size: max(1.75rem, var(--touch-min));
-		margin-inline-end: 2px;
-		border-radius: var(--radius-xs);
+		margin-inline-end: 3px;
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -840,10 +878,13 @@
 
 	.filter-segmented {
 		width: 100%;
+		border-color: transparent;
 	}
 
 	.filter-segmented label {
 		padding-inline: var(--space-2);
+		font-size: var(--text-xs);
+		min-block-size: max(1.75rem, var(--touch-min));
 	}
 
 	.sidebar-error {
@@ -899,13 +940,6 @@
 		text-align: center;
 		gap: var(--space-2);
 		padding: var(--space-8) var(--space-4);
-	}
-
-	.empty-shield {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		color: var(--shield);
 	}
 
 	.state-title {

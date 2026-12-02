@@ -213,14 +213,14 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		min-block-size: max(1.75rem, var(--touch-min));
-		padding-block: 0.1875rem;
-		padding-inline: 0.625rem;
+		min-block-size: max(1.625rem, var(--touch-min));
+		padding-block: 2px;
+		padding-inline: 9px;
 		border-radius: var(--radius-full);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		color: var(--text-primary);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		line-height: 1.2;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -240,12 +240,12 @@
 	}
 
 	.reaction-emoji {
-		font-size: var(--text-body);
+		font-size: var(--text-sm);
 		line-height: 1;
 	}
 
 	.reaction-count {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		color: var(--text-secondary);
 	}
@@ -258,8 +258,8 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(1.75rem, var(--touch-min));
-		min-block-size: max(1.75rem, var(--touch-min));
+		min-inline-size: max(1.625rem, var(--touch-min));
+		min-block-size: max(1.625rem, var(--touch-min));
 		border-radius: var(--radius-full);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);

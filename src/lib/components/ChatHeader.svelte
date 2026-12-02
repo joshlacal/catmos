@@ -117,7 +117,7 @@
 			<h1 class="chat-title">{title}</h1>
 			<p class="chat-meta">
 				<span class="encryption-status">
-					<Icon name="shield" size={13} class="encryption-shield" />
+					<Icon name="shield-filled" size={12} class="encryption-shield" />
 					<span>Encrypted</span>
 				</span>
 
@@ -203,9 +203,9 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(2.25rem, var(--touch-min));
-		min-block-size: max(2.25rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		min-inline-size: max(2.125rem, var(--touch-min));
+		min-block-size: max(2.125rem, var(--touch-min));
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		flex-shrink: 0;
 		transition:

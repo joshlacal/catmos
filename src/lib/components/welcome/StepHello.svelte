@@ -1,4 +1,6 @@
 <script lang="ts">
+	import Icon from '#lib/components/Icon.svelte';
+
 	let {
 		name,
 		busy,
@@ -18,6 +20,7 @@
 			<progress class="catmos-progress" aria-label="Setting up encryption"></progress>
 			<span>Setting up encryption on this device…</span>
 		{:else}
+			<Icon name="shield-filled" size={16} class="wl-ready-shield" />
 			<span>Encryption is ready on this device.</span>
 		{/if}
 	</div>
