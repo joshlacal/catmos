@@ -64,7 +64,7 @@
 
 	let ownRequestsLoadedFor = '';
 	let disposed = false;
-	let checkingOwnRequests = false;
+	let ownRequestLookup: { key: string; promise: Promise<void> } | null = null;
 	let autoRedeemTriggered = false;
 	let unlistenJoinReq: (() => void) | null = null;
 
@@ -133,11 +133,23 @@
 	async function checkExistingMembershipAndRequests(force = false) {
 		const did = user?.did;
 		const currentPreview = preview;
-		if (!did || !readyToJoin || !currentPreview || checkingOwnRequests) return;
-		const key = `${did}:${currentPreview.inviteLinkId}`;
+		if (!did || !readyToJoin || !currentPreview) return;
+		const key = `${did}:${previewRevision}`;
+		if (ownRequestLookup?.key === key) return ownRequestLookup.promise;
 		if (!force && ownRequestsLoadedFor === key) return;
 		ownRequestsLoadedFor = key;
 
+		const promise = refreshExistingMembershipAndRequests(did, currentPreview).finally(() => {
+			if (ownRequestLookup?.key === key) ownRequestLookup = null;
+		});
+		ownRequestLookup = { key, promise };
+		return promise;
+	}
+
+	async function refreshExistingMembershipAndRequests(
+		did: string,
+		currentPreview: InviteLinkPreviewInfo
+	) {
 		const existingConvo = get(conversations).items.find((c) => c.id === currentPreview.conversationId);
 		if (existingConvo && !existingConvo.awaitingLeaf) {
 			pendingRequest = null;
@@ -145,7 +157,6 @@
 			return;
 		}
 
-		checkingOwnRequests = true;
 		try {
 			const ownRequests = await api.listOwnJoinRequests(true);
 			if (disposed || withdrawing || user?.did !== did || preview !== currentPreview) return;
@@ -167,8 +178,6 @@
 			}
 		} catch {
 			// Explicit join remains available when status lookup fails.
-		} finally {
-			checkingOwnRequests = false;
 		}
 	}
 
@@ -265,6 +274,21 @@
 		}
 	}
 
+	function stageJoinAfterAuth() {
+		if (isTauri) {
+			// Desktop completes OAuth in the existing window without remounting this route.
+			autoRedeemQueued = true;
+			autoRedeemTriggered = false;
+		} else {
+			markOAuthReturnToJoin(undefined, true);
+		}
+	}
+
+	function handleCancelSignIn() {
+		autoRedeemQueued = false;
+		void auth.cancelLogin();
+	}
+
 	async function handleSignInSubmit(event: SubmitEvent) {
 		event.preventDefault();
 		if ($auth.loading) return;
@@ -282,7 +306,7 @@
 				// Keep going even if storage unavailable
 			}
 		}
-		markOAuthReturnToJoin(undefined, true);
+		stageJoinAfterAuth();
 		await auth.startLogin(validated.identifier);
 	}
 
@@ -297,7 +321,7 @@
 					// Ignore storage error
 				}
 			}
-			markOAuthReturnToJoin(undefined, true);
+			stageJoinAfterAuth();
 			await auth.upgradeScopes(
 				enrollment.missingScopes?.length ? enrollment.missingScopes : REQUIRED_LABYRINTH_OAUTH_SCOPES,
 				'/join'
@@ -379,10 +403,14 @@
 	}
 
 	$effect(() => {
-		if (!readyToJoin || !preview) return;
+		const currentPreview = preview;
+		const did = user?.did;
+		if (!readyToJoin || !currentPreview) return;
 		void checkExistingMembershipAndRequests().then(() => {
 			if (
-				preview?.active &&
+				currentPreview.active &&
+				preview === currentPreview &&
+				user?.did === did &&
 				!disposed &&
 				autoRedeemQueued &&
 				!autoRedeemTriggered &&
@@ -544,7 +572,7 @@
 				</button>
 			</div>
 		</div>
-	{:else if preview && !preview.active}
+	{:else if preview && !preview.active && !pendingRequest && !alreadyInGroupId}
 		<div class="wl-step wl-rise" data-testid="join-inactive">
 			<div class="wl-head">
 				<div class="join-pill join-pill--muted">
@@ -560,7 +588,7 @@
 				</button>
 			</div>
 		</div>
-	{:else if preview && preview.active}
+	{:else if preview}
 		{#if blocked}
 			<!-- Keep group name in context above BlockedCard (`Spec §6.3`) -->
 			<div class="join-context-banner" data-testid="join-context-banner">
@@ -649,7 +677,7 @@
 							<button
 								type="button"
 								class="catmos-btn-secondary"
-								onclick={() => void auth.cancelLogin()}
+								onclick={handleCancelSignIn}
 							>
 								Cancel
 							</button>
