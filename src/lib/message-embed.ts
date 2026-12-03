@@ -51,6 +51,117 @@ export interface MessageDetails {
 
 const DISPLAY_EMBED_KINDS = new Set(['post', 'link', 'gif']);
 
+export const MAX_WAVEFORM_READ_SAMPLES = 128;
+export const MAX_WAVEFORM_SEND_SAMPLES = 256;
+export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+
+const ALLOWED_RASTER_IMAGE_MIMES = new Set([
+	'image/jpeg',
+	'image/png',
+	'image/webp',
+	'image/gif'
+]);
+
+/**
+ * Restrict rendered attachment blobs to safe non-scriptable raster image MIME types (`acf_3fc0c29d`).
+ * Blocks `image/svg+xml`, `text/html`, and arbitrary sender-supplied content types.
+ */
+export function sanitizeRasterImageMime(contentType: string | null | undefined): string {
+	const normalized = String(contentType ?? '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	if (normalized === 'image/jpg') return 'image/jpeg';
+	return ALLOWED_RASTER_IMAGE_MIMES.has(normalized) ? normalized : 'image/jpeg';
+}
+
+/**
+ * Deterministically cap and downsample an untrusted waveform array to at most `maxSamples`
+ * finite values clamped to `[0, 1]` (`acf_c363d81f`).
+ */
+export function normalizeWaveform(
+	raw: unknown,
+	maxSamples: number = MAX_WAVEFORM_READ_SAMPLES
+): number[] {
+	if (!Array.isArray(raw) || raw.length === 0 || maxSamples < 1) return [];
+	const cap = Math.max(1, Math.trunc(maxSamples));
+	const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+	if (raw.length <= cap) {
+		const out: number[] = [];
+		for (let i = 0; i < raw.length; i += 1) {
+			const n = Number(raw[i]);
+			if (Number.isFinite(n)) out.push(clamp01(n));
+		}
+		return out;
+	}
+
+	// Bucket-downsample directly over `raw` with an upper scan ceiling so oversized arrays stay O(cap)
+	// or bounded linear without allocating an intermediate百萬-element array.
+	const scanLen = Math.min(raw.length, 65_536);
+	const out: number[] = [];
+	for (let bucket = 0; bucket < cap; bucket += 1) {
+		const start = Math.floor((bucket * scanLen) / cap);
+		const end = Math.max(start + 1, Math.floor(((bucket + 1) * scanLen) / cap));
+		let peak = 0;
+		let anyFinite = false;
+		for (let idx = start; idx < end && idx < scanLen; idx += 1) {
+			const n = Number(raw[idx]);
+			if (Number.isFinite(n)) {
+				anyFinite = true;
+				const c = clamp01(n);
+				if (c > peak) peak = c;
+			}
+		}
+		if (anyFinite) {
+			out.push(peak);
+		}
+	}
+	return out;
+}
+
+export interface NormalizedLinkEmbed {
+	url: string;
+	domain: string;
+	title: string | null;
+	description: string | null;
+}
+
+/**
+ * Parse a link card destination once with `URL`, enforce `http:`/`https:` without embedded
+ * userinfo credentials, and ALWAYS derive the displayed hostname from `parsed.hostname`
+ * rather than trusting a wire-supplied `domain` string (`acf_fdda08de`).
+ */
+export function normalizeLinkEmbed(rawData: Record<string, unknown> | null | undefined): NormalizedLinkEmbed | null {
+	if (!rawData || typeof rawData.url !== 'string') return null;
+	const rawUrl = rawData.url.trim();
+	if (!rawUrl) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+		return null;
+	}
+	if (parsed.username || parsed.password || !parsed.hostname) {
+		return null;
+	}
+	const title =
+		typeof rawData.title === 'string' && rawData.title.trim() ? rawData.title.trim() : null;
+	const description =
+		typeof rawData.description === 'string' && rawData.description.trim()
+			? rawData.description.trim()
+			: null;
+	return {
+		url: parsed.href,
+		domain: parsed.hostname.toLowerCase(),
+		title,
+		description
+	};
+}
+
 export function decodeBase64Bytes(input: string): Uint8Array {
 	const normalized = input.trim().replace(/-/g, '+').replace(/_/g, '/');
 	if (!normalized) return new Uint8Array();
@@ -152,9 +263,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 					contentType: str(d, 'audio/webm;codecs=opus', 'content_type', 'contentType'),
 					size: num(d, 'size'),
 					durationMs: num(d, 'duration_ms', 'durationMs'),
-					waveform: Array.isArray(waveformRaw)
-						? waveformRaw.map((n) => Number(n)).filter((n) => Number.isFinite(n))
-						: [],
+					waveform: normalizeWaveform(waveformRaw, MAX_WAVEFORM_READ_SAMPLES),
 					transcript: optStr(d, 'transcript')
 				}
 			};

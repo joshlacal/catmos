@@ -24,12 +24,17 @@
 	let audioElement: HTMLAudioElement | null = null;
 	let createdObjectUrl: string | null = null;
 
+	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
+
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
 		0.46, 0.34, 0.6, 0.74, 0.5, 0.38, 0.28, 0.22
 	];
 
-	let bars = $derived(audio.waveform && audio.waveform.length > 0 ? audio.waveform : DEFAULT_WAVEFORM);
+	let bars = $derived.by(() => {
+		const bounded = normalizeWaveform(audio.waveform, MAX_WAVEFORM_READ_SAMPLES);
+		return bounded.length > 0 ? bounded : DEFAULT_WAVEFORM;
+	});
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {

@@ -23,21 +23,56 @@ rm -f "$SAFE_PARENT_LINK"
 ln -s "$SCRIPT_DIR" "$SAFE_LINK"
 ln -s "$PARENT_DIR" "$SAFE_PARENT_LINK"
 
+echo "==> Verifying qualified source & lockfile inputs before WASM build..."
+python3 "$SCRIPT_DIR/scripts/verify-qualified-inputs.py"
+
 echo "==> Building catbird-mls-web WASM..."
 cd "$SAFE_PARENT_LINK/catbird-mls-web"
 bash build.sh
 
+echo "==> Verifying qualified WASM artifacts & source tree after build..."
+python3 "$SCRIPT_DIR/scripts/verify-qualified-inputs.py"
+
 echo "==> Building SvelteKit..."
 cd "$SAFE_LINK"
+export CATMOS_PRODUCTION_BUILD=1
+export NODE_ENV=production
 # The brand script resolves the workspace from its own path, which is /tmp here.
 export CATBIRD_BRAND_TOKENS="${CATBIRD_BRAND_TOKENS:-$PARENT_DIR/docs/brand/tokens/Catbird.pkl}"
 npm run build
+
+CATMOS_HEAD="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
+MLS_WEB_REV="$(git -C "$PARENT_DIR/catbird-mls-web" rev-parse HEAD)"
+WASM_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web_bg.wasm" | awk '{print $1}')"
+WASM_JS_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web.js" | awk '{print $1}')"
+
+python3 - "$SAFE_LINK/build/deploy-provenance.json" "$CATMOS_HEAD" "$MLS_WEB_REV" "$WASM_SHA256" "$WASM_JS_SHA256" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+out_path, catmos_head, mls_web_rev, wasm_sha256, wasm_js_sha256 = sys.argv[1:]
+Path(out_path).write_text(
+    json.dumps(
+        {
+            "catmosHead": catmos_head,
+            "catbirdMlsWebRev": mls_web_rev,
+            "wasmBgSha256": wasm_sha256,
+            "wasmJsSha256": wasm_js_sha256,
+        },
+        indent=2,
+    )
+    + "\n"
+)
+PY
+echo "==> Provenance: catmos=${CATMOS_HEAD} catbird-mls-web=${MLS_WEB_REV} wasm_sha256=${WASM_SHA256}"
 
 echo "==> Deploying to Cloudflare Pages..."
 cd "$SAFE_LINK"
 # jj leaves Git HEAD detached, so name the production branch explicitly;
 # otherwise Pages files the upload as a preview of a branch called "head".
 npx wrangler pages deploy build/ --project-name=catmos --branch="${CATMOS_PAGES_BRANCH:-main}" \
-    --commit-hash="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
+    --commit-hash="$CATMOS_HEAD" \
+    --commit-message="catmos=${CATMOS_HEAD} catbird-mls-web=${MLS_WEB_REV} wasm_sha256=${WASM_SHA256}"
 
 echo "==> Done!"

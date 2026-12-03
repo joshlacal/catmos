@@ -82,8 +82,16 @@ import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
 	loadOrCreateDbKeyHex,
-	loadOrCreateWrappedSecretBytes
+	loadOrCreateWrappedSecretBytes,
+	purgeBrowserOAuthIdb
 } from './webcrypto-keystore.ts';
+import {
+	decodeBase64Bytes,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_WAVEFORM_SEND_SAMPLES,
+	normalizeWaveform,
+	sanitizeRasterImageMime
+} from './message-embed.ts';
 import {
 	assertCanRevokeLabyrinthDevice,
 	CHAT_DATA_GENERATION,
@@ -474,6 +482,16 @@ async function listDirectoryEntries(
 	return out;
 }
 
+function isNotFoundOpfsError(err: unknown): boolean {
+	if (!err) return false;
+	if (typeof err === 'object') {
+		const name = (err as { name?: unknown }).name;
+		if (name === 'NotFoundError') return true;
+	}
+	const msg = err instanceof Error ? err.message : String(err);
+	return /notfounderror|not found|does not exist|no such file/i.test(msg);
+}
+
 /**
  * Purge an account's SQLite database files from OPFS (both direct files and
  * `sqlite-wasm-vfs` `.opfs-sahpool/.opaque` pool slots matching `<didHash>.db`),
@@ -481,6 +499,9 @@ async function listDirectoryEntries(
  *
  * Must be called AFTER `terminateWorkerInstance()` so all `SyncAccessHandle`
  * file locks held by the dedicated Worker have been released.
+ *
+ * Surfaces non-`NotFoundError` erasure failures (`LocalErasureIncomplete`) after
+ * attempting every candidate path (`acf_f2dac9ee`).
  */
 export async function purgeAccountOpfsDatabase(
 	didHash: string,
@@ -501,22 +522,30 @@ export async function purgeAccountOpfsDatabase(
 		) {
 			root = (await navigator.storage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
 		}
-	} catch {
-		return 0;
+	} catch (err) {
+		if (isNotFoundOpfsError(err)) return 0;
+		throw new Error(
+			`LocalErasureIncomplete: failed to open OPFS root during account cleanup: ${
+				err instanceof Error ? err.message : String(err)
+			}`
+		);
 	}
 	if (!root) return 0;
 
 	const legacyBase = did && stripDidFragment(did) ? mlsDbFileNameForDid(did) : null;
 	const suffixes = ['', '-journal', '-wal', '-shm'];
 	let removedCount = 0;
+	const erasureErrors: unknown[] = [];
 
 	const tryRemoveDirect = async (dir: OpfsDirectoryHandleLike, baseName: string) => {
 		for (const suffix of suffixes) {
 			try {
 				await dir.removeEntry(`${baseName}${suffix}`);
 				removedCount += 1;
-			} catch {
-				// Entry not present
+			} catch (err) {
+				if (!isNotFoundOpfsError(err)) {
+					erasureErrors.push(err);
+				}
 			}
 		}
 	};
@@ -532,8 +561,10 @@ export async function purgeAccountOpfsDatabase(
 		if (legacyBase) {
 			await tryRemoveDirect(subDir, legacyBase);
 		}
-	} catch {
-		// No direct `catbird-mls/` directory in OPFS root
+	} catch (err) {
+		if (!isNotFoundOpfsError(err)) {
+			erasureErrors.push(err);
+		}
 	}
 
 	// Inspect `sqlite-wasm-vfs` OpfsSAHPool `.opfs-sahpool/.opaque` slot headers (first 512 bytes)
@@ -547,6 +578,7 @@ export async function purgeAccountOpfsDatabase(
 				if (!handle || handle.kind === 'directory') continue;
 				const fileHandle = handle as OpfsFileHandleLike;
 				if (typeof fileHandle.getFile !== 'function') continue;
+				let matchesAccount = false;
 				try {
 					const file = await fileHandle.getFile();
 					const headerBuf = await file.slice(0, 516).arrayBuffer();
@@ -555,17 +587,38 @@ export async function purgeAccountOpfsDatabase(
 					const nulIdx = headerBytes.indexOf(0);
 					const pathSlice = nulIdx >= 0 ? headerBytes.subarray(0, nulIdx) : headerBytes;
 					const associatedPath = decoder.decode(pathSlice);
-					if (sahPoolHeaderMatchesAccount(associatedPath, normalizedHash, legacyBase)) {
+					matchesAccount = sahPoolHeaderMatchesAccount(associatedPath, normalizedHash, legacyBase);
+				} catch (err) {
+					if (!isNotFoundOpfsError(err)) {
+						erasureErrors.push(err);
+					}
+					continue;
+				}
+				if (matchesAccount) {
+					try {
 						await opaqueDir.removeEntry(slotName);
 						removedCount += 1;
+					} catch (err) {
+						if (!isNotFoundOpfsError(err)) {
+							erasureErrors.push(err);
+						}
 					}
-				} catch {
-					// Slot busy or concurrently removed
 				}
 			}
-		} catch {
-			// Pool directory not initialized yet
+		} catch (err) {
+			if (!isNotFoundOpfsError(err)) {
+				erasureErrors.push(err);
+			}
 		}
+	}
+
+	if (erasureErrors.length > 0) {
+		const first = erasureErrors[0];
+		throw new Error(
+			`LocalErasureIncomplete: failed to erase ${erasureErrors.length} OPFS storage entry(s): ${
+				first instanceof Error ? first.message : String(first)
+			}`
+		);
 	}
 
 	return removedCount;
@@ -1220,6 +1273,7 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	}
 
 	const activeDid = stripDidFragment(readBrowserAuth()?.did ?? _workerDid ?? '');
+	const sanitizedDid = activeDid ? sanitizeDid(activeDid) : undefined;
 
 	// Clear key package replenishment interval before tearing down Worker
 	if (_replenishInterval) {
@@ -1228,61 +1282,79 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	}
 	_replenishGate.reset();
 
-	// Best-effort bounded device retirement + upstream OAuth token revocation BEFORE wiping local keys & OPFS DB
+	// Best-effort bounded device retirement + independent OAuth revocation BEFORE wiping local keys & OPFS DB.
+	// Unconditionally purge `catmos-oauth-v1` (+ legacy credentials) in `finally` after worker termination
+	// so neither a timed-out `retireCurrentDevice` (`acf_385072e2`) nor a queued worker task (`acf_6f82c856`)
+	// can ever leave a restorable browser OAuth session.
 	try {
-		const w = _worker ?? (activeDid ? getWorker() : null);
-		if (w) {
-			await withBoundedTimeout(
-				(async () => {
-					try {
-						await w.stopBackgroundTasks();
-					} catch {
-						// Ignore timer stop warning
-					}
-					try {
-						await w.retireCurrentDevice();
-					} catch (e) {
-						console.warn('[catmos] retireCurrentDevice skipped or failed during logout:', e);
-					}
-					if (activeDid && typeof w.oauthLogout === 'function') {
+		try {
+			const w = _worker ?? (activeDid ? getWorker() : null);
+			if (w) {
+				await withBoundedTimeout(
+					(async () => {
 						try {
-							await w.oauthLogout(activeDid, getBrowserOAuthConfig());
-						} catch (e) {
-							console.warn('[catmos] oauthLogout warning during logout:', e);
+							await w.stopBackgroundTasks();
+						} catch {
+							// Ignore timer stop warning
 						}
-					}
-					try {
-						await w.clearContentRootKey();
-					} catch {
-						// Ignore root key clear warning
-					}
-					try {
-						await w.clearAuth();
-					} catch {
-						// Ignore auth clear warning
-					}
-					try {
-						await w.closeUnifiedClient();
-					} catch {
-						// Ignore close warning
-					}
-				})(),
-				retireTimeoutMs
-			);
+						try {
+							await w.retireCurrentDevice();
+						} catch (e) {
+							console.warn('[catmos] retireCurrentDevice skipped or failed during logout:', e);
+						}
+					})(),
+					retireTimeoutMs
+				);
+
+				if (activeDid && typeof w.oauthLogout === 'function') {
+					await withBoundedTimeout(
+						(async () => {
+							try {
+								await w.oauthLogout(activeDid, getBrowserOAuthConfig());
+							} catch (e) {
+								console.warn('[catmos] oauthLogout warning during logout:', e);
+							}
+						})(),
+						retireTimeoutMs
+					);
+				}
+
+				await withBoundedTimeout(
+					(async () => {
+						try {
+							await w.clearContentRootKey();
+						} catch {
+							// Ignore root key clear warning
+						}
+						try {
+							await w.clearAuth();
+						} catch {
+							// Ignore auth clear warning
+						}
+						try {
+							await w.closeUnifiedClient();
+						} catch {
+							// Ignore close warning
+						}
+					})(),
+					Math.min(retireTimeoutMs, 1_000)
+				);
+			}
+		} finally {
+			terminateWorkerInstance();
+			clearBrowserAuth();
+			if (typeof sessionStorage !== 'undefined') {
+				clearPendingOAuthLogin();
+			}
 		}
 	} finally {
-		terminateWorkerInstance();
-	}
-
-	clearBrowserAuth();
-	if (typeof sessionStorage !== 'undefined') {
-		clearPendingOAuthLogin();
+		await purgeBrowserOAuthIdb(sanitizedDid);
 	}
 
 	if (activeDid) {
 		const didHash = await accountDidHashHex(activeDid);
 		wipeBrowserDeviceId(didHash);
-		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(activeDid));
+		await deleteAccountKeyStoreEntries(didHash, sanitizedDid);
 		await purgeAccountOpfsDatabase(didHash, activeDid, options?.opfsRootProvider);
 	}
 }
@@ -1292,6 +1364,7 @@ export async function deleteAccountData(
 	options?: AccountCleanupOptions
 ): Promise<void> {
 	const targetDid = stripDidFragment(did ?? readBrowserAuth()?.did ?? _workerDid ?? '');
+	const sanitizedTargetDid = targetDid ? sanitizeDid(targetDid) : undefined;
 	const timeoutMs = options?.retireTimeoutMs ?? 5_000;
 
 	if (isTauri) {
@@ -1351,24 +1424,28 @@ export async function deleteAccountData(
 		}
 	}
 
-	if (_replenishInterval) {
-		clearInterval(_replenishInterval);
-		_replenishInterval = null;
-	}
-	_replenishGate.reset();
-	terminateWorkerInstance();
+	try {
+		if (_replenishInterval) {
+			clearInterval(_replenishInterval);
+			_replenishInterval = null;
+		}
+		_replenishGate.reset();
+		terminateWorkerInstance();
 
-	forgetChatEnrollment(targetDid);
-	clearBrowserAuth();
-	if (typeof sessionStorage !== 'undefined') {
-		clearPendingOAuthLogin();
+		forgetChatEnrollment(targetDid);
+		clearBrowserAuth();
+		if (typeof sessionStorage !== 'undefined') {
+			clearPendingOAuthLogin();
+		}
+	} finally {
+		await purgeBrowserOAuthIdb(sanitizedTargetDid);
 	}
 
 	if (targetDid) {
 		clearChatDataGenerationForDid(targetDid);
 		const didHash = await accountDidHashHex(targetDid);
 		wipeBrowserDeviceId(didHash);
-		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(targetDid));
+		await deleteAccountKeyStoreEntries(didHash, sanitizedTargetDid);
 		await purgeAccountOpfsDatabase(didHash, targetDid, options?.opfsRootProvider);
 	}
 }
@@ -1550,26 +1627,101 @@ export async function getMessages(conversationId: string, before?: string, markR
 	return w.getMessages(conversationId, before, markRead) as Promise<Message[]>;
 }
 
-export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment
-): Promise<string> {
-	if (isTauri) {
-		return tauriInvoke('get_image_attachment', {
-			blobId: image.blobId,
-			keyB64: image.keyB64,
-			ivB64: image.ivB64,
-			sha256: image.sha256,
-			contentType: image.contentType
-		});
+export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
+let _activeAttachmentFetches = 0;
+const _attachmentWaiters: Array<{
+	grant: () => void;
+	reject: (reason: unknown) => void;
+	cleanupAbort?: () => void;
+}> = [];
+
+function releaseAttachmentSlot(): void {
+	_activeAttachmentFetches = Math.max(0, _activeAttachmentFetches - 1);
+	while (_attachmentWaiters.length > 0 && _activeAttachmentFetches < MAX_CONCURRENT_ATTACHMENT_FETCHES) {
+		const next = _attachmentWaiters.shift()!;
+		next.cleanupAbort?.();
+		_activeAttachmentFetches += 1;
+		next.grant();
 	}
-	const w = getWorker();
-	return w.getImageAttachment(
-		image.blobId,
-		image.keyB64,
-		image.ivB64,
-		image.sha256,
-		image.contentType
-	) as Promise<string>;
+}
+
+export async function withAttachmentFetchSlot<T>(
+	fn: () => Promise<T>,
+	signal?: AbortSignal
+): Promise<T> {
+	if (signal?.aborted) {
+		throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+	}
+	if (_activeAttachmentFetches >= MAX_CONCURRENT_ATTACHMENT_FETCHES) {
+		await new Promise<void>((resolve, reject) => {
+			const entry: {
+				grant: () => void;
+				reject: (reason: unknown) => void;
+				cleanupAbort?: () => void;
+			} = { grant: resolve, reject };
+			if (signal) {
+				const onAbort = () => {
+					const idx = _attachmentWaiters.indexOf(entry);
+					if (idx >= 0) {
+						_attachmentWaiters.splice(idx, 1);
+					}
+					reject(signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError'));
+				};
+				signal.addEventListener('abort', onAbort, { once: true });
+				entry.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+			}
+			_attachmentWaiters.push(entry);
+		});
+	} else {
+		_activeAttachmentFetches += 1;
+	}
+	try {
+		if (signal?.aborted) {
+			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+		}
+		return await fn();
+	} finally {
+		releaseAttachmentSlot();
+	}
+}
+
+export async function getImageAttachment(
+	image: import('./tauri').ImageAttachment,
+	signal?: AbortSignal
+): Promise<string> {
+	const declaredSize = Number(image.size ?? 0);
+	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Image attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	return withAttachmentFetchSlot(async () => {
+		if (!isTauri && image.blobId.startsWith('demo:')) {
+			const w = getWorker();
+			return w.getImageAttachment(
+				image.blobId,
+				image.keyB64,
+				image.ivB64,
+				image.sha256,
+				sanitizeRasterImageMime(image.contentType)
+			) as Promise<string>;
+		}
+		const keyBytes = decodeBase64Bytes(image.keyB64);
+		const ivBytes = decodeBase64Bytes(image.ivB64);
+		const bytes = await fetchAndDecryptBlob(
+			image.blobId,
+			keyBytes,
+			ivBytes,
+			image.sha256,
+			declaredSize > 0 ? declaredSize : undefined
+		);
+		if (signal?.aborted) {
+			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+		}
+		const safeMime = sanitizeRasterImageMime(image.contentType);
+		const blob = new Blob([bytes as BlobPart], { type: safeMime });
+		return URL.createObjectURL(blob);
+	}, signal);
 }
 
 export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
@@ -2036,13 +2188,14 @@ export async function sendVoice(
 	transcript?: string
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
+	const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 	if (isTauri) {
 		return tauriInvoke('send_voice', {
 			conversationId,
 			audioData: Array.from(audioData),
 			contentType,
 			durationMs,
-			waveform,
+			waveform: boundedWaveform,
 			transcript
 		});
 	}
@@ -2052,7 +2205,7 @@ export async function sendVoice(
 		audioData,
 		contentType,
 		durationMs,
-		waveform,
+		boundedWaveform,
 		transcript
 	) as Promise<Message>;
 }
@@ -2061,26 +2214,51 @@ export async function fetchAndDecryptBlob(
 	blobId: string,
 	key: Uint8Array | number[],
 	iv: Uint8Array | number[],
-	sha256: string
+	sha256: string,
+	declaredSize?: number
 ): Promise<Uint8Array> {
+	const normalizedDeclared =
+		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
+			? Math.trunc(declaredSize)
+			: 0;
+	if (normalizedDeclared > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Attachment exceeds maximum allowed size (${normalizedDeclared} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
 	const keyArr = key instanceof Uint8Array ? Array.from(key) : key;
 	const ivArr = iv instanceof Uint8Array ? Array.from(iv) : iv;
+	let out: Uint8Array;
 	if (isTauri) {
 		const bytes = await tauriInvoke<number[]>('fetch_and_decrypt_blob', {
 			blobId,
 			key: keyArr,
 			iv: ivArr,
-			sha256
+			sha256,
+			declaredSize: normalizedDeclared > 0 ? normalizedDeclared : undefined
 		});
-		return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	} else {
+		const w = getWorker();
+		out = (await w.fetchAndDecryptBlob(
+			blobId,
+			key instanceof Uint8Array ? key : new Uint8Array(key),
+			iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+			sha256,
+			normalizedDeclared
+		)) as Uint8Array;
 	}
-	const w = getWorker();
-	return w.fetchAndDecryptBlob(
-		blobId,
-		key instanceof Uint8Array ? key : new Uint8Array(key),
-		iv instanceof Uint8Array ? iv : new Uint8Array(iv),
-		sha256
-	) as Promise<Uint8Array>;
+	if (out.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+		throw new Error(
+			`Decrypted attachment exceeds maximum allowed size (${out.byteLength} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	if (normalizedDeclared > 0 && out.byteLength > normalizedDeclared) {
+		throw new Error(
+			`Decrypted attachment (${out.byteLength} bytes) exceeds declared size (${normalizedDeclared} bytes)`
+		);
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------

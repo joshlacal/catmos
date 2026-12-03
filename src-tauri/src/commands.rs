@@ -13,11 +13,123 @@ use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::recovery::actionable_error;
 use crate::{AppState, WsHandle};
 
-fn log_file_path() -> std::path::PathBuf {
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WAVEFORM_READ_SAMPLES: usize = 128;
+const MAX_WAVEFORM_SEND_SAMPLES: usize = 256;
+
+fn log_dir_path() -> std::path::PathBuf {
     let base = dirs::cache_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("catmos").join("catmos.log")
+    base.join("catmos")
+}
+
+pub(crate) fn append_log_line_at(dir: &std::path::Path, line: &str, max_bytes: u64) {
+    #[cfg(debug_assertions)]
+    eprint!("{}", line);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(dir);
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let path = dir.join("catmos.log");
+    let rotated = dir.join("catmos.log.1");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len().saturating_add(line.len() as u64) > max_bytes {
+            let _ = std::fs::rename(&path, &rotated);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+pub(crate) fn purge_diagnostic_logs_at(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join("catmos.log"));
+    let _ = std::fs::remove_file(dir.join("catmos.log.1"));
+}
+
+pub(crate) fn purge_diagnostic_logs() {
+    purge_diagnostic_logs_at(&log_dir_path());
+}
+
+pub(crate) fn append_log_line(line: &str) {
+    append_log_line_at(&log_dir_path(), line, MAX_LOG_FILE_BYTES);
+}
+
+pub(crate) fn normalize_waveform(raw: &[f32], max_samples: usize) -> Vec<f32> {
+    if raw.is_empty() || max_samples == 0 {
+        return Vec::new();
+    }
+    if raw.len() <= max_samples {
+        return raw
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .collect();
+    }
+    let scan_len = raw.len().min(65_536);
+    let mut out = Vec::with_capacity(max_samples);
+    for bucket in 0..max_samples {
+        let start = (bucket * scan_len) / max_samples;
+        let end = (((bucket + 1) * scan_len) / max_samples).max(start + 1);
+        let mut peak = 0.0_f32;
+        let mut any_finite = false;
+        for &sample in &raw[start..end.min(scan_len)] {
+            if sample.is_finite() {
+                any_finite = true;
+                peak = peak.max(sample.clamp(0.0, 1.0));
+            }
+        }
+        if any_finite {
+            out.push(peak);
+        }
+    }
+    out
+}
+
+fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => "image/jpeg",
+    }
 }
 
 async fn cleanup_ws_handle(
@@ -28,22 +140,6 @@ async fn cleanup_ws_handle(
     let mut handles = handles.lock().await;
     if handles.get(key).is_some_and(|handle| handle.owns(owner)) {
         handles.remove(key);
-    }
-}
-
-pub(crate) fn append_log_line(line: &str) {
-    eprint!("{}", line);
-    let path = log_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -260,7 +356,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
                     content_type: aud.content_type,
                     size: aud.size,
                     duration_ms: aud.duration_ms,
-                    waveform: aud.waveform,
+                    waveform: normalize_waveform(&aud.waveform, MAX_WAVEFORM_READ_SAMPLES),
                     transcript: aud.transcript,
                 });
             } else {
@@ -802,8 +898,7 @@ pub async fn labyrinth_restore_conversation_history(
     .await
     .map_err(|e| format!("task join error: {e}"))??;
     log_catmos!(
-        "labyrinth_restore_conversation_history: convo={}, restored_msgs={}",
-        conversation_id.trim(),
+        "labyrinth_restore_conversation_history: restored_msgs={}",
         count
     );
     Ok(count)
@@ -872,9 +967,9 @@ pub async fn try_restore_session(
     let auth = state.auth().map_err(actionable_error)?;
     match auth.restore().await {
         Ok(Some(signed_in)) => {
-            log_catmos!("Restoring session for DID: {}", signed_in.did);
+            log_catmos!("Restoring saved desktop session");
             let response = activate_session(&state, &auth, signed_in).await;
-            log_catmos!("Session restored: handle={}", response.handle);
+            log_catmos!("Desktop session restored");
             Ok(Some(response))
         }
         Ok(None) => Ok(None),
@@ -917,6 +1012,7 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), String> {
         }
     }
     sign_out_locally(&state);
+    purge_diagnostic_logs();
     Ok(())
 }
 
@@ -967,6 +1063,7 @@ pub async fn delete_account_data(
         }
     }
     sign_out_locally(&state);
+    purge_diagnostic_logs();
     Ok(())
 }
 
@@ -1003,12 +1100,7 @@ pub async fn create_group(
     description: Option<String>,
 ) -> Result<Conversation, String> {
     let did = require_authenticated_did(&state)?;
-    log_catmos!(
-        " create_group called: name={}, members={:?}, description={:?}",
-        name,
-        member_dids,
-        description
-    );
+    log_catmos!(" create_group called: member_count={}", member_dids.len());
 
     let mgr = state.mls_manager.clone();
     let (row, members, meta) = tokio::task::spawn_blocking(move || {
@@ -1021,11 +1113,7 @@ pub async fn create_group(
         actionable_error(e)
     })?;
 
-    log_catmos!(
-        " create_group success: convo_id={} group_id={}",
-        row.conversation_id,
-        hex::encode(&row.group_id)
-    );
+    log_catmos!(" create_group success");
     Ok(ui_conversation_from_row(row, members, meta, None))
 }
 
@@ -1036,7 +1124,7 @@ pub async fn send_message(
     content: String,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
-    log_catmos!(" send_message: convo={}", conversation_id);
+    log_catmos!(" send_message invoked");
 
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
@@ -1081,14 +1169,7 @@ pub async fn send_image(
     if data.len() > 10 * 1024 * 1024 {
         return Err("Image too large (max 10MB)".to_string());
     }
-    log_catmos!(
-        " send_image (Space attachment): convo={} bytes={} type={} dims={}x{}",
-        conversation_id,
-        data.len(),
-        content_type,
-        width,
-        height
-    );
+    log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
@@ -1129,21 +1210,27 @@ pub async fn send_voice(
     if audio_data.len() > 15 * 1024 * 1024 {
         return Err("Voice message too large (max 15MB)".to_string());
     }
+    let bounded_waveform = normalize_waveform(&waveform, MAX_WAVEFORM_SEND_SAMPLES);
     let mime = content_type
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "audio/webm;codecs=opus".to_string());
     log_catmos!(
-        " send_voice (Space attachment): convo={} bytes={} duration_ms={} type={}",
-        conversation_id,
+        " send_voice (Space attachment): bytes={} duration_ms={}",
         audio_data.len(),
-        duration_ms,
-        mime
+        duration_ms
     );
 
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
     let row = tokio::task::spawn_blocking(move || {
-        mgr.send_voice_message(&did, &convo_id, audio_data, duration_ms, waveform, mime)
+        mgr.send_voice_message(
+            &did,
+            &convo_id,
+            audio_data,
+            duration_ms,
+            bounded_waveform,
+            mime,
+        )
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -1160,6 +1247,7 @@ pub async fn get_image_attachment(
     iv_b64: String,
     sha256: String,
     content_type: String,
+    declared_size: Option<u64>,
 ) -> Result<String, String> {
     let did = require_authenticated_did(&state)?;
     let key = B64
@@ -1170,15 +1258,16 @@ pub async fn get_image_attachment(
         .map_err(|e| format!("Invalid image IV: {e}"))?;
     let mgr = state.mls_manager.clone();
     let plaintext = tokio::task::spawn_blocking(move || {
-        mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256)
+        mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256, declared_size)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
     .map_err(actionable_error)?;
 
+    let safe_mime = sanitize_raster_image_mime(&content_type);
     Ok(format!(
         "data:{};base64,{}",
-        content_type,
+        safe_mime,
         B64.encode(plaintext)
     ))
 }
@@ -1192,6 +1281,7 @@ pub async fn fetch_and_decrypt_blob(
     key_b64: Option<String>,
     iv_b64: Option<String>,
     sha256: String,
+    declared_size: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let did = require_authenticated_did(&state)?;
     let key_bytes = match (key, key_b64) {
@@ -1210,7 +1300,14 @@ pub async fn fetch_and_decrypt_blob(
     };
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
-        mgr.download_conversation_attachment(&did, &blob_id, &key_bytes, &iv_bytes, &sha256)
+        mgr.download_conversation_attachment(
+            &did,
+            &blob_id,
+            &key_bytes,
+            &iv_bytes,
+            &sha256,
+            declared_size,
+        )
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -1399,10 +1496,7 @@ pub async fn subscribe_conversation(
         run_unified_sync_subscription(app, mgr, did, Some(task_convo_id), shutdown_rx).await;
         cleanup_ws_handle(&ws_handles, &convo_id, &owner).await;
     });
-    log_catmos!(
-        " subscribe_conversation (unified): convo={}",
-        conversation_id
-    );
+    log_catmos!(" subscribe_conversation (unified) opened");
     Ok(())
 }
 
@@ -1413,7 +1507,7 @@ pub async fn unsubscribe_conversation(
 ) -> Result<(), String> {
     if let Some(handle) = state.ws_handles.lock().await.remove(&conversation_id) {
         let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_conversation: convo={}", conversation_id);
+        log_catmos!(" unsubscribe_conversation closed");
     }
     Ok(())
 }
@@ -1547,13 +1641,7 @@ pub async fn send_reaction(
             "Enable encrypted chat before sending reactions",
         ));
     }
-    log_catmos!(
-        " send_reaction (unified): convo={}, msg={}, emoji={}, action={}",
-        conversation_id,
-        message_id,
-        emoji,
-        action
-    );
+    log_catmos!(" send_reaction (unified): action={}", action);
     let reaction_action = if action == "remove" {
         catbird_mls::payload_types::ReactionAction::Remove
     } else {
@@ -1591,11 +1679,7 @@ pub async fn update_cursor(
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-    log_catmos!(
-        " update_cursor: convo={}, cursor={}",
-        conversation_id,
-        cursor
-    );
+    log_catmos!(" update_cursor invoked");
 
     if let Ok(seq) = cursor.parse::<i64>() {
         let mgr = state.mls_manager.clone();
@@ -1770,11 +1854,7 @@ pub async fn remove_group_member(
     target_did: String,
 ) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
-    log_catmos!(
-        "remove_group_member: convo={}, target={}",
-        conversation_id,
-        target_did
-    );
+    log_catmos!("remove_group_member invoked");
 
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
@@ -1824,10 +1904,9 @@ pub async fn update_group_metadata(
     let did = require_authenticated_did(&state)?;
     let _ = (&avatar_blob_locator, &avatar_content_type);
     log_catmos!(
-        "update_group_metadata: convo={}, name={:?}, description={:?}",
-        conversation_id,
-        name,
-        description
+        "update_group_metadata: has_name={}, has_description={}",
+        name.is_some(),
+        description.is_some()
     );
 
     let mgr = state.mls_manager.clone();
@@ -1854,11 +1933,7 @@ pub async fn add_group_members(
     member_dids: Vec<String>,
 ) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
-    log_catmos!(
-        "add_group_members: convo={}, members={:?}",
-        conversation_id,
-        member_dids
-    );
+    log_catmos!("add_group_members: count={}", member_dids.len());
 
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
@@ -1876,7 +1951,7 @@ pub async fn leave_conversation(
     conversation_id: String,
 ) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
-    log_catmos!("leave_conversation: convo={}", conversation_id);
+    log_catmos!("leave_conversation invoked");
 
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.leave_conversation(&did, &conversation_id).map(|_| ()))
@@ -1901,8 +1976,6 @@ pub async fn search_messages(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchHit>, String> {
-    log_catmos!("search_messages: query={}", query);
-
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
@@ -2114,16 +2187,14 @@ pub async fn confirm_manual_reset(
 pub async fn labyrinth_enable_and_enroll(
     state: State<'_, AppState>,
     did: String,
-    pds_supports_spaces: Option<bool>,
     granted_scopes: Option<Vec<String>>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
     let mgr = state.mls_manager.clone();
     let did_for_enroll = did.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        mgr.enable_and_enroll(&did_for_enroll, pds_supports_spaces, granted_scopes)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))??;
+    let status =
+        tokio::task::spawn_blocking(move || mgr.enable_and_enroll(&did_for_enroll, granted_scopes))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
 
     start_kp_monitor(&state, did.clone()).await;
     start_sync_loop(&state, did).await;
@@ -2914,6 +2985,68 @@ mod tests {
             br#"{"error":"XRPCNotSupported"}"#
         ));
         assert!(!classify_pds_spaces_probe_response(500, b""));
+    }
+
+    #[test]
+    fn waveform_normalizer_caps_and_clamps_untrusted_samples() {
+        let oversized: Vec<f32> = (0..10_000)
+            .map(|i| {
+                if i % 7 == 0 {
+                    f32::NAN
+                } else {
+                    (i as f32 / 10_000.0) * 2.5 - 0.5
+                }
+            })
+            .collect();
+        let read_bounded = super::normalize_waveform(&oversized, super::MAX_WAVEFORM_READ_SAMPLES);
+        assert_eq!(read_bounded.len(), super::MAX_WAVEFORM_READ_SAMPLES);
+        assert!(read_bounded
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        let send_bounded = super::normalize_waveform(&oversized, super::MAX_WAVEFORM_SEND_SAMPLES);
+        assert_eq!(send_bounded.len(), super::MAX_WAVEFORM_SEND_SAMPLES);
+    }
+
+    #[test]
+    fn raster_mime_allowlist_blocks_svg_and_active_content() {
+        assert_eq!(super::sanitize_raster_image_mime("image/png"), "image/png");
+        assert_eq!(
+            super::sanitize_raster_image_mime("image/webp; charset=binary"),
+            "image/webp"
+        );
+        assert_eq!(
+            super::sanitize_raster_image_mime("image/svg+xml"),
+            "image/jpeg"
+        );
+        assert_eq!(super::sanitize_raster_image_mime("text/html"), "image/jpeg");
+    }
+
+    #[test]
+    fn diagnostic_log_enforces_private_perms_rotates_and_purges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_dir = tmp.path().join("catmos-logs");
+        super::append_log_line_at(&log_dir, "line-one\n", 32);
+        let main_log = log_dir.join("catmos.log");
+        assert!(main_log.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&main_log).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Exceed 32-byte cap to trigger rotation into `catmos.log.1`.
+        super::append_log_line_at(&log_dir, "0123456789abcdef0123456789abcdef\n", 32);
+        let rotated_log = log_dir.join("catmos.log.1");
+        assert!(rotated_log.exists());
+
+        super::purge_diagnostic_logs_at(&log_dir);
+        assert!(!main_log.exists());
+        assert!(!rotated_log.exists());
     }
 }
 
