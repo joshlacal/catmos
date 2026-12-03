@@ -1,9 +1,43 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
 import { expose } from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
-import { decodeBase64Bytes, extractMessageDetails } from './message-embed.ts';
+import {
+	decodeBase64Bytes,
+	extractMessageDetails,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_WAVEFORM_SEND_SAMPLES,
+	normalizeWaveform,
+	sanitizeRasterImageMime
+} from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
+
+export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
+export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
+export const MAX_LIVE_EVENT_QUEUE_BYTES = 16 * 1024 * 1024;
+
+function utf8ByteLength(text: string): number {
+	let bytes = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
+		if (code < 0x80) {
+			bytes += 1;
+		} else if (code < 0x800) {
+			bytes += 2;
+		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i += 1;
+			} else {
+				bytes += 3;
+			}
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
 
 /** One in-flight client open / OAuth bind at a time (they share `unifiedClient` borrows). */
 const clientLifecycle = createSerialQueue();
@@ -526,19 +560,45 @@ const api = {
 			}
 			return result;
 		}),
-	oauthLogout: (did: string, config?: BrowserOAuthConfig): Promise<void> =>
-		clientLifecycle(async () => {
-			const client = await ensurePetrelAuthClient(config);
+	oauthLogout: async (did: string, config?: BrowserOAuthConfig): Promise<void> => {
+		// Do NOT queue on `clientLifecycle`: a hung `oauthRestoreSession` or `openUnifiedClient`
+		// must never block sign-out from revoking/erasing `catmos-oauth-v1` (`acf_6f82c856`).
+		activeOAuthDid = null;
+		activeOAuthPds = null;
+		if (unifiedClient) {
 			try {
-				await client.logout(did);
-			} finally {
-				activeOAuthDid = null;
-				activeOAuthPds = null;
-				if (unifiedClient) {
-					unifiedClient.clearPetrelAuth();
+				unifiedClient.clearPetrelAuth();
+			} catch {
+				// Ignore borrow/closed handle warning during teardown
+			}
+		}
+		try {
+			const client = await ensurePetrelAuthClient(config);
+			await client.logout(did);
+		} finally {
+			if (typeof indexedDB !== 'undefined') {
+				try {
+					const db = await openOAuthIdb();
+					const stores = [OAUTH_SECRETS_STORE, OAUTH_DPOP_KEYS_STORE].filter((name) =>
+						db.objectStoreNames.contains(name)
+					);
+					if (stores.length > 0) {
+						const tx = db.transaction(stores, 'readwrite');
+						const done = idbTxComplete(tx);
+						for (const name of stores) {
+							tx.objectStore(name).clear();
+						}
+						await done;
+					}
+					db.close();
+				} catch {
+					// Main-thread `purgeBrowserOAuthIdb` enforces final deletion after worker termination.
+				} finally {
+					oauthDbPromise = null;
 				}
 			}
-		}),
+		}
+	},
 	oauthServiceToken: async (
 		did: string,
 		audience: string,
@@ -838,9 +898,13 @@ const api = {
 		ivB64: string,
 		sha256: string,
 		contentType: string,
-		_convoId = ''
+		_convoId = '',
+		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const keyBytes = decodeBase64Bytes(keyB64);
 		const ivBytes = decodeBase64Bytes(ivB64);
@@ -851,7 +915,15 @@ const api = {
 			ivBytes,
 			shaBytes
 		);
-		const mime = contentType || 'image/jpeg';
+		if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Decrypted attachment exceeds maximum size (${bytes.byteLength} bytes)`);
+		}
+		if (declaredSize > 0 && bytes.byteLength > declaredSize) {
+			throw new Error(
+				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
+			);
+		}
+		const mime = sanitizeRasterImageMime(contentType);
 		return `data:${mime};base64,${encodeBase64Bytes(bytes)}`;
 	},
 	fetchNewMessages: async (convoId: string) => {
@@ -950,7 +1022,88 @@ const api = {
 		let running = false;
 		let tickCount = 0;
 		let ws: WebSocket | null = null;
-		let wsQueue: Promise<void> = Promise.resolve();
+		const pendingFrames: Array<{ raw: string; bytes: number }> = [];
+		let queuedBytes = 0;
+		let drainingWs = false;
+
+		const triggerCatchupSync = () => {
+			if (closed || running || unifiedClient !== client) return;
+			running = true;
+			const room = convoId !== '*' ? convoId : undefined;
+			syncMessages(client, room)
+				.catch((err) => {
+					console.warn('[catmos] live event overflow catch-up sync warning:', err);
+				})
+				.finally(() => {
+					running = false;
+				});
+		};
+
+		const drainLiveFrames = async () => {
+			if (drainingWs) return;
+			drainingWs = true;
+			try {
+				while (!closed && unifiedClient === client && pendingFrames.length > 0) {
+					const next = pendingFrames.shift()!;
+					queuedBytes = Math.max(0, queuedBytes - next.bytes);
+					try {
+						const outcome = await ingestAndNotify(client, next.raw);
+						if (closed || unifiedClient !== client || !outcome) continue;
+						const evType = String(outcome.eventType ?? '');
+						const evCid =
+							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
+						if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+							onEvent({
+								type: 'typing',
+								data: {
+									conversationId: evCid,
+									senderDid: String(outcome.typingSenderDid ?? ''),
+									isTyping: Boolean(outcome.isTyping)
+								}
+							});
+							continue;
+						}
+						if (evType.endsWith('joinRequestEvent') && evCid) {
+							onEvent({
+								type: 'joinRequestsUpdated',
+								data: {
+									conversationId: evCid,
+									kind: String(outcome.joinRequestKind ?? ''),
+									joinRequestId: String(outcome.joinRequestId ?? ''),
+									requesterDid:
+										typeof outcome.requesterDid === 'string' ? outcome.requesterDid : null
+								}
+							});
+							if (Number(outcome.applied) > 0) {
+								onEvent({
+									type: 'inviteLinksUpdated',
+									data: { conversationId: evCid }
+								});
+							}
+							continue;
+						}
+						if (
+							evCid &&
+							(evType.endsWith('conversationChangedEvent') ||
+								evType.endsWith('inviteLinkCreatedEntry') ||
+								evType.endsWith('inviteLinkRevokedEntry'))
+						) {
+							onEvent({
+								type: 'inviteLinksUpdated',
+								data: { conversationId: evCid }
+							});
+						}
+					} catch {
+						// Fallback sync tick will reconcile any rejected/gapped hint.
+					}
+				}
+			} finally {
+				drainingWs = false;
+				if (!closed && unifiedClient === client && pendingFrames.length > 0) {
+					void drainLiveFrames();
+				}
+			}
+		};
 
 		const emitUnseenMessages = (targetIds: string[]) => {
 			for (const cid of targetIds) {
@@ -1012,61 +1165,34 @@ const api = {
 					const socket = new WebSocket(url.toString());
 					ws = socket;
 					socket.onmessage = (ev) => {
-						if (closed || typeof ev.data !== 'string') return;
+						if (closed || ws !== socket || typeof ev.data !== 'string') return;
 						const rawFrame = ev.data;
-						wsQueue = wsQueue
-							.then(async () => {
-								if (closed || unifiedClient !== client) return;
-								const outcome = await ingestAndNotify(client, rawFrame);
-								if (closed || unifiedClient !== client || !outcome) return;
-								const evType = String(outcome.eventType ?? '');
-								const evCid =
-									typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
-								if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
-									onEvent({
-										type: 'typing',
-										data: {
-											conversationId: evCid,
-											senderDid: String(outcome.typingSenderDid ?? ''),
-											isTyping: Boolean(outcome.isTyping)
-										}
-									});
-									return;
-								}
-								if (evType.endsWith('joinRequestEvent') && evCid) {
-									onEvent({
-										type: 'joinRequestsUpdated',
-										data: {
-											conversationId: evCid,
-											kind: String(outcome.joinRequestKind ?? ''),
-											joinRequestId: String(outcome.joinRequestId ?? ''),
-											requesterDid:
-												typeof outcome.requesterDid === 'string' ? outcome.requesterDid : null
-										}
-									});
-									if (Number(outcome.applied) > 0) {
-										onEvent({
-											type: 'inviteLinksUpdated',
-											data: { conversationId: evCid }
-										});
-									}
-									return;
-								}
-								if (
-									evCid &&
-									(evType.endsWith('conversationChangedEvent') ||
-										evType.endsWith('inviteLinkCreatedEntry') ||
-										evType.endsWith('inviteLinkRevokedEntry'))
-								) {
-									onEvent({
-										type: 'inviteLinksUpdated',
-										data: { conversationId: evCid }
-									});
-								}
-							})
-							.catch(() => {
-								// Fallback sync tick will reconcile any rejected/gapped hint.
-							});
+						// Quick upper-bound check before exact UTF-8 byte scan (`max 4 bytes/UTF-16 code unit`).
+						const frameBytes =
+							rawFrame.length > MAX_LIVE_EVENT_FRAME_BYTES
+								? rawFrame.length
+								: utf8ByteLength(rawFrame);
+						if (
+							frameBytes > MAX_LIVE_EVENT_FRAME_BYTES ||
+							pendingFrames.length >= MAX_LIVE_EVENT_QUEUE_FRAMES ||
+							queuedBytes + frameBytes > MAX_LIVE_EVENT_QUEUE_BYTES
+						) {
+							pendingFrames.length = 0;
+							queuedBytes = 0;
+							if (ws === socket) {
+								ws = null;
+							}
+							try {
+								socket.close(1008, 'Live event buffer exceeded');
+							} catch {
+								// Ignore WebSocket close error
+							}
+							triggerCatchupSync();
+							return;
+						}
+						pendingFrames.push({ raw: rawFrame, bytes: frameBytes });
+						queuedBytes += frameBytes;
+						void drainLiveFrames();
 					};
 				})
 				.catch(() => {
@@ -1093,6 +1219,8 @@ const api = {
 			storageChanged,
 			close() {
 				closed = true;
+				pendingFrames.length = 0;
+				queuedBytes = 0;
 				clearInterval(timer);
 				if (ws) {
 					try {
@@ -1155,7 +1283,56 @@ const api = {
 	removeParticipants: async (convoId: string, did: string) => {
 		await wasmReady;
 		const client = requireUnified();
-		await client.removeGroupMember(true, convoId, did);
+		const selfDid = String(client.accountDid() ?? '')
+			.trim()
+			.toLowerCase();
+		let isCallerAdmin = false;
+
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const rawMeta = plain(client.getGroupMetadata(convoId)) as any;
+			const metaJson =
+				typeof rawMeta?.metadata_json === 'string' && rawMeta.metadata_json.trim()
+					? JSON.parse(rawMeta.metadata_json)
+					: rawMeta;
+			if (metaJson && typeof metaJson === 'object') {
+				const roster = metaJson.roster;
+				if (roster && typeof roster === 'object' && !Array.isArray(roster)) {
+					for (const [memberDid, entry] of Object.entries(roster as Record<string, unknown>)) {
+						if (memberDid.trim().toLowerCase() !== selfDid || !entry || typeof entry !== 'object') {
+							continue;
+						}
+						const rec = entry as Record<string, unknown>;
+						const status = String(rec.status ?? 'active').toLowerCase();
+						const role = String(rec.role ?? '').toLowerCase();
+						isCallerAdmin = status === 'active' && (role === 'admin' || role === 'owner');
+						break;
+					}
+				} else if (Array.isArray(metaJson.admin_dids ?? metaJson.admins)) {
+					const adminList = (metaJson.admin_dids ?? metaJson.admins) as unknown[];
+					isCallerAdmin = adminList.some(
+						(entry) => String(entry ?? '').trim().toLowerCase() === selfDid
+					);
+				}
+			}
+		} catch {
+			// Fall back to member roster role projection below.
+		}
+
+		if (!isCallerAdmin) {
+			const rawMembers = (plain(client.listMembers(convoId)) as unknown[]) ?? [];
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const selfEntry = rawMembers.find((m: any) => {
+				if (!m || typeof m !== 'object') return false;
+				return String(m.did ?? '').trim().toLowerCase() === selfDid;
+			}) as Record<string, unknown> | undefined;
+			if (selfEntry) {
+				const role = String(selfEntry.role ?? '').toLowerCase();
+				isCallerAdmin = role === 'admin' || role === 'owner' || selfEntry.is_admin === true;
+			}
+		}
+
+		await client.removeGroupMember(isCallerAdmin, convoId, did);
 	},
 	leaveConversation: async (convoId: string) => {
 		await wasmReady;
@@ -1283,8 +1460,12 @@ const api = {
 		transcript?: string
 	) => {
 		await wasmReady;
+		if (audioData.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Voice message exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const mime = contentType || 'audio/webm;codecs=opus';
+		const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 		const uploaded = await client.uploadConversationAttachment(convoId, audioData, mime);
 		const msgId = crypto.randomUUID().toLowerCase();
 		const row = await client.sendMediaAttachmentMessage(
@@ -1296,7 +1477,7 @@ const api = {
 			null,
 			null,
 			BigInt(Math.max(1, Math.round(durationMs))),
-			waveform,
+			boundedWaveform,
 			transcript ?? null
 		);
 		client.flushLabyrinthQueue().catch(() => {});
@@ -1306,14 +1487,27 @@ const api = {
 		blobId: string,
 		key: Uint8Array | number[],
 		iv: Uint8Array | number[],
-		sha256: string
+		sha256: string,
+		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
 		const ivBytes = iv instanceof Uint8Array ? iv : new Uint8Array(iv);
 		const shaBytes = decodeSha256Bytes(sha256);
-		return client.downloadConversationAttachment(blobId, keyBytes, ivBytes, shaBytes);
+		const bytes = await client.downloadConversationAttachment(blobId, keyBytes, ivBytes, shaBytes);
+		if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Decrypted attachment exceeds maximum size (${bytes.byteLength} bytes)`);
+		}
+		if (declaredSize > 0 && bytes.byteLength > declaredSize) {
+			throw new Error(
+				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
+			);
+		}
+		return bytes;
 	},
 
 	// -----------------------------------------------------------------------
@@ -1405,11 +1599,17 @@ const api = {
 				unifiedDeviceId = null;
 			}
 			resetReadStateWatermarks();
-			await wasm.WasmMlsClient.resetLocalDatabase(accountDid);
+			const staticClient = wasm.WasmMlsClient as unknown as {
+				resetLocalDatabase: (did: string) => Promise<void>;
+			};
+			await staticClient.resetLocalDatabase(accountDid);
 		}),
 	chatDataGeneration: async () => {
 		await wasmReady;
-		return wasm.catbird_mls_chat_data_generation();
+		const dynWasm = wasm as unknown as {
+			catbird_mls_chat_data_generation: () => string;
+		};
+		return dynWasm.catbird_mls_chat_data_generation();
 	},
 	currentDeviceId: async () => {
 		await wasmReady;

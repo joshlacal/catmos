@@ -104,14 +104,14 @@ function startChatEnrollment(user: AuthState) {
 	void api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
 }
 
-function resetClientStores() {
+function resetClientStores(purgedDid?: string | null) {
 	resetChatEnrollment();
+	drafts.purgeAccount(purgedDid);
 	conversations.reset();
 	messages.setAccount(undefined);
 	profiles.reset();
 	quarantine.reset();
 	connection.reset();
-	drafts.reset();
 	inviteLinksUi.reset();
 	setPreferencesActiveDid(null);
 	void api.unsubscribeAllEvents().catch(() => {});
@@ -224,19 +224,22 @@ function createAuthStore() {
 			await api.cancelLogin().catch(() => undefined);
 		},
 		async logout() {
+			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
+			drafts.purgeAccount(prevDid);
 			try {
 				await api.logout();
 			} finally {
-				resetClientStores();
+				resetClientStores(prevDid);
 				set(initialState);
 			}
 		},
 		async deleteAccountData(did?: string) {
+			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
 			await api.deleteAccountData(did);
-			resetClientStores();
+			resetClientStores(prevDid);
 			set(initialState);
 		},
 		async tryRestore() {
