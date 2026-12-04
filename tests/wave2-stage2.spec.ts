@@ -7,7 +7,7 @@ import { get } from 'svelte/store';
 import type { Remote } from 'comlink';
 
 import { auth } from '../src/lib/stores/auth.ts';
-import { conversations } from '../src/lib/stores/conversations.ts';
+import { conversations, selectedConversationId } from '../src/lib/stores/conversations.ts';
 import { messages } from '../src/lib/stores/messages.ts';
 import {
 	accountDidHashHex,
@@ -401,10 +401,18 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		assert.equal((await getConversations())[0].directRequest?.preview, 'Hello');
 		items = [conversation];
 		await conversations.load();
+		conversations.select(conversation.id);
+		const selectedRooms: (string | null)[] = [];
+		const unsubscribe = selectedConversationId.subscribe(id => selectedRooms.push(id));
 		assert.equal(get(conversations).items[0].directRequest?.consent, 'incomingPending');
 		row.consent = 'accepted';
 		await conversations.refreshDirectRequests();
 		assert.equal(get(conversations).items[0].directRequest, undefined);
+		await conversations.refreshDirectRequests();
+		assert.deepEqual(selectedRooms, [conversation.id]);
+		conversations.select(null);
+		unsubscribe();
+		assert.deepEqual(selectedRooms, [conversation.id, null]);
 		assert.deepEqual(await getConversations(), items);
 		row.consent = 'declined';
 		assert.deepEqual(await getConversations(), []);

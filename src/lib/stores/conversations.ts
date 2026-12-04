@@ -253,6 +253,9 @@ function createConversationsStore() {
 
 export const conversations = createConversationsStore();
 
+// A row update (including consent reconciliation) does not change which room is open.
+export const selectedConversationId = derived(conversations, ($state) => $state.selectedId);
+
 export const selectedConversation = derived(
 	conversations,
 	($c) => $c.items.find((item) => item.id === $c.selectedId) ?? null

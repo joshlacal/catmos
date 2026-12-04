@@ -25,7 +25,8 @@
 	import {
 		conversations,
 		reconcileBlockedConversations,
-		selectedConversation
+		selectedConversation,
+		selectedConversationId
 	} from '#lib/stores/conversations.ts';
 	import { getCursor, saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -90,6 +91,7 @@
 	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
+	const signedInDid = $derived($auth.user?.did);
 	let resolvingRequest = $state<string | null>(null);
 
 	async function resolvePendingRequest(conversation: Conversation, accept: boolean) {
@@ -639,8 +641,8 @@
 
 	// Track ONLY selectedId + account DID with stale-switch cancellation & cleanup
 	$effect(() => {
-		const selectedId = $conversations.selectedId;
-		const activeDid = $auth.user?.did;
+		const selectedId = $selectedConversationId;
+		const activeDid = signedInDid;
 		replyingTo = null;
 
 		if (!activeDid || !selectedId || awaitingWelcome) {
