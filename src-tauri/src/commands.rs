@@ -1120,6 +1120,11 @@ pub async fn accept_direct_request(
 ) -> Result<(), String> {
     let did = state.current_did().ok_or("Not authenticated")?;
     let manager = state.mls_manager.clone();
+    if !manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before responding to direct requests",
+        ));
+    }
     tokio::task::spawn_blocking(move || manager.accept_direct_request(&did, &request_id))
         .await
         .map_err(|error| format!("task join error: {error}"))?
@@ -1133,6 +1138,11 @@ pub async fn decline_direct_request(
 ) -> Result<(), String> {
     let did = state.current_did().ok_or("Not authenticated")?;
     let manager = state.mls_manager.clone();
+    if !manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before responding to direct requests",
+        ));
+    }
     tokio::task::spawn_blocking(move || manager.decline_direct_request(&did, &request_id))
         .await
         .map_err(|error| format!("task join error: {error}"))?
