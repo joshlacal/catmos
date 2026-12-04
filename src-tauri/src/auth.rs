@@ -50,7 +50,7 @@ const EXTRA_SCOPES: [&str; 2] = [
 ];
 
 /// The whole scope Catmos asks for at sign-in. `static/oauth/client-metadata.json`
-/// must declare exactly this string; a test holds the two together.
+/// declares these scopes and the separate block removal permission used by the CLI.
 pub(crate) fn oauth_scope(delivery_service_did: &str) -> String {
     let mut scopes: Vec<String> = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
@@ -550,7 +550,12 @@ mod tests {
     fn published_client_metadata_declares_the_requested_scope() {
         let metadata: serde_json::Value =
             serde_json::from_str(include_str!("../../static/oauth/client-metadata.json")).unwrap();
-        assert_eq!(metadata["scope"], oauth_scope(HOME_DS));
+        let declared: std::collections::BTreeSet<_> =
+            metadata["scope"].as_str().unwrap().split_whitespace().collect();
+        let requested = oauth_scope(HOME_DS);
+        let mut expected: std::collections::BTreeSet<_> = requested.split_whitespace().collect();
+        assert!(expected.insert("repo:app.bsky.graph.block?action=delete"));
+        assert_eq!(declared, expected);
         assert_eq!(metadata["client_id"], DEFAULT_CLIENT_ID);
         assert!(metadata["redirect_uris"]
             .as_array()
