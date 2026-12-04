@@ -1396,7 +1396,7 @@ impl TauriMlsManager {
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             live_test_transport: Some((
-                transport,
+                catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
                 home_ds_endpoint.into(),
                 home_ds_did.into(),
@@ -2930,27 +2930,27 @@ mod tests {
         }
     }
 
-    fn serve_once(listener: std::net::TcpListener) -> std::thread::JoinHandle<(String, String)> {
+    fn serve_once(
+        listener: std::net::TcpListener,
+    ) -> std::thread::JoinHandle<(String, HashMap<String, String>)> {
         use std::io::{BufRead, BufReader, Write};
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&socket);
             let mut start = String::new();
             reader.read_line(&mut start).unwrap();
-            let mut authorization = String::new();
+            let mut headers = HashMap::new();
             for line in reader.lines() {
                 let line = line.unwrap();
                 if line.is_empty() {
                     break;
                 }
                 if let Some((key, value)) = line.split_once(':') {
-                    if key.eq_ignore_ascii_case("authorization") {
-                        authorization = value.trim().to_owned();
-                    }
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
                 }
             }
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
-            (start, authorization)
+            (start, headers)
         })
     }
 
@@ -2976,11 +2976,56 @@ mod tests {
             })
             .unwrap();
         assert_eq!(response.status, 200);
-        let (start, authorization) = mock.join().unwrap();
+        let (start, headers) = mock.join().unwrap();
         assert!(start.starts_with(&format!("GET /xrpc/{method} ")));
-        assert_eq!(authorization, "Bearer fixture-service-token");
+        assert_eq!(headers["authorization"], "Bearer fixture-service-token");
         // The audience names the delivery service's entry in its DID document,
         // which is what an `rpc:` permission and the service both match on.
+        assert_eq!(
+            *auth.seen.lock().unwrap(),
+            [(format!("{LIVE_DS_DID}#atproto_mls"), method.to_owned())]
+        );
+    }
+
+    #[test]
+    fn signed_inventory_read_forwards_device_proof_with_method_bound_service_token() {
+        let method = "blue.catbird.chat.getOwnDevices";
+        let query = "actorDeviceId=11111111-1111-4111-8111-111111111111&limit=100";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let mock = serve_once(listener);
+        let auth = Arc::new(FixtureAuth {
+            seen: Mutex::new(Vec::new()),
+        });
+        let transport = TauriTransport::new(None);
+        transport.configure_endpoints(LIVE_PDS_URL, &endpoint, LIVE_DS_DID);
+        transport.set_account_auth(Some(auth.clone()));
+        let response = transport
+            .execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{endpoint}/xrpc/{method}?{query}"),
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "catbird-chat-read".into(),
+                        value: "fixture-claim".into(),
+                    },
+                    PlatformHttpHeader {
+                        name: "catbird-chat-read-signature".into(),
+                        value: "fixture-signature".into(),
+                    },
+                ],
+                body: None,
+            })
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let (start, headers) = mock.join().unwrap();
+        assert_eq!(
+            start.trim_end(),
+            format!("GET /xrpc/{method}?{query} HTTP/1.1")
+        );
+        assert_eq!(headers["catbird-chat-read"], "fixture-claim");
+        assert_eq!(headers["catbird-chat-read-signature"], "fixture-signature");
+        assert_eq!(headers["authorization"], "Bearer fixture-service-token");
         assert_eq!(
             *auth.seen.lock().unwrap(),
             [(format!("{LIVE_DS_DID}#atproto_mls"), method.to_owned())]
@@ -3024,7 +3069,7 @@ mod tests {
                 body: None,
             })
             .unwrap();
-        assert_eq!(mock.join().unwrap().1, "");
+        assert!(!mock.join().unwrap().1.contains_key("authorization"));
     }
 
     #[test]

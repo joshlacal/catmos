@@ -792,11 +792,13 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "p256 0.13.2",
+ "petrel",
  "petrel-api",
  "petrel-catbird",
  "petrel-core",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
+ "reqwest 0.12.28",
  "rusqlite",
  "rustix",
  "scopeguard",
@@ -812,6 +814,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "uniffi",
+ "url",
  "uuid",
  "wasm-bindgen",
  "web-sys",
@@ -850,7 +853,7 @@ dependencies = [
  "petrel-e2e",
  "petrel-spaces",
  "rand 0.10.3",
- "reqwest",
+ "reqwest 0.13.5",
  "rusqlite",
  "serde",
  "serde_ipld_dagcbor",
@@ -3001,6 +3004,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -4949,7 +4953,7 @@ dependencies = [
  "petrel-crypto",
  "petrel-oauth-scopes",
  "petrel-win-acl",
- "reqwest",
+ "reqwest 0.13.5",
  "rustix",
  "serde",
  "serde_json",
@@ -5023,7 +5027,7 @@ dependencies = [
  "petrel-atproto",
  "petrel-core",
  "petrel-server",
- "reqwest",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -5792,6 +5796,44 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reqwest"
+version = "0.12.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "webpki-roots 1.0.11",
+]
+
+[[package]]
+name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -5932,6 +5974,7 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -6897,7 +6940,7 @@ dependencies = [
  "percent-encoding",
  "plist",
  "raw-window-handle",
- "reqwest",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "serde_repr",
