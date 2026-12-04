@@ -90,6 +90,27 @@
 	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
+	let resolvingRequest = $state<string | null>(null);
+
+	async function resolvePendingRequest(conversation: Conversation, accept: boolean) {
+		const request = conversation.directRequest;
+		if (!request || resolvingRequest !== null) return;
+		const account = $auth.user?.did;
+		resolvingRequest = request.id;
+		try {
+			await api.resolveDirectRequest(request.id, accept);
+			if ($auth.user?.did !== account) return;
+			if (!accept && $conversations.selectedId === conversation.id) conversations.select(null);
+			await conversations.load();
+		} catch {
+			if ($auth.user?.did === account) {
+				showToast({ message: accept ? 'Could not accept the request. Try again.' : 'Could not decline the request. Try again.', tone: 'error' });
+			}
+		} finally {
+			resolvingRequest = null;
+		}
+	}
+
 	const awaitingWelcome = $derived(Boolean(currentConversation?.awaitingLeaf));
 	const currentQuarantine = $derived(
 		currentConversation ? ($quarantine[currentConversation.id] ?? null) : null
@@ -755,27 +776,46 @@
 							/>
 						{/if}
 
-						<MessageList
-							conversation={currentConversation}
-							highlightMessageId={$ui.highlightMessageId}
-							onReply={(msg) => {
-								replyingTo = msg;
-							}}
-						/>
+						{#if currentConversation.directRequest}
+							<section class="direct-request" aria-label="Message request">
+								<h2>Message request</h2>
+								{#if currentConversation.directRequest.preview}
+									<p>{currentConversation.directRequest.preview}</p>
+								{/if}
+								{#if currentConversation.directRequest.consent === 'incomingPending'}
+									<div class="direct-request-actions">
+										<button class="catmos-btn-primary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, true)}>Accept</button>
+										<button class="catmos-btn-secondary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, false)}>Decline</button>
+									</div>
+								{:else if currentConversation.directRequest.consent === 'openingUnavailable'}
+									<p role="status">The first message is unavailable on this device.</p>
+								{:else}
+									<p role="status">Waiting for the recipient to accept.</p>
+								{/if}
+							</section>
+						{:else}
+							<MessageList
+								conversation={currentConversation}
+								highlightMessageId={$ui.highlightMessageId}
+								onReply={(msg) => {
+									replyingTo = msg;
+								}}
+							/>
 
-						<Composer
-							conversationId={currentConversation.id}
-							replyTo={replyingTo}
-							disabled={awaitingWelcome || Boolean(currentQuarantine)}
-							disabledReason={awaitingWelcome
-								? 'You can send messages after encryption setup finishes.'
-								: currentQuarantine
-								? 'This conversation is paused until its encryption session is reset.'
-								: null}
-							onCancelReply={() => {
-								replyingTo = null;
-							}}
-						/>
+							<Composer
+								conversationId={currentConversation.id}
+								replyTo={replyingTo}
+								disabled={awaitingWelcome || Boolean(currentQuarantine)}
+								disabledReason={awaitingWelcome
+									? 'You can send messages after encryption setup finishes.'
+									: currentQuarantine
+									? 'This conversation is paused until its encryption session is reset.'
+									: null}
+								onCancelReply={() => {
+									replyingTo = null;
+								}}
+							/>
+						{/if}
 					</div>
 
 					<ConversationInspector
@@ -896,6 +936,18 @@
 {/if}
 
 <style>
+	.direct-request {
+		margin: auto;
+		max-width: 32rem;
+		padding: var(--space-4);
+		overflow-wrap: anywhere;
+	}
+	.direct-request-actions {
+		display: flex;
+		gap: var(--space-2);
+		margin-top: var(--space-3);
+	}
+
 	.app-shell {
 		display: flex;
 		block-size: 100dvh;

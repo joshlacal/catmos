@@ -23,6 +23,7 @@ import {
 	completeLabyrinthOtcPairing,
 	fetchAndDecryptBlob,
 	getCircleOwnerState,
+	getConversations,
 	getOrCreateBrowserDeviceId,
 	getOrCreateMlsDbKey,
 	getReadState,
@@ -337,6 +338,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: didHash }),
+				listDirectRequests: async () => [],
 				listConversations: async () => [
 					{
 						id: 'convo-sole-admin',
@@ -371,6 +373,40 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		await conversations.leaveConversation('convo-sole-admin');
 		assert.equal(get(conversations).items.length, 0);
 		assert.equal(get(conversations).selectedId, null);
+	});
+
+	it('projects an incoming opening without a conversation row and respects newer consent decisions', async () => {
+		const did = 'did:plc:requestrecipient';
+		const didHash = await accountDidHashHex(did);
+		setMlsOptedInForDid(did, true, fakeLocalStorage);
+		persistBrowserAuth(did, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+		getOrCreateBrowserDeviceId(didHash);
+		await getOrCreateMlsDbKey(did);
+		const sender = 'did:plc:requestsender';
+		const row = {
+			request_id: 'request', conversation_id: 'direct', sender_did: sender,
+			recipient_did: did, consent: 'incomingPending', payload_json: '{"text":"Hello"}'
+		};
+		const conversation = { id: 'direct', displayName: 'Sender', members: [did, sender], isGroup: false, unreadCount: 0 };
+		let items: typeof conversation[] = [];
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: didHash }),
+				listConversations: async () => items,
+				listDirectRequests: async () => [row, { ...row, consent: 'declined' }]
+			} as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+		await initWasm(did);
+		assert.equal((await getConversations())[0].directRequest?.preview, 'Hello');
+		items = [conversation];
+		row.consent = 'accepted';
+		assert.deepEqual(await getConversations(), items);
+		row.consent = 'declined';
+		assert.deepEqual(await getConversations(), []);
+		row.consent = 'openingUnavailable';
+		row.payload_json = '';
+		assert.equal((await getConversations())[0].directRequest?.consent, 'openingUnavailable');
 	});
 
 	it('routes Space voice & blob decryption end-to-end and mounts VoicePlayer + VoiceRecorder in Svelte UI', async () => {
