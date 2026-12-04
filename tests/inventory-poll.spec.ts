@@ -55,3 +55,38 @@ test('periodic room reads coalesce and an explicit discovery follows the running
 	assert.equal(await first, 3);
 	assert.equal(await requested, 2);
 });
+
+test('an inventory read followed by a room error is paced and the exact error is propagated', async () => {
+	let time = 0;
+	let snapshots = 0;
+	let joined = 0;
+	const failure = Object.assign(new Error('Room sync incomplete'), { inventoryRead: true });
+	const poll = createInventoryPoll(() => time);
+	const client = {
+		sync: async () => { throw Error('expected per-call inventory outcome'); },
+		syncForPoll: async () => { snapshots++; throw failure; },
+		syncJoinedConversations: async () => ++joined
+	};
+	await assert.rejects(poll(client, true), (e: unknown) => e === failure);
+	for (time = 3000; time < 180000; time += 3000) await poll(client, true);
+	assert.equal(joined, 59);
+	assert.equal(snapshots, 1);
+	await assert.rejects(poll(client, false), (e: unknown) => e === failure);
+	assert.equal(snapshots, 2);
+	time += 180000;
+	await assert.rejects(poll(client, true), (e: unknown) => e === failure);
+	assert.equal(snapshots, 3);
+});
+
+test('failed account authorization remains immediately retryable on a periodic poll', async () => {
+	let tries = 0;
+	const failure = Object.assign(new Error('Unauthorized'), { inventoryRead: false });
+	const poll = createInventoryPoll(() => 1);
+	const client = {
+		sync: async () => 0,
+		syncForPoll: async () => { tries++; throw failure; },
+		syncJoinedConversations: async () => { throw Error('unexpected joined poll'); }
+	};
+	for (let i = 0; i < 2; i++) await assert.rejects(poll(client, true), (e: unknown) => e === failure);
+	assert.equal(tries, 2);
+});

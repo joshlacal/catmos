@@ -3,6 +3,7 @@ const inventoryIntervalMs = 3 * 60 * 1000;
 
 type InventoryClient = {
 	sync(): Promise<number>;
+	syncForPoll?(): Promise<number>;
 	syncJoinedConversations?(): Promise<number>;
 };
 
@@ -24,11 +25,16 @@ export function createInventoryPoll(now = () => performance.now()) {
 		}
 		state.nextDiscovery = 0;
 		// A user-requested discovery must run after any already-started room pass.
-		const discover = () => client.sync();
+		const discover = () => client.syncForPoll ? client.syncForPoll() : client.sync();
 		const full = state.joined ? state.joined.then(discover, discover) : discover();
 		state.discovery = full.then((count) => {
 			state.nextDiscovery = now() + inventoryIntervalMs;
 			return count;
+		}, (error: unknown) => {
+			if (typeof error === 'object' && error !== null && 'inventoryRead' in error && error.inventoryRead === true) {
+				state.nextDiscovery = now() + inventoryIntervalMs;
+			}
+			throw error;
 		}).finally(() => { state.discovery = undefined; });
 		return state.discovery;
 	};
