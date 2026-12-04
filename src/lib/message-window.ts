@@ -1,5 +1,5 @@
 import type { Message } from './tauri.ts';
-import { foldReactionsByAccount } from './did.ts';
+import { applyReactionToMap, foldReactionsByAccount } from './did.ts';
 
 type ReadPage = (before: string) => Promise<Message[]>;
 
@@ -98,7 +98,54 @@ export async function readMessageWindow(previous: Message[], first: Message[], r
 	return Array.from(rows.values());
 }
 
-export function reconcileMessages(current: Message[], stored: Message[]): Message[] {
+/** A row that carries nothing a person can read or see: control payloads and empty text. */
+export function isHiddenRow(row: Message): boolean {
+	if (row.messageType === 'reaction' || row.messageType === 'control') return true;
+	return (
+		(row.messageType === undefined || row.messageType === 'text') &&
+		!row.content.trim() &&
+		!row.image &&
+		!row.audio &&
+		!row.audioAttachment &&
+		!row.embed &&
+		!row.id.startsWith('temp-')
+	);
+}
+
+/**
+ * Apply reaction rows to the messages they target and drop every hidden row.
+ *
+ * Reactions apply in sequence order, per sender and emoji (add/remove). A reaction whose target
+ * is not in `rows` is ignored here and never rendered; it folds in on a later read once the
+ * target is loaded.
+ */
+export function foldReactionRows(rows: Message[]): Message[] {
+	const reactionRows = rows.filter((r) => r.messageType === 'reaction' && r.reaction);
+	const visible = rows.filter((r) => !isHiddenRow(r));
+	if (reactionRows.length === 0) return visible.length === rows.length ? rows : visible;
+	reactionRows.sort(
+		(a, b) => (a.sequenceNumber ?? 0) - (b.sequenceNumber ?? 0) || a.id.localeCompare(b.id)
+	);
+	const byId = new Map<string, Message>();
+	for (const row of visible) byId.set(row.id.toLowerCase(), row);
+	const folded = new Map<string, Record<string, string[]>>();
+	for (const r of reactionRows) {
+		const target = byId.get(r.reaction!.messageId.toLowerCase());
+		if (!target) continue;
+		const base = folded.get(target.id) ?? foldReactionsByAccount(target.reactions);
+		folded.set(
+			target.id,
+			applyReactionToMap(base, r.senderDid, r.reaction!.emoji, r.reaction!.action)
+		);
+	}
+	return visible.map((row) => {
+		const reactions = folded.get(row.id);
+		return reactions ? { ...row, reactions } : row;
+	});
+}
+
+export function reconcileMessages(current: Message[], storedRows: Message[]): Message[] {
+	const stored = foldReactionRows(storedRows);
 	const previous = new Map<string, Message>();
 	for (let i = 0; i < current.length; i += 1) {
 		previous.set(current[i].id, current[i]);

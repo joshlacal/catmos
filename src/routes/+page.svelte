@@ -276,11 +276,17 @@
 							incoming.senderDid,
 							incoming.senderHandle
 						);
-						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
-							senderDid: incoming.senderDid,
-							currentUserDid,
-							onSelectConversation: handleSelectConvo
-						});
+						// Removed reactions, edits, receipts and unknown payloads have no words to show.
+						const silent =
+							(incoming.messageType === 'reaction' || incoming.messageType === 'control') &&
+							!incoming.content;
+						if (!silent) {
+							notifyIncomingMessage(senderLabel, incoming.content, convoId, {
+								senderDid: incoming.senderDid,
+								currentUserDid,
+								onSelectConversation: handleSelectConvo
+							});
+						}
 					},
 					(event) => {
 						if (!isCurrent()) return;

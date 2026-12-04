@@ -337,7 +337,7 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed } = extractMessageDetails(
+	const { messageType, content, image, audio, embed, reaction } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
 	);
 	const createdMs = Number(row.created_at_ms ?? Date.now());
@@ -353,6 +353,7 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		status: isOwn ? 'sent' : 'delivered',
 		isOwn,
 		messageType,
+		...(reaction ? { reaction } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
 		...(embed ? { embed } : {})

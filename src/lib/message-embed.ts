@@ -8,6 +8,13 @@
  * camelCase embed, so every field read falls back to that shape too.
  */
 
+import {
+	classifyPayload,
+	controlPayloadPreview,
+	GROUP_SETTINGS_PREVIEW,
+	type ReactionPayload
+} from './chat-payload.ts';
+
 export interface ImagePayload {
 	blobId: string;
 	keyB64: string;
@@ -44,6 +51,8 @@ export interface DisplayEmbed {
 export interface MessageDetails {
 	messageType: string;
 	content: string;
+	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
+	reaction?: ReactionPayload;
 	image?: ImagePayload;
 	audio?: AudioPayload;
 	embed?: DisplayEmbed;
@@ -212,13 +221,26 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 				: typeof parsed.type === 'string'
 					? parsed.type
 					: 'text';
+		const kind = classifyPayload(parsed);
+		if (kind.kind === 'reaction') {
+			const preview = controlPayloadPreview(plaintextJson);
+			return {
+				messageType: 'reaction',
+				content: preview ?? '',
+				...(kind.reaction ? { reaction: kind.reaction } : {})
+			};
+		}
+		if (kind.kind === 'control') return { messageType: 'control', content: '' };
+		if (kind.kind === 'groupSettings') {
+			return { messageType: 'event', content: GROUP_SETTINGS_PREVIEW };
+		}
 		const embed = asRecord(parsed.embed);
 		const content =
 			typeof parsed.text === 'string'
 				? parsed.text
 				: typeof parsed.content === 'string'
 					? parsed.content
-					: embed
+					: embed || parsed.messageType !== undefined
 						? ''
 						: plaintextJson;
 

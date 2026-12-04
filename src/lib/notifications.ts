@@ -3,6 +3,7 @@
  * Only active in browser mode (not Tauri).
  */
 import { isSameAccountDid } from '#lib/did.ts';
+import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import { extractMessagePreview } from '#lib/stores/conversations.ts';
 import { getNotificationPrefs, isMuted } from '#lib/stores/preferences.ts';
 
@@ -58,6 +59,8 @@ export async function notifyIncomingMessage(
 		return;
 	}
 	if (isMuted(convoId)) return;
+	// Raw control payloads (removed reaction, edit, receipt, unknown type) are never announced.
+	if (controlPayloadPreview(preview) === null) return;
 
 	const prefs = getNotificationPrefs();
 	if (!prefs.enabled) return;

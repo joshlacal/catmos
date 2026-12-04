@@ -1,6 +1,7 @@
 import { writable, derived, get } from 'svelte/store';
 import type { Conversation } from '#lib/tauri.ts';
 import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
 import { createBlock, listOwnBlocks } from '#lib/wasm.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
@@ -37,6 +38,8 @@ export function extractMessagePreview(content: string | undefined | null): strin
 			if (typeof parsed.content === 'string' && parsed.content.trim()) {
 				return parsed.content.trim();
 			}
+			const control = controlPayloadPreview(trimmed);
+			if (control !== undefined) return control ?? '';
 			const embed = parsed.embed as { type?: string } | undefined;
 			if (embed && typeof embed.type === 'string') {
 				switch (embed.type) {
