@@ -22,7 +22,7 @@
 	import ConversationRow from './ConversationRow.svelte';
 
 	type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
-	type ConvoFilter = 'all' | 'unread' | 'direct' | 'groups';
+	type ConvoFilter = 'all' | 'unread' | 'direct' | 'groups' | 'requests';
 
 	let {
 		onSelectConversation,
@@ -175,6 +175,7 @@
 	const filteredConversations = $derived.by(() => {
 		const q = filterQuery.trim().toLowerCase();
 		return sortedConversations.filter((convo) => {
+			if (activeFilter === 'requests' && convo.directRequest?.consent !== 'incomingPending' && convo.directRequest?.consent !== 'openingUnavailable') return false;
 			if (activeFilter === 'unread' && convo.unreadCount <= 0) return false;
 			if (activeFilter === 'direct' && convo.isGroup) return false;
 			if (activeFilter === 'groups' && !convo.isGroup) return false;
@@ -407,6 +408,19 @@
 				<input
 					type="radio"
 					name="sidebar-filter"
+					value="requests"
+					checked={activeFilter === 'requests'}
+					onchange={() => {
+						activeFilter = 'requests';
+						void conversations.load();
+					}}
+				/>
+				<span>Requests</span>
+			</label>
+			<label>
+				<input
+					type="radio"
+					name="sidebar-filter"
 					value="groups"
 					checked={activeFilter === 'groups'}
 					onchange={() => {
@@ -513,6 +527,8 @@
 						No unread conversations
 					{:else if activeFilter === 'direct'}
 						No direct messages
+					{:else if activeFilter === 'requests'}
+						No incoming message requests
 					{:else}
 						No group conversations
 					{/if}

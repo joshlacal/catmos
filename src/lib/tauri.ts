@@ -3,7 +3,15 @@ import type { DisplayEmbed } from './message-embed.ts';
 
 export type { DisplayEmbed };
 
+export interface DirectRequest {
+	id: string;
+	consent: 'incomingPending' | 'outgoingPending' | 'openingUnavailable';
+	senderDid: string;
+	preview: string;
+}
+
 export interface Conversation {
+	directRequest?: DirectRequest;
 	id: string;
 	/** Current MLS group identifier (hex). Changes on group reset. */
 	groupId?: string;

@@ -44,6 +44,7 @@
 	let dialogEl: HTMLDialogElement | null = $state(null);
 
 	let mode = $state<CreationMode>('direct');
+	let introText = $state('');
 	let groupName = $state('');
 	let groupDescription = $state('');
 	let selectedMembers = $state<SearchResult[]>([]);
@@ -68,6 +69,7 @@
 		mode = initialConfig?.mode ?? 'direct';
 		groupName = initialConfig?.groupName ?? '';
 		groupDescription = '';
+		introText = '';
 		selectedMembers = initialConfig?.members ? [...initialConfig.members] : [];
 		creating = false;
 		membersError = '';
@@ -253,10 +255,10 @@
 					onCreated?.(existingId);
 					return;
 				}
-				const created = await conversations.createGroup('', [recipientDid]);
+				const created = await conversations.createGroup('', [recipientDid], introText.trim() || undefined);
 				creating = false;
 				closeWithReset(dialogEl, 'created');
-				showToast({ message: `Started chat with ${recipientName}`, tone: 'success' });
+				showToast({ message: `Sent a message request to ${recipientName}`, tone: 'success' });
 				onCreated?.(created.id);
 				return;
 			} catch (err) {
@@ -547,6 +549,13 @@
 						<p class="field-error" role="alert">{membersError}</p>
 					{/if}
 				</div>
+
+				{#if mode === 'direct' && selectedMembers.length > 0 && !conversations.findDirectConversation(selectedMembers[0].did)}
+					<div class="field-group">
+						<label class="field-label" for="direct-intro">First message (optional)</label>
+						<textarea class="field-input" id="direct-intro" bind:value={introText} placeholder="👋" rows="2"></textarea>
+					</div>
+				{/if}
 
 				{#if mode === 'group' && selectedMembers.length === 0}
 					<div class="solo-hint" data-testid="solo-group-hint">
