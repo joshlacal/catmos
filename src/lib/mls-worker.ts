@@ -10,6 +10,7 @@ import {
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
+import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
@@ -469,12 +470,14 @@ function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: strin
 	}
 }
 
-async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string) {
+const syncAccount = createInventoryPoll();
+
+async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
 	let applied: number | undefined;
 	try {
 		applied = conversationId && typeof client.syncConversation === 'function'
 			? await client.syncConversation(conversationId)
-			: await client.sync();
+			: await syncAccount(client, periodic);
 		return applied;
 	} finally {
 		// A rejected sync can still have committed a deletion or an earlier room's entries.
@@ -508,7 +511,7 @@ const api = {
 		backgroundSyncTimer = setInterval(() => {
 			if (unifiedClient) {
 				// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
-				syncMessages(unifiedClient).catch((e) => console.warn('[catmos] background sync warning:', e));
+				syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
@@ -751,7 +754,7 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
-			await syncMessages(unifiedClient);
+			await syncMessages(unifiedClient, undefined, true);
 		} catch (e) {
 			console.warn('[catmos] listConversations sync warning:', e);
 		}
@@ -1206,7 +1209,7 @@ const api = {
 			tickCount += 1;
 			try {
 				const room = convoId !== '*' && tickCount % 5 !== 0 ? convoId : undefined;
-				await syncMessages(client, room);
+				await syncMessages(client, room, true);
 			} catch (err) {
 				console.warn('[catmos] unified subscription sync warning:', err);
 			} finally {
