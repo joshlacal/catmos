@@ -1093,6 +1093,63 @@ pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Convers
 }
 
 #[tauri::command]
+pub async fn list_direct_requests(
+    state: State<'_, AppState>,
+    consent_filter: Option<String>,
+) -> Result<Vec<catbird_mls::storage::RequestRow>, String> {
+    let did = state.current_did().ok_or("Not authenticated")?;
+    let manager = state.mls_manager.clone();
+    if !manager.is_opted_in(&did) {
+        return Ok(vec![]);
+    }
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = manager.sync(&did) {
+            tracing::debug!("Could not refresh direct requests: {error}");
+        }
+        manager.list_requests(&did, consent_filter.as_deref())
+    })
+    .await
+    .map_err(|error| format!("task join error: {error}"))?
+    .map_err(actionable_error)
+}
+
+#[tauri::command]
+pub async fn accept_direct_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    let did = state.current_did().ok_or("Not authenticated")?;
+    let manager = state.mls_manager.clone();
+    if !manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before responding to direct requests",
+        ));
+    }
+    tokio::task::spawn_blocking(move || manager.accept_direct_request(&did, &request_id))
+        .await
+        .map_err(|error| format!("task join error: {error}"))?
+        .map_err(actionable_error)
+}
+
+#[tauri::command]
+pub async fn decline_direct_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    let did = state.current_did().ok_or("Not authenticated")?;
+    let manager = state.mls_manager.clone();
+    if !manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before responding to direct requests",
+        ));
+    }
+    tokio::task::spawn_blocking(move || manager.decline_direct_request(&did, &request_id))
+        .await
+        .map_err(|error| format!("task join error: {error}"))?
+        .map_err(actionable_error)
+}
+
+#[tauri::command]
 pub async fn create_group(
     state: State<'_, AppState>,
     name: String,

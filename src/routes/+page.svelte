@@ -219,6 +219,12 @@
 		return null;
 	}
 
+	function refreshRequestConsent() {
+		void conversations.refreshDirectRequests().catch(err => {
+			console.warn('[catmos] Could not refresh message requests', err);
+		});
+	}
+
 	async function subscribeToConversation(
 		convoId: string,
 		options: { force?: boolean; switchToken?: number; throwOnError?: boolean } = {}
@@ -286,6 +292,7 @@
 						} else if (e?.type === 'joinRequestsUpdated') {
 							api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 						} else if (e?.type === 'messagesChanged') {
+							refreshRequestConsent();
 							void messages.refreshCached(convoId);
 						} else if (e?.type === 'fetchNeeded') {
 							const reason = e.reason ?? 'unknown';
@@ -484,10 +491,12 @@
 			'mls://platform-change',
 			(event) => {
 				if (event === 'ConversationsUpdated') {
+					refreshRequestConsent();
 					const current = get(selectedConversation);
 					if (current?.awaitingLeaf) void checkWelcome();
 					else void messages.refreshCached(current?.id);
 				} else if (typeof event === 'object' && event.MessagesUpdated) {
+					refreshRequestConsent();
 					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
 				}
 			}

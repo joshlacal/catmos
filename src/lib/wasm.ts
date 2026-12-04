@@ -1491,14 +1491,21 @@ interface DirectRequestRow {
 	payload_json: string;
 }
 
-async function attachDirectRequests(items: Conversation[]): Promise<Conversation[]> {
-	const rows = isTauri
+export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+	return isTauri
 		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
 		: await getWorker().listDirectRequests() as DirectRequestRow[];
+}
+
+export function projectDirectRequests(items: Conversation[], rows: DirectRequestRow[]): Conversation[] {
 	// The SDK orders request snapshots newest first. A completed older request
 	// must not override the current request for the same conversation.
 	const seen = new Set<string>();
-	const conversations = new Map(items.map(item => [item.id, item]));
+	const conversations = new Map<string, Conversation>(items.map(item => {
+		if (!item.directRequest) return [item.id, item] as const;
+		const { directRequest: _previous, ...conversation } = item;
+		return [item.id, conversation] as const;
+	}));
 	for (const row of rows) {
 		if (seen.has(row.conversation_id)) continue;
 		seen.add(row.conversation_id);
@@ -1544,7 +1551,7 @@ export async function getConversations(): Promise<Conversation[]> {
 	const items = isTauri
 		? await tauriInvoke<Conversation[]>('get_conversations')
 		: await getWorker().listConversations() as Conversation[];
-	return attachDirectRequests(items);
+	return projectDirectRequests(items, await listDirectRequests());
 }
 
 export async function createGroup(
@@ -1560,7 +1567,7 @@ export async function createGroup(
 		item = await getWorker().createConversation(name, memberDids, description) as Conversation;
 	}
 	if (name.trim() || memberDids.length !== 1) return item;
-	const items = await attachDirectRequests([item]);
+	const items = projectDirectRequests([item], await listDirectRequests());
 	return items.find(conversation => conversation.id === item.id) ?? item;
 }
 

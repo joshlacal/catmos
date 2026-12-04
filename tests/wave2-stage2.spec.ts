@@ -400,7 +400,11 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		await initWasm(did);
 		assert.equal((await getConversations())[0].directRequest?.preview, 'Hello');
 		items = [conversation];
+		await conversations.load();
+		assert.equal(get(conversations).items[0].directRequest?.consent, 'incomingPending');
 		row.consent = 'accepted';
+		await conversations.refreshDirectRequests();
+		assert.equal(get(conversations).items[0].directRequest, undefined);
 		assert.deepEqual(await getConversations(), items);
 		row.consent = 'declined';
 		assert.deepEqual(await getConversations(), []);

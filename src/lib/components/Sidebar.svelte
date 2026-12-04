@@ -405,7 +405,16 @@
 				<span>Direct</span>
 			</label>
 			<label>
-				<input type="radio" name="sidebar-filter" value="requests" checked={activeFilter === 'requests'} onchange={() => { activeFilter = 'requests'; }} />
+				<input
+					type="radio"
+					name="sidebar-filter"
+					value="requests"
+					checked={activeFilter === 'requests'}
+					onchange={() => {
+						activeFilter = 'requests';
+						void conversations.load();
+					}}
+				/>
 				<span>Requests</span>
 			</label>
 			<label>

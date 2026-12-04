@@ -78,6 +78,7 @@ function createConversationsStore() {
 	});
 
 	let loadRevision = 0;
+	let requestRevision = 0;
 	let currentState: ConversationsStore = {
 		items: [],
 		selectedId: null,
@@ -146,6 +147,13 @@ function createConversationsStore() {
 				const message = userFacingError(err, 'Unable to load conversations.');
 				update((s) => ({ ...s, loading: false, error: message }));
 			}
+		},
+		async refreshDirectRequests() {
+			const revision = ++requestRevision;
+			const accountRevision = loadRevision;
+			const rows = await api.listDirectRequests();
+			if (revision !== requestRevision || accountRevision !== loadRevision) return;
+			update(s => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
 		},
 		select(id: string | null) {
 			update((s) => ({ ...s, selectedId: id }));
