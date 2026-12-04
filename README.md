@@ -19,6 +19,10 @@ npm run tauri dev    # Tauri desktop app (Rust IPC + SvelteKit)
 npm run check        # TypeScript + Svelte type check
 ```
 
+## Block permissions
+
+The desktop and browser apps request permission to create block records. The CLI uses the same registered OAuth client and can also request permission to delete those records. Existing sessions keep their granted permissions. To remove a block with a CLI profile that only has creation permission, sign in again with a CLI version that requests block removal, then retry the command.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and coordinated disclosure.
