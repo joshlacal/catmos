@@ -1482,12 +1482,76 @@ function startKeyPackageReplenishment(): void {
 // Conversations
 // ---------------------------------------------------------------------------
 
-export async function getConversations(): Promise<Conversation[]> {
-	if (isTauri) {
-		return tauriInvoke('get_conversations');
+interface DirectRequestRow {
+	request_id: string;
+	conversation_id: string;
+	sender_did: string;
+	recipient_did: string;
+	consent: string;
+	payload_json: string;
+}
+
+export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+	return isTauri
+		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
+		: await getWorker().listDirectRequests() as DirectRequestRow[];
+}
+
+export function projectDirectRequests(items: Conversation[], rows: DirectRequestRow[]): Conversation[] {
+	// The SDK orders request snapshots newest first. A completed older request
+	// must not override the current request for the same conversation.
+	const seen = new Set<string>();
+	const conversations = new Map<string, Conversation>(items.map(item => {
+		if (!item.directRequest) return [item.id, item] as const;
+		const { directRequest: _previous, ...conversation } = item;
+		return [item.id, conversation] as const;
+	}));
+	for (const row of rows) {
+		if (seen.has(row.conversation_id)) continue;
+		seen.add(row.conversation_id);
+		const consent = row.consent === 'incoming_pending' ? 'incomingPending'
+			: row.consent === 'outgoing_pending' ? 'outgoingPending' : row.consent;
+		if (['declined', 'closed', 'expired'].includes(consent)) {
+			conversations.delete(row.conversation_id);
+			continue;
+		}
+		if (consent !== 'incomingPending' && consent !== 'outgoingPending' && consent !== 'openingUnavailable') continue;
+		const outgoing = consent === 'outgoingPending';
+		const conversation = conversations.get(row.conversation_id) ?? {
+			id: row.conversation_id,
+			displayName: outgoing ? row.recipient_did : row.sender_did,
+			members: [row.sender_did, row.recipient_did],
+			unreadCount: outgoing ? 0 : 1,
+			isGroup: false
+		};
+		let preview = '';
+		try {
+			const opening = JSON.parse(row.payload_json);
+			if (typeof opening?.text === 'string') preview = opening.text;
+		} catch {
+			// The opening may be unavailable on this device.
+		}
+		conversations.set(conversation.id, { ...conversation, directRequest: {
+			id: row.request_id, consent, senderDid: row.sender_did, preview
+		} });
 	}
-	const w = getWorker();
-	return w.listConversations() as Promise<Conversation[]>;
+	return [...conversations.values()];
+}
+
+export async function resolveDirectRequest(requestId: string, accept: boolean): Promise<void> {
+	if (isTauri) {
+		return tauriInvoke(accept ? 'accept_direct_request' : 'decline_direct_request', { requestId });
+	}
+	const worker = getWorker();
+	if (accept) await worker.acceptDirectRequest(requestId);
+	else await worker.declineDirectRequest(requestId);
+}
+
+export async function getConversations(): Promise<Conversation[]> {
+	const items = isTauri
+		? await tauriInvoke<Conversation[]>('get_conversations')
+		: await getWorker().listConversations() as Conversation[];
+	return projectDirectRequests(items, await listDirectRequests());
 }
 
 export async function createGroup(
@@ -1495,13 +1559,16 @@ export async function createGroup(
 	memberDids: string[],
 	description?: string
 ): Promise<Conversation> {
+	let item: Conversation;
 	if (isTauri) {
-		return tauriInvoke('create_group', { name, memberDids, description });
+		item = await tauriInvoke<Conversation>('create_group', { name, memberDids, description });
+	} else {
+		await replenishKeyPackages();
+		item = await getWorker().createConversation(name, memberDids, description) as Conversation;
 	}
-	// Ensure fresh key packages before group creation
-	await replenishKeyPackages();
-	const w = getWorker();
-	return w.createConversation(name, memberDids, description) as Promise<Conversation>;
+	if (name.trim() || memberDids.length !== 1) return item;
+	const items = projectDirectRequests([item], await listDirectRequests());
+	return items.find(conversation => conversation.id === item.id) ?? item;
 }
 
 export async function subscribeConversation(
