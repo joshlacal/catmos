@@ -1,7 +1,7 @@
 {
   "sources": {
     "catbird-mls": "5f4ffe66d8023a1107760de2fd34f73720aa9375",
-    "catbird-mls-web": "865b5b2613fcec4deaaeb0728c0ef2cf96808130",
+    "catbird-mls-web": "5784e6c516e6df9760f46dc7051cd3161c69b741",
     "catbird-atproto": "a74db5ccd43ed9a0a3e6a068bbbfb4014c838b46",
     "labyrinth": "1bb2cf85bdc3c066f0b3af84536bac99d3e6c33d",
     "Petrel": "a9b6f98a3c3174e7c511e05d1354f99025e46503",
@@ -10,10 +10,10 @@
   "sha256": {
     "src-tauri/Cargo.lock": "3012e7ac408b18e4ccac7ae059052029f315ad17c592dbaecc3641ba8cbf1d54",
     "package-lock.json": "2fb26658d64a5cd7343c207579c274c2863d188030cb02aec414c131096b7034",
-    "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "3964f104123236d2a897e6a2f8b81f27ebb25aa9e35dc30e7eeae6544533f07c",
-    "../catbird-mls-web/pkg/catbird_mls_web.js": "7d86c83d7f90bc77c2764f14b1920681ddf10b775ac711c432dfbde4010b9000",
-    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "a4260b43334880a2adf36337a42d4ae87b9522d6b84d4ab37a57e03c570d43c6",
-    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts": "e399d151c47872df18160e8eb01c83f2587158b6d88098a9377deff0889a2b6b",
-    "../catbird-mls-web/pkg/package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
+    "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "8e8ca4fdef6aa97ff2940532a88c952c2b76b5f1db9124fbf1647bf2302b317f",
+    "../catbird-mls-web/pkg/catbird_mls_web.js": "e8a5e645db9f6b52e20702f75708bc6c01fc3de14316432743b89479e7eeea0c",
+    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "1991c306845129d4876e1a52f836ea481aaa332f151c25cfb6a004f08fba2635",
+    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts": "22dc434c63bb2711bc37d266db3396f3fa9b93cb4d28006e690c4d43ee4ebd9d",
+    "../catbird-mls-web/pkg/package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
   }
 }
