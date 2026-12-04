@@ -550,8 +550,11 @@ mod tests {
     fn published_client_metadata_declares_the_requested_scope() {
         let metadata: serde_json::Value =
             serde_json::from_str(include_str!("../../static/oauth/client-metadata.json")).unwrap();
-        let declared: std::collections::BTreeSet<_> =
-            metadata["scope"].as_str().unwrap().split_whitespace().collect();
+        let declared: std::collections::BTreeSet<_> = metadata["scope"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect();
         let requested = oauth_scope(HOME_DS);
         let mut expected: std::collections::BTreeSet<_> = requested.split_whitespace().collect();
         assert!(expected.insert("repo:app.bsky.graph.block?action=delete"));
