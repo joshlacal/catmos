@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
+use crate::chat_payload::{classify_control_payload, ReactionRef};
 use crate::recovery::actionable_error;
 use crate::{AppState, WsHandle};
 
@@ -258,6 +259,9 @@ fn require_session(state: &AppState) -> Result<(Arc<DesktopAuth>, String), Strin
 }
 
 fn extract_message_text_and_type(plaintext_json: &str) -> (String, String) {
+    if let Some(control) = classify_control_payload(plaintext_json) {
+        return (control.message_type.to_string(), control.content);
+    }
     if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
         if payload.message_type == MLSMessageType::System {
             let display_text = match payload.text.as_deref() {
@@ -308,6 +312,16 @@ fn rfc3339_from_ms(ms: i64) -> String {
 }
 
 pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Message {
+    if let Some(control) = classify_control_payload(&row.plaintext_json) {
+        // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
+        // `reaction` onto its target and hides the row (`foldReactionRows`).
+        return Message {
+            content: control.content,
+            message_type: control.message_type.to_string(),
+            reaction: control.reaction,
+            ..ui_message_shell(row)
+        };
+    }
     let mut image: Option<ImageAttachment> = None;
     let mut audio: Option<AudioAttachment> = None;
     let mut display_embed: Option<serde_json::Value> = None;
@@ -392,6 +406,32 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio,
         audio_attachment,
         embed: display_embed,
+        reaction: None,
+    }
+}
+
+/// A row's identity, timing and status with no content.
+fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
+    Message {
+        id: row.message_id,
+        conversation_id: row.conversation_id,
+        sender_did: row.sender_did,
+        sender_handle: String::new(),
+        content: String::new(),
+        timestamp: rfc3339_from_ms(row.created_at_ms),
+        sequence_number: row.seq.max(0) as u64,
+        status: if row.is_own {
+            "sent".to_string()
+        } else {
+            "delivered".to_string()
+        },
+        is_own: Some(row.is_own),
+        message_type: default_message_type(),
+        image: None,
+        audio: None,
+        audio_attachment: None,
+        embed: None,
+        reaction: None,
     }
 }
 
@@ -513,6 +553,9 @@ pub struct Message {
     /// shape `{"type": kind, "data": {...snake_case...}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<serde_json::Value>,
+    /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<ReactionRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2798,6 +2841,45 @@ mod tests {
             created_at_ms: 1_763_120_000_000,
             is_own: false,
         }
+    }
+
+    #[test]
+    fn ui_message_from_row_projects_reactions_and_control_payloads() {
+        let add = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"reaction","reaction":{"action":"add","emoji":"👍","messageId":"Target-1"}}"#
+                .to_string(),
+        ));
+        assert_eq!(add.message_type, "reaction");
+        assert_eq!(add.content, "Reacted 👍 to a message");
+        let wire = serde_json::to_value(&add).unwrap();
+        assert_eq!(wire["messageType"], "reaction");
+        assert_eq!(wire["reaction"]["messageId"], "target-1");
+        assert_eq!(wire["reaction"]["emoji"], "👍");
+        assert_eq!(wire["reaction"]["action"], "add");
+        assert_eq!(wire["senderDid"], "did:plc:bob");
+
+        let remove = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"reaction","reaction":{"action":"remove","emoji":"👍","messageId":"t"}}"#
+                .to_string(),
+        ));
+        assert_eq!(remove.content, "");
+        assert_eq!(remove.reaction.unwrap().action, "remove");
+
+        let receipt = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"readReceipt"}"#.to_string(),
+        ));
+        assert_eq!(receipt.message_type, "control");
+        assert!(receipt.content.is_empty());
+
+        let text = ui_message_from_row(row_with_payload(
+            serde_json::to_string(&MLSMessagePayload::text("hi")).unwrap(),
+        ));
+        assert_eq!(text.message_type, "text");
+        assert!(text.reaction.is_none());
+        assert!(serde_json::to_value(&text)
+            .unwrap()
+            .get("reaction")
+            .is_none());
     }
 
     #[test]

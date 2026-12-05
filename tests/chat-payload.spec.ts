@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { controlPayloadPreview } from '../src/lib/chat-payload.ts';
+import { controlPayloadPreview, isSilentIncoming } from '../src/lib/chat-payload.ts';
 import { extractMessageDetails } from '../src/lib/message-embed.ts';
-import { foldReactionRows } from '../src/lib/message-window.ts';
+import { foldReactionRows, reconcileMessages } from '../src/lib/message-window.ts';
 import { extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import type { Message } from '../src/lib/tauri.ts';
 
@@ -88,4 +88,53 @@ test('reaction with a missing target is ignored, never a bubble', () => {
 test('rows with no readable content are hidden (desktop reaction rows arrive as empty text)', () => {
 	const out = foldReactionRows([msg('m1', 1), msg('m2', 2, { content: '' }), msg('m3', 3, { messageType: 'control', content: '' })]);
 	assert.deepEqual(out.map((m) => m.id), ['m1']);
+});
+
+/** The row shape the Tauri backend (`ui_message_from_row`) emits for a reaction payload. */
+function desktopReactionRow(
+	id: string,
+	seq: number,
+	senderDid: string,
+	action: 'add' | 'remove',
+	messageId = target
+): Message {
+	return msg(id, seq, {
+		senderDid,
+		messageType: 'reaction',
+		content: action === 'add' ? 'Reacted 👍 to a message' : '',
+		reaction: { messageId: messageId.toLowerCase(), emoji: '👍', action }
+	});
+}
+
+test('desktop reaction rows fold onto their target through reconcileMessages', () => {
+	const upperTarget = target.toUpperCase();
+	const stored = [
+		msg(upperTarget, 1),
+		desktopReactionRow('r1', 2, 'did:plc:bob', 'add', upperTarget),
+		desktopReactionRow('r2', 3, 'did:plc:carol', 'add', upperTarget),
+		msg('m2', 4)
+	];
+	const first = reconcileMessages([], stored);
+	assert.deepEqual(first.map((m) => m.id), [upperTarget, 'm2']);
+	assert.deepEqual(first[0].reactions, { '👍': ['did:plc:bob', 'did:plc:carol'] });
+
+	// Bob removes his reaction later; the next refresh reflects it per sender.
+	const second = reconcileMessages(first, [
+		...stored,
+		desktopReactionRow('r3', 5, 'did:plc:bob', 'remove', upperTarget)
+	]);
+	assert.deepEqual(second.map((m) => m.id), [upperTarget, 'm2']);
+	assert.deepEqual(second[0].reactions, { '👍': ['did:plc:carol'] });
+});
+
+test('incoming reaction rows: added ones are announced in words, removed ones are silent', () => {
+	const added = desktopReactionRow('r1', 2, 'did:plc:bob', 'add');
+	assert.equal(isSilentIncoming(added), false);
+	assert.equal(extractMessagePreview(added.content), 'Reacted 👍 to a message');
+	assert.equal(isSilentIncoming(desktopReactionRow('r2', 3, 'did:plc:bob', 'remove')), true);
+	assert.equal(isSilentIncoming({ messageType: 'control', content: '' }), true);
+	assert.equal(isSilentIncoming({ messageType: 'text', content: '' }), false);
+	// Web worker rows carry the same shape.
+	assert.equal(isSilentIncoming(reactionRow('r4', 4, 'did:plc:bob', 'remove')), true);
+	assert.equal(isSilentIncoming(reactionRow('r5', 5, 'did:plc:bob', 'add')), false);
 });

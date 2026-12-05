@@ -1,4 +1,5 @@
 mod auth;
+mod chat_payload;
 mod commands;
 pub mod mls;
 #[cfg(test)]

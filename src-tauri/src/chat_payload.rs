@@ -1,0 +1,178 @@
+//! Decrypted chat payloads that are not ordinary messages: reactions, group settings changes,
+//! receipts, typing frames and unknown types.
+//!
+//! Rust twin of `src/lib/chat-payload.ts` (joshlacal/catmos#33). The desktop backend projects
+//! these rows the same way the web worker does, so the shared Svelte code folds reactions onto
+//! their target message (`foldReactionRows`), hides control rows and previews them in plain
+//! language. Raw JSON never reaches the screen.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// A reaction add/remove aimed at another message. Serialized as the TS `Message.reaction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionRef {
+    pub message_id: String,
+    pub emoji: String,
+    /// `"add"` or `"remove"`.
+    pub action: String,
+}
+
+/// How a control payload shows up: its UI message type, the one line a person reads (empty when
+/// there is nothing to say) and, for reactions, the reaction to fold onto its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlDisplay {
+    pub message_type: &'static str,
+    pub content: String,
+    pub reaction: Option<ReactionRef>,
+}
+
+pub const GROUP_SETTINGS_PREVIEW: &str = "Group settings updated";
+
+pub fn reacted_preview(emoji: &str) -> String {
+    format!("Reacted {emoji} to a message")
+}
+
+const MESSAGE_TYPES: [&str; 5] = ["text", "image", "voice", "system", "event"];
+
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
+    let reaction = payload.get("reaction")?.as_object()?;
+    let message_id = non_empty_str(
+        reaction
+            .get("messageId")
+            .or_else(|| reaction.get("message_id")),
+    )?;
+    let emoji = non_empty_str(reaction.get("emoji"))?;
+    let action = reaction
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("add");
+    Some(ReactionRef {
+        message_id: message_id.to_lowercase(),
+        emoji: emoji.to_string(),
+        action: if action.eq_ignore_ascii_case("remove") {
+            "remove".to_string()
+        } else {
+            "add".to_string()
+        },
+    })
+}
+
+/// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed, system
+/// line): the caller keeps its normal projection. Mirrors `classifyPayload` in TS: a payload with
+/// its own `text`/`content`/`embed` is content whatever its `messageType`.
+pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> {
+    let trimmed = plaintext_json.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    let payload = value.as_object()?;
+    let message_type = payload
+        .get("messageType")
+        .or_else(|| payload.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("text");
+
+    if message_type == "reaction" {
+        let reaction = parse_reaction(payload);
+        let content = match &reaction {
+            Some(r) if r.action == "add" => reacted_preview(&r.emoji),
+            _ => String::new(),
+        };
+        return Some(ControlDisplay {
+            message_type: "reaction",
+            content,
+            reaction,
+        });
+    }
+    if message_type == "adminRoster" || message_type == "adminAction" {
+        return Some(ControlDisplay {
+            message_type: "event",
+            content: GROUP_SETTINGS_PREVIEW.to_string(),
+            reaction: None,
+        });
+    }
+    let has_body = non_empty_str(payload.get("text")).is_some()
+        || non_empty_str(payload.get("content")).is_some()
+        || payload.get("embed").is_some_and(Value::is_object);
+    if has_body || MESSAGE_TYPES.contains(&message_type) {
+        return None;
+    }
+    Some(ControlDisplay {
+        message_type: "control",
+        content: String::new(),
+        reaction: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaction_add_previews_and_carries_target() {
+        let c = classify_control_payload(
+            r#"{"version":1,"messageType":"reaction","reaction":{"action":"add","emoji":"👍","messageId":"ABC-1"}}"#,
+        )
+        .expect("reaction is control");
+        assert_eq!(c.message_type, "reaction");
+        assert_eq!(c.content, "Reacted 👍 to a message");
+        let r = c.reaction.expect("reaction parsed");
+        assert_eq!(r.message_id, "abc-1");
+        assert_eq!(r.emoji, "👍");
+        assert_eq!(r.action, "add");
+    }
+
+    #[test]
+    fn reaction_remove_is_silent() {
+        let c = classify_control_payload(
+            r#"{"messageType":"reaction","reaction":{"action":"remove","emoji":"🔥","message_id":"m1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.message_type, "reaction");
+        assert_eq!(c.content, "");
+        assert_eq!(c.reaction.unwrap().action, "remove");
+    }
+
+    #[test]
+    fn malformed_reaction_is_hidden_without_target() {
+        let c = classify_control_payload(r#"{"messageType":"reaction","reaction":{"emoji":"x"}}"#)
+            .unwrap();
+        assert_eq!(c.message_type, "reaction");
+        assert!(c.reaction.is_none());
+        assert_eq!(c.content, "");
+    }
+
+    #[test]
+    fn group_settings_and_unknown_types() {
+        let roster = classify_control_payload(r#"{"messageType":"adminRoster"}"#).unwrap();
+        assert_eq!(roster.message_type, "event");
+        assert_eq!(roster.content, GROUP_SETTINGS_PREVIEW);
+        for raw in [
+            r#"{"messageType":"readReceipt","readReceipt":{"messageId":"m"}}"#,
+            r#"{"messageType":"edit","edit":{"messageId":"m","text":"x"}}"#,
+            r#"{"messageType":"typing"}"#,
+        ] {
+            let c = classify_control_payload(raw).unwrap();
+            assert_eq!(c.message_type, "control", "{raw}");
+            assert!(c.content.is_empty());
+        }
+    }
+
+    #[test]
+    fn content_payloads_are_not_control() {
+        assert!(classify_control_payload(r#"{"messageType":"text","text":"hi"}"#).is_none());
+        assert!(classify_control_payload(r#"{"messageType":"text"}"#).is_none());
+        assert!(classify_control_payload(r#"{"messageType":"future","text":"hi"}"#).is_none());
+        assert!(classify_control_payload("plain words").is_none());
+    }
+}

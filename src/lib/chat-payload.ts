@@ -102,3 +102,11 @@ export function controlPayloadPreview(plaintextJson: string): string | null | un
 			return undefined;
 	}
 }
+
+/**
+ * True when an incoming row has no words to announce: a removed reaction, edit, receipt or
+ * unknown payload. Web (worker rows) and desktop (Tauri `mls-incoming-message`) both use it.
+ */
+export function isSilentIncoming(row: { messageType?: string; content?: string | null }): boolean {
+	return (row.messageType === 'reaction' || row.messageType === 'control') && !row.content?.trim();
+}
