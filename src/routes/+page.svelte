@@ -19,6 +19,7 @@
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
@@ -277,10 +278,7 @@
 							incoming.senderHandle
 						);
 						// Removed reactions, edits, receipts and unknown payloads have no words to show.
-						const silent =
-							(incoming.messageType === 'reaction' || incoming.messageType === 'control') &&
-							!incoming.content;
-						if (!silent) {
+						if (!isSilentIncoming(incoming)) {
 							notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 								senderDid: incoming.senderDid,
 								currentUserDid,
@@ -482,6 +480,9 @@
 				payload.senderDid,
 				payload.senderHandle
 			);
+			// Same rule as web: removed reactions and control payloads are never announced;
+			// an added reaction is announced as "Reacted X to a message".
+			if (isSilentIncoming(payload)) return;
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
