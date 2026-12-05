@@ -44,7 +44,9 @@ export interface Message {
 	timestamp: string;
 	status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 	isOwn?: boolean;
-	messageType?: 'text' | 'image' | 'voice' | 'system' | 'event';
+	messageType?: 'text' | 'image' | 'voice' | 'system' | 'event' | 'reaction' | 'control';
+	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
+	reaction?: { messageId: string; emoji: string; action: 'add' | 'remove' };
 	image?: ImageAttachment;
 	audio?: AudioAttachment;
 	audioAttachment?: AudioAttachment;
