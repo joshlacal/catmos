@@ -186,9 +186,8 @@
 	}
 
 	function buildInviterHandleHint(): string | undefined {
-		const handle = $auth.user?.handle?.trim();
-		if (!handle) return undefined;
-		return handle.startsWith('@') ? handle : `@${handle}`;
+		const handle = $auth.user?.handle?.trim().replace(/^@+/, '');
+		return handle || undefined;
 	}
 
 	async function loadData(targetConvoId: string) {

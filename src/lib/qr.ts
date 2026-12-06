@@ -383,16 +383,18 @@ export function generateQrMatrix(text: string): QrMatrix {
 			row.map((val, c) => (isFunction[r][c] ? val : maskCondition(mask, r, c) ? !val : val))
 		);
 		const fmt = computeFormatBits(mask);
-		// Place format bits around finders
-		for (let i = 0; i <= 5; i += 1) candidate[8][i] = ((fmt >>> i) & 1) === 1;
-		candidate[8][7] = ((fmt >>> 6) & 1) === 1;
-		candidate[8][8] = ((fmt >>> 7) & 1) === 1;
-		candidate[7][8] = ((fmt >>> 8) & 1) === 1;
-		for (let i = 9; i < 15; i += 1) candidate[14 - i][8] = ((fmt >>> i) & 1) === 1;
+		const fmtBit = (idx: number) => ((fmt >>> idx) & 1) === 1;
+		// Place format bits per ISO/IEC 18004 Fig. 25 (MSB bit 14 -> LSB bit 0)
+		for (let i = 0; i <= 5; i += 1) candidate[8][i] = fmtBit(14 - i);
+		candidate[8][7] = fmtBit(8);
+		candidate[8][8] = fmtBit(7);
+		candidate[7][8] = fmtBit(6);
+		for (let r = 0; r <= 5; r += 1) candidate[r][8] = fmtBit(r);
 
-		for (let i = 0; i < 8; i += 1) candidate[size - 1 - i][8] = ((fmt >>> i) & 1) === 1;
-		for (let i = 8; i < 15; i += 1) candidate[8][size - 15 + i] = ((fmt >>> i) & 1) === 1;
+		// Bottom-left vertical strip (7 bits: 14..8) + fixed dark module + top-right strip (8 bits: 7..0)
+		for (let i = 0; i < 7; i += 1) candidate[size - 1 - i][8] = fmtBit(14 - i);
 		candidate[size - 8][8] = true;
+		for (let i = 0; i < 8; i += 1) candidate[8][size - 8 + i] = fmtBit(7 - i);
 
 		const penalty = scorePenalty(candidate, size);
 		if (penalty < bestPenalty) {
