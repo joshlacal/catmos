@@ -1348,6 +1348,37 @@ fn derive_caller_member_role_from_metadata_json(
     MemberRole::Member
 }
 
+pub(crate) fn derive_member_roles_from_verified_roster_json(
+    roster_json: &str,
+) -> HashMap<String, String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(roster_json) else {
+        return HashMap::new();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (did, entry) in obj {
+        let status = entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        let role = entry
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("member");
+        let normalized_role = if status.eq_ignore_ascii_case("active")
+            && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
+        {
+            "admin"
+        } else {
+            "member"
+        };
+        out.insert(did.trim().to_ascii_lowercase(), normalized_role.to_string());
+    }
+    out
+}
+
 impl TauriMlsManager {
     pub fn new(data_dir: PathBuf) -> Self {
         #[cfg(test)]
@@ -2501,6 +2532,64 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    fn load_verified_roster_roles(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+    ) -> HashMap<String, String> {
+        let trimmed = conversation_id.trim();
+        let canonical = uuid::Uuid::parse_str(trimmed)
+            .map(|u| u.hyphenated().to_string())
+            .unwrap_or_else(|_| trimmed.to_string());
+        let roster_json = client
+            .db()
+            .read_tx(|tx| {
+                let key = catbird_mls::client::chat_wire::conversation_roster_key(&canonical);
+                if let Some(raw) = tx.get_account_meta(&key)? {
+                    return Ok(Some(raw));
+                }
+                if canonical != trimmed {
+                    let raw_key = catbird_mls::client::chat_wire::conversation_roster_key(trimmed);
+                    return tx.get_account_meta(&raw_key);
+                }
+                Ok(None)
+            })
+            .ok()
+            .flatten();
+        roster_json
+            .as_deref()
+            .map(derive_member_roles_from_verified_roster_json)
+            .unwrap_or_default()
+    }
+
+    pub fn list_members_with_roles(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let members = self.list_members(did, conversation_id)?;
+        self.attach_verified_member_roles(did, conversation_id, members)
+    }
+
+    pub(crate) fn attach_verified_member_roles(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        member_dids: Vec<String>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let client = self.open_or_get_client(did)?;
+        let roles = Self::load_verified_roster_roles(&client, conversation_id);
+        Ok(member_dids
+            .into_iter()
+            .map(|member_did| {
+                let role = roles
+                    .get(&member_did.trim().to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| "member".to_string());
+                (member_did, role)
+            })
+            .collect())
+    }
+
     pub fn add_group_members(
         &self,
         did: &str,
@@ -2521,13 +2610,23 @@ impl TauriMlsManager {
     ) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
         let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
-        let caller_role = match client.get_group_metadata(conversation_id) {
-            Ok(Some(meta_row)) => derive_caller_member_role_from_metadata_json(
-                &meta_row.metadata_json,
-                &normalized_self,
-            ),
-            _ => catbird_mls::groups::lifecycle::MemberRole::Member,
-        };
+        let verified_roles = Self::load_verified_roster_roles(&client, conversation_id);
+        let caller_role =
+            if let Some(role) = verified_roles.get(&normalized_self.trim().to_ascii_lowercase()) {
+                if role == "admin" {
+                    catbird_mls::groups::lifecycle::MemberRole::Admin
+                } else {
+                    catbird_mls::groups::lifecycle::MemberRole::Member
+                }
+            } else {
+                match client.get_group_metadata(conversation_id) {
+                    Ok(Some(meta_row)) => derive_caller_member_role_from_metadata_json(
+                        &meta_row.metadata_json,
+                        &normalized_self,
+                    ),
+                    _ => catbird_mls::groups::lifecycle::MemberRole::Member,
+                }
+            };
         client
             .remove_group_member(caller_role, conversation_id, target_did)
             .map_err(|e| e.to_string())
@@ -4090,5 +4189,52 @@ mod attachment_locator_tests {
             )
             .expect_err("declared size above 15 MiB must fail before network I/O");
         assert!(err.contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn desktop_member_roles_read_verified_stored_roster_not_hardcoded_member() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let alice = "did:plc:catmosrolealice000001";
+        let bob = "did:plc:catmosrolebob00000002";
+        let carol = "did:plc:catmosrolecarol000003";
+        mgr.enable_and_enroll_for_test(alice, Some(true), None)
+            .expect("enroll alice");
+
+        let cid = "6b84df18-d3cc-4e62-9e95-ac6b11798810";
+        let client = mgr.open_or_get_client(alice).expect("open alice client");
+        let verified_roster = serde_json::json!({
+            alice: { "role": "admin", "status": "active" },
+            bob: { "role": "member", "status": "active" },
+            carol: { "role": "admin", "status": "pending" },
+        });
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls::client::chat_wire::conversation_roster_key(cid),
+                    &verified_roster.to_string(),
+                    1_700_000_000_000,
+                )
+            })
+            .expect("write verified roster");
+
+        let members_with_roles = mgr
+            .attach_verified_member_roles(
+                alice,
+                &cid.to_uppercase(),
+                vec![alice.to_string(), bob.to_string(), carol.to_string()],
+            )
+            .expect("attach verified roles");
+
+        assert_eq!(
+            members_with_roles,
+            vec![
+                (alice.to_string(), "admin".to_string()),
+                (bob.to_string(), "member".to_string()),
+                (carol.to_string(), "member".to_string()),
+            ],
+            "active admin must be reported as admin; active member and pending admin must fail closed to member"
+        );
     }
 }

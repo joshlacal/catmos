@@ -1445,6 +1445,18 @@ pub async fn get_messages(
     Ok(messages)
 }
 
+fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> {
+    members
+        .into_iter()
+        .map(|(member_did, role)| GroupMember {
+            did: member_did,
+            handle: String::new(),
+            display_name: None,
+            role,
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn get_group_members(
     state: State<'_, AppState>,
@@ -1455,19 +1467,12 @@ pub async fn get_group_members(
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
-    let members = tokio::task::spawn_blocking(move || mgr.list_members(&did, &conversation_id))
-        .await
-        .map_err(|e| format!("task join error: {e}"))??;
+    let members =
+        tokio::task::spawn_blocking(move || mgr.list_members_with_roles(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(members
-        .into_iter()
-        .map(|member_did| GroupMember {
-            did: member_did,
-            handle: String::new(),
-            display_name: None,
-            role: "member".to_string(),
-        })
-        .collect())
+    Ok(group_members_from_roles(members))
 }
 
 async fn run_unified_sync_subscription(
@@ -3186,6 +3191,19 @@ mod tests {
         super::purge_diagnostic_logs_at(&log_dir);
         assert!(!main_log.exists());
         assert!(!rotated_log.exists());
+    }
+
+    #[test]
+    fn group_members_from_roles_preserves_verified_admin_and_member_roles() {
+        let rows = super::group_members_from_roles(vec![
+            ("did:plc:alice".to_string(), "admin".to_string()),
+            ("did:plc:bob".to_string(), "member".to_string()),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].did, "did:plc:alice");
+        assert_eq!(rows[0].role, "admin");
+        assert_eq!(rows[1].did, "did:plc:bob");
+        assert_eq!(rows[1].role, "member");
     }
 }
 
