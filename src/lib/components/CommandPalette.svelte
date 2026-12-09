@@ -458,11 +458,12 @@
 <dialog
 	bind:this={dialogEl}
 	class="catmos-dialog command-palette"
+	aria-labelledby="command-palette-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
 >
-	<h1 class="visually-hidden">Quick switcher and message search</h1>
+	<h1 id="command-palette-title" class="visually-hidden">Quick switcher and message search</h1>
 
 	<search class="palette-search">
 		<span class="palette-search-icon" aria-hidden="true">

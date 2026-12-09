@@ -944,12 +944,13 @@
 	<dialog
 		bind:this={signOutDialog}
 		class="catmos-dialog sign-out-dialog"
+		aria-labelledby="sign-out-dialog-title"
 		closedby="any"
 		use:useDialogLightDismiss
 		onclose={handleSignOutDialogClose}
 	>
 		<div class="dialog-inner">
-			<h1 class="dialog-title">Sign out of Catbird Chat?</h1>
+			<h1 id="sign-out-dialog-title" class="dialog-title">Sign out of Catbird Chat?</h1>
 			<p class="dialog-copy">
 				You will need to sign in with Bluesky again to read or send encrypted messages on this
 				device.

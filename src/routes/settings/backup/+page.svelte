@@ -991,6 +991,7 @@
 							bind:value={otcResponderSessionId}
 							disabled={!optedIn || busy}
 						/>
+						<label class="visually-hidden" for="otc-responder-code-input">6-digit approval code</label>
 						<input
 							id="otc-responder-code-input"
 							type="text"

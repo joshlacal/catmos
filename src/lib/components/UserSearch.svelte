@@ -10,6 +10,7 @@
 		selected = $bindable<SearchResult[]>([]),
 		mode = 'multiple',
 		inputId = 'user-search-input',
+		ariaLabel = undefined,
 		placeholder = 'Search by Bluesky name or handle...',
 		excludeDids = [],
 		followsDid = null
@@ -17,6 +18,7 @@
 		selected: SearchResult[];
 		mode?: 'single' | 'multiple';
 		inputId?: string;
+		ariaLabel?: string;
 		placeholder?: string;
 		excludeDids?: string[];
 		/** When set, an empty search box lists the followed people who are on Catbird Chat. */
@@ -196,6 +198,7 @@
 			id={inputId}
 			type="search"
 			class="search-input"
+			aria-label={ariaLabel}
 			{placeholder}
 			bind:value={query}
 			oninput={handleInput}

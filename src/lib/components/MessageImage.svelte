@@ -13,6 +13,9 @@
 		fallbackAlt?: string;
 	} = $props();
 
+	const instanceId = $props.id();
+	const lightboxTitleId = `${instanceId}-lightbox-title`;
+
 	let src = $state('');
 	let loading = $state(false);
 	let error = $state<string | null>(null);
@@ -200,12 +203,13 @@
 <dialog
 	bind:this={lightboxEl}
 	class="catmos-dialog image-lightbox"
+	aria-labelledby={lightboxTitleId}
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleLightboxClose}
 >
 	<div class="lightbox-header">
-		<h1 class="lightbox-title">Image preview</h1>
+		<h1 id={lightboxTitleId} class="lightbox-title">Image preview</h1>
 		<div class="lightbox-actions">
 			{#if src && lightboxOpen}
 				<a

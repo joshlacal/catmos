@@ -278,13 +278,14 @@
 <dialog
 	bind:this={dialogEl}
 	class="catmos-dialog settings-dialog"
+	aria-labelledby="settings-dialog-title"
 	tabindex="-1"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
 >
 	<header class="dialog-header">
-		<h1>Settings</h1>
+		<h1 id="settings-dialog-title">Settings</h1>
 		<button
 			type="button"
 			class="dialog-close-btn"
@@ -597,12 +598,13 @@
 <dialog
 	bind:this={resetConfirmDialogEl}
 	class="catmos-dialog reset-confirm-dialog"
+	aria-labelledby="settings-reset-confirm-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleResetConfirmClose}
 >
 	<div class="confirm-body">
-		<h1>Delete all encrypted account data?</h1>
+		<h1 id="settings-reset-confirm-title">Delete all encrypted account data?</h1>
 		<p class="confirm-copy">
 			This permanently removes your encrypted backup, its keys, and your chats on this
 			device, and signs you out. Your Bluesky account stays intact.
