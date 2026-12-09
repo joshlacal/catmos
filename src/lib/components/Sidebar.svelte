@@ -293,7 +293,7 @@
 	);
 </script>
 
-<aside id="sidebar" class="sidebar" aria-label="Conversations">
+<aside id="sidebar" tabindex="-1" class="sidebar" aria-label="Conversations">
 	<header class="sidebar-header">
 		<div class="sidebar-header-left">
 			<button

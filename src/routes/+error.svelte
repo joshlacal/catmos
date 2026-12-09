@@ -39,7 +39,7 @@
 	<title>{isNotFound ? 'Page not found' : 'Something went wrong'} · Catbird Chat</title>
 </svelte:head>
 
-<div class="error-shell">
+<main id="main-thread" tabindex="-1" class="error-shell">
 	<section class="error-card" role="alert">
 		<span class="error-icon squircle" aria-hidden="true">
 			<Icon name={isNotFound ? 'shield-alert' : 'refresh'} size={24} />
@@ -70,7 +70,7 @@
 			</div>
 		{/if}
 	</section>
-</div>
+</main>
 
 <style>
 	.error-shell {

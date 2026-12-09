@@ -783,7 +783,7 @@
 			/>
 		</div>
 
-		<main id="main-thread" class="main-content">
+		<main id="main-thread" tabindex="-1" class="main-content">
 			<ConnectionStatus />
 
 			{#if currentConversation}

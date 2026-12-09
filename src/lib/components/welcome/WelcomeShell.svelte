@@ -26,7 +26,7 @@
 	const currentIndex = $derived(current ? plan.indexOf(current) : -1);
 </script>
 
-<main id="main-thread" class="wl-shell">
+<main id="main-thread" tabindex="-1" class="wl-shell">
 	<header class="wl-topbar">
 		<fieldset class="catmos-segmented theme-switcher">
 			<legend class="visually-hidden">Appearance</legend>

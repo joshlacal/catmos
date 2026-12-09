@@ -70,7 +70,7 @@
 	<title>Completing sign in · Catbird Chat</title>
 </svelte:head>
 
-<main id="main-thread" class="callback-shell">
+<main id="main-thread" tabindex="-1" class="callback-shell">
 	<section class="callback-card" aria-live="polite">
 		{#if phase === 'loading'}
 			<div class="callback-state" role="status">
