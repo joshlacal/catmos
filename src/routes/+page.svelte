@@ -257,12 +257,14 @@
 
 		if (!isTauri) {
 			const savedCursor = getCursor(convoId);
+			let lastOnMessageAt = 0;
 			try {
 				await api.subscribeConversation(
 					convoId,
 					(msg) => {
 						if (!isCurrent()) return;
 						const incoming = msg as Message;
+						lastOnMessageAt = Date.now();
 						void messages.refreshLocal(convoId);
 						saveCursor(convoId, incoming.id);
 						const currentUserDid = get(auth).user?.did;
@@ -288,7 +290,12 @@
 					},
 					(event) => {
 						if (!isCurrent()) return;
-						const e = event as { type: string; data: unknown; reason?: string };
+						const e = event as {
+							type: string;
+							data?: unknown;
+							reason?: string;
+							conversationId?: string;
+						};
 						if (e?.type === 'reaction') {
 							messages.applyReaction(e.data as ReactionEvent);
 						} else if (e?.type === 'typing') {
@@ -299,7 +306,17 @@
 							api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 						} else if (e?.type === 'messagesChanged') {
 							refreshRequestConsent();
-							void messages.refreshCached(convoId);
+							const changedId =
+								typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+							if (changedId) {
+								const justRefreshedActive =
+									changedId === convoId && Date.now() - lastOnMessageAt < 100;
+								if (!justRefreshedActive) {
+									void messages.refreshLocal(changedId);
+								}
+							} else {
+								void messages.refreshCached(convoId);
+							}
 						} else if (e?.type === 'fetchNeeded') {
 							const reason = e.reason ?? 'unknown';
 							console.warn(`[catmos] WS decrypt failed (${reason}), fetching via HTTP`);
@@ -309,7 +326,9 @@
 					(rawStatus) => {
 						if (!isCurrent()) return;
 						const normalized = normalizeWsStatus(rawStatus);
-						if (normalized.type === 'connected' || normalized.type === 'open') {
+						if (normalized.type === 'connecting') {
+							connection.setConnecting();
+						} else if (normalized.type === 'connected' || normalized.type === 'open') {
 							if (
 								isDemoActive() &&
 								get(connection).state !== 'connecting' &&
@@ -458,8 +477,12 @@
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
-				if (!mounted || !subscribedConvoId) return;
-				const targetId = subscribedConvoId;
+				if (!mounted) return;
+				const targetId = subscribedConvoId ?? get(conversations).selectedId;
+				if (!targetId) {
+					connection.setConnected();
+					return;
+				}
 				await messages.fetchFromServer(targetId);
 				await subscribeToConversation(targetId, { force: true, throwOnError: true });
 			});
