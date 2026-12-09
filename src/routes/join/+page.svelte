@@ -857,7 +857,7 @@
 		border-radius: var(--radius-full);
 		font-size: var(--text-xs);
 		font-weight: 600;
-		background: color-mix(in oklab, var(--accent-fill) 14%, transparent);
+		background: var(--badge-accent-bg);
 		color: var(--text-link);
 	}
 

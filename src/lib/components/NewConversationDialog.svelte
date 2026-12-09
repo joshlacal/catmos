@@ -878,12 +878,12 @@
 	}
 
 	.split-badge--direct {
-		background: color-mix(in oklab, var(--shield, #16a34a) 16%, transparent);
-		color: var(--shield, #16a34a);
+		background: var(--badge-success-bg);
+		color: var(--success-text);
 	}
 
 	.split-badge--scoped {
-		background: color-mix(in oklab, var(--accent-fill) 16%, transparent);
+		background: var(--badge-accent-bg);
 		color: var(--text-link);
 	}
 
@@ -915,10 +915,6 @@
 		font-size: var(--text-sm);
 	}
 
-	.split-item--muted {
-		opacity: 0.72;
-	}
-
 	.split-name {
 		font-weight: 600;
 		color: var(--text-primary);
@@ -927,6 +923,14 @@
 	.split-reason {
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
+	}
+
+	.split-item--muted .split-name {
+		color: var(--text-secondary);
+	}
+
+	.split-item--muted .split-reason {
+		color: var(--text-muted);
 	}
 
 	.handoff-summary {
