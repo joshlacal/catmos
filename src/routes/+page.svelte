@@ -358,7 +358,10 @@
 				}
 				return;
 			}
-		} else if (get(connection).state === 'connecting') {
+		} else if (
+			get(connection).state === 'connecting' ||
+			get(connection).state === 'reconnecting'
+		) {
 			connection.setConnected();
 		}
 

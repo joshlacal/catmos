@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { registerHooks } from 'node:module';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { get } from 'svelte/store';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import type { Message } from '../src/lib/tauri.ts';
@@ -67,7 +70,9 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		let syncCalls = 0;
 		let listMessagesCalls: Array<{ cid: string; limit: number }> = [];
+		let roomRows: Record<string, Array<{ message_id: string; conversation_id: string; seq: number }>> = {};
 		let failTicket = false;
+		let failNextIngest = false;
 		let releaseIngest!: () => void;
 		let holdFirstIngest = false;
 		let workerApi!: WorkerApi;
@@ -82,7 +87,8 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			listConversationsDetailed: () => [],
 			listMessages: (cid: string, _before: unknown, limit: number) => {
 				listMessagesCalls.push({ cid, limit });
-				return [];
+				const rows = roomRows[cid] ?? [];
+				return rows.slice(0, limit);
 			},
 			flushLabyrinthQueue: async () => 0,
 			prepareSubscriptionTicket: async () => {
@@ -98,6 +104,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 					await new Promise<void>((resolve) => {
 						releaseIngest = resolve;
 					});
+				}
+				if (failNextIngest) {
+					failNextIngest = false;
+					throw new Error('rejected live hint');
 				}
 				return { applied: 0, conversationId: 'room-1' };
 			},
@@ -187,7 +197,8 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		const sock1 = sockets[0];
 		assert.deepEqual(statuses, ['connecting'], 'must stay connecting until onopen fires');
 
-		// Start background tasks and verify polling is gated while socket is open
+		// Start background tasks and verify aggressive polling is gated while socket is open,
+		// while slow 60s reconciliation sync still runs (12 x 5s ticks) for half-open sockets & pending leaves.
 		await workerApi.startBackgroundTasks(5_000);
 		sock1.onopen?.();
 		assert.deepEqual(statuses, ['connecting', 'connected']);
@@ -196,7 +207,22 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		for (const entry of scheduledIntervals) {
 			if (!entry.cleared) await entry.fn();
 		}
-		assert.equal(syncCalls, 0, 'both 3s poll and background sync must skip while WebSocket is open');
+		assert.equal(syncCalls, 0, 'immediate 3s poll and early background tick must skip while WebSocket is open');
+
+		// Advancing 11 more background ticks reaches the 60s slow reconciliation cadence
+		const bgInterval = scheduledIntervals.find((e) => !e.cleared && e.ms === 5_000);
+		assert.ok(bgInterval, 'background sync interval must be scheduled');
+		for (let i = 0; i < 11; i += 1) {
+			await bgInterval.fn();
+		}
+		assert.equal(syncCalls, 1, 'slow 60s reconciliation sync must run even while WebSocket is open');
+
+		// Live ingest error must trigger catch-up sync instead of silently relying on a gated tick
+		syncCalls = 0;
+		failNextIngest = true;
+		sock1.onmessage?.({ data: JSON.stringify({ seq: 99 }) });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(syncCalls >= 1, 'ingestLiveEvent error must trigger immediate catch-up sync');
 
 		// 2. Unexpected close emits disconnected and re-enables fallback polling
 		sock1.onclose?.({ code: 1006, reason: 'network drop' });
@@ -248,6 +274,44 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(failStatuses, ['connecting', { type: 'error', reason: 'ticket unavailable' }]);
 		workerApi.unsubscribe('room-1');
+
+		// 6. Out-of-order lower seq still emits onMessage while skipping pre-seed history and duplicates
+		failTicket = false;
+		roomRows['room-ooo'] = [{ message_id: 'm5', conversation_id: 'room-ooo', seq: 5 }];
+		const receivedIds: string[] = [];
+		await workerApi.subscribe(
+			'room-ooo',
+			(m) => receivedIds.push((m as { id: string }).id),
+			() => {},
+			() => {}
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		const sockOoo = sockets.at(-1)!;
+		sockOoo.onopen?.();
+
+		// Seq 10 arrives first
+		roomRows['room-ooo'] = [
+			{ message_id: 'm10', conversation_id: 'room-ooo', seq: 10 },
+			{ message_id: 'm5', conversation_id: 'room-ooo', seq: 5 },
+			{ message_id: 'm4', conversation_id: 'room-ooo', seq: 4 }
+		];
+		mockClient.sync = async () => {
+			syncCalls += 1;
+			return 1;
+		};
+		await workerApi.syncUnified();
+		assert.deepEqual(receivedIds, ['m10']);
+
+		// Seq 9 arrives out-of-order later via catch-up sync; must still be delivered
+		roomRows['room-ooo'] = [
+			{ message_id: 'm10', conversation_id: 'room-ooo', seq: 10 },
+			{ message_id: 'm9', conversation_id: 'room-ooo', seq: 9 },
+			{ message_id: 'm5', conversation_id: 'room-ooo', seq: 5 }
+		];
+		await workerApi.syncUnified();
+		assert.deepEqual(receivedIds, ['m10', 'm9'], 'out-of-order lower seq above seed baseline must not be skipped');
+
+		workerApi.unsubscribe('room-ooo');
 		await workerApi.stopBackgroundTasks();
 		await workerApi.closeUnifiedClient();
 	});
@@ -326,9 +390,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		assert.equal(normalized.bytes, rawBytes);
 		assert.equal(normalized.count, 42);
 
-		// 2. Overlapping refreshLocal calls share one getMessages RPC
+		// 2. Overlapping same-turn refreshLocal calls share one getMessages RPC,
+		// while a later-turn refreshLocal during an in-flight read runs one trailing refresh
+		// so a newer SQLite commit is never dropped behind a stale snapshot.
 		let getMessagesCount = 0;
-		const pendingRead = Promise.withResolvers<Message[]>();
+		const pendingReads: Array<ReturnType<typeof Promise.withResolvers<Message[]>>> = [];
 		let openCalls = 0;
 		const syncFlags: boolean[] = [];
 		let requestsStartedBeforeConvosResolved = false;
@@ -353,7 +419,9 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 				},
 				getMessages: () => {
 					getMessagesCount += 1;
-					return pendingRead.promise;
+					const p = Promise.withResolvers<Message[]>();
+					pendingReads.push(p);
+					return p.promise;
 				}
 			} as never
 		}));
@@ -368,9 +436,61 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		const r3 = messages.refreshLocal('room-c');
 		assert.equal(r1, r2);
 		assert.equal(r2, r3);
-		assert.equal(getMessagesCount, 1, 'overlapping refreshLocal calls must coalesce into one RPC');
-		pendingRead.resolve([]);
+		assert.equal(getMessagesCount, 1, 'same-turn refreshLocal calls must coalesce into one RPC');
+		pendingReads[0].resolve([]);
 		await Promise.all([r1, r2, r3]);
+
+		// Later-turn arrival while an earlier read is still in flight schedules one trailing refresh
+		getMessagesCount = 0;
+		pendingReads.length = 0;
+		const firstRead = messages.refreshLocal('room-c');
+		assert.equal(getMessagesCount, 1);
+		await Promise.resolve(); // Advance past the synchronous microtask turn
+		const late1 = messages.refreshLocal('room-c');
+		const late2 = messages.refreshLocal('room-c');
+		assert.equal(late1, late2, 'multiple later-turn arrivals coalesce into one trailing refresh');
+		assert.equal(getMessagesCount, 1, 'trailing refresh waits until in-flight RPC settles');
+		pendingReads[0].resolve([
+			{
+				id: 'm1',
+				conversationId: 'room-c',
+				senderDid: 'did:plc:alice',
+				senderHandle: 'alice',
+				content: 'older',
+				timestamp: '2026-12-11T00:00:00.000Z',
+				sequenceNumber: 1
+			} as Message
+		]);
+		await firstRead;
+		await new Promise((r) => setImmediate(r));
+		assert.equal(getMessagesCount, 2, 'trailing refresh must run after in-flight RPC settles');
+		pendingReads[1].resolve([
+			{
+				id: 'm1',
+				conversationId: 'room-c',
+				senderDid: 'did:plc:alice',
+				senderHandle: 'alice',
+				content: 'older',
+				timestamp: '2026-12-11T00:00:00.000Z',
+				sequenceNumber: 1
+			} as Message,
+			{
+				id: 'm2',
+				conversationId: 'room-c',
+				senderDid: 'did:plc:alice',
+				senderHandle: 'alice',
+				content: 'newer',
+				timestamp: '2026-12-11T00:00:01.000Z',
+				sequenceNumber: 2
+			} as Message
+		]);
+		await Promise.all([late1, late2]);
+		const finalRows = get(messages).byConversation.get('room-c') ?? [];
+		assert.deepEqual(
+			finalRows.map((m) => m.id),
+			['m1', 'm2'],
+			'trailing refresh must deliver messages committed while first RPC was in flight'
+		);
 
 		// 3. getConversations(false) passes sync=false and runs listDirectRequests in parallel
 		await getConversations(false);
@@ -388,6 +508,18 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			openCalls,
 			1,
 			'ensureUnifiedBrowserClientOpen must only call openUnifiedClient once for the same open worker + DID'
+		);
+
+		// 5. Layout wires both visibilitychange and online catch-up recovery; desktop reconnect clears reconnecting
+		const testsDir = path.dirname(fileURLToPath(import.meta.url));
+		const layoutSrc = fs.readFileSync(path.resolve(testsDir, '../src/routes/+layout.svelte'), 'utf8');
+		assert.match(layoutSrc, /addEventListener\(['"]visibilitychange['"]/);
+		assert.match(layoutSrc, /addEventListener\(['"]online['"]/);
+		assert.match(layoutSrc, /removeEventListener\(['"]online['"]/);
+		const pageSrc = fs.readFileSync(path.resolve(testsDir, '../src/routes/+page.svelte'), 'utf8');
+		assert.match(
+			pageSrc,
+			/get\(connection\)\.state === ['"]connecting['"]\s*\|\|\s*get\(connection\)\.state === ['"]reconnecting['"]/
 		);
 	});
 });

@@ -137,19 +137,27 @@
 		}
 	}
 
-	function handleVisibilityChange() {
-		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+	function triggerBrowserCatchupSync(reason: 'visibility' | 'online') {
 		if (isTauri) return;
 		const user = get(auth).user;
 		if (!user) return;
 		if (!demoActive && !chatUsable(get(chatEnrollment))) return;
 		const connState = get(connection).state;
-		if (connState === 'offline') return;
+		if (reason !== 'online' && connState === 'offline') return;
 		if (demoActive && connState !== 'connected') return;
 
 		api.runDeferredRecovery().catch((err) => {
-			console.warn('[catmos] deferred recovery failed:', err);
+			console.warn(`[catmos] ${reason} recovery failed:`, err);
 		});
+	}
+
+	function handleVisibilityChange() {
+		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+		triggerBrowserCatchupSync('visibility');
+	}
+
+	function handleOnline() {
+		triggerBrowserCatchupSync('online');
 	}
 
 	async function handleResetStorage() {
@@ -211,6 +219,7 @@
 			}).catch((err) => console.warn('[catmos] invite change listener failed:', err));
 		}
 		window.addEventListener('keydown', handleGlobalKeydown);
+		window.addEventListener('online', handleOnline);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
 
 		if (import.meta.env.DEV) {
@@ -273,6 +282,7 @@
 		unlistenTauriChanges?.();
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('keydown', handleGlobalKeydown);
+			window.removeEventListener('online', handleOnline);
 		}
 		if (typeof document !== 'undefined') {
 			document.removeEventListener('visibilitychange', handleVisibilityChange);

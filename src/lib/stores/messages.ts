@@ -50,6 +50,8 @@ function createMessagesStore() {
 	const { subscribe, update } = store;
 	const latest = new Map<string, symbol>();
 	const inFlightLocal = new Map<string, Promise<void>>();
+	const inFlightLocalSameTick = new Set<string>();
+	const pendingLocalRerun = new Map<string, Promise<void>>();
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
@@ -126,7 +128,29 @@ function createMessagesStore() {
 			!settledByRoom.get(conversationId)?.size
 		) {
 			const existing = inFlightLocal.get(conversationId);
-			if (existing) return existing;
+			if (existing) {
+				// Coalesce synchronous same-turn bursts (e.g. onMessage + messagesChanged from the
+				// same storage commit) onto the single RPC. For a later-turn arrival while a read
+				// is already in flight, queue one trailing read so a newer SQLite commit is never
+				// dropped behind a stale snapshot.
+				if (inFlightLocalSameTick.has(conversationId)) {
+					return existing;
+				}
+				const queued = pendingLocalRerun.get(conversationId);
+				if (queued) return queued;
+				const owner = session;
+				const rerun = existing
+					.catch(() => {})
+					.then(() => {
+						if (pendingLocalRerun.get(conversationId) === rerun) {
+							pendingLocalRerun.delete(conversationId);
+						}
+						if (owner !== session) return;
+						return refresh(conversationId, 'local', true);
+					});
+				pendingLocalRerun.set(conversationId, rerun);
+				return rerun;
+			}
 		}
 		let run!: Promise<void>;
 		run = (async () => {
@@ -142,6 +166,7 @@ function createMessagesStore() {
 						: await api.getMessages(conversationId, undefined, source === 'open');
 				if (source === 'local' && inFlightLocal.get(conversationId) === run) {
 					inFlightLocal.delete(conversationId);
+					inFlightLocalSameTick.delete(conversationId);
 				}
 				const stored = await readMessageWindow(previous, page, (before) =>
 					api.getMessages(conversationId, before, false)
@@ -177,11 +202,18 @@ function createMessagesStore() {
 			} finally {
 				if (source === 'local' && inFlightLocal.get(conversationId) === run) {
 					inFlightLocal.delete(conversationId);
+					inFlightLocalSameTick.delete(conversationId);
 				}
 			}
 		})();
 		if (source === 'local' && !bypassLocalCoalesce) {
 			inFlightLocal.set(conversationId, run);
+			inFlightLocalSameTick.add(conversationId);
+			queueMicrotask(() => {
+				if (inFlightLocal.get(conversationId) === run) {
+					inFlightLocalSameTick.delete(conversationId);
+				}
+			});
 		}
 		return run;
 	}
@@ -251,6 +283,8 @@ function createMessagesStore() {
 			session = Symbol();
 			latest.clear();
 			inFlightLocal.clear();
+			inFlightLocalSameTick.clear();
+			pendingLocalRerun.clear();
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
@@ -500,6 +534,8 @@ function createMessagesStore() {
 			session = Symbol();
 			latest.clear();
 			inFlightLocal.clear();
+			inFlightLocalSameTick.clear();
+			pendingLocalRerun.clear();
 			retryPayloads.clear();
 			store.set(createInitialState());
 		}

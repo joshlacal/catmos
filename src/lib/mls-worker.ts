@@ -58,6 +58,13 @@ const subscriptions = new Map<string, {
 	close(): void;
 }>();
 
+const WS_OPEN_RECONCILE_INTERVAL_MS = 60_000;
+const SUBSCRIPTION_POLL_INTERVAL_MS = 3_000;
+const WS_OPEN_FALLBACK_POLL_TICKS = Math.max(
+	1,
+	Math.ceil(WS_OPEN_RECONCILE_INTERVAL_MS / SUBSCRIPTION_POLL_INTERVAL_MS)
+);
+
 function hasOpenLiveSocket(): boolean {
 	for (const sub of subscriptions.values()) {
 		if (sub.isWsOpen()) return true;
@@ -527,17 +534,26 @@ const api = {
 		if (backgroundSyncTimer) {
 			clearInterval(backgroundSyncTimer);
 		}
+		const effectiveIntervalMs = Math.max(5_000, intervalMs);
+		const liveReconcileEveryTicks = Math.max(
+			2,
+			Math.ceil(WS_OPEN_RECONCILE_INTERVAL_MS / effectiveIntervalMs)
+		);
+		let bgTickCount = 0;
 		backgroundSyncTimer = setInterval(() => {
+			bgTickCount += 1;
 			if (unifiedClient) {
-				if (!hasOpenLiveSocket()) {
-					// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
+				// Keep a slow reconciliation sync (~60s) even while a live WebSocket is open so
+				// half-open sockets after sleep/network switches recover and pending browser group
+				// leaves (`fulfill_pending_group_leave_for_conversation` inside `sync()`) complete.
+				if (!hasOpenLiveSocket() || bgTickCount % liveReconcileEveryTicks === 0) {
 					syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
 				}
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
 			}
-		}, Math.max(5_000, intervalMs));
+		}, effectiveIntervalMs);
 	},
 	stopBackgroundTasks: async () => {
 		await wasmReady;
@@ -1021,14 +1037,17 @@ const api = {
 
 		const client = unifiedClient;
 		const seenIds = new Set<string>();
-		const localHighWaterSeq = new Map<string, number>();
+		// Baseline sequence watermark captured before live updates for each room so pre-existing
+		// history does not fire `onMessage` without running a 50-row seed read, while newer
+		// out-of-order lower-sequence messages still deliver via `seenIds`.
+		const seedHighWaterSeq = new Map<string, number>();
 
 		const ensureHighWaterSeeded = (cid: string): number => {
-			const existing = localHighWaterSeq.get(cid);
+			const existing = seedHighWaterSeq.get(cid);
 			if (existing !== undefined) return existing;
 			const cached = roomHighWaterSeq.get(cid);
 			if (cached !== undefined) {
-				localHighWaterSeq.set(cid, cached);
+				seedHighWaterSeq.set(cid, cached);
 				return cached;
 			}
 			let seq = 0;
@@ -1044,7 +1063,7 @@ const api = {
 			} catch {
 				// Ignore seeding errors on empty/unjoined conversations
 			}
-			localHighWaterSeq.set(cid, seq);
+			seedHighWaterSeq.set(cid, seq);
 			recordRoomHighWaterSeq(cid, seq);
 			return seq;
 		};
@@ -1055,7 +1074,9 @@ const api = {
 
 		let closed = false;
 		let running = false;
+		let catchupQueued = false;
 		let tickCount = 0;
+		let liveOpenTicks = 0;
 		let ws: WebSocket | null = null;
 		let wsOpen = false;
 		let disconnectReported = false;
@@ -1067,19 +1088,29 @@ const api = {
 			if (closed || unifiedClient !== client || disconnectReported) return;
 			disconnectReported = true;
 			wsOpen = false;
+			liveOpenTicks = 0;
 			onStatus({ type, reason });
 		};
 
 		const triggerCatchupSync = () => {
-			if (closed || running || unifiedClient !== client) return;
+			if (closed || unifiedClient !== client) return;
+			if (running) {
+				catchupQueued = true;
+				return;
+			}
 			running = true;
+			catchupQueued = false;
 			const room = convoId !== '*' ? convoId : undefined;
 			syncMessages(client, room)
 				.catch((err) => {
-					console.warn('[catmos] live event overflow catch-up sync warning:', err);
+					console.warn('[catmos] live event catch-up sync warning:', err);
 				})
 				.finally(() => {
 					running = false;
+					if (catchupQueued && !closed && unifiedClient === client) {
+						catchupQueued = false;
+						triggerCatchupSync();
+					}
 				});
 		};
 
@@ -1137,8 +1168,9 @@ const api = {
 								data: { conversationId: evCid }
 							});
 						}
-					} catch {
-						// Fallback sync tick will reconcile any rejected/gapped hint.
+					} catch (err) {
+						console.warn('[catmos] live event ingest failed; scheduling catch-up sync:', err);
+						triggerCatchupSync();
 					}
 				}
 			} finally {
@@ -1151,7 +1183,11 @@ const api = {
 
 		const emitUnseenMessages = (targetIds: string[]) => {
 			for (const cid of targetIds) {
-				let highWater = localHighWaterSeq.get(cid) ?? roomHighWaterSeq.get(cid) ?? 0;
+				let baseline = seedHighWaterSeq.get(cid);
+				if (baseline === undefined) {
+					baseline = roomHighWaterSeq.get(cid) ?? 0;
+					seedHighWaterSeq.set(cid, baseline);
+				}
 				const rows = (plain(client.listMessages(cid, null, 20)) as unknown[]) ?? [];
 				const ordered = rows
 					.map((r) => mapMessageRowToUi(r, true))
@@ -1160,10 +1196,8 @@ const api = {
 					const key = `${cid}:${msg.id}`;
 					if (!msg.id) continue;
 					if (msg.sequenceNumber > 0) {
-						if (msg.sequenceNumber <= highWater || seenIds.has(key)) continue;
-						highWater = msg.sequenceNumber;
-						localHighWaterSeq.set(cid, highWater);
-						recordRoomHighWaterSeq(cid, highWater);
+						recordRoomHighWaterSeq(cid, msg.sequenceNumber);
+						if (msg.sequenceNumber <= baseline || seenIds.has(key)) continue;
 						seenIds.add(key);
 						onMessage(msg);
 					} else if (!seenIds.has(key)) {
@@ -1297,7 +1331,26 @@ const api = {
 		}
 
 		const timer = setInterval(async () => {
-			if (closed || running || wsOpen || unifiedClient !== client) return;
+			if (closed || running || unifiedClient !== client) return;
+			if (wsOpen) {
+				// While the live WebSocket is open, skip aggressive 3s polling. If no background
+				// task timer is running to perform the ~60s reconciliation sync, reconcile here.
+				liveOpenTicks += 1;
+				if (backgroundSyncTimer !== null || liveOpenTicks < WS_OPEN_FALLBACK_POLL_TICKS) {
+					return;
+				}
+				liveOpenTicks = 0;
+				running = true;
+				try {
+					await syncMessages(client, undefined, true);
+				} catch (err) {
+					console.warn('[catmos] unified subscription reconciliation sync warning:', err);
+				} finally {
+					running = false;
+				}
+				return;
+			}
+			liveOpenTicks = 0;
 			running = true;
 			tickCount += 1;
 			try {
@@ -1308,7 +1361,7 @@ const api = {
 			} finally {
 				running = false;
 			}
-		}, 3000);
+		}, SUBSCRIPTION_POLL_INTERVAL_MS);
 
 		subscriptions.set(convoId, {
 			client,
