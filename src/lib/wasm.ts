@@ -178,6 +178,8 @@ function terminateWorkerInstance(): void {
 	_lastWarmSendAuthMs = 0;
 	_restoreAuthOnNextOpen = false;
 	_lastClientOpenResetLocalState = false;
+	_openUnifiedClientDid = null;
+	_openUnifiedClientWorker = null;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -204,6 +206,10 @@ let _lastClientOpenResetLocalState = false;
 
 /** Set when an auto-reset opened a blank DB under the old device ID and cleanup has not finished yet. */
 let _pendingGenerationResetDid: string | null = null;
+
+/** Fast-path cache for the currently open unified browser client on `_worker`. */
+let _openUnifiedClientDid: string | null = null;
+let _openUnifiedClientWorker: Remote<WorkerApi> | null = null;
 
 async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
 	if (!_restoreAuthOnNextOpen) return;
@@ -1547,11 +1553,14 @@ export async function resolveDirectRequest(requestId: string, accept: boolean): 
 	else await worker.declineDirectRequest(requestId);
 }
 
-export async function getConversations(): Promise<Conversation[]> {
-	const items = isTauri
-		? await tauriInvoke<Conversation[]>('get_conversations')
-		: await getWorker().listConversations() as Conversation[];
-	return projectDirectRequests(items, await listDirectRequests());
+export async function getConversations(sync = true): Promise<Conversation[]> {
+	const [items, requests] = await Promise.all([
+		isTauri
+			? tauriInvoke<Conversation[]>('get_conversations')
+			: (getWorker().listConversations(sync) as Promise<Conversation[]>),
+		listDirectRequests()
+	]);
+	return projectDirectRequests(items, requests);
 }
 
 export async function createGroup(
@@ -2440,12 +2449,20 @@ export interface OtcPairingCompletionView {
 
 async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<WorkerApi>> {
 	const accountDid = normalizeAccountDid(did);
-	const didHash = await accountDidHashHex(accountDid);
-	const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
 	const savedAuth = readBrowserAuth();
 	if (savedAuth && normalizeAccountDid(savedAuth.did) !== accountDid) {
 		throw new Error('The signed-in account changed before the encrypted chat client opened.');
 	}
+	if (
+		_worker &&
+		_openUnifiedClientWorker === _worker &&
+		_openUnifiedClientDid === accountDid &&
+		!_restoreAuthOnNextOpen
+	) {
+		return _worker;
+	}
+	const didHash = await accountDidHashHex(accountDid);
+	const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
 	const authToken =
 		savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
 	const w = getWorker();
@@ -2463,6 +2480,13 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 	_lastClientOpenResetLocalState = Boolean(
 		(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
 	);
+	if (!_lastClientOpenResetLocalState && _worker === w) {
+		_openUnifiedClientDid = accountDid;
+		_openUnifiedClientWorker = w;
+	} else {
+		_openUnifiedClientDid = null;
+		_openUnifiedClientWorker = null;
+	}
 	return w;
 }
 
@@ -2803,7 +2827,7 @@ async function classifyEnrollment(
 	let hasLocalConversations = false;
 	if (activeCount > 1 && status.archive_established === false && !pending) {
 		try {
-			hasLocalConversations = ((await getConversations()) ?? []).length > 0;
+			hasLocalConversations = ((await getConversations(false)) ?? []).length > 0;
 		} catch {
 			// Client not readable: fall back to the backup status alone.
 		}
@@ -2896,7 +2920,7 @@ function backfillWelcomeIfEstablished(accountDid: string, established: boolean):
 
 async function backfillWelcomeFromConversations(accountDid: string): Promise<void> {
 	try {
-		if (((await getConversations()) ?? []).length > 0) setWelcomeDone(accountDid, true);
+		if (((await getConversations(false)) ?? []).length > 0) setWelcomeDone(accountDid, true);
 	} catch {
 		// Not readable yet; the flag stays as it was.
 	}
@@ -2910,6 +2934,8 @@ async function resetStaleWebChatGeneration(accountDid: string, check: () => void
 	await getWorker().resetLocalDatabase(accountDid);
 	_workerDid = null;
 	_wasmReady = null;
+	_openUnifiedClientDid = null;
+	_openUnifiedClientWorker = null;
 	_lastClientOpenResetLocalState = false;
 	if (_pendingGenerationResetDid === accountDid) _pendingGenerationResetDid = null;
 	check();

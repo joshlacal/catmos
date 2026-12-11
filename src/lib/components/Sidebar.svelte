@@ -293,7 +293,7 @@
 	);
 </script>
 
-<aside id="sidebar" class="sidebar" aria-label="Conversations">
+<aside id="sidebar" tabindex="-1" class="sidebar" aria-label="Conversations">
 	<header class="sidebar-header">
 		<div class="sidebar-header-left">
 			<button
@@ -594,13 +594,15 @@
 <dialog
 	bind:this={leaveDialogEl}
 	class="catmos-dialog leave-confirm-dialog"
+	aria-labelledby={leavingConvo ? 'leave-confirm-title' : undefined}
+	aria-label={leavingConvo ? undefined : 'Leave conversation'}
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleLeaveDialogClose}
 >
 	{#if leavingConvo}
 		<div class="confirm-body">
-			<h1>Leave {leavingConvoTitle}?</h1>
+			<h1 id="leave-confirm-title">Leave {leavingConvoTitle}?</h1>
 			<p class="confirm-copy">
 				{#if leavingConvo.isGroup}
 					You will stop receiving messages from this group. An admin will need to invite you

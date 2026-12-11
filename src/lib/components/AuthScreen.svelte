@@ -55,7 +55,7 @@
 	}
 </script>
 
-<main id="main-thread" class="auth-workspace">
+<main id="main-thread" tabindex="-1" class="auth-workspace">
 	<header class="auth-topbar">
 		<fieldset class="catmos-segmented theme-switcher">
 			<legend class="visually-hidden">Appearance</legend>

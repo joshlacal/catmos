@@ -54,8 +54,16 @@ const wasmReady = init().then(() => undefined);
 const subscriptions = new Map<string, {
 	client: wasm.WasmMlsClient;
 	storageChanged(conversationId?: string): void;
+	isWsOpen(): boolean;
 	close(): void;
 }>();
+
+function hasOpenLiveSocket(): boolean {
+	for (const sub of subscriptions.values()) {
+		if (sub.isWsOpen()) return true;
+	}
+	return false;
+}
 
 let unifiedClient: wasm.WasmMlsClient | null = null;
 let unifiedDeviceId: string | null = null;
@@ -300,10 +308,20 @@ const plain = normalizeWasmValue;
 
 const lastAdvancedReadSeq = new Map<string, number>();
 const inFlightReadSeq = new Map<string, number>();
+const roomHighWaterSeq = new Map<string, number>();
+
+function recordRoomHighWaterSeq(convoId: string, seq: number) {
+	if (!convoId || !Number.isFinite(seq) || seq < 0) return;
+	const prev = roomHighWaterSeq.get(convoId) ?? -1;
+	if (seq > prev) {
+		roomHighWaterSeq.set(convoId, seq);
+	}
+}
 
 function resetReadStateWatermarks() {
 	lastAdvancedReadSeq.clear();
 	inFlightReadSeq.clear();
+	roomHighWaterSeq.clear();
 }
 
 function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
@@ -511,8 +529,10 @@ const api = {
 		}
 		backgroundSyncTimer = setInterval(() => {
 			if (unifiedClient) {
-				// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
-				syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
+				if (!hasOpenLiveSocket()) {
+					// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
+					syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
+				}
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
@@ -751,13 +771,15 @@ const api = {
 	ping: () => wasm.catbird_mls_ping(),
 
 	// Conversations — unified WasmMlsClient (`Spec §4` single DB)
-	listConversations: async () => {
+	listConversations: async (sync = true) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
-		try {
-			await syncMessages(unifiedClient, undefined, true);
-		} catch (e) {
-			console.warn('[catmos] listConversations sync warning:', e);
+		if (sync) {
+			try {
+				await syncMessages(unifiedClient, undefined, true);
+			} catch (e) {
+				console.warn('[catmos] listConversations sync warning:', e);
+			}
 		}
 		const dynamicClient = unifiedClient as unknown as {
 			listConversationsDetailed?: (beforeUpdatedMs: bigint | null, limit: number) => unknown[];
@@ -893,6 +915,7 @@ const api = {
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
+		if (!before) recordRoomHighWaterSeq(convoId, maxSeq);
 		if (markRead && !before) bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -942,6 +965,7 @@ const api = {
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
+		recordRoomHighWaterSeq(convoId, maxSeq);
 		bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -997,38 +1021,54 @@ const api = {
 
 		const client = unifiedClient;
 		const seenIds = new Set<string>();
-		const seedConvo = (cid: string) => {
+		const localHighWaterSeq = new Map<string, number>();
+
+		const ensureHighWaterSeeded = (cid: string): number => {
+			const existing = localHighWaterSeq.get(cid);
+			if (existing !== undefined) return existing;
+			const cached = roomHighWaterSeq.get(cid);
+			if (cached !== undefined) {
+				localHighWaterSeq.set(cid, cached);
+				return cached;
+			}
+			let seq = 0;
 			try {
-				const initial = (plain(unifiedClient!.listMessages(cid, null, 50)) as unknown[]) ?? [];
-				for (const row of initial) {
+				const latestRows = (plain(client.listMessages(cid, null, 1)) as unknown[]) ?? [];
+				if (latestRows.length > 0) {
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					const id = String((row as any)?.message_id ?? '');
-					if (id) seenIds.add(`${cid}:${id}`);
+					const latest = latestRows[0] as any;
+					seq = Math.max(0, Number(latest?.seq ?? 0));
+					const latestId = String(latest?.message_id ?? '');
+					if (latestId) seenIds.add(`${cid}:${latestId}`);
 				}
 			} catch {
 				// Ignore seeding errors on empty/unjoined conversations
 			}
+			localHighWaterSeq.set(cid, seq);
+			recordRoomHighWaterSeq(cid, seq);
+			return seq;
 		};
 
-		if (convoId === '*') {
-			const convos = (plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
-			for (const c of convos) {
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				const cid = String((c as any)?.conversation_id ?? '');
-				if (cid) seedConvo(cid);
-			}
-		} else {
-			seedConvo(convoId);
+		if (convoId !== '*') {
+			ensureHighWaterSeeded(convoId);
 		}
 
-		onStatus('connected');
 		let closed = false;
 		let running = false;
 		let tickCount = 0;
 		let ws: WebSocket | null = null;
+		let wsOpen = false;
+		let disconnectReported = false;
 		const pendingFrames: Array<{ raw: string; bytes: number }> = [];
 		let queuedBytes = 0;
 		let drainingWs = false;
+
+		const reportDisconnect = (type: 'disconnected' | 'error', reason: string) => {
+			if (closed || unifiedClient !== client || disconnectReported) return;
+			disconnectReported = true;
+			wsOpen = false;
+			onStatus({ type, reason });
+		};
 
 		const triggerCatchupSync = () => {
 			if (closed || running || unifiedClient !== client) return;
@@ -1111,13 +1151,22 @@ const api = {
 
 		const emitUnseenMessages = (targetIds: string[]) => {
 			for (const cid of targetIds) {
+				let highWater = localHighWaterSeq.get(cid) ?? roomHighWaterSeq.get(cid) ?? 0;
 				const rows = (plain(client.listMessages(cid, null, 20)) as unknown[]) ?? [];
 				const ordered = rows
 					.map((r) => mapMessageRowToUi(r, true))
 					.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 				for (const msg of ordered) {
 					const key = `${cid}:${msg.id}`;
-					if (msg.id && !seenIds.has(key)) {
+					if (!msg.id) continue;
+					if (msg.sequenceNumber > 0) {
+						if (msg.sequenceNumber <= highWater || seenIds.has(key)) continue;
+						highWater = msg.sequenceNumber;
+						localHighWaterSeq.set(cid, highWater);
+						recordRoomHighWaterSeq(cid, highWater);
+						seenIds.add(key);
+						onMessage(msg);
+					} else if (!seenIds.has(key)) {
 						seenIds.add(key);
 						onMessage(msg);
 					}
@@ -1136,38 +1185,73 @@ const api = {
 					emitUnseenMessages(rooms.map((room) => room.conversation_id).filter(Boolean));
 				}
 			} finally {
-				onEvent({ type: 'messagesChanged' });
+				onEvent(
+					changedId ? { type: 'messagesChanged', conversationId: changedId } : { type: 'messagesChanged' }
+				);
 			}
 		};
 
 		// Connect live `subscribeEvents` WebSocket (`WP-1` 0-RTT inline push) when available,
-		// keeping the periodic delta sync below as a resilient fallback.
+		// keeping the periodic delta sync below as a resilient fallback during outages.
 		const dynStreamClient = unifiedClient as unknown as {
 			prepareSubscriptionTicket?: () => Promise<unknown>;
 			ingestLiveEvent?: (raw: string) => Promise<unknown>;
 		};
-		if (
+		const canLiveStream =
 			typeof WebSocket !== 'undefined' &&
 			hasLiveAuth() &&
 			typeof dynStreamClient.prepareSubscriptionTicket === 'function' &&
-			typeof dynStreamClient.ingestLiveEvent === 'function'
-		) {
+			typeof dynStreamClient.ingestLiveEvent === 'function';
+
+		if (canLiveStream) {
+			onStatus('connecting');
 			void dynStreamClient
-				.prepareSubscriptionTicket()
+				.prepareSubscriptionTicket!()
 				.then((rawTicket) => {
 					if (closed || unifiedClient !== client) return;
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					const ticketObj = plain(rawTicket) as any;
 					const endpoint = String(ticketObj?.endpoint ?? '');
 					const ticket = String(ticketObj?.ticket ?? '');
-					if (!endpoint || !ticket) return;
-					const url = new URL(endpoint);
-					url.searchParams.set('ticket', ticket);
-					if (typeof ticketObj?.eventCursor === 'string' && ticketObj.eventCursor) {
-						url.searchParams.set('cursor', ticketObj.eventCursor);
+					if (!endpoint || !ticket) {
+						reportDisconnect('error', 'Subscription ticket missing endpoint or token');
+						return;
 					}
-					const socket = new WebSocket(url.toString());
+					let socket: WebSocket;
+					try {
+						const url = new URL(endpoint);
+						url.searchParams.set('ticket', ticket);
+						if (typeof ticketObj?.eventCursor === 'string' && ticketObj.eventCursor) {
+							url.searchParams.set('cursor', ticketObj.eventCursor);
+						}
+						socket = new WebSocket(url.toString());
+					} catch (err) {
+						reportDisconnect(
+							'error',
+							err instanceof Error ? err.message : String(err || 'Failed to open WebSocket')
+						);
+						return;
+					}
 					ws = socket;
+					socket.onopen = () => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						wsOpen = true;
+						disconnectReported = false;
+						onStatus('connected');
+					};
+					socket.onerror = () => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						wsOpen = false;
+						reportDisconnect('error', 'WebSocket connection error');
+					};
+					socket.onclose = (ev) => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						ws = null;
+						wsOpen = false;
+						const reason =
+							ev?.reason || (ev?.code ? `WebSocket closed (${ev.code})` : 'WebSocket closed');
+						reportDisconnect('disconnected', reason);
+					};
 					socket.onmessage = (ev) => {
 						if (closed || ws !== socket || typeof ev.data !== 'string') return;
 						const rawFrame = ev.data;
@@ -1183,6 +1267,7 @@ const api = {
 						) {
 							pendingFrames.length = 0;
 							queuedBytes = 0;
+							wsOpen = false;
 							if (ws === socket) {
 								ws = null;
 							}
@@ -1192,6 +1277,7 @@ const api = {
 								// Ignore WebSocket close error
 							}
 							triggerCatchupSync();
+							reportDisconnect('disconnected', 'Live event buffer exceeded');
 							return;
 						}
 						pendingFrames.push({ raw: rawFrame, bytes: frameBytes });
@@ -1199,13 +1285,19 @@ const api = {
 						void drainLiveFrames();
 					};
 				})
-				.catch(() => {
-					// Mock or offline environments without `getSubscriptionTicket` rely on the sync timer.
+				.catch((err) => {
+					if (closed || unifiedClient !== client) return;
+					const reason =
+						err instanceof Error ? err.message : String(err || 'Subscription ticket request failed');
+					reportDisconnect('error', reason);
 				});
+		} else {
+			// Offline, mock, or demo environments without live WebSocket auth rely on the fallback timer.
+			onStatus('connected');
 		}
 
 		const timer = setInterval(async () => {
-			if (closed || running || unifiedClient !== client) return;
+			if (closed || running || wsOpen || unifiedClient !== client) return;
 			running = true;
 			tickCount += 1;
 			try {
@@ -1221,18 +1313,25 @@ const api = {
 		subscriptions.set(convoId, {
 			client,
 			storageChanged,
+			isWsOpen: () => !closed && wsOpen,
 			close() {
 				closed = true;
+				wsOpen = false;
 				pendingFrames.length = 0;
 				queuedBytes = 0;
 				clearInterval(timer);
 				if (ws) {
+					const socket = ws;
+					ws = null;
+					socket.onopen = null;
+					socket.onerror = null;
+					socket.onclose = null;
+					socket.onmessage = null;
 					try {
-						ws.close();
+						socket.close();
 					} catch {
 						// Ignore WebSocket close error
 					}
-					ws = null;
 				}
 			}
 		});
@@ -1874,6 +1973,11 @@ const api = {
 	closeUnifiedClient: () =>
 		clientLifecycle(async () => {
 			await wasmReady;
+			for (const sub of subscriptions.values()) {
+				sub.close();
+			}
+			subscriptions.clear();
+			resetReadStateWatermarks();
 			if (unifiedClient) {
 				unifiedClient.close();
 				unifiedClient = null;

@@ -24,6 +24,7 @@
 		toggleSidebar,
 		ui
 	} from '#lib/stores/ui.ts';
+	import { focusSkipLinkTarget } from '#lib/skip-link.ts';
 	import * as api from '#lib/wasm.ts';
 	import { isTauri } from '#lib/wasm.ts';
 
@@ -279,14 +280,18 @@
 		releaseTabLock?.();
 		releaseTabLock = undefined;
 	});
+	function handleSkipLinkClick(event: MouseEvent) {
+		if (typeof document === 'undefined') return;
+		focusSkipLinkTarget(document, event);
+	}
 </script>
 
-<a href="#main-thread" class="skip-link">Skip to content</a>
+<a href="#main-thread" class="skip-link" onclick={handleSkipLinkClick}>Skip to content</a>
 <LiveAnnouncer />
 <ToastHost />
 
 {#if initError}
-	<main id="main-thread" class="status-shell">
+	<main id="main-thread" tabindex="-1" class="status-shell">
 		<section class="status-card" aria-labelledby="init-error-heading">
 			<span class="status-icon squircle" aria-hidden="true">
 				<Icon name="shield-alert" size={26} />
@@ -316,14 +321,14 @@
 {:else if tabLockStatus === 'blocked'}
 	<TabBlockedMessage />
 {:else if tabLockStatus === 'acquiring'}
-	<main id="main-thread" class="status-shell" role="status" aria-live="polite">
-		<div class="acquiring-state">
+	<main id="main-thread" tabindex="-1" class="status-shell">
+		<div class="acquiring-state" role="status" aria-live="polite">
 			<progress class="catmos-progress acquiring-progress" aria-label="Preparing secure storage"></progress>
 			<p class="acquiring-label">Preparing secure storage...</p>
 		</div>
 	</main>
 {:else if isSettingsRoute}
-	<main id="main-thread" class="subroute-shell">
+	<main id="main-thread" tabindex="-1" class="subroute-shell">
 		{@render children()}
 	</main>
 {:else}

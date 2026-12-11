@@ -3,8 +3,8 @@
 	import { TAB_WAITING_MESSAGE } from '#lib/tab-lock.ts';
 </script>
 
-<main id="main-thread" class="tab-blocked-shell" role="status" aria-live="polite">
-	<section class="tab-blocked-panel" aria-labelledby="tab-blocked-heading">
+<main id="main-thread" tabindex="-1" class="tab-blocked-shell">
+	<section class="tab-blocked-panel" role="status" aria-live="polite" aria-labelledby="tab-blocked-heading">
 		<span class="tab-blocked-icon squircle" aria-hidden="true">
 			<Icon name="lock" size={26} />
 		</span>

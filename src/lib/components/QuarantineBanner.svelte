@@ -168,12 +168,13 @@
 <dialog
 	bind:this={resetDialog}
 	class="catmos-dialog reset-dialog"
+	aria-labelledby="quarantine-reset-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
 >
 	<div class="dialog-inner">
-		<h1 class="dialog-title">Reset this conversation?</h1>
+		<h1 id="quarantine-reset-title" class="dialog-title">Reset this conversation?</h1>
 		<p class="dialog-description">
 			Resetting creates a new encrypted epoch for all current members so messaging can resume.
 			Previous messages remain in your local history.

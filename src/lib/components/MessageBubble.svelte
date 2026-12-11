@@ -967,13 +967,13 @@
 	}
 
 	.bubble.own .link-card {
-		background: rgba(255, 255, 255, 0.14);
+		background: var(--own-embed-bg);
 		border-color: rgba(255, 255, 255, 0.24);
 		color: var(--text-on-bubble-own);
 	}
 
 	.bubble.own .link-card:hover {
-		background: rgba(255, 255, 255, 0.22);
+		background: var(--own-embed-bg-hover);
 		border-color: rgba(255, 255, 255, 0.36);
 	}
 
@@ -1059,12 +1059,12 @@
 	}
 
 	.bubble.own .reply-quote {
-		background: rgba(255, 255, 255, 0.16);
+		background: var(--own-embed-bg);
 		border-inline-start-color: var(--text-on-bubble-own);
 	}
 
 	.bubble.own .reply-quote:hover {
-		background: rgba(255, 255, 255, 0.24);
+		background: var(--own-embed-bg-hover);
 	}
 
 	.reply-quote-sender {

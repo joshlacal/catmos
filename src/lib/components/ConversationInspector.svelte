@@ -1294,6 +1294,7 @@
 	<dialog
 		bind:this={drawerDialog}
 		class="catmos-dialog catmos-dialog--drawer inspector-drawer"
+		aria-label="Conversation details"
 		closedby="any"
 		use:useDialogLightDismiss
 		onclose={handleDrawerClose}
@@ -1306,12 +1307,13 @@
 <dialog
 	bind:this={confirmDialog}
 	class="catmos-dialog modal-dialog"
+	aria-labelledby="inspector-confirm-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleConfirmDialogClose}
 >
 	<div class="modal-inner">
-		<h1 class="modal-title">{confirmCopy.title}</h1>
+		<h1 id="inspector-confirm-title" class="modal-title">{confirmCopy.title}</h1>
 		<p class="modal-description">{confirmCopy.description}</p>
 
 		{#if confirmBusy}
@@ -1354,12 +1356,13 @@
 <dialog
 	bind:this={reportDialog}
 	class="catmos-dialog modal-dialog"
+	aria-labelledby="inspector-report-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleReportDialogClose}
 >
 	<form class="modal-inner" onsubmit={submitReportSpam}>
-		<h1 class="modal-title">Report spam</h1>
+		<h1 id="inspector-report-title" class="modal-title">Report spam</h1>
 		<p class="modal-description">
 			Report <strong>{reportTarget?.name ?? 'this account'}</strong> for spam in this
 			conversation.
@@ -1406,13 +1409,14 @@
 <dialog
 	bind:this={addMembersDialog}
 	class="catmos-dialog modal-dialog add-members-dialog"
+	aria-labelledby="inspector-add-members-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleAddMembersClose}
 >
 	<form class="modal-inner" onsubmit={handleAddMembersSubmit}>
 		<div class="modal-header">
-			<h1 class="modal-title">Add members</h1>
+			<h1 id="inspector-add-members-title" class="modal-title">Add members</h1>
 			<button
 				type="button"
 				class="close-btn"
@@ -1428,11 +1432,14 @@
 			Search Bluesky accounts to add to this encrypted group.
 		</p>
 
-		<UserSearch
-			bind:selected={addMemberSelection}
-			inputId="inspector-add-members-search"
-			excludeDids={existingMemberDids}
-		/>
+		<div class="field-group">
+			<label class="field-label" for="inspector-add-members-search">Members to add</label>
+			<UserSearch
+				bind:selected={addMemberSelection}
+				inputId="inspector-add-members-search"
+				excludeDids={existingMemberDids}
+			/>
+		</div>
 
 		{#if addMembersError}
 			<div class="modal-error" role="alert">

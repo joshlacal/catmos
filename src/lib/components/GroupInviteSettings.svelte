@@ -1276,7 +1276,7 @@
 		block-size: 1.35rem;
 		padding: 0 0.35rem;
 		border-radius: var(--radius-full);
-		background: var(--accent);
+		background: var(--accent-fill);
 		color: var(--text-on-accent);
 		font-size: 0.72rem;
 		font-weight: 700;
