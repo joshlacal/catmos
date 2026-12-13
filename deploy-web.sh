@@ -44,7 +44,11 @@ npm run build
 repo_head() {
     local repo="$1"
     if [ -d "$repo/.jj" ]; then
-        jj --no-pager --ignore-working-copy -R "$repo" log -r 'if(empty & !merges(), @-, @)' --no-graph -T 'commit_id'
+        if [ -z "$(jj --no-pager --ignore-working-copy -R "$repo" diff --summary)" ]; then
+            jj --no-pager --ignore-working-copy -R "$repo" log -r '@-' --no-graph -T 'commit_id'
+        else
+            jj --no-pager --ignore-working-copy -R "$repo" log -r '@' --no-graph -T 'commit_id'
+        fi
     else
         git -C "$repo" rev-parse HEAD
     fi
