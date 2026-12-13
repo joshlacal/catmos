@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import { isTauri } from '#lib/wasm.ts';
+	import { isTauri, listOwnBlocks } from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { shortDid } from '#lib/stores/profiles.ts';
+	import { unblockUser } from '#lib/stores/conversations.ts';
+	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import {
 		preferences,
 		systemPrefersDark,
@@ -57,6 +58,59 @@
 	let showResetConfirm = $state(false);
 	let resetting = $state(false);
 	let resetError = $state('');
+
+	let blockedDids = $state<string[]>([]);
+	let blocksLoading = $state(false);
+	let blocksError = $state('');
+	let unblockingDid = $state<string | null>(null);
+	let loadBlocksSeq = 0;
+
+	async function loadBlockedAccounts() {
+		const seq = ++loadBlocksSeq;
+		blocksLoading = true;
+		blocksError = '';
+		try {
+			const set = await listOwnBlocks();
+			if (seq !== loadBlocksSeq) return;
+			const dids = Array.from(set)
+				.map((d) => stripDidFragment(d) || d.trim())
+				.filter(Boolean);
+			const unique = Array.from(new Set(dids)).sort();
+			blockedDids = unique;
+			if (unique.length > 0) {
+				profiles.resolveProfiles(unique);
+			}
+		} catch (err) {
+			if (seq !== loadBlocksSeq) return;
+			blocksError = err instanceof Error ? err.message : 'Could not load blocked accounts.';
+		} finally {
+			if (seq === loadBlocksSeq) {
+				blocksLoading = false;
+			}
+		}
+	}
+
+	async function handleUnblock(targetDid: string) {
+		if (unblockingDid) return;
+		const label = resolveProfileName($profiles.cache, targetDid);
+		unblockingDid = targetDid;
+		blocksError = '';
+		try {
+			await unblockUser(targetDid);
+			blockedDids = blockedDids.filter((did) => did !== targetDid);
+			showToast({ message: `Unblocked ${label}.`, tone: 'info' });
+		} catch (err) {
+			blocksError = err instanceof Error ? err.message : 'Could not unblock account.';
+		} finally {
+			unblockingDid = null;
+		}
+	}
+
+	$effect(() => {
+		if (open && activeTab === 'account' && $auth.user) {
+			void loadBlockedAccounts();
+		}
+	});
 
 	const isMac =
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
@@ -548,6 +602,68 @@
 						</div>
 					</div>
 
+					<div class="labyrinth-section">
+						<div class="blocked-header">
+							<div class="danger-text-block">
+								<span class="setting-title">Blocked accounts</span>
+								<span class="setting-desc">
+									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record without rejoining left conversations.
+								</span>
+							</div>
+							<button
+								type="button"
+								class="catmos-btn-secondary copy-btn"
+								disabled={blocksLoading || unblockingDid !== null}
+								onclick={() => void loadBlockedAccounts()}
+							>
+								{blocksLoading ? 'Loading…' : 'Refresh'}
+							</button>
+						</div>
+
+						{#if blocksError}
+							<p class="blocked-error" role="alert">{blocksError}</p>
+						{/if}
+
+						{#if blocksLoading && blockedDids.length === 0}
+							<p class="blocked-empty">Loading blocked accounts…</p>
+						{:else if blockedDids.length === 0}
+							<p class="blocked-empty">No blocked accounts.</p>
+						{:else}
+							<ul class="blocked-list" aria-label="Blocked accounts">
+								{#each blockedDids as did (did)}
+									{@const profile = $profiles.cache.get(did)}
+									{@const name = resolveProfileName($profiles.cache, did)}
+									{@const handle =
+										profile?.handle && !profile.handle.startsWith('did:')
+											? `@${profile.handle.replace(/^@/, '')}`
+											: shortDid(did)}
+									<li class="blocked-row">
+										<div class="blocked-identity">
+											<Avatar
+												src={profile?.avatar ?? null}
+												name={name}
+												id={did}
+												size={32}
+											/>
+											<div class="blocked-meta">
+												<span class="blocked-name">{name}</span>
+												<span class="blocked-handle">{handle}</span>
+											</div>
+										</div>
+										<button
+											type="button"
+											class="catmos-btn-secondary copy-btn"
+											disabled={unblockingDid === did}
+											onclick={() => void handleUnblock(did)}
+										>
+											{unblockingDid === did ? 'Unblocking…' : 'Unblock'}
+										</button>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</div>
+
 					<div class="danger-section">
 						<div class="danger-text-block">
 							<span class="setting-title">Encrypted account data</span>
@@ -992,6 +1108,76 @@
 		gap: var(--space-3);
 		padding-block-end: var(--space-4);
 		border-block-end: 1px solid var(--border);
+	}
+
+	.blocked-header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: var(--space-3);
+		flex-wrap: wrap;
+	}
+
+	.blocked-empty {
+		margin: 0;
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
+
+	.blocked-error {
+		margin: 0;
+		font-size: var(--text-sm);
+		color: var(--danger);
+	}
+
+	.blocked-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.blocked-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+	}
+
+	.blocked-identity {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		min-inline-size: 0;
+	}
+
+	.blocked-meta {
+		display: flex;
+		flex-direction: column;
+		min-inline-size: 0;
+	}
+
+	.blocked-name {
+		font-size: var(--text-body);
+		font-weight: 600;
+		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.blocked-handle {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.danger-section {

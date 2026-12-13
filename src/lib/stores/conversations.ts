@@ -3,7 +3,7 @@ import type { Conversation } from '#lib/tauri.ts';
 import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
-import { createBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
 import { inviteLinksUi } from './invite-links.ts';
 
@@ -285,6 +285,14 @@ export async function blockAndLeave(targetDid: string): Promise<string[]> {
 		}
 	}
 	return leftIds;
+}
+
+export async function unblockUser(targetDid: string): Promise<number> {
+	const bare = stripDidFragment(targetDid) || targetDid.trim();
+	if (!bare) {
+		throw new Error('Invalid target DID');
+	}
+	return deleteBlock(bare);
 }
 
 export async function reconcileBlockedConversations(): Promise<number> {

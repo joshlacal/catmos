@@ -44,13 +44,14 @@ const PDS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Permissions beyond the set Encrypted Chat itself checks for
 /// (`catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES`).
-const EXTRA_SCOPES: [&str; 2] = [
+const EXTRA_SCOPES: [&str; 3] = [
     "repo:blue.catbird.chat.declaration?action=create&action=update",
     "repo:app.bsky.graph.block?action=create",
+    "repo:app.bsky.graph.block?action=delete",
 ];
 
 /// The whole scope Catmos asks for at sign-in. `static/oauth/client-metadata.json`
-/// declares these scopes and the separate block removal permission used by the CLI.
+/// declares these exact scopes.
 pub(crate) fn oauth_scope(delivery_service_did: &str) -> String {
     let mut scopes: Vec<String> = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
@@ -556,8 +557,8 @@ mod tests {
             .split_whitespace()
             .collect();
         let requested = oauth_scope(HOME_DS);
-        let mut expected: std::collections::BTreeSet<_> = requested.split_whitespace().collect();
-        assert!(expected.insert("repo:app.bsky.graph.block?action=delete"));
+        let expected: std::collections::BTreeSet<_> = requested.split_whitespace().collect();
+        assert!(expected.contains("repo:app.bsky.graph.block?action=delete"));
         assert_eq!(declared, expected);
         assert_eq!(metadata["client_id"], DEFAULT_CLIENT_ID);
         assert!(metadata["redirect_uris"]

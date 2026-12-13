@@ -545,3 +545,15 @@ export async function listOwnJoinRequests(
 ): Promise<OwnJoinRequestInfo[]> {
 	return invoke('list_own_join_requests', { includeResolved });
 }
+
+export async function createBlock(subjectDid: string): Promise<string> {
+	return invoke('create_block', { subjectDid });
+}
+
+export async function deleteBlock(subjectDid: string): Promise<number> {
+	return invoke('delete_block', { subjectDid });
+}
+
+export async function listOwnBlocks(): Promise<string[]> {
+	return invoke('list_own_blocks');
+}

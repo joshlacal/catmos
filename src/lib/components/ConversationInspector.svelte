@@ -13,6 +13,7 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
+		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
 		reportSpam,
@@ -34,7 +35,8 @@
 	import {
 		affectedConversationsFor,
 		blockAndLeave,
-		conversations
+		conversations,
+		unblockUser
 	} from '#lib/stores/conversations.ts';
 	import { quarantine, quarantineReasonCopy } from '#lib/stores/quarantine.ts';
 	import { preferences, toggleMute, togglePin } from '#lib/stores/preferences.ts';
@@ -76,6 +78,7 @@
 		| 'demote'
 		| 'remove'
 		| 'block'
+		| 'unblock'
 		| 'leave'
 		| 'reset-encryption';
 
@@ -104,6 +107,24 @@
 	let membersError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let processingDid = $state<string | null>(null);
+	let blockedSet = $state<Set<string>>(new Set());
+	let loadBlocksSeq = 0;
+
+	async function refreshBlockedSet() {
+		const seq = ++loadBlocksSeq;
+		try {
+			const raw = await listOwnBlocks();
+			if (seq !== loadBlocksSeq) return;
+			const normalized = new Set<string>();
+			for (const did of raw) {
+				const bare = stripDidFragment(did) || did.trim();
+				if (bare) normalized.add(bare);
+			}
+			blockedSet = normalized;
+		} catch {
+			// Best-effort block status indicator; actions still execute directly against PDS.
+		}
+	}
 
 	// Group metadata inline editing state
 	let editingMetadata = $state(false);
@@ -314,6 +335,10 @@
 		}
 		if (addMembersDialog?.open && !addingMembers) {
 			closeWithReset(addMembersDialog);
+		}
+
+		if (open) {
+			void refreshBlockedSet();
 		}
 
 		if (isGroup && convoId && !conversation.awaitingLeaf) {
@@ -552,6 +577,13 @@
 					danger: true
 				};
 			}
+			case 'unblock':
+				return {
+					title: `Unblock ${item.name}?`,
+					description: `Removes your Bluesky block record for ${item.name}. Conversations you previously left will not rejoin automatically.`,
+					actionLabel: 'Unblock user',
+					danger: false
+				};
 			case 'leave':
 				return {
 					title: conversation.isGroup ? 'Leave this group?' : 'Leave this conversation?',
@@ -603,6 +635,9 @@
 				showToast({ message: `${name} was removed from the group.`, tone: 'info' });
 			} else if (kind === 'block' && targetDid) {
 				const leftIds = await blockAndLeave(targetDid);
+				const nextBlocked = new Set(blockedSet);
+				nextBlocked.add(targetDid);
+				blockedSet = nextBlocked;
 				closeWithReset(confirmDialog, 'confirmed');
 				showToast({ message: `Blocked ${name}.`, tone: 'info' });
 				if (leftIds.includes(targetConvoId)) {
@@ -611,6 +646,13 @@
 				} else if (conversation.isGroup) {
 					await loadMembers(targetConvoId);
 				}
+			} else if (kind === 'unblock' && targetDid) {
+				await unblockUser(targetDid);
+				const nextBlocked = new Set(blockedSet);
+				nextBlocked.delete(targetDid);
+				blockedSet = nextBlocked;
+				closeWithReset(confirmDialog, 'confirmed');
+				showToast({ message: `Unblocked ${name}.`, tone: 'info' });
 			} else if (kind === 'leave') {
 				await conversations.leaveConversation(targetConvoId);
 				closeWithReset(confirmDialog, 'confirmed');
@@ -1088,6 +1130,7 @@
 							{@const subtitle = memberSubtitle(member)}
 							{@const memberIsAdmin = isAdminRole(member.role)}
 							{@const isSelf = isSameAccountDid(member.did, myDid)}
+							{@const memberBlocked = blockedSet.has(accountDid || member.did)}
 							{@const popoverId = `inspector-member-menu-${isModal ? 'modal' : 'aside'}-${idx}`}
 							{@const anchorName = `--inspector-member-${isModal ? 'modal' : 'aside'}-${idx}`}
 							<li class="member-row">
@@ -1183,11 +1226,12 @@
 										{/if}
 										<button
 											type="button"
-											class="menu-item menu-item--danger"
+											class="menu-item"
+											class:menu-item--danger={!memberBlocked}
 											onclick={() =>
 												openConfirm(
 													{
-														kind: 'block',
+														kind: memberBlocked ? 'unblock' : 'block',
 														did: member.did,
 														name: displayName
 													},
@@ -1195,7 +1239,7 @@
 												)}
 										>
 											<Icon name="ban" size={16} />
-											<span>Block user</span>
+											<span>{memberBlocked ? 'Unblock user' : 'Block user'}</span>
 										</button>
 										<button
 											type="button"
@@ -1241,18 +1285,21 @@
 
 			<div class="danger-actions">
 				{#if !conversation.isGroup && otherDmDid}
+					{@const dmPeerBlocked = blockedSet.has(stripDidFragment(otherDmDid) || otherDmDid)}
 					<button
 						type="button"
 						class="danger-row-btn"
 						onclick={() =>
 							openConfirm({
-								kind: 'block',
+								kind: dmPeerBlocked ? 'unblock' : 'block',
 								did: otherDmDid,
 								name: resolvedTitle
 							})}
 					>
 						<Icon name="ban" size={16} />
-						<span class="danger-row-label">Block {resolvedTitle}</span>
+						<span class="danger-row-label"
+							>{dmPeerBlocked ? `Unblock ${resolvedTitle}` : `Block ${resolvedTitle}`}</span
+						>
 					</button>
 
 					<button

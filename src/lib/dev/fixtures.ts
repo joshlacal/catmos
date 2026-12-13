@@ -996,6 +996,8 @@ export function createDemoWorkerFactory(
 				payload = { records: [] };
 			} else if (path.includes('com.atproto.repo.createRecord')) {
 				payload = { uri: `at://${dataset.user.did}/app.bsky.graph.block/demo` };
+			} else if (path.includes('com.atproto.repo.deleteRecord')) {
+				payload = {};
 			}
 			return {
 				status: 200,

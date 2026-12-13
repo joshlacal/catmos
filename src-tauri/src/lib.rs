@@ -184,6 +184,7 @@ pub fn run() {
             commands::reset_group,
             commands::republish_group_metadata,
             commands::create_block,
+            commands::delete_block,
             commands::list_own_blocks,
             commands::get_quarantine_state,
             commands::confirm_manual_reset,

@@ -242,6 +242,9 @@ function installDemoFetchInterceptor(
 			if (parsed.pathname.endsWith('/com.atproto.repo.createRecord')) {
 				return jsonResponse({ uri: `at://${dataset.user.did}/app.bsky.graph.block/demo` });
 			}
+			if (parsed.pathname.endsWith('/com.atproto.repo.deleteRecord')) {
+				return jsonResponse({});
+			}
 			if (parsed.pathname.endsWith('/com.atproto.server.getServiceAuth')) {
 				return jsonResponse({ token: 'demo-service-auth-jwt' });
 			}

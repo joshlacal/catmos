@@ -2188,6 +2188,20 @@ pub async fn republish_group_metadata(
 
 const BLOCK_COLLECTION: &str = "app.bsky.graph.block";
 
+fn extract_block_record_key(uri: &str) -> Result<petrel_core::RecordKey, String> {
+    let trimmed = uri.trim();
+    let (prefix, rkey_raw) = trimmed
+        .rsplit_once('/')
+        .ok_or_else(|| format!("invalid block record URI: {trimmed}"))?;
+    let expected_suffix = format!("/{BLOCK_COLLECTION}");
+    if !prefix.starts_with("at://") || !prefix.ends_with(&expected_suffix) || rkey_raw.is_empty() {
+        return Err(format!("invalid block record URI: {trimmed}"));
+    }
+    rkey_raw
+        .parse::<petrel_core::RecordKey>()
+        .map_err(|e| format!("invalid block record key `{rkey_raw}`: {e}"))
+}
+
 #[tauri::command]
 pub async fn create_block(
     state: State<'_, AppState>,
@@ -2256,6 +2270,89 @@ pub async fn list_own_blocks(state: State<'_, AppState>) -> Result<Vec<String>, 
     }
 
     Ok(blocked)
+}
+
+#[tauri::command]
+pub async fn delete_block(
+    state: State<'_, AppState>,
+    subject_did: String,
+) -> Result<usize, String> {
+    use petrel_api::generated::com::atproto::repo::delete_record::{
+        DeleteRecord, Input as DeleteInput,
+    };
+    use petrel_api::generated::com::atproto::repo::list_records::{ListRecords, Parameters};
+
+    let target_bare = subject_did
+        .trim()
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let _ = crate::auth::parse_did(&target_bare)?;
+
+    let (auth, did) = require_session(&state)?;
+    let client = auth.pds_client(&did)?;
+    let repo = petrel_core::AtIdentifier::Did(crate::auth::parse_did(&did)?);
+    let collection: petrel_core::Nsid = BLOCK_COLLECTION
+        .parse()
+        .map_err(|_| "invalid collection".to_string())?;
+
+    let mut matched_rkeys: Vec<petrel_core::RecordKey> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _page in 0..1000 {
+        let mut parameters = Parameters::new(repo.clone(), collection.clone());
+        parameters.limit = 100;
+        parameters.cursor = cursor.clone();
+        let page = client
+            .send::<ListRecords>(parameters, (), &CallOptions::default())
+            .await
+            .map_err(|e| format!("deleteBlock listRecords failed: {e}"))?;
+
+        let record_count = page.records.len();
+        for record in page.records {
+            if let petrel_core::Value::Object(mut fields) = record.value {
+                if let Some(petrel_core::Value::String(subject)) = fields.remove("subject") {
+                    let subj_bare = subject.trim().split('#').next().unwrap_or("").trim();
+                    if subj_bare == target_bare {
+                        matched_rkeys.push(extract_block_record_key(&record.uri.to_string())?);
+                    }
+                }
+            }
+        }
+        if page.cursor.is_none() || record_count == 0 || page.cursor == cursor {
+            break;
+        }
+        cursor = page.cursor;
+    }
+
+    if matched_rkeys.is_empty() {
+        return Ok(0);
+    }
+
+    let total = matched_rkeys.len();
+    let mut deleted = 0usize;
+    let mut last_error: Option<String> = None;
+    for rkey in matched_rkeys {
+        let input = DeleteInput::new(repo.clone(), collection.clone(), rkey);
+        match client
+            .send::<DeleteRecord>((), input, &CallOptions::default())
+            .await
+        {
+            Ok(_) => deleted += 1,
+            Err(e) => {
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    if let Some(err) = last_error {
+        return Err(format!(
+            "deleteBlock removed {deleted} of {total} block records: {err}. If your session was authorized before unblock permissions were added, sign out and sign back in."
+        ));
+    }
+
+    Ok(deleted)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

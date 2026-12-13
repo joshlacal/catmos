@@ -41,22 +41,37 @@ export NODE_ENV=production
 export CATBIRD_BRAND_TOKENS="${CATBIRD_BRAND_TOKENS:-$PARENT_DIR/docs/brand/tokens/Catbird.pkl}"
 npm run build
 
-CATMOS_HEAD="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
-MLS_WEB_REV="$(git -C "$PARENT_DIR/catbird-mls-web" rev-parse HEAD)"
+repo_head() {
+    local repo="$1"
+    if [ -d "$repo/.jj" ]; then
+        jj --no-pager --ignore-working-copy -R "$repo" log -r 'if(empty & !merges(), @-, @)' --no-graph -T 'commit_id'
+    else
+        git -C "$repo" rev-parse HEAD
+    fi
+}
+
+CATMOS_HEAD="$(repo_head "$SCRIPT_DIR")"
+MLS_WEB_REV="$(repo_head "$PARENT_DIR/catbird-mls-web")"
 WASM_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web_bg.wasm" | awk '{print $1}')"
 WASM_JS_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web.js" | awk '{print $1}')"
 
-python3 - "$SAFE_LINK/build/deploy-provenance.json" "$CATMOS_HEAD" "$MLS_WEB_REV" "$WASM_SHA256" "$WASM_JS_SHA256" <<'PY'
+python3 - "$SAFE_LINK/build/deploy-provenance.json" "$SCRIPT_DIR/scripts/qualified-inputs.json" "$CATMOS_HEAD" "$MLS_WEB_REV" "$WASM_SHA256" "$WASM_JS_SHA256" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-out_path, catmos_head, mls_web_rev, wasm_sha256, wasm_js_sha256 = sys.argv[1:]
+out_path, pins_path, catmos_head, mls_web_rev, wasm_sha256, wasm_js_sha256 = sys.argv[1:]
+sources = json.loads(Path(pins_path).read_text()).get("sources", {})
 Path(out_path).write_text(
     json.dumps(
         {
             "catmosHead": catmos_head,
             "catbirdMlsWebRev": mls_web_rev,
+            "catbirdMlsRev": sources.get("catbird-mls"),
+            "labyrinthRev": sources.get("labyrinth"),
+            "petrelRev": sources.get("Petrel"),
+            "petrelCatbirdRev": sources.get("PetrelCatbird"),
+            "catbirdAtprotoRev": sources.get("catbird-atproto"),
             "wasmBgSha256": wasm_sha256,
             "wasmJsSha256": wasm_js_sha256,
         },

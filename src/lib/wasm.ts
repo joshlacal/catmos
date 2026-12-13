@@ -2148,6 +2148,10 @@ export async function reportSpam(
 // against the user's PDS with DPoP-bound OAuth credentials via Petrel.
 // ---------------------------------------------------------------------------
 
+import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+
+export { extractBlockRecordKey };
+
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
@@ -2233,6 +2237,28 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		cursor = data.cursor;
 	}
 	return blocked;
+}
+
+/**
+ * Remove all `app.bsky.graph.block` records authored by the authenticated user
+ * whose `subject` matches `targetDid`. Returns the count of deleted records.
+ */
+export async function deleteBlock(targetDid: string): Promise<number> {
+	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
+	if (!cleanTarget) throw new Error('Invalid target DID');
+	if (isTauri) {
+		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+	}
+	const saved = readBrowserAuth();
+	if (!saved) throw new Error('Not authenticated');
+	const w = getWorker();
+	const cfg = getBrowserOAuthConfig();
+	return deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg)
+	);
 }
 
 // ---------------------------------------------------------------------------
