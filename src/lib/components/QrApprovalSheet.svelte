@@ -3,12 +3,11 @@
 	 * MSC4108-style explicit QR approval confirmation sheet (`P2`).
 	 *
 	 * On the existing signed-in device:
-	 * - Displays the new device's OS/model label and whether the user's PDS AS supports
-	 *   optional 1-scan device delegation (`Swan` / RFC 8414 extension) or falls back to
-	 *   standard OAuth + encrypted backup handoff.
+	 * - Displays the new device's OS/model label for standard Bluesky OAuth + encrypted
+	 *   Partridge backup handoff.
 	 * - Requires the user to enter the **2-digit check code** displayed on the new device
-	 *   (derived from the hybrid ML-KEM-768 + X25519 transcript) AND perform OS confirmation
-	 *   (WebAuthn user-verification where supported) before releasing credentials.
+	 *   (derived from the hybrid ML-KEM-768 + X25519 transcript) AND explicitly confirm
+	 *   before releasing Partridge handoff artifacts.
 	 * - A check-code mismatch aborts immediately and deletes the rendezvous relay channel.
 	 */
 	import {
@@ -85,11 +84,7 @@
 				Approve {scanned.deviceLabel || 'new device'}?
 			</h3>
 			<p class="approval-sub">
-				{#if scanned.supportsDeviceDelegation}
-					Your server supports 1-scan QR sign-in. Confirming below grants an independent OAuth session and encrypted backup handoff.
-				{:else}
-					Your server uses standard Bluesky OAuth. Confirming below links your encrypted backup after the new device finishes sign-in.
-				{/if}
+				Confirming below sends your encrypted Partridge backup handoff after the new device finishes standard Bluesky OAuth sign-in.
 			</p>
 		</div>
 	</div>

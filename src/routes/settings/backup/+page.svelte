@@ -705,11 +705,9 @@
 		}
 	}
 
-	async function handleQrApproved(result: QrRendezvousConfirmView) {
+	async function handleQrApproved(_result: QrRendezvousConfirmView) {
 		scannedQrOffer = null;
-		statusBanner = result.delegatedOAuth
-			? 'New device approved with 1-scan QR sign-in and encrypted backup handoff.'
-			: 'New device approved. Encrypted backup handoff sent.';
+		statusBanner = 'New device approved. Encrypted backup handoff sent.';
 		if (activeDid) {
 			await refreshDeviceIdentityAndStatus(activeDid);
 		}

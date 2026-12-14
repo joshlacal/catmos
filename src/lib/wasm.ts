@@ -2484,7 +2484,6 @@ export interface QrRendezvousStartView {
 export interface QrRendezvousPollView {
 	stage: 'waiting' | 'check_code' | 'completed' | 'oauth_required' | 'expired';
 	checkCode?: string | null;
-	signedIn?: AuthState | null;
 	did?: string | null;
 	appHandoff?: PartridgeAppHandoffView | null;
 }
@@ -2494,11 +2493,9 @@ export interface QrRendezvousScannedView {
 	checkCode: string;
 	deviceLabel?: string | null;
 	requestedJkt: string;
-	supportsDeviceDelegation: boolean;
 }
 
 export interface QrRendezvousConfirmView {
-	delegatedOAuth: boolean;
 	channelUrl: string;
 }
 
@@ -3522,53 +3519,6 @@ export async function storeOwnAdmissionProof(did: string, proofJson: string): Pr
 	await w.storeOwnAdmissionProof(proofJson);
 }
 
-const DEVICE_DELEGATION_GRANT = 'urn:atproto:params:oauth:grant-type:device-delegation';
-
-/**
- * Probe the user's PDS Authorization Server `/.well-known/oauth-authorization-server`
- * for optional ATProto OAuth device-delegation support (`Swan` / RFC 8414 extension).
- */
-export async function probeAsDeviceDelegationSupport(pdsEndpoint?: string | null): Promise<boolean> {
-	if (isTauri) {
-		try {
-			return await tauriInvoke<boolean>('supports_device_delegation');
-		} catch {
-			return false;
-		}
-	}
-	const base = (pdsEndpoint ?? readBrowserAuth()?.pds ?? '').trim().replace(/\/+$/, '');
-	if (!base || (!base.startsWith('https://') && !base.startsWith('http://127.0.0.1') && !base.startsWith('http://localhost'))) {
-		return false;
-	}
-	try {
-		let asOrigin = base;
-		const prResp = await fetch(`${base}/.well-known/oauth-protected-resource`, {
-			headers: { Accept: 'application/json' }
-		});
-		if (prResp.ok) {
-			const pr = (await prResp.json()) as { authorization_servers?: string[] };
-			if (Array.isArray(pr.authorization_servers) && pr.authorization_servers[0]) {
-				asOrigin = pr.authorization_servers[0].replace(/\/+$/, '');
-			}
-		}
-		const asResp = await fetch(`${asOrigin}/.well-known/oauth-authorization-server`, {
-			headers: { Accept: 'application/json' }
-		});
-		if (!asResp.ok) return false;
-		const meta = (await asResp.json()) as {
-			atproto_device_delegation_endpoint?: unknown;
-			grant_types_supported?: unknown;
-		};
-		const ep = typeof meta.atproto_device_delegation_endpoint === 'string'
-			? meta.atproto_device_delegation_endpoint
-			: '';
-		const grants = Array.isArray(meta.grant_types_supported) ? meta.grant_types_supported : [];
-		return ep.startsWith('https://') && grants.includes(DEVICE_DELEGATION_GRANT);
-	} catch {
-		return false;
-	}
-}
-
 interface WebQrInitiatorSession {
 	channelUrl: string;
 	lastEtag: string;
@@ -3580,7 +3530,6 @@ interface WebQrResponderSession {
 	checkCode: string;
 	requestedJkt: string;
 	deviceLabel: string | null;
-	supportsDeviceDelegation: boolean;
 }
 
 let _webQrInitiator: WebQrInitiatorSession | null = null;
@@ -3698,9 +3647,20 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 	void fetch(current.channelUrl, { method: 'DELETE' }).catch(() => {});
 	const bundle = (await w.qrRendezvousFinishHandoff(body)) as {
 		did: string;
-		delegated_auth_code?: string | null;
 		app_handoff?: PartridgeAppHandoffView | null;
 	};
+	const signedInDid = readBrowserAuth()?.did;
+	if (signedInDid && normalizeAccountDid(signedInDid) === normalizeAccountDid(bundle.did)) {
+		if (bundle.app_handoff?.sibling_leaf_cert_json?.trim()) {
+			await storeOwnAdmissionProof(bundle.did, bundle.app_handoff.sibling_leaf_cert_json).catch(() => {});
+		}
+		return {
+			stage: 'completed',
+			checkCode: current.checkCode,
+			did: bundle.did,
+			appHandoff: bundle.app_handoff ?? null
+		};
+	}
 	return {
 		stage: 'oauth_required',
 		checkCode: current.checkCode,
@@ -3751,20 +3711,17 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 		await w.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error(`Could not accept QR offer (HTTP ${putResp.status}).`);
 	}
-	const supportsDelegation = await probeAsDeviceDelegationSupport();
 	_webQrResponder = {
 		channelUrl: parsed.r,
 		checkCode: scanned.checkCode,
 		requestedJkt: scanned.requestedJkt,
-		deviceLabel: scanned.deviceLabel,
-		supportsDeviceDelegation: supportsDelegation
+		deviceLabel: scanned.deviceLabel
 	};
 	return {
 		channelUrl: parsed.r,
 		checkCode: scanned.checkCode,
 		deviceLabel: scanned.deviceLabel,
-		requestedJkt: scanned.requestedJkt,
-		supportsDeviceDelegation: supportsDelegation
+		requestedJkt: scanned.requestedJkt
 	};
 }
 
@@ -3823,7 +3780,6 @@ export async function qrRendezvousConfirmHandoff(
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
-		delegatedOAuth: false,
 		channelUrl: active.channelUrl
 	};
 }

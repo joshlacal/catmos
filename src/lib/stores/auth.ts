@@ -312,13 +312,6 @@ function createAuthStore() {
 				throw e;
 			}
 		},
-		async completeDelegatedQrSignIn(user: AuthState) {
-			cleanupOAuthListeners();
-			await fetchOwnProfile(user);
-			syncUserScope(user);
-			set({ user, loading: false, error: null, waitingForOAuth: false });
-			startChatEnrollment(user);
-		},
 		setUser(user: AuthState) {
 			syncUserScope(user);
 			set({ user, loading: false, error: null, waitingForOAuth: false });

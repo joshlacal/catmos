@@ -61,11 +61,7 @@
 			if (res.stage === 'check_code' && res.checkCode) {
 				qrCheckCode = res.checkCode;
 				qrStatusNote = 'Confirm this 2-digit security code on your existing device to continue.';
-			} else if (res.stage === 'completed' && res.signedIn) {
-				stopQrPolling();
-				qrMode = false;
-				await auth.completeDelegatedQrSignIn(res.signedIn);
-			} else if (res.stage === 'oauth_required') {
+			} else if (res.stage === 'oauth_required' || res.stage === 'completed') {
 				stopQrPolling();
 				qrMode = false;
 				qrStatusNote = null;

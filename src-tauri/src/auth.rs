@@ -18,9 +18,8 @@ use http::{HeaderMap, Method, Response};
 use petrel::identity::{HickoryResolver, IdentityOptions, IdentityResolver};
 use petrel::net::{ReqwestTransport, SharedTransport};
 use petrel::oauth::{
-    ClientAuth, DeviceDelegationRequest, DeviceDelegationResponse, OAuthClient, OAuthConfig,
-    OAuthError, OAuthIdentityAdapter, OAuthIdentityResolver, OAuthStartOptions, OAuthTarget,
-    PendingOAuthFlow, PreparedDeviceDelegationKey, RedeemDeviceDelegationOptions,
+    ClientAuth, OAuthClient, OAuthConfig, OAuthError, OAuthIdentityAdapter, OAuthIdentityResolver,
+    OAuthStartOptions, OAuthTarget, PendingOAuthFlow,
 };
 use petrel::service_auth::ServiceRef;
 use petrel::storage::{FileSecretStore, SessionStore, StoreError};
@@ -250,94 +249,6 @@ impl DesktopAuth {
 
     pub(crate) fn client_id(&self) -> &str {
         &self.client_id
-    }
-
-    /// Generate a fresh pre-login ephemeral DPoP keypair in Petrel's key store
-    /// for P2 QR-assisted device-delegated sign-in.
-    pub(crate) async fn prepare_device_delegation_key(
-        &self,
-    ) -> Result<PreparedDeviceDelegationKey, String> {
-        self.client
-            .prepare_device_delegation_key()
-            .await
-            .map_err(|e| format!("Could not prepare device delegation key: {e}"))
-    }
-
-    /// Discard an unused pre-login DPoP key if the user cancels QR sign-in.
-    pub(crate) async fn discard_device_delegation_key(
-        &self,
-        key: &PreparedDeviceDelegationKey,
-    ) -> Result<(), String> {
-        self.client
-            .discard_device_delegation_key(key)
-            .await
-            .map_err(|e| format!("Could not discard device delegation key: {e}"))
-    }
-
-    /// Probe the signed-in account's Authorization Server metadata for optional
-    /// ATProto OAuth device-delegation support (`Swan` / RFC 8414 extension).
-    pub(crate) async fn supports_device_delegation(&self, did: &str) -> Result<bool, String> {
-        let parsed = parse_did(did)?;
-        self.client
-            .supports_device_delegation(&parsed)
-            .await
-            .map_err(|e| format!("Could not check AS device-delegation support: {e}"))
-    }
-
-    /// Mint a single-use, 60-second `jkt_new`-bound delegated authorization code
-    /// from the signed-in account's Authorization Server.
-    pub(crate) async fn request_device_delegation(
-        &self,
-        did: &str,
-        jkt: &str,
-        scope: Option<&str>,
-        client_id: Option<&str>,
-        device_label: Option<&str>,
-    ) -> Result<DeviceDelegationResponse, String> {
-        let parsed = parse_did(did)?;
-        self.client
-            .request_device_delegation(
-                &parsed,
-                DeviceDelegationRequest {
-                    jkt,
-                    scope,
-                    client_id,
-                    device_label,
-                },
-            )
-            .await
-            .map_err(|e| format!("Could not delegate sign-in: {e}"))
-    }
-
-    /// Redeem a single-use delegated authorization code on a New Device using
-    /// its prepared DPoP key, persisting an independent rotating refresh session.
-    pub(crate) async fn redeem_device_delegation(
-        &self,
-        code: &str,
-        issuer: &str,
-        key: &PreparedDeviceDelegationKey,
-        token_endpoint: Option<&str>,
-        client_id: Option<&str>,
-        expected_did: Option<&str>,
-    ) -> Result<SignedIn, String> {
-        let expected_did_parsed = expected_did.map(parse_did).transpose()?;
-        let session = self
-            .client
-            .redeem_device_delegation(
-                code,
-                issuer,
-                key,
-                RedeemDeviceDelegationOptions {
-                    token_endpoint,
-                    client_id,
-                    expected_did: expected_did_parsed.as_ref(),
-                },
-            )
-            .await
-            .map_err(|e| format!("Could not complete QR sign-in: {e}"))?;
-        self.signed_in(&session.did, session.scope())
-            .await
-            .map_err(|failure| failure.message().to_string())
     }
 
     /// Starts an authorization for a handle, DID or server URL. `port` is the

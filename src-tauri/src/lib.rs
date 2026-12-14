@@ -46,7 +46,6 @@ impl WsHandle {
 
 pub(crate) struct PendingQrInitiatorState {
     pub initiator: catbird_mls::client::QrRendezvousInitiator,
-    pub dpop_key: petrel::oauth::PreparedDeviceDelegationKey,
     pub channel_url: String,
     pub last_etag: String,
     pub check_code: Option<String>,
@@ -55,7 +54,6 @@ pub(crate) struct PendingQrInitiatorState {
 pub(crate) struct PendingQrResponderState {
     pub responder: catbird_mls::client::QrRendezvousResponder,
     pub channel_url: String,
-    pub supports_device_delegation: bool,
 }
 
 pub struct AppState {
@@ -238,7 +236,6 @@ pub fn run() {
             commands::set_witness_endpoint,
             commands::cross_check_witness,
             commands::store_own_admission_proof,
-            commands::supports_device_delegation,
             commands::qr_rendezvous_start_login,
             commands::qr_rendezvous_poll_login,
             commands::qr_rendezvous_cancel_login,
