@@ -1373,6 +1373,7 @@ pub async fn get_image_attachment(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_and_decrypt_blob(
     state: State<'_, AppState>,
     blob_id: String,
@@ -2315,7 +2316,7 @@ pub async fn delete_block(
                 if let Some(petrel_core::Value::String(subject)) = fields.remove("subject") {
                     let subj_bare = subject.trim().split('#').next().unwrap_or("").trim();
                     if subj_bare == target_bare {
-                        matched_rkeys.push(extract_block_record_key(&record.uri.to_string())?);
+                        matched_rkeys.push(extract_block_record_key(record.uri.as_ref())?);
                     }
                 }
             }
@@ -2476,9 +2477,24 @@ pub async fn labyrinth_register_passkey_prf(
     did: String,
     credential_id: Vec<u8>,
     prf_output32: Vec<u8>,
+    rp_id: Option<String>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
     let mgr = state.mls_manager.clone();
-    tokio::task::spawn_blocking(move || mgr.register_passkey_prf(&did, credential_id, prf_output32))
+    tokio::task::spawn_blocking(move || {
+        mgr.register_passkey_prf(&did, credential_id, prf_output32, rp_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_passkey_bundles_for_rp_id(
+    state: State<'_, AppState>,
+    did: String,
+    rp_id: String,
+) -> Result<Vec<catbird_mls::client::PasskeyBundleView>, String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.list_passkey_bundles_for_rp_id(&did, rp_id))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -2917,6 +2933,693 @@ pub async fn list_own_join_requests(
         .map_err(actionable_error)
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Partridge OTC Polling, Peer Repin, Witness & P2 QR Rendezvous Commands
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn start_otc_with_generated_code(
+    state: State<'_, AppState>,
+    did: String,
+) -> Result<catbird_mls::client::OtcInitiatedPairing, String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.start_otc_with_generated_code(&did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn poll_otc(
+    state: State<'_, AppState>,
+    did: String,
+    six_digit_code: String,
+) -> Result<catbird_mls::client::OtcPairingPollOutcome, String> {
+    let mgr = state.mls_manager.clone();
+    let did_for_poll = did.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = mgr.poll_otc(&did_for_poll, &six_digit_code)?;
+        if matches!(
+            outcome,
+            catbird_mls::client::OtcPairingPollOutcome::Completed { .. }
+        ) {
+            let _ = mgr.set_opted_in(&did_for_poll, true);
+            let _ = mgr.restore_archived_conversations(&did_for_poll);
+        }
+        Ok::<_, String>(outcome)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
+    if matches!(
+        outcome,
+        catbird_mls::client::OtcPairingPollOutcome::Completed { .. }
+    ) {
+        start_kp_monitor(&state, did.clone()).await;
+        start_sync_loop(&state, did).await;
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn list_pending_otc(
+    state: State<'_, AppState>,
+    did: String,
+) -> Result<Vec<catbird_mls::client::PendingOtcSessionInfo>, String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.list_pending_otc(&did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_otc(state: State<'_, AppState>, did: String) -> Result<(), String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.cancel_otc(&did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn propose_peer_repin(
+    state: State<'_, AppState>,
+    did: String,
+    peer_did: String,
+) -> Result<catbird_mls::client::PeerRepinProposalInfo, String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.propose_peer_repin(&did, &peer_did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn repin_peer(
+    state: State<'_, AppState>,
+    did: String,
+    peer_did: String,
+    confirmed_head: Vec<u8>,
+) -> Result<(), String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.repin_peer(&did, &peer_did, confirmed_head))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_witness_endpoint(
+    state: State<'_, AppState>,
+    did: String,
+    endpoint: Option<String>,
+) -> Result<(), String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.set_witness_endpoint(&did, endpoint))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cross_check_witness(
+    state: State<'_, AppState>,
+    did: String,
+    target_did: Option<String>,
+) -> Result<catbird_mls::client::WitnessCrossCheckReport, String> {
+    let mgr = state.mls_manager.clone();
+    let target = target_did.unwrap_or_else(|| did.clone());
+    tokio::task::spawn_blocking(move || mgr.cross_check_witness(&did, &target))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_own_admission_proof(
+    state: State<'_, AppState>,
+    did: String,
+    proof_json: String,
+) -> Result<(), String> {
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.store_own_admission_proof(&did, &proof_json))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn supports_device_delegation(state: State<'_, AppState>) -> Result<bool, String> {
+    let (auth, did) = require_session(&state)?;
+    match auth.supports_device_delegation(&did).await {
+        Ok(supported) => Ok(supported),
+        Err(_) => Ok(false),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousStartView {
+    pub channel_url: String,
+    pub qr_json: String,
+    pub expires_in: u64,
+    pub jkt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousPollView {
+    /// `"waiting" | "check_code" | "completed" | "oauth_required" | "expired"`
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<AuthResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_handoff: Option<catbird_mls::client::PartridgeAppHandoff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousScannedView {
+    pub channel_url: String,
+    pub check_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    pub requested_jkt: String,
+    pub supports_device_delegation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousConfirmView {
+    pub delegated_oauth: bool,
+    pub channel_url: String,
+}
+
+fn default_desktop_device_label() -> String {
+    let os = std::env::consts::OS;
+    let pretty = match os {
+        "macos" => "macOS Desktop",
+        "linux" => "Linux Desktop",
+        "windows" => "Windows Desktop",
+        other => other,
+    };
+    format!("Catbird Chat ({pretty})")
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_start_login(
+    state: State<'_, AppState>,
+    relay_url: Option<String>,
+    device_label: Option<String>,
+) -> Result<QrRendezvousStartView, String> {
+    let auth = state.auth().map_err(actionable_error)?;
+    // Clean up any previous abandoned QR session before starting a fresh one.
+    if let Some(prev) = state.qr_initiator.lock().await.take() {
+        let _ = auth.discard_device_delegation_key(&prev.dpop_key).await;
+        let tx = state.mls_manager.transport();
+        let url = prev.channel_url;
+        let _ = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                tx.as_ref(),
+                &url,
+            )
+        })
+        .await;
+    }
+
+    let dpop_key = auth.prepare_device_delegation_key().await?;
+    let label = device_label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_desktop_device_label);
+    let client_id = auth.client_id().to_string();
+    let client_id_opt = (!client_id.trim().is_empty()).then_some(client_id.as_str());
+    let initiator = catbird_mls::client::QrRendezvousInitiator::start(
+        &dpop_key.jkt,
+        client_id_opt,
+        Some(label.as_str()),
+    )
+    .map_err(|e| format!("Could not start QR login handshake: {e}"))?;
+
+    let relay_base = relay_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(crate::mls::TauriMlsManager::default_rendezvous_relay_url);
+    let offer_bytes = initiator.offer_bytes.clone();
+    let tx = state.mls_manager.transport();
+    let created = match tokio::task::spawn_blocking(move || {
+        catbird_mls::client::qr_rendezvous::relay_http::post_rendezvous_offer(
+            tx.as_ref(),
+            &relay_base,
+            &offer_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    {
+        Ok(created) => created,
+        Err(err) => {
+            let _ = auth.discard_device_delegation_key(&dpop_key).await;
+            return Err(format!("Could not open QR rendezvous relay channel: {err}"));
+        }
+    };
+
+    let qr_json = initiator
+        .qr_payload(&created.url)
+        .and_then(|payload| payload.to_qr_json())
+        .map_err(|e| format!("Could not encode QR payload: {e}"))?;
+
+    let view = QrRendezvousStartView {
+        channel_url: created.url.clone(),
+        qr_json,
+        expires_in: created.expires_in,
+        jkt: dpop_key.jkt.clone(),
+    };
+
+    *state.qr_initiator.lock().await = Some(crate::PendingQrInitiatorState {
+        initiator,
+        dpop_key,
+        channel_url: created.url,
+        last_etag: created.etag,
+        check_code: None,
+    });
+
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_poll_login(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<QrRendezvousPollView, String> {
+    let (channel_url, last_etag, current_check_code) = {
+        let guard = state.qr_initiator.lock().await;
+        let Some(active) = guard.as_ref() else {
+            return Ok(QrRendezvousPollView {
+                stage: "expired".to_string(),
+                check_code: None,
+                signed_in: None,
+                did: None,
+                app_handoff: None,
+            });
+        };
+        (
+            active.channel_url.clone(),
+            active.last_etag.clone(),
+            active.check_code.clone(),
+        )
+    };
+
+    let tx = state.mls_manager.transport();
+    let poll_url = channel_url.clone();
+    let etag_for_poll = last_etag.clone();
+    let polled = tokio::task::spawn_blocking(move || {
+        catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
+            tx.as_ref(),
+            &poll_url,
+            Some(etag_for_poll.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| format!("QR poll failed: {e}"))?;
+
+    match polled {
+        catbird_mls::client::RendezvousPollResult::NotModified { .. } => Ok(QrRendezvousPollView {
+            stage: if current_check_code.is_some() {
+                "check_code".to_string()
+            } else {
+                "waiting".to_string()
+            },
+            check_code: current_check_code,
+            signed_in: None,
+            did: None,
+            app_handoff: None,
+        }),
+        catbird_mls::client::RendezvousPollResult::ExpiredOrNotFound => {
+            if let Some(prev) = state.qr_initiator.lock().await.take() {
+                if let Ok(auth) = state.auth() {
+                    let _ = auth.discard_device_delegation_key(&prev.dpop_key).await;
+                }
+            }
+            Ok(QrRendezvousPollView {
+                stage: "expired".to_string(),
+                check_code: None,
+                signed_in: None,
+                did: None,
+                app_handoff: None,
+            })
+        }
+        catbird_mls::client::RendezvousPollResult::Payload { etag, body, .. } => {
+            if current_check_code.is_none() {
+                // Stage 2: kem_accept -> derive 2-digit check code.
+                let mut guard = state.qr_initiator.lock().await;
+                let Some(active) = guard.as_mut() else {
+                    return Ok(QrRendezvousPollView {
+                        stage: "expired".to_string(),
+                        check_code: None,
+                        signed_in: None,
+                        did: None,
+                        app_handoff: None,
+                    });
+                };
+                let code = active
+                    .initiator
+                    .accept_kem_reply(&body)
+                    .map_err(|e| format!("Invalid QR KEM reply: {e}"))?;
+                active.last_etag = if etag.is_empty() {
+                    "\"2\"".to_string()
+                } else {
+                    etag
+                };
+                active.check_code = Some(code.clone());
+                return Ok(QrRendezvousPollView {
+                    stage: "check_code".to_string(),
+                    check_code: Some(code),
+                    signed_in: None,
+                    did: None,
+                    app_handoff: None,
+                });
+            }
+
+            // Stage 3: handoff_bundle -> decrypt, delete channel, redeem delegated OAuth if present.
+            let active = {
+                let mut guard = state.qr_initiator.lock().await;
+                guard
+                    .take()
+                    .ok_or_else(|| "QR login session expired".to_string())?
+            };
+            let tx_del = state.mls_manager.transport();
+            let del_url = active.channel_url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx_del.as_ref(),
+                    &del_url,
+                )
+            })
+            .await;
+
+            let bundle = active
+                .initiator
+                .finish_handoff(&body)
+                .map_err(|e| format!("Could not decrypt QR handoff bundle: {e}"))?;
+            let auth = state.auth().map_err(actionable_error)?;
+            let app_handoff = bundle.app_handoff.clone();
+
+            if let (Some(code), Some(issuer)) = (
+                bundle.delegated_auth_code.as_deref(),
+                bundle.issuer.as_deref(),
+            ) {
+                let client_id = auth.client_id().to_string();
+                let client_id_opt = (!client_id.trim().is_empty()).then_some(client_id.as_str());
+                let signed_in = auth
+                    .redeem_device_delegation(
+                        code,
+                        issuer,
+                        &active.dpop_key,
+                        bundle.token_endpoint.as_deref(),
+                        client_id_opt,
+                        Some(bundle.did.as_str()),
+                    )
+                    .await?;
+                let response = activate_session(&state, &auth, signed_in).await;
+                if let Some(ref handoff) = app_handoff {
+                    if !handoff.sibling_leaf_cert_json.trim().is_empty() {
+                        let mgr = state.mls_manager.clone();
+                        let did_copy = response.did.clone();
+                        let cert = handoff.sibling_leaf_cert_json.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = mgr.store_own_admission_proof(&did_copy, &cert);
+                        })
+                        .await;
+                    }
+                }
+                let _ = app.emit("oauth-signed-in", &response);
+                Ok(QrRendezvousPollView {
+                    stage: "completed".to_string(),
+                    check_code: active.check_code,
+                    signed_in: Some(response),
+                    did: Some(bundle.did),
+                    app_handoff,
+                })
+            } else {
+                // Non-delegating PDS fallback: discard unused DPoP key and hand DID + app_handoff back to UI.
+                let _ = auth.discard_device_delegation_key(&active.dpop_key).await;
+                Ok(QrRendezvousPollView {
+                    stage: "oauth_required".to_string(),
+                    check_code: active.check_code,
+                    signed_in: None,
+                    did: Some(bundle.did),
+                    app_handoff,
+                })
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_cancel_login(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(prev) = state.qr_initiator.lock().await.take() {
+        if let Ok(auth) = state.auth() {
+            let _ = auth.discard_device_delegation_key(&prev.dpop_key).await;
+        }
+        let tx = state.mls_manager.transport();
+        let url = prev.channel_url;
+        let _ = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                tx.as_ref(),
+                &url,
+            )
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_scan_offer(
+    state: State<'_, AppState>,
+    qr_json: String,
+) -> Result<QrRendezvousScannedView, String> {
+    let (auth, did) = require_session(&state)?;
+    let parsed_qr = catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json)
+        .map_err(|e| format!("Invalid QR code payload: {e}"))?;
+    let channel_url = parsed_qr.r.clone();
+    if parsed_qr
+        .channel_kind()
+        .map_err(|e| format!("Unsupported QR rendezvous channel: {e}"))?
+        != catbird_mls::client::QrRendezvousChannelKind::StatelessRelay
+    {
+        return Err(
+            "OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow"
+                .to_string(),
+        );
+    }
+
+    let tx = state.mls_manager.transport();
+    let get_url = channel_url.clone();
+    let offer_bytes = match tokio::task::spawn_blocking(move || {
+        catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
+            tx.as_ref(),
+            &get_url,
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| format!("Could not read QR offer from relay: {e}"))?
+    {
+        catbird_mls::client::RendezvousPollResult::Payload { body, .. } => body,
+        _ => return Err("QR code expired or was not found on the relay".to_string()),
+    };
+
+    let responder =
+        catbird_mls::client::QrRendezvousResponder::accept_offer(&parsed_qr, &offer_bytes)
+            .map_err(|e| format!("QR offer verification failed: {e}"))?;
+    let kem_accept_bytes = responder.kem_accept_bytes.clone();
+    let check_code = responder.check_code().to_string();
+    let device_label = responder.offer.device_label.clone();
+    let requested_jkt = responder.offer.jkt_new.clone();
+
+    let tx_put = state.mls_manager.transport();
+    let put_url = channel_url.clone();
+    tokio::task::spawn_blocking(move || {
+        catbird_mls::client::qr_rendezvous::relay_http::put_rendezvous_frame(
+            tx_put.as_ref(),
+            &put_url,
+            "\"1\"",
+            &kem_accept_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| format!("Could not send QR acceptance frame: {e}"))?;
+
+    let supports_delegation = auth.supports_device_delegation(&did).await.unwrap_or(false);
+
+    *state.qr_responder.lock().await = Some(crate::PendingQrResponderState {
+        responder,
+        channel_url: channel_url.clone(),
+        supports_device_delegation: supports_delegation,
+    });
+
+    Ok(QrRendezvousScannedView {
+        channel_url,
+        check_code,
+        device_label,
+        requested_jkt,
+        supports_device_delegation: supports_delegation,
+    })
+}
+
+fn ct_eq_code(a: &str, b: &str) -> bool {
+    let ab = a.trim().as_bytes();
+    let bb = b.trim().as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_confirm_handoff(
+    state: State<'_, AppState>,
+    entered_check_code: String,
+    partridge_epoch_root: Option<String>,
+    sibling_approve_sig: Option<String>,
+    sibling_leaf_cert_json: Option<String>,
+) -> Result<QrRendezvousConfirmView, String> {
+    let (auth, did) = require_session(&state)?;
+    let active = {
+        let mut guard = state.qr_responder.lock().await;
+        guard
+            .take()
+            .ok_or_else(|| "No pending QR approval session".to_string())?
+    };
+
+    // Constant-time check-code verification BEFORE any delegation or secret release;
+    // on mismatch, destroy the relay channel immediately per draft spec §4.4.
+    if !ct_eq_code(&entered_check_code, active.responder.check_code()) {
+        let tx = state.mls_manager.transport();
+        let url = active.channel_url.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                tx.as_ref(),
+                &url,
+            )
+        })
+        .await;
+        return Err(
+            "The 2-digit security check code did not match. Approval aborted for your safety."
+                .to_string(),
+        );
+    }
+
+    let delegation = if active.supports_device_delegation {
+        match auth
+            .request_device_delegation(
+                &did,
+                &active.responder.offer.jkt_new,
+                None,
+                active.responder.offer.client_id.as_deref(),
+                active.responder.offer.device_label.as_deref(),
+            )
+            .await
+        {
+            Ok(resp) => Some(resp),
+            Err(err) => {
+                log_catmos!("AS device delegation fell back to standard OAuth: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let app_handoff = match (
+        partridge_epoch_root,
+        sibling_approve_sig,
+        sibling_leaf_cert_json,
+    ) {
+        (Some(root), Some(sig), Some(cert))
+            if !root.trim().is_empty() && !sig.trim().is_empty() && !cert.trim().is_empty() =>
+        {
+            Some(catbird_mls::client::PartridgeAppHandoff {
+                partridge_epoch_root: root,
+                sibling_approve_sig: sig,
+                sibling_leaf_cert_json: cert,
+            })
+        }
+        _ => None,
+    };
+
+    let delegated_oauth = delegation.is_some();
+    let bundle = catbird_mls::client::RendezvousHandoffBundle {
+        v: 1,
+        did,
+        issuer: delegation.as_ref().map(|d| d.issuer.clone()),
+        token_endpoint: delegation.as_ref().map(|d| d.token_endpoint.clone()),
+        delegated_auth_code: delegation.as_ref().map(|d| d.code.clone()),
+        scope: delegation.as_ref().map(|d| d.scope.clone()),
+        app_handoff,
+    };
+
+    let channel_url = active.channel_url.clone();
+    let sealed_frame = match active
+        .responder
+        .seal_confirmed_handoff(&entered_check_code, &bundle)
+    {
+        Ok(frame) => frame,
+        Err(err) => {
+            let tx = state.mls_manager.transport();
+            let url = channel_url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx.as_ref(),
+                    &url,
+                )
+            })
+            .await;
+            return Err(format!("Could not seal QR handoff bundle: {err}"));
+        }
+    };
+
+    let tx_put = state.mls_manager.transport();
+    let put_url = channel_url.clone();
+    tokio::task::spawn_blocking(move || {
+        catbird_mls::client::qr_rendezvous::relay_http::put_rendezvous_frame(
+            tx_put.as_ref(),
+            &put_url,
+            "\"2\"",
+            &sealed_frame,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| format!("Could not deliver encrypted QR handoff: {e}"))?;
+
+    Ok(QrRendezvousConfirmView {
+        delegated_oauth,
+        channel_url,
+    })
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_abort_responder(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(prev) = state.qr_responder.lock().await.take() {
+        let tx = state.mls_manager.transport();
+        let url = prev.channel_url;
+        let _ = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                tx.as_ref(),
+                &url,
+            )
+        })
+        .await;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3055,7 +3758,7 @@ mod tests {
     #[test]
     fn ui_message_from_row_projects_space_image_and_voice_embeds() {
         let img_embed = MLSEmbedData::image(MLSImageEmbed {
-            blob_id: "at://did:plc:alice/blue.catbird.labyrinth.conversation/tid1|did:plc:alice|bafyreiimg".to_string(),
+            blob_id: "at://did:plc:alice/blue.catbird.partridge.conversation/tid1|did:plc:alice|bafyreiimg".to_string(),
             key: vec![0x11; 32],
             iv: vec![0x22; 12],
             sha256: "aa".repeat(32),
@@ -3091,7 +3794,7 @@ mod tests {
         assert_eq!(img.height, 480);
 
         let aud_embed = MLSEmbedData::audio(MLSAudioEmbed {
-            blob_id: "at://did:plc:alice/blue.catbird.labyrinth.conversation/tid1|did:plc:alice|bafyreiaud".to_string(),
+            blob_id: "at://did:plc:alice/blue.catbird.partridge.conversation/tid1|did:plc:alice|bafyreiaud".to_string(),
             key: vec![0x33; 32],
             iv: vec![0x44; 12],
             sha256: "bb".repeat(32),
@@ -3301,6 +4004,85 @@ mod tests {
         assert_eq!(rows[0].role, "admin");
         assert_eq!(rows[1].did, "did:plc:bob");
         assert_eq!(rows[1].role, "member");
+    }
+
+    #[test]
+    fn qr_check_code_ct_eq_rejects_mismatches_and_wrong_lengths() {
+        assert!(super::ct_eq_code("42", "42"));
+        assert!(!super::ct_eq_code("42", "43"));
+        assert!(!super::ct_eq_code("42", "420"));
+        assert!(!super::ct_eq_code("", "42"));
+    }
+
+    #[test]
+    fn qr_rendezvous_initiator_responder_roundtrip_derives_matching_check_code_and_envelope() {
+        let jkt_new = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32 zero bytes base64url
+        let channel_url = "https://chat.catbird.blue/rendezvous/test-channel-1";
+        let mut initiator = catbird_mls::client::QrRendezvousInitiator::start(
+            jkt_new,
+            Some("https://catmos.catbird.blue/oauth/client-metadata.json"),
+            Some("Test MacBook"),
+        )
+        .expect("start initiator");
+        let qr_payload = initiator.qr_payload(channel_url).expect("qr payload");
+        let qr_json = qr_payload.to_qr_json().expect("qr json");
+        let parsed =
+            catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json).expect("parse qr");
+        assert_eq!(parsed.r, channel_url);
+
+        let responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
+            &parsed,
+            &initiator.offer_bytes,
+        )
+        .expect("accept offer");
+        let initiator_code = initiator
+            .accept_kem_reply(&responder.kem_accept_bytes)
+            .expect("accept kem reply");
+        assert_eq!(initiator_code, responder.check_code());
+        assert_eq!(initiator_code.len(), 2);
+
+        let bundle = catbird_mls::client::RendezvousHandoffBundle {
+            v: 1,
+            did: "did:plc:alice0001".to_string(),
+            issuer: Some("https://pds.example.test".to_string()),
+            token_endpoint: Some("https://pds.example.test/oauth/token".to_string()),
+            delegated_auth_code: Some("del-code-123".to_string()),
+            scope: Some("atproto".to_string()),
+            app_handoff: Some(catbird_mls::client::PartridgeAppHandoff {
+                partridge_epoch_root: "root-b64".to_string(),
+                sibling_approve_sig: "sig-b64".to_string(),
+                sibling_leaf_cert_json: "{\"v\":1}".to_string(),
+            }),
+        };
+
+        // Wrong check code must fail closed before sealing (consumes responder state).
+        let responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
+            &parsed,
+            &initiator.offer_bytes,
+        )
+        .expect("accept offer (negative case)");
+        let wrong_code = if responder_bad.check_code() == "00" {
+            "01"
+        } else {
+            "00"
+        };
+        assert!(responder_bad
+            .seal_confirmed_handoff(wrong_code, &bundle)
+            .is_err());
+
+        let sealed = responder
+            .seal_confirmed_handoff(&initiator_code, &bundle)
+            .expect("seal handoff");
+        let opened = initiator.finish_handoff(&sealed).expect("finish handoff");
+        assert_eq!(opened.did, bundle.did);
+        assert_eq!(opened.delegated_auth_code.as_deref(), Some("del-code-123"));
+        assert_eq!(
+            opened
+                .app_handoff
+                .as_ref()
+                .map(|h| h.partridge_epoch_root.as_str()),
+            Some("root-b64")
+        );
     }
 }
 

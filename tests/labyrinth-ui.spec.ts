@@ -52,7 +52,7 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		const did = 'did:plc:scopeuser';
 		assert.equal(
 			REQUIRED_LABYRINTH_OAUTH_SCOPES[2],
-			'repo:blue.catbird.labyrinth.mailboxKeys',
+			'repo:blue.catbird.partridge.mailboxKeys',
 			'mailboxKeys must be unparameterized to match nest ALLOWLISTED_UPGRADE_SCOPES and support epoch updates'
 		);
 		assert.equal(
@@ -82,12 +82,12 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		);
 		assert.ok(
 			blockedScopes.missingScopes.includes(
-				'space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete'
+				'space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete'
 			)
 		);
 		assert.ok(
 			blockedScopes.missingScopes.includes(
-				'space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek'
+				'space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek'
 			)
 		);
 
@@ -95,8 +95,8 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 			true,
 			[
 				...REQUIRED_LABYRINTH_OAUTH_SCOPES.slice(0, 5),
-				'space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete',
-				'space:blue.catbird.labyrinth.conversation?authority=*'
+				'space:blue.catbird.partridge.mailbox?manage=create&manage=delete',
+				'space:blue.catbird.partridge.conversation?authority=*'
 			],
 			did
 		);
@@ -109,19 +109,19 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 
 		// Subsumption parity with `catbird-mls/src/client/spaces_gate.rs`
 		assert.equal(scopeGranted(['transition:generic'], 'atproto', did), true);
-		assert.equal(scopeGranted(['repo:*'], 'repo:blue.catbird.labyrinth.mailboxKeys', did), true);
+		assert.equal(scopeGranted(['repo:*'], 'repo:blue.catbird.partridge.mailboxKeys', did), true);
 		assert.equal(
 			scopeGranted(
-				['repo:blue.catbird.labyrinth.mailboxKeys?action=create&action=update&action=delete'],
-				'repo:blue.catbird.labyrinth.mailboxKeys',
+				['repo:blue.catbird.partridge.mailboxKeys?action=create&action=update&action=delete'],
+				'repo:blue.catbird.partridge.mailboxKeys',
 				did
 			),
 			true
 		);
 		assert.equal(
 			scopeGranted(
-				['repo:blue.catbird.labyrinth.mailboxKeys?action=create'],
-				'repo:blue.catbird.labyrinth.mailboxKeys',
+				['repo:blue.catbird.partridge.mailboxKeys?action=create'],
+				'repo:blue.catbird.partridge.mailboxKeys',
 				did
 			),
 			false,
@@ -199,9 +199,9 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 
 		// Canonical @atproto/oauth-scopes token response: omits default actions
 		// (read, create, update, delete) and resolves authority=self to the user's DID.
-		const serverNormalizedMailbox = `space:blue.catbird.labyrinth.mailbox?authority=${did}&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete`;
+		const serverNormalizedMailbox = `space:blue.catbird.partridge.mailbox?authority=${did}&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete`;
 		const serverNormalizedConvo =
-			'space:blue.catbird.labyrinth.conversation?authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek';
+			'space:blue.catbird.partridge.conversation?authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek';
 		const serverNormalizedGate = evaluateSpacesGateForUi(
 			true,
 			[...REQUIRED_LABYRINTH_OAUTH_SCOPES.slice(0, 5), serverNormalizedMailbox, serverNormalizedConvo],

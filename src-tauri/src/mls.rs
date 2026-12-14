@@ -21,11 +21,13 @@ use catbird_mls::client::{
     CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, CreateInviteLinkInput,
     DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo,
     JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    OwnJoinRequestInfo, ParsedInviteLinkDto, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
-    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
+    PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
+    PlatformKeyStore, PlatformTransport, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, UploadedConversationAttachment, WitnessCrossCheckReport,
+    REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
 use catbird_mls::MLSError;
@@ -555,6 +557,7 @@ pub struct TauriTransport {
 }
 
 impl TauriTransport {
+    #[allow(clippy::new_without_default)]
     pub fn new(#[cfg(test)] offline_pds_spaces_override: Option<bool>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -767,12 +770,14 @@ impl TauriTransport {
             "com.atproto.space.getSpace" => Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.labyrinth.ownerMailbox/self\"}".to_vec(),
+                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.partridge.mailbox/self\"}"
+                    .to_vec(),
             }),
             "com.atproto.space.createSpace" => Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.labyrinth.ownerMailbox/self\"}".to_vec(),
+                body: b"{\"uri\":\"at://did:plc:mock/blue.catbird.partridge.mailbox/self\"}"
+                    .to_vec(),
             }),
             "com.atproto.space.putRecord" => {
                 let parsed: serde_json::Value = serde_json::from_slice(
@@ -948,7 +953,7 @@ impl TauriTransport {
             }
             "com.atproto.space.deleteSpace"
             | "com.atproto.space.deleteRecord"
-            | "blue.catbird.labyrinth.deleteAccountData"
+            | "blue.catbird.partridge.deleteAccountData"
             | "blue.catbird.chat.deleteChatDevice"
             | "com.atproto.repo.deleteRecord" => {
                 if nsid == "com.atproto.space.deleteSpace" {
@@ -1095,7 +1100,7 @@ impl PlatformTransport for TauriTransport {
                         req_origin.is_some()
                             && req_origin == origin_key(&home_ds_endpoint)
                             && (nsid.starts_with("blue.catbird.chat.")
-                                || nsid.starts_with("blue.catbird.labyrinth."))
+                                || nsid.starts_with("blue.catbird.partridge."))
                     });
                     let account_auth = account_auth.filter(|_| !has_auth);
 
@@ -1671,10 +1676,22 @@ impl TauriMlsManager {
         did: &str,
         credential_id: Vec<u8>,
         prf_output32: Vec<u8>,
+        rp_id: Option<String>,
     ) -> Result<LabyrinthBackupStatus, String> {
         let client = self.open_or_get_client(did)?;
         client
-            .register_passkey_prf(credential_id, prf_output32)
+            .register_passkey_prf_with_rp_id(credential_id, prf_output32, rp_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_passkey_bundles_for_rp_id(
+        &self,
+        did: &str,
+        rp_id: String,
+    ) -> Result<Vec<PasskeyBundleView>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_passkey_bundles_for_rp_id(rp_id)
             .map_err(|e| e.to_string())
     }
 
@@ -1728,6 +1745,18 @@ impl TauriMlsManager {
     pub fn home_ds_endpoint() -> String {
         std::env::var("CATMOS_MLS_DS_URL")
             .unwrap_or_else(|_| "https://chat.catbird.blue".to_string())
+    }
+
+    pub fn default_rendezvous_relay_url() -> String {
+        std::env::var("CATMOS_RENDEZVOUS_RELAY_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(Self::home_ds_endpoint)
+    }
+
+    pub fn transport(&self) -> Arc<TauriTransport> {
+        Arc::clone(&self.transport)
     }
 
     /// If this device is still locally marked `pending_approval`, re-run idempotent
@@ -1884,6 +1913,135 @@ impl TauriMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .respond_otc_pairing(session_id_hex, six_digit_code)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn start_otc_with_generated_code(&self, did: &str) -> Result<OtcInitiatedPairing, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .start_otc_pairing_with_generated_code()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn poll_otc(
+        &self,
+        did: &str,
+        six_digit_code: &str,
+    ) -> Result<OtcPairingPollOutcome, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .poll_otc_pairing(six_digit_code)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_pending_otc(&self, did: &str) -> Result<Vec<PendingOtcSessionInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_pending_otc_sessions()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cancel_otc(&self, did: &str) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client.cancel_otc_pairing().map_err(|e| e.to_string())
+    }
+
+    pub fn propose_peer_repin(
+        &self,
+        did: &str,
+        peer_did: &str,
+    ) -> Result<PeerRepinProposalInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .propose_peer_repin(peer_did)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn repin_peer(
+        &self,
+        did: &str,
+        peer_did: &str,
+        confirmed_head: Vec<u8>,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .repin_peer(peer_did, confirmed_head)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_witness_endpoint(&self, did: &str, endpoint: Option<String>) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .set_witness_endpoint(endpoint)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cross_check_witness(
+        &self,
+        did: &str,
+        target_did: &str,
+    ) -> Result<WitnessCrossCheckReport, String> {
+        let client = self.open_or_get_client(did)?;
+        let normalized_target = normalize_account_did(target_did).map_err(|e| e.to_string())?;
+        let mut pds_devices = std::collections::BTreeMap::new();
+        if let Ok(Some(raw)) = client.db().read_tx(|tx| {
+            tx.get_account_meta(&format!("authorized_device_keys:{normalized_target}"))
+        }) {
+            if let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                for entry in entries {
+                    let Some(dev_id) = entry.get("device_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if let Some(arr) = entry.get("signature_public_key").and_then(|v| v.as_array())
+                    {
+                        let bytes: Vec<u8> = arr
+                            .iter()
+                            .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                            .collect();
+                        if bytes.len() == 32 {
+                            pds_devices.insert(dev_id.to_owned(), bytes);
+                        }
+                    }
+                }
+            }
+        }
+        client
+            .cross_check_witness_for_did(&normalized_target, &pds_devices)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn store_own_admission_proof(&self, did: &str, proof_json: &str) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .store_own_admission_proof(proof_json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn sign_sibling_leaf_approval(
+        &self,
+        did: &str,
+        target_device_id: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> Result<String, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .sign_sibling_leaf_approval(
+                target_device_id,
+                target_signature_public_key,
+                target_auth_generation,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn issued_sibling_leaf_approval(
+        &self,
+        did: &str,
+        target_device_id: &str,
+    ) -> Result<Option<String>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .issued_sibling_leaf_approval(target_device_id)
             .map_err(|e| e.to_string())
     }
 
@@ -2049,7 +2207,7 @@ impl TauriMlsManager {
         }
         let space = attachment_space(space_raw)
             .map_err(|e| format!("invalid Space attachment URI `{space_raw}`: {e}"))?;
-        if space.space_type().as_str() != "blue.catbird.labyrinth.conversation" {
+        if space.space_type().as_str() != "blue.catbird.partridge.conversation" {
             return Err(format!(
                 "unsupported attachment Space type: {}",
                 space.space_type()
@@ -3055,7 +3213,7 @@ mod tests {
 
     #[test]
     fn backup_rpc_uses_a_service_token_even_when_the_origins_match() {
-        let method = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+        let method = "blue.catbird.partridge.getRecoveryShareCapabilities";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mock = serve_once(listener);
@@ -3195,7 +3353,7 @@ mod tests {
                     seen.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
                 }
             }
-            let body = r#"{"value":{"$type":"blue.catbird.labyrinth.epoch"}}"#;
+            let body = r#"{"value":{"$type":"blue.catbird.partridge.epoch"}}"#;
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3215,7 +3373,7 @@ mod tests {
         transport.set_account_did(Some(account_did.into()));
         transport.set_resolved_pds_for_testing(account_did, &direct_pds_url);
 
-        let query = "space=at%3A%2F%2Fdid%3Aplc%3Adirectspaceread123%2Fspace%2Fblue.catbird.labyrinth.mailbox%2Fself&repo=did%3Aplc%3Adirectspaceread123&collection=blue.catbird.labyrinth.epoch&rkey=000000000000";
+        let query = "space=at%3A%2F%2Fdid%3Aplc%3Adirectspaceread123%2Fspace%2Fblue.catbird.partridge.mailbox%2Fself&repo=did%3Aplc%3Adirectspaceread123&collection=blue.catbird.partridge.epoch&rkey=000000000000";
         let response = transport
             .execute_http(PlatformHttpRequest {
                 method: "GET".into(),
@@ -3268,7 +3426,7 @@ mod tests {
     fn personal_space_read_rejects_mismatched_audience() {
         let req = PlatformHttpRequest {
             method: "GET".into(),
-            url: "https://api.catbird.blue/xrpc/com.atproto.space.getRecord?space=at%3A%2F%2Fdid%3Aplc%3Aalice%2Fspace%2Fblue.catbird.labyrinth.mailbox%2Fself".into(),
+            url: "https://api.catbird.blue/xrpc/com.atproto.space.getRecord?space=at%3A%2F%2Fdid%3Aplc%3Aalice%2Fspace%2Fblue.catbird.partridge.mailbox%2Fself".into(),
             headers: vec![
                 PlatformHttpHeader {
                     name: "Authorization".into(),
@@ -3295,7 +3453,7 @@ mod tests {
     struct LiveMockState {
         repo: BTreeMap<(String, String, String), serde_json::Value>,
         heads: HashMap<String, Vec<serde_json::Value>>,
-        chat_keys: HashMap<String, Vec<serde_json::Value>>,
+        chat_keys: HashMap<String, Vec<(String, serde_json::Value)>>,
     }
 
     struct FaultableLiveTransport {
@@ -3438,8 +3596,8 @@ mod tests {
                             b["signaturePublicKey"].clone()
                         };
                         let keys = st.chat_keys.entry(self.did.clone()).or_default();
-                        if !keys.contains(&pk) {
-                            keys.push(pk.clone());
+                        if !keys.iter().any(|(_, existing)| existing == &pk) {
+                            keys.push((dev.clone(), pk.clone()));
                         }
                         Self::ok_json(serde_json::json!({
                             "device": {
@@ -3461,7 +3619,7 @@ mod tests {
                     "blue.catbird.chat.replenishKeyPackages" => {
                         Self::ok_json(serde_json::json!({ "acceptedCount": 4 }))
                     }
-                    "blue.catbird.labyrinth.publishEpochHead" => {
+                    "blue.catbird.partridge.publishEpochHead" => {
                         let epoch = body["epoch"].clone();
                         let n = epoch["epochNumber"].as_u64();
                         let list = st.heads.entry(self.did.clone()).or_default();
@@ -3470,7 +3628,7 @@ mod tests {
                         list.sort_by_key(|e| e["epochNumber"].as_u64());
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.labyrinth.getEpochHead" => {
+                    "blue.catbird.partridge.getEpochHead" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let seq = q.get("epochNumber").and_then(|s| s.parse::<u64>().ok());
                         let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -3503,7 +3661,7 @@ mod tests {
                             None => Self::err_json(404, "EpochNotFound"),
                         }
                     }
-                    "blue.catbird.labyrinth.deleteAccountData" => {
+                    "blue.catbird.partridge.deleteAccountData" => {
                         if self.delete_fault.load(Ordering::SeqCst) {
                             return Self::err_json(500, "InternalServerError");
                         }
@@ -3511,8 +3669,7 @@ mod tests {
                         st.chat_keys.remove(&self.did);
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.labyrinth.getChatDeviceKeys"
-                    | "blue.catbird.labyrinth.getMemberDevices" => {
+                    "blue.catbird.partridge.getChatDeviceKeys" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let items: Vec<serde_json::Value> = st
                             .chat_keys
@@ -3520,7 +3677,14 @@ mod tests {
                             .cloned()
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|k| serde_json::json!({ "signingPublicKey": k, "joinedSeq": 0 }))
+                            .map(|(dev_id, k)| {
+                                serde_json::json!({
+                                    "deviceId": dev_id,
+                                    "signingPublicKey": k,
+                                    "joinedSeq": 0,
+                                    "status": "active",
+                                })
+                            })
                             .collect();
                         Self::ok_json(serde_json::json!({ "items": items }))
                     }
@@ -4118,11 +4282,11 @@ mod attachment_locator_tests {
     use super::split_attachment_locator;
 
     const SPACE: &str =
-        "at://did:web:chat.catbird.blue/space/blue.catbird.labyrinth.conversation/abc";
+        "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
 
     #[test]
     fn legacy_and_current_attachment_spaces_use_the_same_wire_value() {
-        let current = "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/abc";
+        let current = "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/abc";
         assert_eq!(super::attachment_space(SPACE).unwrap().as_str(), current);
         assert_eq!(super::attachment_space(current).unwrap().as_str(), current);
         assert!(super::attachment_space(&format!("{SPACE}/unexpected")).is_err());
@@ -4180,7 +4344,7 @@ mod attachment_locator_tests {
                 "did:plc:alice",
                 &format!(
                     "{}|did:plc:writer|bafkreicid",
-                    "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/abc"
+                    "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/abc"
                 ),
                 &[0x11; 32],
                 &[0x22; 12],

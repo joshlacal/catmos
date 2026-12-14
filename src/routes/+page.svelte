@@ -7,6 +7,7 @@
 	import CommandPalette from '#lib/components/CommandPalette.svelte';
 	import Composer from '#lib/components/Composer.svelte';
 	import ConnectionStatus from '#lib/components/ConnectionStatus.svelte';
+	import DeviceSecurityBanner from '#lib/components/DeviceSecurityBanner.svelte';
 	import ConversationInspector from '#lib/components/ConversationInspector.svelte';
 	import EmptyWorkspace from '#lib/components/EmptyWorkspace.svelte';
 	import GroupThreadBanners from '#lib/components/GroupThreadBanners.svelte';
@@ -33,6 +34,10 @@
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
+	import {
+		securityAlerts,
+		type PlatformSecurityEventPayload
+	} from '#lib/stores/security-alerts.ts';
 	import {
 		closeCommandPalette,
 		closeNewConversation,
@@ -522,7 +527,10 @@
 			unlistenMessage = unlisten;
 		});
 
-		listenForEvent<'ConversationsUpdated' | { MessagesUpdated?: { conversation_id: string } }>(
+		listenForEvent<
+			| 'ConversationsUpdated'
+			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
+		>(
 			'mls://platform-change',
 			(event) => {
 				if (event === 'ConversationsUpdated') {
@@ -530,9 +538,19 @@
 					const current = get(selectedConversation);
 					if (current?.awaitingLeaf) void checkWelcome();
 					else void messages.refreshCached(current?.id);
-				} else if (typeof event === 'object' && event.MessagesUpdated) {
-					refreshRequestConsent();
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+				} else if (typeof event === 'object' && event !== null) {
+					if (event.MessagesUpdated) {
+						refreshRequestConsent();
+						void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					}
+					if (
+						event.UnrecognizedOwnDeviceDetected ||
+						event.UnexpectedOwnLeafAdded ||
+						event.PeerDeviceAdded ||
+						event.PeerIdentityKeyChanged
+					) {
+						securityAlerts.applyPlatformChangeEvent(event, get(auth).user?.did);
+					}
 				}
 			}
 		).then((unlisten) => {
@@ -635,6 +653,8 @@
 		api.subscribeAllEvents().catch((err) => {
 			console.warn('[catmos] subscribeAllEvents failed:', err);
 		});
+
+		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
 		conversations.load().then(() => {
 			if (!blockReconcileRan) {
@@ -788,6 +808,7 @@
 
 		<main id="main-thread" tabindex="-1" class="main-content">
 			<ConnectionStatus />
+			<DeviceSecurityBanner />
 
 			{#if currentConversation}
 				<div class="thread-workspace">

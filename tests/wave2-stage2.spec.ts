@@ -570,7 +570,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 					callLog.push(`approve:${targetId}`);
 					return {
 						backup_enabled: true,
-						mailbox_space_uri: `at:space://${did}/blue.catbird.labyrinth.mailbox/self`,
+						mailbox_space_uri: `at:space://${did}/blue.catbird.partridge.mailbox/self`,
 						has_recovery_code: true,
 						has_passkey_prf: false,
 						epoch_seq: 2,
@@ -596,7 +596,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 				respondLiveOtcPairing: async (sessionIdHex: string, code?: string | null) => {
 					callLog.push(`respondOtc:${sessionIdHex}:${code}`);
 				},
-				completeOtcPairing: async (code: string) => {
+				completeLiveOtcPairing: async (code: string) => {
 					callLog.push(`completeOtc:${code}`);
 					return {
 						session_id: Array.from({ length: 16 }, () => 0xaa),

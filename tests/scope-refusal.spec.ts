@@ -18,8 +18,8 @@ const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
 /** What Tauri IPC delivered on the desktop build (`MLSError::InsufficientPermissions` Display). */
 const DESKTOP_REFUSAL =
 	'Insufficient permissions: Re-authentication is required to grant ATProto Spaces backup permissions ' +
-	'(space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update, ' +
-	'repo:blue.catbird.labyrinth.mailboxKeys?collection=blue.catbird.labyrinth.mailboxKeys&action=create, ' +
+	'(space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update, ' +
+	'repo:blue.catbird.partridge.mailboxKeys?collection=blue.catbird.partridge.mailboxKeys&action=create, ' +
 	'space:blue.catbird.chat.conversation?manage=true). Standard Bluesky DMs remain available.';
 
 function assertNoScopeText(text: string | undefined): void {

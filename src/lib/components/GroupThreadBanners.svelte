@@ -5,11 +5,20 @@
 	 * 2. Waiting-for-Welcome banner for joining zero-leaf members (auto-clears on Welcome arrival)
 	 * 3. Admin pending-knocks pill ("N people requested to join · Review")
 	 */
-	import { dedupeAccountDids } from '#lib/did.ts';
+	import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { get } from 'svelte/store';
-	import { listInviteLinks, listJoinRequests } from '#lib/wasm.ts';
+	import {
+		listInviteLinks,
+		listJoinRequests,
+		proposePeerRepin,
+		repinPeer,
+		type Conversation,
+		type PeerRepinProposalView
+	} from '#lib/wasm.ts';
+	import { auth } from '#lib/stores/auth.ts';
 	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
-	import type { Conversation } from '#lib/wasm.ts';
+	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import { securityAlerts } from '#lib/stores/security-alerts.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
 	import Icon from './Icon.svelte';
 	import InviteQrDialog from './InviteQrDialog.svelte';
@@ -33,6 +42,70 @@
 	} = $props();
 
 	let qrOpen = $state(false);
+	let repinProposal = $state<PeerRepinProposalView | null>(null);
+	let repinBusy = $state(false);
+	let repinError = $state<string | null>(null);
+
+	const peerNotices = $derived(
+		$securityAlerts.noticesByConversation.get(conversation.id) ?? []
+	);
+	const affectedPeersForRepin = $derived.by(() => {
+		const changed = $securityAlerts.peerKeyChangedDids;
+		if (changed.size === 0) return [];
+		const myDid = $auth.user?.did;
+		return dedupeAccountDids(conversation.members).filter((memberDid) => {
+			const bare = stripDidFragment(memberDid);
+			return bare && !isSameAccountDid(bare, myDid) && changed.has(bare);
+		});
+	});
+
+	function hexToBytes(hex: string): Uint8Array {
+		const clean = hex.trim().replace(/^0x/i, '');
+		const out = new Uint8Array(Math.floor(clean.length / 2));
+		for (let i = 0; i < out.length; i += 1) {
+			out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+		}
+		return out;
+	}
+
+	function peerLabel(peerDid?: string): string {
+		if (!peerDid) return 'A member';
+		return resolveProfileName($profiles.cache, stripDidFragment(peerDid) || peerDid);
+	}
+
+	async function handleProposeRepin(peerDid: string) {
+		const myDid = $auth.user?.did;
+		if (!myDid || repinBusy) return;
+		repinBusy = true;
+		repinError = null;
+		try {
+			repinProposal = await proposePeerRepin(myDid, peerDid);
+		} catch (err) {
+			repinError = err instanceof Error ? err.message : String(err);
+		} finally {
+			repinBusy = false;
+		}
+	}
+
+	async function handleConfirmRepin() {
+		const myDid = $auth.user?.did;
+		if (!myDid || !repinProposal || repinBusy) return;
+		repinBusy = true;
+		repinError = null;
+		try {
+			await repinPeer(myDid, repinProposal.did, hexToBytes(repinProposal.offered_head_hex));
+			securityAlerts.clearPeerRepin(repinProposal.did);
+			showToast({
+				message: `Verified and re-pinned safety key for ${peerLabel(repinProposal.did)}.`,
+				tone: 'success'
+			});
+			repinProposal = null;
+		} catch (err) {
+			repinError = err instanceof Error ? err.message : String(err);
+		} finally {
+			repinBusy = false;
+		}
+	}
 
 	const canWebShare = $derived(
 		typeof navigator !== 'undefined' && typeof navigator.share === 'function'
@@ -102,6 +175,117 @@
 		}
 	}
 </script>
+
+{#if peerNotices.length > 0}
+	{#each peerNotices as notice (notice.id)}
+		<div
+			class="thread-banner"
+			class:thread-banner--security-warn={notice.kind === 'unexpected_own_leaf'}
+			class:thread-banner--security-info={notice.kind !== 'unexpected_own_leaf'}
+			role="status"
+			data-testid="peer-security-notice"
+		>
+			<div class="banner-icon banner-icon--waiting" aria-hidden="true">
+				<Icon name={notice.kind === 'unexpected_own_leaf' ? 'shield-alert' : 'shield'} size={16} />
+			</div>
+			<div class="banner-copy">
+				<p class="banner-title">
+					{#if notice.kind === 'peer_device_added'}
+						{peerLabel(notice.peerDid)} {notice.message}
+					{:else if notice.kind === 'peer_key_changed'}
+						{peerLabel(notice.peerDid)}'s safety key changed
+					{:else}
+						{notice.message}
+					{/if}
+				</p>
+			</div>
+			{#if notice.kind !== 'unexpected_own_leaf'}
+				<button
+					type="button"
+					class="banner-dismiss-btn"
+					aria-label="Dismiss notice"
+					onclick={() => securityAlerts.dismissPeerNotice(conversation.id, notice.id)}
+				>
+					<Icon name="x" size={14} />
+				</button>
+			{/if}
+		</div>
+	{/each}
+{/if}
+
+{#if affectedPeersForRepin.length > 0}
+	<div class="thread-banner thread-banner--repin" role="status" data-testid="peer-repin-banner">
+		<div class="banner-icon banner-icon--repin" aria-hidden="true">
+			<Icon name="shield-alert" size={16} />
+		</div>
+		<div class="banner-copy">
+			<p class="banner-title">
+				{affectedPeersForRepin.length === 1
+					? `${peerLabel(affectedPeersForRepin[0])}'s safety key changed`
+					: `${affectedPeersForRepin.length} members' safety keys changed`}
+			</p>
+			<p class="banner-sub">
+				You can keep messaging. Verify their safety number out-of-band before re-pinning their backup chain.
+			</p>
+			{#if repinProposal}
+				<div class="repin-details">
+					<p class="repin-row">
+						<span>Previous safety number (epoch {repinProposal.previous_seq}):</span>
+						<code>{repinProposal.old_safety_number}</code>
+					</p>
+					<p class="repin-row">
+						<span>New safety number (epoch {repinProposal.offered_seq}):</span>
+						<code>{repinProposal.safety_number}</code>
+					</p>
+					{#if repinProposal.hold_remaining_ms > 0}
+						<p class="banner-sub">
+							72-hour security hold active ({Math.ceil(repinProposal.hold_remaining_ms / 3_600_000)}h remaining before re-pin can complete).
+						</p>
+					{/if}
+					<div class="solo-actions">
+						<button
+							type="button"
+							class="catmos-btn-primary banner-action-btn"
+							data-testid="confirm-peer-repin-btn"
+							disabled={repinBusy || repinProposal.hold_remaining_ms > 0}
+							onclick={handleConfirmRepin}
+						>
+							{repinBusy ? 'Re-pinning…' : 'Confirm & re-pin'}
+						</button>
+						<button
+							type="button"
+							class="catmos-btn-ghost banner-action-btn"
+							disabled={repinBusy}
+							onclick={() => {
+								repinProposal = null;
+								repinError = null;
+							}}
+						>
+							Cancel
+						</button>
+					</div>
+				</div>
+			{:else}
+				<div class="solo-actions">
+					{#each affectedPeersForRepin as peerDid (peerDid)}
+						<button
+							type="button"
+							class="catmos-btn-secondary banner-action-btn"
+							data-testid="review-peer-repin-btn"
+							disabled={repinBusy}
+							onclick={() => handleProposeRepin(peerDid)}
+						>
+							Review safety key ({peerLabel(peerDid)})
+						</button>
+					{/each}
+				</div>
+			{/if}
+			{#if repinError}
+				<p class="repin-error">{repinError}</p>
+			{/if}
+		</div>
+	</div>
+{/if}
 
 {#if showAwaitingBanner}
 	<div class="thread-banner thread-banner--waiting" role="status" data-testid="waiting-welcome-banner">
@@ -237,6 +421,55 @@
 
 	.thread-banner--waiting {
 		background: color-mix(in oklab, var(--accent) 8%, var(--bg-elevated));
+	}
+
+	.thread-banner--security-info {
+		background: color-mix(in oklab, var(--accent) 6%, var(--bg-elevated));
+	}
+
+	.thread-banner--security-warn {
+		background: var(--danger-bg);
+	}
+
+	.thread-banner--repin {
+		align-items: flex-start;
+		background: color-mix(in oklab, var(--accent) 10%, var(--bg-elevated));
+	}
+
+	.banner-icon--repin {
+		background: color-mix(in oklab, var(--danger) 18%, transparent);
+		color: var(--danger-text);
+	}
+
+	.repin-details {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin-block-start: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+	}
+
+	.repin-row {
+		display: flex;
+		flex-direction: column;
+		gap: 0.15rem;
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+	}
+
+	.repin-row code {
+		font-family: var(--font-mono);
+		color: var(--text-primary);
+		overflow-wrap: anywhere;
+	}
+
+	.repin-error {
+		font-size: var(--text-xs);
+		color: var(--danger-text);
+		margin-block-start: var(--space-1);
 	}
 
 	.thread-banner--solo {

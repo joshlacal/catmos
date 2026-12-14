@@ -13,6 +13,7 @@ import { drafts } from './drafts.ts';
 import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
 import { resetChatEnrollment } from './enrollment.ts';
 import { inviteLinksUi } from './invite-links.ts';
+import { securityAlerts } from './security-alerts.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -113,6 +114,7 @@ function resetClientStores(purgedDid?: string | null) {
 	quarantine.reset();
 	connection.reset();
 	inviteLinksUi.reset();
+	securityAlerts.reset();
 	setPreferencesActiveDid(null);
 	void api.unsubscribeAllEvents().catch(() => {});
 }
@@ -309,6 +311,13 @@ function createAuthStore() {
 				set({ user: null, loading: false, error: message, waitingForOAuth: false });
 				throw e;
 			}
+		},
+		async completeDelegatedQrSignIn(user: AuthState) {
+			cleanupOAuthListeners();
+			await fetchOwnProfile(user);
+			syncUserScope(user);
+			set({ user, loading: false, error: null, waitingForOAuth: false });
+			startChatEnrollment(user);
 		},
 		setUser(user: AuthState) {
 			syncUserScope(user);
