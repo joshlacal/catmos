@@ -165,6 +165,7 @@ pub(crate) struct DesktopAuth {
     transport: SharedTransport,
     client: Arc<OAuthClient>,
     store: SessionStore,
+    client_id: String,
     redirect_uri: Url,
     loopback_port: Option<u16>,
     /// Lets calls reach a loopback server. Set only by tests that run the
@@ -197,6 +198,7 @@ impl DesktopAuth {
         let dns = HickoryResolver::system().map_err(|e| format!("Could not start DNS: {e}"))?;
         let resolver =
             IdentityResolver::new(Arc::clone(&transport), dns, IdentityOptions::default());
+        let client_id = settings.client_id.clone();
         let config = settings
             .config()
             .map_err(|e| format!("Invalid OAuth client configuration: {e}"))?;
@@ -205,6 +207,7 @@ impl DesktopAuth {
             Arc::new(OAuthIdentityAdapter::new(resolver)),
             store,
             config,
+            client_id,
             settings.redirect_uri,
             settings.loopback_port,
             false,
@@ -213,11 +216,13 @@ impl DesktopAuth {
 
     /// Builds the client from its parts. `open` supplies the real network,
     /// keyring and configuration; tests supply local servers.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         transport: SharedTransport,
         identity: Arc<dyn OAuthIdentityResolver>,
         store: SessionStore,
         config: OAuthConfig,
+        client_id: String,
         redirect_uri: Url,
         loopback_port: Option<u16>,
         allow_loopback: bool,
@@ -228,6 +233,7 @@ impl DesktopAuth {
             transport,
             client: Arc::new(client),
             store,
+            client_id,
             redirect_uri,
             loopback_port,
             allow_loopback,
@@ -239,6 +245,10 @@ impl DesktopAuth {
     /// local-development loopback client. `None` lets the OS pick.
     pub(crate) fn fixed_callback_port(&self) -> Option<u16> {
         self.loopback_port
+    }
+
+    pub(crate) fn client_id(&self) -> &str {
+        &self.client_id
     }
 
     /// Starts an authorization for a handle, DID or server URL. `port` is the

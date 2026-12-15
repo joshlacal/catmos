@@ -44,6 +44,18 @@ impl WsHandle {
     }
 }
 
+pub(crate) struct PendingQrInitiatorState {
+    pub initiator: catbird_mls::client::QrRendezvousInitiator,
+    pub channel_url: String,
+    pub last_etag: String,
+    pub check_code: Option<String>,
+}
+
+pub(crate) struct PendingQrResponderState {
+    pub responder: catbird_mls::client::QrRendezvousResponder,
+    pub channel_url: String,
+}
+
 pub struct AppState {
     pub mls_manager: Arc<mls::TauriMlsManager>,
     /// DID of the signed-in account.
@@ -65,6 +77,10 @@ pub struct AppState {
     /// and any cleanup, so a replaced flow's cleanup never runs after the flow
     /// that replaced it has stored a session for the same account.
     pub(crate) login_completion: Mutex<()>,
+    /// Active P2 QR rendezvous initiator session (new device waiting to sign in).
+    pub(crate) qr_initiator: Mutex<Option<PendingQrInitiatorState>>,
+    /// Active P2 QR rendezvous responder session (existing device approving a scanned QR).
+    pub(crate) qr_responder: Mutex<Option<PendingQrResponderState>>,
 }
 
 impl AppState {
@@ -136,6 +152,8 @@ pub fn run() {
         login_generation: tokio::sync::watch::Sender::new(0),
         login_gate: Mutex::new(()),
         login_completion: Mutex::new(()),
+        qr_initiator: Mutex::new(None),
+        qr_responder: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -208,6 +226,22 @@ pub fn run() {
             commands::labyrinth_start_otc,
             commands::labyrinth_respond_otc,
             commands::labyrinth_complete_otc,
+            commands::start_otc_with_generated_code,
+            commands::poll_otc,
+            commands::list_pending_otc,
+            commands::cancel_otc,
+            commands::propose_peer_repin,
+            commands::repin_peer,
+            commands::list_passkey_bundles_for_rp_id,
+            commands::set_witness_endpoint,
+            commands::cross_check_witness,
+            commands::store_own_admission_proof,
+            commands::qr_rendezvous_start_login,
+            commands::qr_rendezvous_poll_login,
+            commands::qr_rendezvous_cancel_login,
+            commands::qr_rendezvous_scan_offer,
+            commands::qr_rendezvous_confirm_handoff,
+            commands::qr_rendezvous_abort_responder,
             commands::labyrinth_verify_and_reindex_history,
             commands::labyrinth_get_read_state,
             commands::labyrinth_advance_read_state,

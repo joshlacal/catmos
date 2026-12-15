@@ -2,6 +2,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import PairingPanel from './PairingPanel.svelte';
 	import {
+		checkMatchingPasskeyBundlesForRestore,
 		plainBackupMessage,
 		restoreWithBackupPasskey,
 		restoreWithRecoveryCode
@@ -27,6 +28,27 @@
 	let busy = $state(false);
 	let error = $state('');
 	let code = $state('');
+	let passkeyRpChecked = $state(false);
+	let hasMatchingRpPasskey = $state(false);
+
+	$effect(() => {
+		const activeDid = did;
+		if (!passkeyOffered || !activeDid) {
+			passkeyRpChecked = true;
+			hasMatchingRpPasskey = false;
+			return;
+		}
+		let cancelled = false;
+		passkeyRpChecked = false;
+		void checkMatchingPasskeyBundlesForRestore(activeDid).then((res) => {
+			if (cancelled) return;
+			hasMatchingRpPasskey = res.hasMatchingPasskey;
+			passkeyRpChecked = true;
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
 
 	async function run(fn: () => Promise<unknown>) {
 		busy = true;
@@ -80,7 +102,7 @@
 					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
 			{/if}
-			{#if passkeyOffered}
+			{#if passkeyOffered && hasMatchingRpPasskey}
 				<button
 					type="button"
 					class="wl-choice"
@@ -91,6 +113,10 @@
 					<span>Use your passkey<small>Unlock with this device</small></span>
 					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
+			{:else if passkeyOffered && passkeyRpChecked}
+				<p class="wl-note" data-testid="passkey-rpid-mismatch-note">
+					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing from another device or your 40-character recovery code.
+				</p>
 			{/if}
 			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
 				<Icon name="lock" size={18} />

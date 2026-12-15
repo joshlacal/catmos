@@ -13,11 +13,11 @@ import { normalizeAccountDid, tryNormalizeAccountDid } from './did.ts';
 export const REQUIRED_LABYRINTH_OAUTH_SCOPES = [
 	'atproto',
 	'blob:*/*',
-	'repo:blue.catbird.labyrinth.mailboxKeys',
+	'repo:blue.catbird.partridge.mailboxKeys',
 	'repo:blue.catbird.chat.device?action=create',
 	'repo:blue.catbird.chat.deviceRevocation?action=create',
-	'space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete',
-	'space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek'
+	'space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete',
+	'space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek'
 ] as const;
 
 export const UPGRADEABLE_LABYRINTH_OAUTH_SCOPES = REQUIRED_LABYRINTH_OAUTH_SCOPES.filter(
@@ -52,15 +52,41 @@ export interface PublicKeyCredentialStaticLike {
 	}) => Promise<void>;
 }
 
-export type LabyrinthDeviceLifecycleState = 'active' | 'pending_approval' | 'dormant';
+export type LabyrinthDeviceLifecycleState =
+	| 'active'
+	| 'pending_approval'
+	| 'dormant'
+	| 'pds_only'
+	| 'ds_unavailable'
+	| 'revoked';
 
 export interface LabyrinthDeviceEntryView {
 	deviceId: string;
 	deviceName: string;
 	isCurrent: boolean;
 	status: LabyrinthDeviceLifecycleState;
+	/** True when this device is unrecognized locally or reported PDS-only (`P0 S4`). */
+	unrecognized: boolean;
+	verificationTier?: string | null;
 	lastActiveAt: string | null;
 	dormantAt: string | null;
+}
+
+/**
+ * Returns sibling devices that warrant a persistent, non-dismissible security alert banner:
+ * unrecognized siblings, PDS-only ghost records, or siblings awaiting approval (`P0 S4`).
+ */
+export function getSecurityAlertDevices(
+	devices: readonly LabyrinthDeviceEntryView[]
+): LabyrinthDeviceEntryView[] {
+	return devices.filter(
+		(device) =>
+			!device.isCurrent &&
+			device.status !== 'revoked' &&
+			(device.unrecognized ||
+				device.status === 'pds_only' ||
+				device.status === 'pending_approval')
+	);
 }
 
 export interface SiblingBackfillSummary {
@@ -325,7 +351,7 @@ export function scopeGranted(
 						tryNormalizeAccountDid(effectiveAuthority) === canonicalAccountDid);
 			if (!authorityMatches) return false;
 
-			const personal = family === 'space:blue.catbird.labyrinth.mailbox';
+			const personal = family === 'space:blue.catbird.partridge.mailbox';
 			if (skey !== null && skey !== '*' && !(personal && skey === 'self')) {
 				return false;
 			}
@@ -595,7 +621,7 @@ export function normalizeLabyrinthDeviceList(
 		if (!deviceId) continue;
 		const rawName = String(rec.device_name ?? rec.deviceName ?? '').trim();
 		const isCurrent =
-			Boolean(rec.is_current ?? rec.isCurrent) ||
+			Boolean(rec.is_current ?? rec.isCurrent ?? rec.is_current_device ?? rec.isCurrentDevice) ||
 			isCurrentLabyrinthDevice(deviceId, currentDeviceId);
 		const dormantAt = coerceOptionalIsoTimestamp(rec.dormant_at ?? rec.dormantAt);
 		const lastActiveAt = coerceOptionalIsoTimestamp(rec.last_active_at ?? rec.lastActiveAt);
@@ -604,17 +630,41 @@ export function normalizeLabyrinthDeviceList(
 			Boolean(rec.pending_approval ?? rec.pendingApproval) ||
 			rawLifecycle === 'pending_approval' ||
 			rawLifecycle === 'pending';
-		const lifecycle: LabyrinthDeviceLifecycleState = isPending
-			? 'pending_approval'
-			: dormantAt || rawLifecycle === 'dormant'
-				? 'dormant'
-				: 'active';
+		const lifecycle: LabyrinthDeviceLifecycleState =
+			rawLifecycle === 'pds_only'
+				? 'pds_only'
+				: rawLifecycle === 'ds_unavailable'
+					? 'ds_unavailable'
+					: rawLifecycle === 'revoked'
+						? 'revoked'
+						: isPending
+							? 'pending_approval'
+							: dormantAt || rawLifecycle === 'dormant'
+								? 'dormant'
+								: 'active';
+		const unrecognized =
+			lifecycle === 'revoked' || isCurrent
+				? false
+				: Boolean(rec.unrecognized) || lifecycle === 'pds_only';
+		const verificationTierRaw = rec.verification_tier ?? rec.verificationTier;
+		const verificationTier =
+			typeof verificationTierRaw === 'string' && verificationTierRaw.trim()
+				? verificationTierRaw.trim()
+				: null;
 
 		byId.set(deviceId.toLowerCase(), {
 			deviceId,
-			deviceName: rawName || (isCurrent ? 'This device' : 'Another device'),
+			deviceName:
+				rawName ||
+				(isCurrent
+					? 'This device'
+					: lifecycle === 'pds_only'
+						? 'Unrecognized PDS device'
+						: 'Another device'),
 			isCurrent,
 			status: lifecycle,
+			unrecognized,
+			verificationTier,
 			lastActiveAt,
 			dormantAt
 		});
@@ -632,6 +682,8 @@ export function normalizeLabyrinthDeviceList(
 			deviceName: isCurrent ? 'This device' : 'Another device',
 			isCurrent,
 			status: 'active',
+			unrecognized: false,
+			verificationTier: null,
 			lastActiveAt: null,
 			dormantAt: null
 		});
@@ -651,18 +703,27 @@ export function normalizeLabyrinthDeviceList(
 				(isCurrent ? 'This device' : 'Another device'),
 			isCurrent,
 			status: 'pending_approval',
+			unrecognized: existing?.unrecognized ?? false,
+			verificationTier: existing?.verificationTier ?? null,
 			lastActiveAt: existing?.lastActiveAt ?? null,
 			dormantAt: existing?.dormantAt ?? null
 		});
 	}
 
+	const priority = (d: LabyrinthDeviceEntryView): number => {
+		if (d.isCurrent) return 0;
+		if (d.status === 'pds_only' || d.unrecognized) return 1;
+		if (d.status === 'pending_approval') return 2;
+		if (d.status === 'ds_unavailable') return 3;
+		if (d.status === 'active') return 4;
+		if (d.status === 'dormant') return 5;
+		return 6;
+	};
 	const entries = Array.from(byId.values());
 	entries.sort((a, b) => {
-		if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-		if (a.status !== b.status) {
-			if (a.status === 'pending_approval') return -1;
-			if (b.status === 'pending_approval') return 1;
-		}
+		const pa = priority(a);
+		const pb = priority(b);
+		if (pa !== pb) return pa - pb;
 		return a.deviceId.localeCompare(b.deviceId);
 	});
 	return entries;

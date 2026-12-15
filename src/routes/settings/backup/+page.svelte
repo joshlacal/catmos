@@ -1,7 +1,10 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import Icon from '#lib/components/Icon.svelte';
+	import QrApprovalSheet from '#lib/components/QrApprovalSheet.svelte';
+	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
+	import QrScannerPanel from '#lib/components/QrScannerPanel.svelte';
 	import { useDialogLightDismiss } from '#lib/utils/dialog.ts';
 	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { signedInPageGate } from '#lib/auth-gate.ts';
@@ -9,6 +12,13 @@
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
 	import { chatEnrollment } from '#lib/stores/enrollment.ts';
+	import { securityAlerts } from '#lib/stores/security-alerts.ts';
+	import {
+		buildPairingUri,
+		checkMatchingPasskeyBundlesForRestore,
+		parsePairingUri,
+		pollDevicePairing
+	} from '#lib/backup-actions.ts';
 	import {
 		DEVICE_AWAITING_APPROVAL_COPY,
 		PROTECTION_UNAVAILABLE_COPY,
@@ -17,10 +27,13 @@
 	} from '#lib/backup-copy.ts';
 	import {
 		approveLabyrinthSiblingDevice,
+		cancelOtcPairing,
 		completeLabyrinthOtcPairing,
+		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		DeviceRecordPendingError,
 		ensureChatEnrolled,
+		getConfiguredWitnessEndpoint,
 		getCurrentLabyrinthDeviceId,
 		getLabyrinthStatus,
 		initiateLabyrinthOtcPairing,
@@ -28,8 +41,10 @@
 		isLabyrinthDeviceRecordPending,
 		onDeviceRecordSaved,
 		isTauri,
+		listPendingOtcSessions,
 		listRegisteredLabyrinthDevices,
 		probePdsSpacesSupport,
+		qrRendezvousScanOffer,
 		registerLabyrinthPasskeyPrf,
 		respondLiveLabyrinthOtcPairing,
 		restoreArchivedLabyrinthConversations,
@@ -37,13 +52,19 @@
 		restoreWithLabyrinthPasskeyPrf,
 		restoreWithLabyrinthRecoveryCode,
 		revokeRegisteredLabyrinthDeviceLive,
+		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
 		startLiveLabyrinthOtcPairing,
+		startOtcPairingWithGeneratedCode,
 		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
 		type LiveOtcInitiationView,
-		type OtcPairingOfferView
+		type OtcPairingOfferView,
+		type PendingOtcSessionView,
+		type QrRendezvousConfirmView,
+		type QrRendezvousScannedView,
+		type WitnessCrossCheckReportView
 	} from '#lib/wasm.ts';
 	import {
 		assertCanRevokeLabyrinthDevice,
@@ -89,6 +110,13 @@
 	let restoreCodeInput = $state('');
 	let otcOffer = $state<OtcPairingOfferView | null>(null);
 	let liveOtcSession = $state<LiveOtcInitiationView | null>(null);
+	let otcPairingUri = $state('');
+	let otcPollTimer: ReturnType<typeof setInterval> | null = null;
+	let pendingOtcSessions = $state<PendingOtcSessionView[]>([]);
+	let scannedQrOffer = $state<QrRendezvousScannedView | null>(null);
+	let hasMatchingRpPasskey = $state(true);
+	let witnessEndpointInput = $state(getConfiguredWitnessEndpoint() ?? '');
+	let witnessReport = $state<WitnessCrossCheckReportView | null>(null);
 	let otcInput = $state('');
 	let otcResponderSessionId = $state('');
 	let otcResponderCode = $state('');
@@ -149,11 +177,41 @@
 				// Keep local status snapshot when offline
 			}
 		}
+		const [pendingSessions, passkeyMatch, witness] = await Promise.all([
+			listPendingOtcSessions(did).catch(() => []),
+			!isTauri
+				? checkMatchingPasskeyBundlesForRestore(did).catch(() => ({
+						hasMatchingPasskey: false,
+						rpId: 'passkey.catbird.blue',
+						allowCredentialIds: []
+					}))
+				: Promise.resolve({
+						hasMatchingPasskey: false,
+						rpId: 'passkey.catbird.blue',
+						allowCredentialIds: []
+					}),
+			crossCheckWitness(did).catch(() => null)
+		]);
 		if (activeDid !== did || session !== accountSession) return;
 		currentDeviceId = nextDeviceId;
 		devicePendingApproval = pendingApproval;
+		pendingOtcSessions = pendingSessions;
+		hasMatchingRpPasskey = passkeyMatch.hasMatchingPasskey;
+		witnessReport = witness;
 		status = nextStatus;
+		void securityAlerts.refreshDevicesAndWitness(did);
 	}
+
+	function stopOtcPolling() {
+		if (otcPollTimer !== null) {
+			clearInterval(otcPollTimer);
+			otcPollTimer = null;
+		}
+	}
+
+	onDestroy(() => {
+		stopOtcPolling();
+	});
 
 	async function loadAccountLabyrinthState(did: string) {
 		probingPds = true;
@@ -479,7 +537,8 @@
 			const nextStatus = await registerLabyrinthPasskeyPrf(
 				canonicalDid,
 				new Uint8Array(cred.rawId),
-				prfBytes
+				prfBytes,
+				rpId
 			);
 			if (!await applyAccountStatus(canonicalDid, session, nextStatus)) return;
 			statusBanner = 'Passkey added. It can now unlock your backup.';
@@ -521,6 +580,7 @@
 	}
 
 	async function handleOfferOtc() {
+		stopOtcPolling();
 		busy = true;
 		busyLabel = 'Getting a link code ready…';
 		errorBanner = null;
@@ -528,35 +588,148 @@
 		try {
 			const did = requireAuthenticatedDid();
 			const session = accountSession;
-			const sixDigit = generateRandomSixDigitCode();
 			try {
-				const started = await startLiveLabyrinthOtcPairing(did, sixDigit);
+				const started = await startOtcPairingWithGeneratedCode(did);
 				if (activeDid !== did || session !== accountSession) return;
-				liveOtcSession = started;
-				// The core does not echo the code back; show the one generated above.
-				otcOffer = {
-					six_digit_code: sixDigit,
-					formatted_code: `${sixDigit.slice(0, 3)} ${sixDigit.slice(3)}`
+				liveOtcSession = {
+					session_id_hex: started.session_id_hex,
+					expires_at_ms: started.expires_at_ms,
+					initiator_mlkem768_ek_len: started.initiator_mlkem768_ek_len
 				};
-				otcInput = sixDigit;
+				otcOffer = {
+					six_digit_code: started.six_digit_code,
+					formatted_code:
+						started.formatted_code ||
+						`${started.six_digit_code.slice(0, 3)} ${started.six_digit_code.slice(3)}`
+				};
+				otcPairingUri = buildPairingUri(started.session_id_hex, started.six_digit_code);
+				otcInput = started.six_digit_code;
 				statusBanner =
-					'Link code ready. Enter it on a device you already use, then tap Finish linking here.';
+					'QR & link code ready. Scan or enter it on a device you already use — linking completes automatically.';
+				const codeForPoll = started.six_digit_code;
+				otcPollTimer = setInterval(async () => {
+					if (activeDid !== did || session !== accountSession) {
+						stopOtcPolling();
+						return;
+					}
+					try {
+						const res = await pollDevicePairing(did, codeForPoll);
+						if (res.status === 'completed') {
+							stopOtcPolling();
+							otcOffer = null;
+							liveOtcSession = null;
+							otcPairingUri = '';
+							await refreshDeviceIdentityAndStatus(did);
+							await conversations.load();
+							statusBanner = 'Device linked automatically. Your history is syncing.';
+						} else if (res.status === 'expired') {
+							stopOtcPolling();
+							errorBanner = 'Link code expired. Generate a new code to try again.';
+						}
+					} catch {
+						// retry on next poll tick
+					}
+				}, 2500);
 				return;
 			} catch (liveErr) {
 				if (devicePendingApproval) {
 					throw liveErr;
 				}
 			}
+			const sixDigit = generateRandomSixDigitCode();
+			try {
+				const started = await startLiveLabyrinthOtcPairing(did, sixDigit);
+				if (activeDid !== did || session !== accountSession) return;
+				liveOtcSession = started;
+				otcOffer = {
+					six_digit_code: sixDigit,
+					formatted_code: `${sixDigit.slice(0, 3)} ${sixDigit.slice(3)}`
+				};
+				otcPairingUri = buildPairingUri(started.session_id_hex, sixDigit);
+				otcInput = sixDigit;
+				statusBanner =
+					'Link code ready. Enter it on a device you already use, then tap Finish linking here.';
+				return;
+			} catch (fallbackErr) {
+				if (devicePendingApproval) throw fallbackErr;
+			}
 			const offer = await initiateLabyrinthOtcPairing(did);
 			if (activeDid !== did || session !== accountSession) return;
 			otcOffer = offer;
 			liveOtcSession = null;
+			otcPairingUri = '';
 			otcInput = offer.six_digit_code;
 		} catch (err) {
 			errorBanner = err instanceof Error ? err.message : String(err);
 		} finally {
 			busy = false;
 			busyLabel = null;
+		}
+	}
+
+	async function handleCancelOtc() {
+		stopOtcPolling();
+		otcOffer = null;
+		liveOtcSession = null;
+		otcPairingUri = '';
+		if (activeDid) {
+			await cancelOtcPairing(activeDid).catch(() => {});
+		}
+	}
+
+	async function handleScannedQrPayload(raw: string) {
+		errorBanner = null;
+		statusBanner = null;
+		const did = requireAuthenticatedDid();
+		const parsedPair = parsePairingUri(raw);
+		if (parsedPair) {
+			busy = true;
+			try {
+				await respondLiveLabyrinthOtcPairing(did, parsedPair.sessionIdHex, parsedPair.code);
+				await refreshDeviceIdentityAndStatus(did);
+				statusBanner = 'Approved pairing link. Finish linking on your new device.';
+			} catch (err) {
+				errorBanner = err instanceof Error ? err.message : String(err);
+			} finally {
+				busy = false;
+			}
+			return;
+		}
+		busy = true;
+		try {
+			scannedQrOffer = await qrRendezvousScanOffer(raw);
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleQrApproved(_result: QrRendezvousConfirmView) {
+		scannedQrOffer = null;
+		statusBanner = 'New device approved. Encrypted backup handoff sent.';
+		if (activeDid) {
+			await refreshDeviceIdentityAndStatus(activeDid);
+		}
+	}
+
+	async function handleSaveWitnessEndpoint(event: SubmitEvent) {
+		event.preventDefault();
+		if (!activeDid) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const clean = witnessEndpointInput.trim() || null;
+			await setWitnessEndpoint(activeDid, clean);
+			witnessReport = await crossCheckWitness(activeDid);
+			void securityAlerts.refreshDevicesAndWitness(activeDid);
+			statusBanner = clean
+				? 'Firehose witness endpoint saved and checked.'
+				: 'Firehose witness endpoint cleared.';
+		} catch (err) {
+			errorBanner = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
 		}
 	}
 
@@ -890,12 +1063,18 @@
 					<button
 						type="button"
 						class="catmos-btn-secondary"
-						disabled={!optedIn || !canRegisterPasskeyPrf || busy}
+						disabled={!optedIn || !canRegisterPasskeyPrf || !hasMatchingRpPasskey || busy}
 						onclick={handleRestorePasskeyPrf}
 					>
 						Restore with a passkey
 					</button>
 				</div>
+
+				{#if !isTauri && canRegisterPasskeyPrf && !hasMatchingRpPasskey && status?.has_passkey_prf}
+					<p class="hint">
+						Your existing passkey was created under another app's domain. Use QR linking or your recovery code to restore here.
+					</p>
+				{/if}
 
 				{#if protectionBlocked}
 					<p class="hint">{PROTECTION_UNAVAILABLE_COPY}</p>
@@ -938,23 +1117,74 @@
 				<div class="card-intro">
 					<h2 id="otc-heading">Link a device</h2>
 					<p class="card-desc">
-						Get a one-time code here and enter it on another device to share your encrypted backup.
+						Scan a QR code from a new device (with 2-digit check-code verification) or use a 6-digit code fallback.
 					</p>
 				</div>
 
-				<div class="button-row">
+				{#if scannedQrOffer && activeDid}
+					<QrApprovalSheet
+						did={activeDid}
+						scanned={scannedQrOffer}
+						onApproved={handleQrApproved}
+						onCancel={() => {
+							scannedQrOffer = null;
+						}}
+					/>
+				{:else}
+					<div class="inline-form">
+						<span class="field-heading">Approve a new device via QR code</span>
+						<QrScannerPanel
+							disabled={!optedIn || busy}
+							onPayload={handleScannedQrPayload}
+							placeholder="Paste QR payload ({'{\"v\":1,...}'}) or catbird-pair://v1?s=...&c=..."
+						/>
+					</div>
+				{/if}
+
+				{#if pendingOtcSessions.length > 0}
+					<div class="inline-form form-divider">
+						<span class="field-heading">Waiting devices discovered in your mailbox</span>
+						<ul class="device-list" role="list">
+							{#each pendingOtcSessions as pending (pending.session_id_hex)}
+								<li class="device-row">
+									<div class="device-details">
+										<span class="device-name">Pairing request</span>
+										<code class="mono-inline">{pending.session_id_hex.slice(0, 16)}…</code>
+									</div>
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										onclick={() => {
+											otcResponderSessionId = pending.session_id_hex;
+										}}
+									>
+										Select
+									</button>
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+
+				<div class="button-row form-divider">
 					<button
 						type="button"
 						class="catmos-btn-secondary"
 						disabled={!optedIn || busy}
 						onclick={handleOfferOtc}
 					>
-						Show a link code
+						Show QR &amp; 6-digit code
 					</button>
 					{#if otcOffer}
 						<span class="otc-badge tabular-nums" aria-live="polite">{otcOffer.formatted_code}</span>
+						<button type="button" class="catmos-btn-ghost btn-compact" onclick={handleCancelOtc}>
+							Cancel
+						</button>
 					{/if}
 				</div>
+				{#if otcPairingUri}
+					<QrCodeSvg value={otcPairingUri} size={184} label="Scan to pair this device" />
+				{/if}
 				{#if liveOtcSession}
 					<p class="hint">
 						Session ID: <code class="mono-inline">{liveOtcSession.session_id_hex}</code>
@@ -1020,7 +1250,14 @@
 										{#if device.isCurrent}
 											<span class="device-pill current">This Device</span>
 										{/if}
-										{#if device.status === 'pending_approval'}
+										{#if device.unrecognized}
+											<span class="device-pill danger">Unrecognized</span>
+										{/if}
+										{#if device.status === 'pds_only'}
+											<span class="device-pill danger">PDS Only</span>
+										{:else if device.status === 'ds_unavailable'}
+											<span class="device-pill pending">DS Unavailable</span>
+										{:else if device.status === 'pending_approval'}
 											<span class="device-pill pending">Pending Approval</span>
 										{:else if device.status === 'dormant'}
 											<span class="device-pill dormant">Inactive</span>
@@ -1095,8 +1332,32 @@
 						</dl>
 					{/if}
 					<p class="hint">
-						Crypto: MLS_128_MLKEM768X25519_AES128GCM (0x0010) messages, Labyrinth 1.1 history, CPace + ML-KEM-768 device linking.
+						Crypto: MLS_128_MLKEM768X25519_AES128GCM (0x0010) messages, Partridge encrypted history, CPace + ML-KEM-768 device linking.
 					</p>
+					<form class="inline-form form-divider" onsubmit={handleSaveWitnessEndpoint}>
+						<label for="witness-endpoint-input">Firehose witness endpoint (optional read-only cross-check)</label>
+						<div class="input-row">
+							<input
+								id="witness-endpoint-input"
+								type="url"
+								autocomplete="off"
+								spellcheck="false"
+								placeholder="https://witness.example.com"
+								bind:value={witnessEndpointInput}
+								disabled={!optedIn || busy}
+							/>
+							<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+								Save &amp; check
+							</button>
+						</div>
+						{#if witnessReport?.witness_available}
+							<p class="hint">
+								{witnessReport.anomalies_detected
+									? `Witness anomaly detected: ${witnessReport.recorded_anomalies.join(', ') || 'device mismatch'}`
+									: 'Firehose witness cross-check passed with zero anomalies.'}
+							</p>
+						{/if}
+					</form>
 					<form class="inline-form form-divider" onsubmit={handleVerifyAndReindexHistory}>
 						<label for="reindex-convo-input">Conversation ID</label>
 						<div class="input-row">
@@ -1435,7 +1696,8 @@
 		border-block-start: 1px solid var(--border);
 	}
 
-	.inline-form label {
+	.inline-form label,
+	.field-heading {
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-primary);
@@ -1583,6 +1845,11 @@
 	.device-pill.pending {
 		background: var(--warning-bg);
 		color: var(--warning-text);
+	}
+
+	.device-pill.danger {
+		background: var(--danger-bg);
+		color: var(--danger-text);
 	}
 
 	.device-pill.dormant {

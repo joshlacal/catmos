@@ -76,6 +76,8 @@ let unifiedClient: wasm.WasmMlsClient | null = null;
 let unifiedDeviceId: string | null = null;
 let latestAuthToken: string | null = null;
 let backgroundSyncTimer: ReturnType<typeof setInterval> | null = null;
+let activeQrInitiator: wasm.WasmQrRendezvousInitiator | null = null;
+let activeQrResponder: wasm.WasmQrRendezvousResponder | null = null;
 
 export interface BrowserOAuthConfig {
 	clientId?: string;
@@ -1813,26 +1815,28 @@ const api = {
 	setupRecoveryCode: async () => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return client.createRecoveryCodeLive();
-		}
-		return client.setupRecoveryCode();
+		return client.createRecoveryCodeLive();
 	},
 	restoreWithRecoveryCode: async (recoveryCodeInput: string) => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.restoreWithRecoveryCodeLive(recoveryCodeInput));
-		}
-		return plain(client.restoreWithRecoveryCode(recoveryCodeInput));
+		return plain(await client.restoreWithRecoveryCodeLive(recoveryCodeInput));
 	},
-	registerPasskeyPrf: async (credentialId: Uint8Array, prfOutput32: Uint8Array) => {
+	registerPasskeyPrf: async (
+		credentialId: Uint8Array,
+		prfOutput32: Uint8Array,
+		rpId?: string | null
+	) => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.registerPasskeyPrfLive(credentialId, prfOutput32));
-		}
-		return plain(client.registerPasskeyPrf(credentialId, prfOutput32));
+		return plain(
+			await client.registerPasskeyPrfLive(credentialId, prfOutput32, rpId ?? undefined)
+		);
+	},
+	listPasskeyBundlesForRpId: async (rpId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listPasskeyBundlesForRpId(rpId));
 	},
 	restoreWithPasskeyPrf: async (credentialId: Uint8Array, prfOutput32: Uint8Array) => {
 		await wasmReady;
@@ -1889,6 +1893,22 @@ const api = {
 		await wasmReady;
 		return plain(await requireUnified().startOtcPairing(sixDigitCode));
 	},
+	startOtcPairingWithGeneratedCode: async () => {
+		await wasmReady;
+		return plain(await requireUnified().startOtcPairingWithGeneratedCode());
+	},
+	pollOtcPairing: async (sixDigitCode: string) => {
+		await wasmReady;
+		return plain(await requireUnified().pollOtcPairing(sixDigitCode));
+	},
+	listPendingOtcSessions: async () => {
+		await wasmReady;
+		return plain(await requireUnified().listPendingOtcSessions());
+	},
+	cancelOtcPairing: async () => {
+		await wasmReady;
+		requireUnified().cancelOtcPairing();
+	},
 	respondLiveOtcPairing: async (sessionIdHex: string, sixDigitCode?: string | null) => {
 		await wasmReady;
 		await requireUnified().respondOtcPairing(sessionIdHex, sixDigitCode ?? null);
@@ -1897,13 +1917,136 @@ const api = {
 		await wasmReady;
 		return plain(await requireUnified().completeLiveOtcPairing(sixDigitCode));
 	},
-	completeOtcPairing: async (sixDigitCode: string) => {
+	proposePeerRepin: async (peerDid: string) => {
 		await wasmReady;
-		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.completeLiveOtcPairing(sixDigitCode));
+		return plain(await requireUnified().proposePeerRepin(peerDid));
+	},
+	repinPeer: async (peerDid: string, confirmedHead: Uint8Array) => {
+		await wasmReady;
+		await requireUnified().repinPeer(peerDid, confirmedHead);
+	},
+	signSiblingLeafApproval: async (
+		targetDeviceId: string,
+		targetSignaturePublicKey: Uint8Array,
+		targetAuthGeneration: number
+	) => {
+		await wasmReady;
+		return requireUnified().signSiblingLeafApproval(
+			targetDeviceId,
+			targetSignaturePublicKey,
+			BigInt(Math.trunc(targetAuthGeneration))
+		);
+	},
+	issuedSiblingLeafApproval: async (targetDeviceId: string) => {
+		await wasmReady;
+		return requireUnified().issuedSiblingLeafApproval(targetDeviceId) ?? null;
+	},
+	storeOwnAdmissionProof: async (proofJson: string) => {
+		await wasmReady;
+		requireUnified().storeOwnAdmissionProof(proofJson);
+	},
+	parseQrRendezvousPayload: async (qrJson: string) => {
+		await wasmReady;
+		return plain(wasm.parseQrRendezvousPayload(qrJson));
+	},
+	qrRendezvousStart: async (
+		jktNew: string,
+		clientId?: string | null,
+		deviceLabel?: string | null
+	) => {
+		await wasmReady;
+		if (activeQrInitiator) {
+			try {
+				activeQrInitiator.free();
+			} catch {
+				// ignore
+			}
+			activeQrInitiator = null;
 		}
-		return plain(client.completeOtcPairing(sixDigitCode));
+		activeQrInitiator = new wasm.WasmQrRendezvousInitiator(
+			jktNew,
+			clientId ?? undefined,
+			deviceLabel ?? undefined
+		);
+		return activeQrInitiator.offerBytes();
+	},
+	qrRendezvousQrPayloadJson: async (channelUrl: string) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		return activeQrInitiator.qrPayloadJson(channelUrl);
+	},
+	qrRendezvousAcceptKemReply: async (kemAcceptBytes: Uint8Array) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		return activeQrInitiator.acceptKemReply(kemAcceptBytes);
+	},
+	qrRendezvousFinishHandoff: async (handoffFrameBytes: Uint8Array) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		const inst = activeQrInitiator;
+		activeQrInitiator = null;
+		try {
+			return plain(inst.finishHandoff(handoffFrameBytes));
+		} finally {
+			try {
+				inst.free();
+			} catch {
+				// ignore
+			}
+		}
+	},
+	qrRendezvousCancelInitiator: async () => {
+		if (activeQrInitiator) {
+			try {
+				activeQrInitiator.free();
+			} catch {
+				// ignore
+			}
+			activeQrInitiator = null;
+		}
+	},
+	qrRendezvousScanOffer: async (qrJson: string, offerBytes: Uint8Array) => {
+		await wasmReady;
+		if (activeQrResponder) {
+			try {
+				activeQrResponder.free();
+			} catch {
+				// ignore
+			}
+			activeQrResponder = null;
+		}
+		activeQrResponder = new wasm.WasmQrRendezvousResponder(qrJson, offerBytes);
+		return {
+			kemAcceptBytes: activeQrResponder.kemAcceptBytes(),
+			checkCode: activeQrResponder.checkCode(),
+			requestedJkt: activeQrResponder.requestedJkt(),
+			deviceLabel: activeQrResponder.deviceLabel() ?? null
+		};
+	},
+	qrRendezvousSealHandoff: async (enteredCheckCode: string, bundle: unknown) => {
+		await wasmReady;
+		if (!activeQrResponder) throw new Error('No active QR rendezvous responder');
+		const inst = activeQrResponder;
+		activeQrResponder = null;
+		try {
+			return inst.sealConfirmedHandoff(enteredCheckCode, bundle);
+		} finally {
+			try {
+				inst.free();
+			} catch {
+				// ignore
+			}
+		}
+	},
+	qrRendezvousCancelResponder: async () => {
+		if (activeQrResponder) {
+			try {
+				activeQrResponder.free();
+			} catch {
+				// ignore
+			}
+			activeQrResponder = null;
+		}
 	},
 	revokeLabyrinthDevice: async (targetDeviceId: string) => {
 		await wasmReady;

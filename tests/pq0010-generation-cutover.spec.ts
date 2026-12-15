@@ -49,7 +49,7 @@ class MemoryStorage implements Storage {
 const DID = 'did:plc:pq0010cutovertest01';
 const FULL = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
 const STATUS = {
-	mailbox_space_uri: `at:space://${DID}/blue.catbird.labyrinth.mailbox/self`,
+	mailbox_space_uri: `at:space://${DID}/blue.catbird.partridge.mailbox/self`,
 	epoch_seq: 1,
 	has_recovery_code: false,
 	has_passkey_prf: false,

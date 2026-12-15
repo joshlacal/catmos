@@ -5,7 +5,7 @@ import { extractMessageDetails } from '../src/lib/message-embed.ts';
 // Payloads in the exact shape catbird-mls `MLSMessagePayload` serializes and
 // Catbird iOS sends: embed = { type, data: { ...snake_case... } }.
 const SPACE_LOCATOR =
-	'at://did:web:chat.catbird.blue/space/blue.catbird.labyrinth.conversation/abc|did:plc:alice|bafyreiimg';
+	'at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc|did:plc:alice|bafyreiimg';
 
 test('image embed in wire shape keeps the blob locator, keys and size', () => {
 	const json = JSON.stringify({

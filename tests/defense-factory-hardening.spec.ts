@@ -260,7 +260,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 				embed: {
 					type: 'audio',
 					data: {
-						blob_id: 'at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/r1|did:plc:alice|bafy1',
+						blob_id: 'at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1',
 						key: 'AQID',
 						iv: 'BAUG',
 						sha256: 'aa'.repeat(32),
@@ -343,7 +343,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		}));
 
 		const makeImg = (idx: number, size = 4, contentType = 'image/svg+xml') => ({
-			blobId: `at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/r1|did:plc:alice|bafy${idx}`,
+			blobId: `at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy${idx}`,
 			keyB64: 'AQID',
 			ivB64: 'BAUG',
 			sha256: 'aa'.repeat(32),

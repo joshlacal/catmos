@@ -1,12 +1,110 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import { auth, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { preferences, setScheme, type ThemeScheme } from '#lib/stores/preferences.ts';
+	import {
+		qrRendezvousCancelLogin,
+		qrRendezvousPollLogin,
+		qrRendezvousStartLogin,
+		type QrRendezvousStartView
+	} from '#lib/wasm.ts';
 
 	let identifier = $state('');
 	let validationError = $state<string | null>(null);
 	let inputEl = $state<HTMLInputElement | null>(null);
+
+	let qrMode = $state(false);
+	let qrLoading = $state(false);
+	let qrError = $state<string | null>(null);
+	let qrStart = $state<QrRendezvousStartView | null>(null);
+	let qrCheckCode = $state<string | null>(null);
+	let qrStatusNote = $state<string | null>(null);
+	let qrCopied = $state(false);
+	let qrPollTimer: ReturnType<typeof setInterval> | null = null;
+
+	function stopQrPolling() {
+		if (qrPollTimer !== null) {
+			clearInterval(qrPollTimer);
+			qrPollTimer = null;
+		}
+	}
+
+	async function startQrLogin() {
+		stopQrPolling();
+		qrMode = true;
+		qrLoading = true;
+		qrError = null;
+		qrStart = null;
+		qrCheckCode = null;
+		qrStatusNote = null;
+		qrCopied = false;
+		try {
+			const started = await qrRendezvousStartLogin();
+			qrStart = started;
+			qrPollTimer = setInterval(() => {
+				void pollQrOnce();
+			}, 1500);
+		} catch (err) {
+			qrError = err instanceof Error ? err.message : String(err);
+		} finally {
+			qrLoading = false;
+		}
+	}
+
+	async function pollQrOnce() {
+		if (!qrMode || !qrStart) return;
+		try {
+			const res = await qrRendezvousPollLogin();
+			if (res.stage === 'check_code' && res.checkCode) {
+				qrCheckCode = res.checkCode;
+				qrStatusNote = 'Confirm this 2-digit security code on your existing device to continue.';
+			} else if (res.stage === 'oauth_required' || res.stage === 'completed') {
+				stopQrPolling();
+				qrMode = false;
+				qrStatusNote = null;
+				if (res.did) {
+					identifier = res.did;
+					await auth.startLogin(res.did);
+				}
+			} else if (res.stage === 'expired') {
+				stopQrPolling();
+				qrError = 'This QR code expired. Generate a new code or sign in with your Bluesky handle.';
+			}
+		} catch (err) {
+			stopQrPolling();
+			qrError = err instanceof Error ? err.message : String(err);
+		}
+	}
+
+	async function cancelQrLogin() {
+		stopQrPolling();
+		qrMode = false;
+		qrStart = null;
+		qrCheckCode = null;
+		qrError = null;
+		qrStatusNote = null;
+		await qrRendezvousCancelLogin().catch(() => {});
+	}
+
+	async function copyQrPayload() {
+		if (!qrStart?.qrJson) return;
+		try {
+			await navigator.clipboard.writeText(qrStart.qrJson);
+			qrCopied = true;
+		} catch {
+			qrCopied = false;
+		}
+	}
+
+	onDestroy(() => {
+		stopQrPolling();
+		if (qrMode) {
+			void qrRendezvousCancelLogin().catch(() => {});
+		}
+	});
 
 	const schemeOptions: readonly { value: ThemeScheme; label: string }[] = [
 		{ value: 'system', label: 'System' },
@@ -88,7 +186,58 @@
 					</p>
 				</div>
 
-				{#if $auth.waitingForOAuth}
+				{#if qrMode}
+					<div class="qr-login-panel" role="region" aria-label="Sign in with QR code" data-testid="auth-qr-login-panel">
+						{#if qrLoading}
+							<progress class="catmos-progress waiting-progress" aria-label="Preparing QR code"></progress>
+							<p class="waiting-text">Preparing secure QR sign-in…</p>
+						{:else if qrCheckCode}
+							<p class="qr-check-label">Security check code</p>
+							<p class="qr-check-code" data-testid="auth-qr-check-code" aria-live="assertive">
+								{qrCheckCode}
+							</p>
+							<p class="waiting-text">
+								{qrStatusNote ?? 'Enter this 2-digit code on your existing Catbird device to confirm sign-in.'}
+							</p>
+						{:else if qrStart}
+							<QrCodeSvg value={qrStart.qrJson} size={204} label="Scan to sign in to Catbird Chat" />
+							<p class="waiting-text">
+								Open Catbird on a device you already use → Settings → Encrypted backup → Link a device, and scan this QR code.
+							</p>
+							<button
+								type="button"
+								class="catmos-btn-secondary full-width"
+								onclick={copyQrPayload}
+							>
+								{qrCopied ? 'QR payload copied' : 'Copy QR payload (no camera)'}
+							</button>
+						{/if}
+
+						{#if qrError}
+							<div class="auth-error-block" role="alert">
+								<div class="auth-error-row">
+									<Icon name="shield-alert" size={18} />
+									<p class="auth-error-text">{qrError}</p>
+								</div>
+								<button
+									type="button"
+									class="catmos-btn-secondary full-width"
+									onclick={startQrLogin}
+								>
+									Generate new QR code
+								</button>
+							</div>
+						{/if}
+
+						<button
+							type="button"
+							class="catmos-btn-ghost full-width"
+							onclick={cancelQrLogin}
+						>
+							Use Bluesky handle instead
+						</button>
+					</div>
+				{:else if $auth.waitingForOAuth}
 					<div class="oauth-waiting" role="status" aria-live="polite">
 						<progress class="catmos-progress waiting-progress" aria-label="Signing in"></progress>
 						<p class="waiting-text">Finish signing in using the browser window that opened.</p>
@@ -158,6 +307,16 @@
 							{:else}
 								<span>Continue with Bluesky</span>
 							{/if}
+						</button>
+						<button
+							type="button"
+							class="catmos-btn-secondary full-width qr-trigger-btn"
+							data-testid="auth-qr-login-btn"
+							disabled={$auth.loading}
+							onclick={startQrLogin}
+						>
+							<Icon name="qr-code" size={16} />
+							<span>Sign in with QR code</span>
 						</button>
 						<a class="catmos-btn-secondary full-width" href="/join">Join with an invite link</a>
 					</form>
@@ -405,6 +564,42 @@
 		color: var(--text-primary);
 		line-height: 1.45;
 		max-inline-size: 32ch;
+	}
+
+	.qr-trigger-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+	}
+
+	.qr-login-panel {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space-3);
+		text-align: center;
+	}
+
+	.qr-check-label {
+		font-size: var(--text-xs);
+		font-weight: 600;
+		text-transform: uppercase;
+		letter-spacing: 0.08em;
+		color: var(--text-secondary);
+	}
+
+	.qr-check-code {
+		margin: 0;
+		padding: var(--space-3) var(--space-6);
+		font-family: var(--font-mono);
+		font-size: 2.75rem;
+		font-weight: 800;
+		letter-spacing: 0.25em;
+		color: var(--text-primary);
+		background: var(--bg-app);
+		border: 2px solid var(--accent);
+		border-radius: var(--radius-lg);
 	}
 
 	@media (max-width: 480px) {

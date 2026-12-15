@@ -119,7 +119,7 @@ describe('B: serial queue for client open / OAuth bind', () => {
 const DID = 'did:plc:wasmtrapreset0001';
 const SCOPES = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
 const STATUS = {
-	mailbox_space_uri: `at:space://${DID}/blue.catbird.labyrinth.mailbox/self`,
+	mailbox_space_uri: `at:space://${DID}/blue.catbird.partridge.mailbox/self`,
 	epoch_seq: 1,
 	has_recovery_code: true,
 	has_passkey_prf: false,

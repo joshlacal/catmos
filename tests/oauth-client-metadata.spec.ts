@@ -1,13 +1,11 @@
 /**
- * `static/oauth-client-metadata.json` is the Catmos OAuth client document. An authorization
- * server refuses a request (`invalid_scope`) for any scope the document does not declare, and
- * it matches the declared strings exactly: a broader declared scope does not cover a narrower
- * requested one.
+ * `static/oauth-client-metadata.json` and `static/oauth/client-metadata.json` are the Catmos
+ * OAuth client documents. An authorization server refuses a request (`invalid_scope`) for any
+ * scope the document does not declare, and it matches declared strings exactly.
  *
- * Two mailbox Space scopes have to be declared while sessions created before invite links
- * still exist. The gateway re-requests the scopes a session already holds when that session
- * upgrades, so a session that holds the pre-invite-link form sends both forms in one request,
- * and a browser still running a cached older bundle sends only the older form.
+ * After the clean-slate Partridge cutover, both metadata files must declare the exact
+ * `blue.catbird.partridge.*` scopes (including `inviteLinkSecret` and full CRUD `mailboxKeys`)
+ * and zero legacy `blue.catbird.labyrinth.*` scopes.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -15,41 +13,54 @@ import { describe, it } from 'node:test';
 
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '../src/lib/labyrinth-ui.ts';
 
-const INVITE_LINK_COLLECTION = '&collection=blue.catbird.labyrinth.inviteLinkSecret';
+const INVITE_LINK_COLLECTION = '&collection=blue.catbird.partridge.inviteLinkSecret';
 
-const metadata = JSON.parse(
-	readFileSync(new URL('../static/oauth-client-metadata.json', import.meta.url), 'utf8')
-) as { scope: string };
-const declared = metadata.scope.split(' ');
+const METADATA_FILES = [
+	'../static/oauth-client-metadata.json',
+	'../static/oauth/client-metadata.json'
+] as const;
+
+function loadDeclaredScopes(relPath: string): string[] {
+	const metadata = JSON.parse(readFileSync(new URL(relPath, import.meta.url), 'utf8')) as {
+		scope: string;
+	};
+	return metadata.scope.split(' ');
+}
 
 function mailboxScope(): string {
 	const scope = REQUIRED_LABYRINTH_OAUTH_SCOPES.find((s) =>
-		s.startsWith('space:blue.catbird.labyrinth.mailbox?')
+		s.startsWith('space:blue.catbird.partridge.mailbox?')
 	);
-	assert.ok(scope, 'the client requires a mailbox Space scope');
+	assert.ok(scope, 'the client requires a Partridge mailbox Space scope');
 	return scope;
 }
 
-describe('OAuth client metadata', () => {
-	it('declares every scope the client asks for, byte for byte', () => {
-		for (const scope of REQUIRED_LABYRINTH_OAUTH_SCOPES) {
-			assert.ok(declared.includes(scope), `client metadata does not declare ${scope}`);
-		}
-	});
+describe('OAuth client metadata (Partridge cutover)', () => {
+	for (const relPath of METADATA_FILES) {
+		const declared = loadDeclaredScopes(relPath);
 
-	it('still declares the mailbox scope that sessions from before invite links hold', () => {
-		const current = mailboxScope();
-		assert.ok(current.includes(INVITE_LINK_COLLECTION));
-		const beforeInviteLinks = current.replace(INVITE_LINK_COLLECTION, '');
-		assert.notEqual(beforeInviteLinks, current);
-		assert.ok(
-			declared.includes(beforeInviteLinks),
-			'client metadata must keep declaring the pre-invite-link mailbox scope'
-		);
-	});
+		it(`${relPath} declares every required Partridge scope, byte for byte`, () => {
+			for (const scope of REQUIRED_LABYRINTH_OAUTH_SCOPES) {
+				assert.ok(declared.includes(scope), `${relPath} does not declare ${scope}`);
+			}
+			assert.ok(
+				mailboxScope().includes(INVITE_LINK_COLLECTION),
+				'mailbox scope must include blue.catbird.partridge.inviteLinkSecret'
+			);
+			assert.ok(
+				declared.includes('repo:blue.catbird.partridge.mailboxKeys'),
+				`${relPath} must declare full CRUD repo:blue.catbird.partridge.mailboxKeys`
+			);
+		});
 
-	it('declares no scope twice and has no empty entries', () => {
-		assert.equal(new Set(declared).size, declared.length);
-		assert.ok(declared.every((scope) => scope.length > 0));
-	});
+		it(`${relPath} declares zero legacy blue.catbird.labyrinth.* scopes`, () => {
+			const legacy = declared.filter((scope) => scope.includes('blue.catbird.labyrinth.'));
+			assert.deepEqual(legacy, []);
+		});
+
+		it(`${relPath} declares no scope twice and has no empty entries`, () => {
+			assert.equal(new Set(declared).size, declared.length);
+			assert.ok(declared.every((scope) => scope.length > 0));
+		});
+	}
 });

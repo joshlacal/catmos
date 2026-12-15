@@ -1090,7 +1090,7 @@ export async function submitPreparedRequest(
 	const nsid = pathWithoutQuery.startsWith('/xrpc/')
 		? pathWithoutQuery.slice('/xrpc/'.length)
 		: '';
-	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.labyrinth.');
+	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
 
 	if (!isDirectChatDs) {
 		const w = getWorker();
@@ -2407,13 +2407,96 @@ export async function confirmManualReset(conversationId: string): Promise<void> 
 export interface LabyrinthDeviceMetadataView {
 	device_id: string;
 	device_name?: string;
-	status?: 'active' | 'pending_approval' | 'dormant' | 'revoked';
+	status?: 'active' | 'pending_approval' | 'dormant' | 'pds_only' | 'ds_unavailable' | 'revoked';
 	pending_approval?: boolean;
 	is_current?: boolean;
 	/** The name `RegisteredDeviceInfo` (catbird-mls) serializes. */
 	is_current_device?: boolean;
+	/** True when the device is unrecognized locally or present only on the PDS (`P0 S4`). */
+	unrecognized?: boolean;
+	verification_tier?: string | null;
 	last_active_at?: string | null;
 	dormant_at?: string | null;
+}
+
+export interface PasskeyBundleView {
+	virtual_device_id?: string;
+	credential_id: number[];
+	rp_id?: string | null;
+	created_at?: string | null;
+}
+
+export interface OtcInitiatedPairingView {
+	session_id_hex: string;
+	six_digit_code: string;
+	formatted_code: string;
+	expires_at_ms: number;
+	initiator_mlkem768_ek_len: number;
+}
+
+export type OtcPairingPollOutcomeView =
+	| 'WaitingForApproval'
+	| 'Expired'
+	| 'WrongCode'
+	| { Completed: OtcPairingCompletionView }
+	| { status: 'waiting_for_approval' | 'expired' | 'wrong_code' }
+	| { status: 'completed'; completion: OtcPairingCompletionView };
+
+export interface PendingOtcSessionView {
+	session_id_hex: string;
+	initiator_device_key_pubkey: number[];
+	created_at_ms: number;
+	expires_at_ms: number;
+}
+
+export interface PeerRepinProposalView {
+	did: string;
+	previous_seq: number;
+	old_safety_number: string;
+	offered_seq: number;
+	offered_head_hex: string;
+	safety_number: string;
+	eligible_at_ms: number;
+	hold_remaining_ms: number;
+}
+
+export interface WitnessCrossCheckReportView {
+	witness_available: boolean;
+	anomalies_detected: boolean;
+	missing_from_pds_devices: string[];
+	divergent_device_keys: string[];
+	recorded_anomalies: string[];
+}
+
+export interface PartridgeAppHandoffView {
+	partridge_epoch_root: string;
+	sibling_approve_sig: string;
+	sibling_leaf_cert_json: string;
+}
+
+export interface QrRendezvousStartView {
+	channelUrl: string;
+	qrJson: string;
+	expiresIn: number;
+	jkt: string;
+}
+
+export interface QrRendezvousPollView {
+	stage: 'waiting' | 'check_code' | 'completed' | 'oauth_required' | 'expired';
+	checkCode?: string | null;
+	did?: string | null;
+	appHandoff?: PartridgeAppHandoffView | null;
+}
+
+export interface QrRendezvousScannedView {
+	channelUrl: string;
+	checkCode: string;
+	deviceLabel?: string | null;
+	requestedJkt: string;
+}
+
+export interface QrRendezvousConfirmView {
+	channelUrl: string;
 }
 
 export interface LabyrinthBackupStatusView {
@@ -3206,17 +3289,30 @@ export async function getCurrentLabyrinthDeviceId(did: string): Promise<string |
 export async function registerLabyrinthPasskeyPrf(
 	did: string,
 	credentialId: Uint8Array,
-	prfOutput32: Uint8Array
+	prfOutput32: Uint8Array,
+	rpId: string | null = 'passkey.catbird.blue'
 ): Promise<LabyrinthBackupStatusView> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_register_passkey_prf', {
 			did,
 			credentialId: Array.from(credentialId),
-			prfOutput32: Array.from(prfOutput32)
+			prfOutput32: Array.from(prfOutput32),
+			rpId
 		});
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.registerPasskeyPrf(credentialId, prfOutput32)) as LabyrinthBackupStatusView;
+	return (await w.registerPasskeyPrf(credentialId, prfOutput32, rpId)) as LabyrinthBackupStatusView;
+}
+
+export async function listPasskeyBundlesForRpId(
+	did: string,
+	rpId = 'passkey.catbird.blue'
+): Promise<PasskeyBundleView[]> {
+	if (isTauri) {
+		return tauriInvoke('list_passkey_bundles_for_rp_id', { did, rpId });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.listPasskeyBundlesForRpId(rpId)) as PasskeyBundleView[];
 }
 
 export async function restoreWithLabyrinthPasskeyPrf(
@@ -3271,7 +3367,436 @@ export async function completeLabyrinthOtcPairing(
 		return tauriInvoke('labyrinth_complete_otc', { did, sixDigitCode });
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.completeOtcPairing(sixDigitCode)) as OtcPairingCompletionView;
+	return (await w.completeLiveOtcPairing(sixDigitCode)) as OtcPairingCompletionView;
+}
+
+export async function startOtcPairingWithGeneratedCode(
+	did: string
+): Promise<OtcInitiatedPairingView> {
+	if (isTauri) {
+		return tauriInvoke('start_otc_with_generated_code', { did });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.startOtcPairingWithGeneratedCode()) as OtcInitiatedPairingView;
+}
+
+export async function pollOtcPairing(
+	did: string,
+	sixDigitCode: string
+): Promise<OtcPairingPollOutcomeView> {
+	if (isTauri) {
+		return tauriInvoke('poll_otc', { did, sixDigitCode });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.pollOtcPairing(sixDigitCode)) as OtcPairingPollOutcomeView;
+}
+
+export async function listPendingOtcSessions(did: string): Promise<PendingOtcSessionView[]> {
+	if (isTauri) {
+		return tauriInvoke('list_pending_otc', { did });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.listPendingOtcSessions()) as PendingOtcSessionView[];
+}
+
+export async function cancelOtcPairing(did: string): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('cancel_otc', { did });
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.cancelOtcPairing();
+}
+
+export async function proposePeerRepin(
+	did: string,
+	peerDid: string
+): Promise<PeerRepinProposalView> {
+	if (isTauri) {
+		return tauriInvoke('propose_peer_repin', { did, peerDid });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.proposePeerRepin(peerDid)) as PeerRepinProposalView;
+}
+
+export async function repinPeer(
+	did: string,
+	peerDid: string,
+	confirmedHead: Uint8Array
+): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('repin_peer', {
+			did,
+			peerDid,
+			confirmedHead: Array.from(confirmedHead)
+		});
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.repinPeer(peerDid, confirmedHead);
+}
+
+const WITNESS_ENDPOINT_STORAGE_KEY = 'catbird:witness_endpoint';
+
+export function getConfiguredWitnessEndpoint(): string | null {
+	if (typeof localStorage === 'undefined') return null;
+	const raw = localStorage.getItem(WITNESS_ENDPOINT_STORAGE_KEY)?.trim();
+	return raw ? raw : null;
+}
+
+export async function setWitnessEndpoint(did: string, endpoint: string | null): Promise<void> {
+	const cleaned = endpoint?.trim().replace(/\/+$/, '') || null;
+	if (typeof localStorage !== 'undefined') {
+		if (cleaned) localStorage.setItem(WITNESS_ENDPOINT_STORAGE_KEY, cleaned);
+		else localStorage.removeItem(WITNESS_ENDPOINT_STORAGE_KEY);
+	}
+	if (isTauri) {
+		await tauriInvoke('set_witness_endpoint', { did, endpoint: cleaned });
+	}
+}
+
+export async function crossCheckWitness(
+	did: string,
+	targetDid?: string
+): Promise<WitnessCrossCheckReportView> {
+	const subjectDid = normalizeAccountDid(targetDid ?? did);
+	if (isTauri) {
+		return tauriInvoke('cross_check_witness', { did, targetDid: subjectDid });
+	}
+	const endpoint = getConfiguredWitnessEndpoint();
+	if (!endpoint) {
+		return {
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+	}
+	try {
+		const url = `${endpoint.replace(/\/+$/, '')}/witness/v1/actor?did=${encodeURIComponent(subjectDid)}`;
+		const resp = await fetch(url, { headers: { Accept: 'application/json' } });
+		if (!resp.ok) {
+			return {
+				witness_available: false,
+				anomalies_detected: false,
+				missing_from_pds_devices: [],
+				divergent_device_keys: [],
+				recorded_anomalies: []
+			};
+		}
+		const snapshot = (await resp.json()) as {
+			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
+			devices?: Array<{ rkey?: string; deviceId?: string; revoked?: boolean; revokedAt?: string | null }>;
+		};
+		const recorded = (snapshot.anomalies ?? [])
+			.map((a) => String(a.kind ?? a.anomalyKind ?? '').trim())
+			.filter(Boolean);
+		return {
+			witness_available: true,
+			anomalies_detected: recorded.length > 0,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: recorded
+		};
+	} catch {
+		return {
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+	}
+}
+
+export async function storeOwnAdmissionProof(did: string, proofJson: string): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('store_own_admission_proof', { did, proofJson });
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.storeOwnAdmissionProof(proofJson);
+}
+
+interface WebQrInitiatorSession {
+	channelUrl: string;
+	lastEtag: string;
+	checkCode: string | null;
+}
+
+interface WebQrResponderSession {
+	channelUrl: string;
+	checkCode: string;
+	requestedJkt: string;
+	deviceLabel: string | null;
+}
+
+let _webQrInitiator: WebQrInitiatorSession | null = null;
+let _webQrResponder: WebQrResponderSession | null = null;
+
+function randomBase64Url32(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	let bin = '';
+	for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+	return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function defaultWebDeviceLabel(): string {
+	if (typeof navigator === 'undefined') return 'Catbird Chat Web';
+	const ua = navigator.userAgent || '';
+	if (/Mac/i.test(ua)) return 'Catbird Chat Web (macOS)';
+	if (/Windows/i.test(ua)) return 'Catbird Chat Web (Windows)';
+	if (/Linux/i.test(ua)) return 'Catbird Chat Web (Linux)';
+	if (/iPhone|iPad/i.test(ua)) return 'Catbird Chat Web (iOS)';
+	if (/Android/i.test(ua)) return 'Catbird Chat Web (Android)';
+	return 'Catbird Chat Web';
+}
+
+function ctEqCheckCode(a: string, b: string): boolean {
+	const left = a.trim();
+	const right = b.trim();
+	if (left.length !== right.length) return false;
+	let diff = 0;
+	for (let i = 0; i < left.length; i += 1) {
+		diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+	}
+	return diff === 0;
+}
+
+export async function qrRendezvousStartLogin(
+	relayUrl?: string,
+	deviceLabel?: string
+): Promise<QrRendezvousStartView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_start_login', {
+			relayUrl: relayUrl ?? null,
+			deviceLabel: deviceLabel ?? null
+		});
+	}
+	await qrRendezvousCancelLogin();
+	const w = getWorker();
+	const jkt = randomBase64Url32();
+	const label = deviceLabel?.trim() || defaultWebDeviceLabel();
+	const clientId = getBrowserOAuthConfig().clientId ?? 'https://catmos.catbird.blue/oauth/client-metadata.json';
+	const offerBytes = await w.qrRendezvousStart(jkt, clientId, label);
+	const relayBase = (relayUrl?.trim() || HOME_DS_URL).replace(/\/+$/, '');
+	const resp = await fetch(`${relayBase}/rendezvous`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			Accept: 'application/json'
+		},
+		body: new Uint8Array(offerBytes)
+	});
+	if (!resp.ok) {
+		await w.qrRendezvousCancelInitiator();
+		throw new Error(`Could not open QR rendezvous channel (HTTP ${resp.status}).`);
+	}
+	const created = (await resp.json()) as { id: string; url: string; expires_in: number; etag: string };
+	const qrJson = await w.qrRendezvousQrPayloadJson(created.url);
+	_webQrInitiator = {
+		channelUrl: created.url,
+		lastEtag: created.etag || '"1"',
+		checkCode: null
+	};
+	return {
+		channelUrl: created.url,
+		qrJson,
+		expiresIn: created.expires_in ?? 180,
+		jkt
+	};
+}
+
+export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_poll_login');
+	}
+	if (!_webQrInitiator) {
+		return { stage: 'expired' };
+	}
+	const current = _webQrInitiator;
+	const resp = await fetch(current.channelUrl, {
+		method: 'GET',
+		headers: { 'If-None-Match': current.lastEtag }
+	});
+	if (resp.status === 304) {
+		return {
+			stage: current.checkCode ? 'check_code' : 'waiting',
+			checkCode: current.checkCode
+		};
+	}
+	if (resp.status === 404) {
+		await qrRendezvousCancelLogin();
+		return { stage: 'expired' };
+	}
+	if (!resp.ok) {
+		throw new Error(`QR rendezvous poll failed (HTTP ${resp.status}).`);
+	}
+	const etag = resp.headers.get('etag') || (current.checkCode ? '"3"' : '"2"');
+	const body = new Uint8Array(await resp.arrayBuffer());
+	const w = getWorker();
+	if (!current.checkCode) {
+		const code = await w.qrRendezvousAcceptKemReply(body);
+		current.lastEtag = etag;
+		current.checkCode = code;
+		return { stage: 'check_code', checkCode: code };
+	}
+	_webQrInitiator = null;
+	void fetch(current.channelUrl, { method: 'DELETE' }).catch(() => {});
+	const bundle = (await w.qrRendezvousFinishHandoff(body)) as {
+		did: string;
+		app_handoff?: PartridgeAppHandoffView | null;
+	};
+	const signedInDid = readBrowserAuth()?.did;
+	if (signedInDid && normalizeAccountDid(signedInDid) === normalizeAccountDid(bundle.did)) {
+		if (bundle.app_handoff?.sibling_leaf_cert_json?.trim()) {
+			await storeOwnAdmissionProof(bundle.did, bundle.app_handoff.sibling_leaf_cert_json).catch(() => {});
+		}
+		return {
+			stage: 'completed',
+			checkCode: current.checkCode,
+			did: bundle.did,
+			appHandoff: bundle.app_handoff ?? null
+		};
+	}
+	return {
+		stage: 'oauth_required',
+		checkCode: current.checkCode,
+		did: bundle.did,
+		appHandoff: bundle.app_handoff ?? null
+	};
+}
+
+export async function qrRendezvousCancelLogin(): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('qr_rendezvous_cancel_login');
+		return;
+	}
+	const prev = _webQrInitiator;
+	_webQrInitiator = null;
+	if (prev) {
+		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+	}
+	if (_worker) {
+		await _worker.qrRendezvousCancelInitiator().catch(() => {});
+	}
+}
+
+export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvousScannedView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_scan_offer', { qrJson });
+	}
+	const w = getWorker();
+	const parsed = (await w.parseQrRendezvousPayload(qrJson)) as { v: number; r: string; k: string };
+	if (parsed.r.startsWith('at:space/')) {
+		throw new Error('OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.');
+	}
+	const getResp = await fetch(parsed.r, { method: 'GET' });
+	if (!getResp.ok) {
+		throw new Error('QR code expired or was not found on the relay.');
+	}
+	const offerBytes = new Uint8Array(await getResp.arrayBuffer());
+	const scanned = await w.qrRendezvousScanOffer(qrJson, offerBytes);
+	const putResp = await fetch(parsed.r, {
+		method: 'PUT',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			'If-Match': '"1"'
+		},
+		body: new Uint8Array(scanned.kemAcceptBytes)
+	});
+	if (!putResp.ok) {
+		await w.qrRendezvousCancelResponder().catch(() => {});
+		throw new Error(`Could not accept QR offer (HTTP ${putResp.status}).`);
+	}
+	_webQrResponder = {
+		channelUrl: parsed.r,
+		checkCode: scanned.checkCode,
+		requestedJkt: scanned.requestedJkt,
+		deviceLabel: scanned.deviceLabel
+	};
+	return {
+		channelUrl: parsed.r,
+		checkCode: scanned.checkCode,
+		deviceLabel: scanned.deviceLabel,
+		requestedJkt: scanned.requestedJkt
+	};
+}
+
+export async function qrRendezvousConfirmHandoff(
+	did: string,
+	enteredCheckCode: string,
+	handoff?: Partial<PartridgeAppHandoffView>
+): Promise<QrRendezvousConfirmView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_confirm_handoff', {
+			enteredCheckCode,
+			partridgeEpochRoot: handoff?.partridge_epoch_root ?? null,
+			siblingApproveSig: handoff?.sibling_approve_sig ?? null,
+			siblingLeafCertJson: handoff?.sibling_leaf_cert_json ?? null
+		});
+	}
+	const active = _webQrResponder;
+	_webQrResponder = null;
+	if (!active) {
+		throw new Error('No pending QR approval session.');
+	}
+	if (!ctEqCheckCode(enteredCheckCode, active.checkCode)) {
+		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
+		throw new Error('The 2-digit security check code did not match. Approval aborted for your safety.');
+	}
+	const w = getWorker();
+	const bundle = {
+		v: 1,
+		did: normalizeAccountDid(did),
+		issuer: null,
+		token_endpoint: null,
+		delegated_auth_code: null,
+		scope: null,
+		app_handoff:
+			handoff?.partridge_epoch_root && handoff?.sibling_approve_sig && handoff?.sibling_leaf_cert_json
+				? handoff
+				: null
+	};
+	let sealed: Uint8Array;
+	try {
+		sealed = await w.qrRendezvousSealHandoff(enteredCheckCode, bundle);
+	} catch (err) {
+		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		throw err;
+	}
+	const putResp = await fetch(active.channelUrl, {
+		method: 'PUT',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			'If-Match': '"2"'
+		},
+		body: new Uint8Array(sealed)
+	});
+	if (!putResp.ok) {
+		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
+	}
+	return {
+		channelUrl: active.channelUrl
+	};
+}
+
+export async function qrRendezvousAbortResponder(): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('qr_rendezvous_abort_responder');
+		return;
+	}
+	const prev = _webQrResponder;
+	_webQrResponder = null;
+	if (prev) {
+		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+	}
+	if (_worker) {
+		await _worker.qrRendezvousCancelResponder().catch(() => {});
+	}
 }
 
 export async function revokeLabyrinthDevice(

@@ -594,7 +594,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 					};
 				},
 				enrollUnifiedDevice: async () => ({
-					mailbox_space_uri: `at:space://${aliceDid}/blue.catbird.labyrinth.mailbox/self`,
+					mailbox_space_uri: `at:space://${aliceDid}/blue.catbird.partridge.mailbox/self`,
 					epoch_seq: 1,
 					has_recovery_code: false,
 					has_passkey_prf: false,
@@ -607,7 +607,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 				clearAuth: async () => {},
 				closeUnifiedClient: async () => {},
 				labyrinthStatus: async () => ({
-					mailbox_space_uri: `at:space://${aliceDid}/blue.catbird.labyrinth.mailbox/self`,
+					mailbox_space_uri: `at:space://${aliceDid}/blue.catbird.partridge.mailbox/self`,
 					epoch_seq: 1,
 					has_recovery_code: false,
 					has_passkey_prf: false,

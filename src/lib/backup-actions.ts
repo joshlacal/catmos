@@ -8,15 +8,20 @@
  * Identifiers keep their historical `Labyrinth` names (wasm.ts); only user-facing text changes.
  */
 import {
+	cancelOtcPairing,
 	completeLabyrinthOtcPairing,
 	initiateLabyrinthOtcPairing,
+	listPasskeyBundlesForRpId,
+	pollOtcPairing,
 	refreshChatEnrollment,
 	registerLabyrinthPasskeyPrf,
 	restoreWithLabyrinthPasskeyPrf,
 	restoreWithLabyrinthRecoveryCode,
 	setupLabyrinthRecoveryCode,
 	startLiveLabyrinthOtcPairing,
-	type LabyrinthBackupStatusView
+	startOtcPairingWithGeneratedCode,
+	type LabyrinthBackupStatusView,
+	type OtcPairingPollOutcomeView
 } from '#lib/wasm.ts';
 import {
 	createLabyrinthPasskeyUserId,
@@ -36,6 +41,46 @@ export interface DevicePairingOffer {
 	formattedCode: string;
 	/** Needed by the approving device. Empty when the older pairing path was used. */
 	sessionIdHex: string;
+	/** Canonical cross-platform QR URI (`catbird-pair://v1?s=<hex>&c=<6digits>`). */
+	pairingUri: string;
+}
+
+export interface ParsedPairingUri {
+	sessionIdHex: string;
+	code: string;
+}
+
+/** Build the canonical cross-platform `catbird-pair://v1?s=<hex>&c=<6digits>` URI (`A1`). */
+export function buildPairingUri(sessionIdHex: string, code: string): string {
+	const cleanSession = sessionIdHex.trim().toLowerCase();
+	const cleanCode = code.replace(/[^0-9]/g, '');
+	if (!cleanSession || cleanCode.length !== 6) return '';
+	return `catbird-pair://v1?s=${encodeURIComponent(cleanSession)}&c=${encodeURIComponent(cleanCode)}`;
+}
+
+/**
+ * Parse a pairing QR URI (accepting canonical `?s=&c=` and legacy `?session=&code=`)
+ * into `{ sessionIdHex, code }`, returning `null` if invalid (`A1`).
+ */
+export function parsePairingUri(raw: string): ParsedPairingUri | null {
+	const trimmed = raw.trim();
+	if (!trimmed.toLowerCase().startsWith('catbird-pair://')) return null;
+	try {
+		const parsed = new URL(trimmed);
+		const session = (parsed.searchParams.get('s') ?? parsed.searchParams.get('session') ?? '')
+			.trim()
+			.toLowerCase();
+		const code = (parsed.searchParams.get('c') ?? parsed.searchParams.get('code') ?? '').replace(
+			/[^0-9]/g,
+			''
+		);
+		if (!/^[0-9a-f]{32,64}$/.test(session) || code.length !== 6) {
+			return null;
+		}
+		return { sessionIdHex: session, code };
+	} catch {
+		return null;
+	}
 }
 
 export interface DevicePairingResult {
@@ -73,7 +118,10 @@ export function plainBackupMessage(err: unknown, fallback = GENERIC_FAILURE): st
 	if (lower.includes('insufficient_permissions') || lower.includes('insufficient permissions')) {
 		return 'Catbird Chat needs one more permission from Bluesky. Sign in again to grant it.';
 	}
-	return text.replace(/\bLabyrinth\b/g, 'encrypted backup').replace(/\bPRF\b/g, 'passkey');
+	return text
+		.replace(/\bLabyrinth\b/g, 'encrypted backup')
+		.replace(/\bPartridge\b/g, 'encrypted backup')
+		.replace(/\bPRF\b/g, 'passkey');
 }
 
 function passkeyMessage(err: unknown): string {
@@ -149,7 +197,7 @@ export async function registerBackupPasskey(
 				'This passkey cannot protect a backup on this device. Use a recovery code instead.'
 			);
 		}
-		status = await registerLabyrinthPasskeyPrf(did, new Uint8Array(cred.rawId), prfBytes);
+		status = await registerLabyrinthPasskeyPrf(did, new Uint8Array(cred.rawId), prfBytes, rpId);
 	} catch (err) {
 		throw new Error(passkeyMessage(err));
 	}
@@ -157,11 +205,50 @@ export async function registerBackupPasskey(
 	return status;
 }
 
+/**
+ * Check whether this account has any Passkey PRF virtual-device bundle matching the
+ * current WebAuthn `rpId` (`"passkey.catbird.blue"` on web) so incompatible third-party
+ * RP IDs never trigger a broken Passkey restore prompt (`P1 U3`).
+ */
+export async function checkMatchingPasskeyBundlesForRestore(did: string): Promise<{
+	hasMatchingPasskey: boolean;
+	rpId: string;
+	allowCredentialIds: Uint8Array[];
+}> {
+	let rpId = 'passkey.catbird.blue';
+	try {
+		rpId = resolveLabyrinthPasskeyRpId(
+			typeof window !== 'undefined' ? window.location.hostname : undefined
+		);
+	} catch {
+		return { hasMatchingPasskey: false, rpId, allowCredentialIds: [] };
+	}
+	try {
+		const bundles = await listPasskeyBundlesForRpId(did, rpId);
+		const allowCredentialIds = (bundles ?? [])
+			.filter((b) => !b.rp_id || b.rp_id === rpId)
+			.map((b) => new Uint8Array(b.credential_id ?? []))
+			.filter((bytes) => bytes.byteLength > 0);
+		return {
+			hasMatchingPasskey: allowCredentialIds.length > 0,
+			rpId,
+			allowCredentialIds
+		};
+	} catch {
+		return { hasMatchingPasskey: false, rpId, allowCredentialIds: [] };
+	}
+}
+
 /** Unlock this account's backup with a passkey previously added with `registerBackupPasskey`. */
 export async function restoreWithBackupPasskey(did: string): Promise<LabyrinthBackupStatusView> {
 	let status: LabyrinthBackupStatusView;
 	try {
-		const { credentialId, prfOutput32 } = await performPasskeyPrfAssertion({ did });
+		const { rpId, allowCredentialIds } = await checkMatchingPasskeyBundlesForRestore(did);
+		const { credentialId, prfOutput32 } = await performPasskeyPrfAssertion({
+			did,
+			rpId,
+			allowCredentialIds: allowCredentialIds.length > 0 ? allowCredentialIds : undefined
+		});
 		status = await restoreWithLabyrinthPasskeyPrf(did, credentialId, prfOutput32);
 	} catch (err) {
 		throw new Error(passkeyMessage(err));
@@ -213,31 +300,78 @@ function randomSixDigitCode(): string {
 	return String(buf[0] % 1_000_000).padStart(6, '0');
 }
 
-/** Start linking this device to one you already use. Show `code`; finish with `completeDevicePairing`. */
+/** Start linking this device to one you already use. Show QR + 6-digit `code`; poll or finish. */
 export async function startDevicePairing(did: string): Promise<DevicePairingOffer> {
 	try {
-		// The core does not echo the code back (`OtcInitiatedSession` has only the session), so the
-		// offer shows the code generated here. Reading it from the response left it undefined.
-		const code = randomSixDigitCode();
-		const started = await startLiveLabyrinthOtcPairing(did, code);
+		const started = await startOtcPairingWithGeneratedCode(did);
 		return {
-			code,
-			formattedCode: `${code.slice(0, 3)} ${code.slice(3)}`,
-			sessionIdHex: started.session_id_hex
+			code: started.six_digit_code,
+			formattedCode:
+				started.formatted_code || `${started.six_digit_code.slice(0, 3)} ${started.six_digit_code.slice(3)}`,
+			sessionIdHex: started.session_id_hex,
+			pairingUri: buildPairingUri(started.session_id_hex, started.six_digit_code)
 		};
-	} catch (liveErr) {
-		// A device waiting for approval can only be answered through a live session; the older
-		// path would show a code nobody can approve, and would hide the real failure.
-		if (getChatEnrollment().state === 'needs_restore') {
-			fail(liveErr, 'We could not start linking. Check your connection and try again.');
-		}
+	} catch (genErr) {
 		try {
-			const offer = await initiateLabyrinthOtcPairing(did);
-			return { code: offer.six_digit_code, formattedCode: offer.formatted_code, sessionIdHex: '' };
-		} catch {
-			fail(liveErr, 'We could not start linking. Check your connection and try again.');
+			const code = randomSixDigitCode();
+			const started = await startLiveLabyrinthOtcPairing(did, code);
+			return {
+				code,
+				formattedCode: `${code.slice(0, 3)} ${code.slice(3)}`,
+				sessionIdHex: started.session_id_hex,
+				pairingUri: buildPairingUri(started.session_id_hex, code)
+			};
+		} catch (liveErr) {
+			if (getChatEnrollment().state === 'needs_restore') {
+				fail(liveErr ?? genErr, 'We could not start linking. Check your connection and try again.');
+			}
+			try {
+				const offer = await initiateLabyrinthOtcPairing(did);
+				return {
+					code: offer.six_digit_code,
+					formattedCode: offer.formatted_code,
+					sessionIdHex: '',
+					pairingUri: ''
+				};
+			} catch {
+				fail(liveErr ?? genErr, 'We could not start linking. Check your connection and try again.');
+			}
 		}
 	}
+}
+
+export type PollDevicePairingResult =
+	| { status: 'waiting' }
+	| { status: 'expired' }
+	| { status: 'wrong_code' }
+	| { status: 'completed'; epochSeq: number };
+
+/** Poll OwnerMailbox once for a responder reply to the active live OTC session. */
+export async function pollDevicePairing(did: string, code: string): Promise<PollDevicePairingResult> {
+	const raw: OtcPairingPollOutcomeView = await pollOtcPairing(did, code.trim());
+	if (raw === 'WaitingForApproval') return { status: 'waiting' };
+	if (raw === 'Expired') return { status: 'expired' };
+	if (raw === 'WrongCode') return { status: 'wrong_code' };
+	if (typeof raw === 'object' && raw !== null) {
+		if ('Completed' in raw) {
+			await settle(did);
+			return { status: 'completed', epochSeq: raw.Completed.new_epoch_seq };
+		}
+		if ('status' in raw) {
+			if (raw.status === 'completed' && 'completion' in raw) {
+				await settle(did);
+				return { status: 'completed', epochSeq: raw.completion.new_epoch_seq };
+			}
+			if (raw.status === 'expired') return { status: 'expired' };
+			if (raw.status === 'wrong_code') return { status: 'wrong_code' };
+		}
+	}
+	return { status: 'waiting' };
+}
+
+/** Cancel any local pending OTC pairing session. */
+export async function cancelDevicePairing(did: string): Promise<void> {
+	await cancelOtcPairing(did).catch(() => {});
 }
 
 /** Finish linking after the code has been entered on the other device. */
