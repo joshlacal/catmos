@@ -120,6 +120,9 @@ jobs:
       - name: Check formatting
         working-directory: catmos/src-tauri
         run: cargo fmt --check
+      - name: Check clippy lints
+        working-directory: catmos/src-tauri
+        run: cargo clippy --locked --lib --tests -- -D warnings
       - name: Run the backend tests, including desktop sign-in
         working-directory: catmos/src-tauri
         run: cargo test --locked --lib

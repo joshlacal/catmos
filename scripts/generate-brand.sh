@@ -13,15 +13,18 @@ fi
 TOKENS="${CATBIRD_BRAND_TOKENS:-$DEFAULT_TOKENS}"
 OUT="$PROJECT_ROOT/src/lib/brand/tokens.json"
 
-if ! command -v pkl > /dev/null 2>&1; then
-  echo "Warning: pkl not on PATH — using existing $OUT if present" >&2
-  if [[ ! -f "$OUT" ]]; then
-    echo "Error: $OUT not present and pkl unavailable" >&2
+if ! command -v pkl > /dev/null 2>&1 || [[ ! -f "$TOKENS" ]]; then
+  echo "Warning: pkl or $TOKENS unavailable — using existing $OUT if present" >&2
+  if [[ ! -s "$OUT" ]]; then
+    echo "Error: $OUT not present (or empty) and pkl/tokens unavailable" >&2
     exit 1
   fi
   exit 0
 fi
 
 mkdir -p "$(dirname "$OUT")"
-pkl eval "$TOKENS" --format json | jq -S . > "$OUT"
+tmp="$(mktemp "${OUT}.tmp.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+pkl eval "$TOKENS" --format json | jq -S . > "$tmp"
+mv "$tmp" "$OUT"
 echo "Wrote $OUT ($(wc -c < "$OUT") bytes)"
