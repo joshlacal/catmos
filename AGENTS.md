@@ -1,39 +1,46 @@
 # Catbird Chat maintainer guide
 
-Catbird Chat (`catmos`) uses the same SvelteKit interface for its Tauri desktop app and browser app. Both use the Catbird Messaging Layer Security (MLS) SDK. Follow the [development setup](README.md#run-a-development-build) to install dependencies and generate the browser package.
+Catbird Chat (`catmos`) shares a single SvelteKit 3 / Svelte 5 frontend across its Tauri 2 native desktop app (`catbird-mls` + Petrel Rust SDK) and browser web app (`catbird-mls-web` WebAssembly + OPFS SQLite VFS). Both run OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). Follow the [development setup](README.md#run-a-development-build) to install dependencies and build the WebAssembly package.
 
 ## Build and check
 
-Run these commands from the `catmos` repository. The Node and npm versions are pinned in [.node-version](.node-version) and [package.json](package.json). The Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml).
+Run these commands from the `catmos` repository. Node and npm versions are pinned in [.node-version](.node-version) and [package.json](package.json); the Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). Native Rust compilation transitively builds `audiopus_sys` via `catbird-mls`, so set `CMAKE_POLICY_VERSION_MINIMUM=3.5` under CMake 4.x and serialize Cargo jobs through the shared machine's `cargo` slot:
 
 ```sh
-npm run check         # Svelte, TypeScript and service worker
-npm test              # Node test suite
-npm run check:rust    # locked Cargo check in src-tauri
-npm run build         # build the static frontend
-npm run tauri:build   # verify qualified inputs and package the desktop app
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+npm run check                                    # svelte-kit sync, svelte-check, and service-worker tsc
+npm test                                         # Node TypeScript test suite (tests/*.spec.ts)
+ctl run --slot cargo -- npm run check:rust       # locked cargo check in src-tauri
+npm run build                                    # generate brand tokens and build static frontend
+ctl run --slot cargo -- npm run tauri:build      # verify qualified inputs and bundle desktop app
 ```
 
-For native backend tests, run `cargo test --locked` from `src-tauri/`. Use the shared machine's Cargo slot for Rust builds and tests.
+For native backend unit and sign-in integration tests (including confidential OAuth + CAB sign-in against Petrel's Swift 6.4.2 test servers when `PETREL_E2E_SERVER_BIN_DIR` is set, as enforced in [.github/workflows/desktop-auth.yml](.github/workflows/desktop-auth.yml)), run from `src-tauri/`:
 
-The desktop packaging hook runs `npm run verify:inputs` before bundling. It checks the sibling revisions, Cargo and npm locks and generated WebAssembly files against [the qualified inputs](scripts/qualified-inputs.json). Build the release WebAssembly package to match this manifest. The development build with debug symbols serves local iteration.
+```sh
+CMAKE_POLICY_VERSION_MINIMUM=3.5 ctl run --slot cargo -- cargo test --locked --lib
+```
+
+Desktop packaging and `deploy-web.sh` run `npm run verify:inputs` ([scripts/verify-qualified-inputs.py](scripts/verify-qualified-inputs.py)) to verify sibling repo revisions, `Cargo.lock`, `package-lock.json`, and release `catbird-mls-web/pkg` artifacts against [scripts/qualified-inputs.json](scripts/qualified-inputs.json) (supporting both primary checkouts and secondary `jj` workspaces). Use `npm run build:wasm` for release provenance checks and `npm run build:wasm:dev` for local debug iteration.
 
 ## Trace a desktop or browser call
 
-Start at the Svelte store for the feature in [src/lib/stores](src/lib/stores). Stores call the shared [runtime bridge](src/lib/wasm.ts), which selects desktop when the window has `__TAURI_INTERNALS__`. The [Tauri bindings](src/lib/tauri.ts) define frontend command types and desktop wrappers.
+Start at the feature's Svelte store in [src/lib/stores](src/lib/stores). Stores invoke the shared [runtime bridge](src/lib/wasm.ts), which dispatches to Tauri commands when `window.__TAURI_INTERNALS__` is present and to the Comlink WebAssembly worker in browser contexts. [src/lib/tauri.ts](src/lib/tauri.ts) defines the desktop command wrappers and shared DTO types.
 
-| Responsibility | Desktop | Browser |
+| Responsibility | Desktop (Tauri 2) | Browser (SvelteKit + WASM) |
 | --- | --- | --- |
-| Dispatch | Tauri registers command handlers in [lib.rs](src-tauri/src/lib.rs). [commands.rs](src-tauri/src/commands.rs) handles frontend requests. | A dedicated [worker](src/lib/mls-worker.ts) owns the WebAssembly instance and accepts calls over Comlink. |
-| Messaging and local history | [TauriMlsManager](src-tauri/src/mls.rs) opens a native `CatbirdMlsClient` for the signed-in account. It uses SQLCipher for local chat storage. | The worker opens `WasmMlsClient` from the sibling `catbird-mls-web` package. Chat state uses encrypted SQLite in the browser’s origin private file system. |
-| Sign-in | [Petrel OAuth](src-tauri/src/auth.rs) stores session material in the encrypted `oauth` directory. Its encryption key lives in the OS keyring. | The worker uses `WasmAuthClient` and IndexedDB for OAuth secrets and proof-of-possession keys. |
-| API models | The native backend depends on Petrel and PetrelCatbird through sibling Cargo paths. | TypeScript uses the declarations generated with the WebAssembly package. |
+| Dispatch | Tauri registers command handlers in [src-tauri/src/lib.rs](src-tauri/src/lib.rs); [src-tauri/src/commands.rs](src-tauri/src/commands.rs) services frontend invokes. | A dedicated [Web Worker](src/lib/mls-worker.ts) owns the WASM instance and handles calls over Comlink (coordinated across tabs via [src/lib/tab-lock.ts](src/lib/tab-lock.ts)). |
+| Messaging and local history | [TauriMlsManager](src-tauri/src/mls.rs) opens native `CatbirdMlsClient` (`catbird-mls`) backed by SQLCipher (`rusqlite` `bundled-sqlcipher`). | The worker opens `WasmMlsClient` (`catbird-mls-web`) backed by encrypted SQLite (`sqlite3mc`) in the browser Origin Private File System (OPFS, generation `2026-12-pq0010`). |
+| Sign-in and PDS access | [DesktopAuth](src-tauri/src/auth.rs) uses the Petrel Rust SDK (`petrel`, `petrel-core`, `petrel-api`, `petrel-spaces`) with CAB client assertions, storing encrypted session material on disk and the wrapping key in the OS keyring ([native_keyring.rs](src-tauri/src/native_keyring.rs)). | The worker uses `WasmAuthClient` with IndexedDB/WebCrypto key storage ([src/lib/webcrypto-keystore.ts](src/lib/webcrypto-keystore.ts)) for OAuth sessions and DPoP keys. |
+| QR login and device linking | [AppState](src-tauri/src/lib.rs) tracks `QrRendezvousInitiator` / `QrRendezvousResponder` state via `qr_rendezvous_*` commands. | [src/lib/qr.ts](src/lib/qr.ts) drives the same post-OAuth stateless hybrid-PQ QR Partridge handoff through worker methods and `QrApprovalSheet` / `QrScannerPanel`. |
+| API models | Native Rust depends on `petrel-api` and `petrel-catbird` via sibling Cargo paths. | TypeScript consumes the generated declarations from `catbird-mls-web/pkg` ([scripts/wasm-package.ts](scripts/wasm-package.ts)). |
 
-Vite resolves the browser package with [wasm-package.ts](scripts/wasm-package.ts). Production requires the sibling `catbird-mls-web/pkg` JavaScript and WebAssembly. In development the resolver can use a local standalone copy when the sibling JavaScript is absent. [tsconfig.json](tsconfig.json) lists both declaration paths. To find the current command set, start at the exported bridge function and follow its desktop handler and browser worker method.
+UI accessibility and sync invariants are pinned by Node specs in `tests/`: WCAG 2.2 AA token contrast (`tests/contrast-tokens.spec.ts`), modal/input accessible names (`tests/dialog-and-input-a11y.spec.ts`), focusable main landmarks and skip-link visibility (`tests/skip-link-landmarks.spec.ts`), WebSocket reconnect + slow reconciliation polling (`tests/ws-reconnect-and-polling.spec.ts`), unblock parity (`tests/unblock.spec.ts`), and Partridge alerts + QR handoff (`tests/partridge-alerts-and-qr.spec.ts`).
 
-## Labyrinth and Spaces gate
+## Partridge and Spaces gate
 
-- Catbird Chat (codename catmos) enrolls automatically after every sign-in (login or restore, web or Tauri). The auth store calls `ensureChatEnrolled(did, grantedScopes)` (`src/lib/wasm.ts`) once per sign-in; it is single-flight, never throws and never blocks sign-in. Its outcome is published in the `chatEnrollment` store (`src/lib/stores/enrollment.ts`): `checking`, `enrolling`, `active`, `record_pending`, `needs_restore`, `blocked_spaces`, `blocked_scopes`, `error`. Chat UI initializes only when `chatUsable` (active or record_pending); `+page.svelte` sends new, blocked and needs-restore accounts to `/welcome` (`src/lib/onboarding.ts` keeps the per-account welcome-seen flag, UI only).
-- Spaces support on the PDS is required: the direct PDS probe fails closed, and `blocked_spaces` leaves the marker unset and never initializes WASM. `evaluateSpacesGateForUi(pdsSupportsSpaces, grantedScopes)` returns `missingScopes` and a message; missing scopes give `blocked_scopes` and open no client; the default `upgradeScopes` return target is `/welcome`.
-- The opt-in marker is now only an internal "enrolled on this device" flag, not a user choice: `isMlsOptedInForDid` / `setMlsOptedInForDid` (`src/lib/labyrinth-ui.ts`) on web, `<data_dir>/mls-opt-in/<sha256(normalized_did)>.enabled` on desktop (`src-tauri/src/mls.rs`). Marker set and nothing owed means no `enrollUnifiedDevice` call; a failed PDS device-record write keeps the marker and retries (`record_pending`); a hard failure clears it. Sign-out and account delete clear the marker, welcome flag and store.
-- `REQUIRED_LABYRINTH_OAUTH_SCOPES` in `src/lib/labyrinth-ui.ts` lists the required `nest` + `catbird_mls` Labyrinth/device scopes: `atproto`, `blob:*/*`, `repo:blue.catbird.labyrinth.mailboxKeys`, `repo:blue.catbird.chat.device?action=create`, `repo:blue.catbird.chat.deviceRevocation?action=create`, and the explicit Labyrinth Space scopes (`space:blue.catbird.labyrinth.mailbox?action=...&manage=delete` including `circleOwnerState` + `readState`, and `space:blue.catbird.labyrinth.conversation?action=...&collection=blue.catbird.labyrinth.mek` including `authorRedaction`). A session granted only the retired `space:...mailbox?manage=create&manage=delete` and `space:...conversation?authority=*` forms reports the Space scopes missing and must re-authorize; `tests/labyrinth-ui.spec.ts` pins this. Change the strings only together with `catbird-mls`, CatbirdMLSCore, Android and nest.
+- **Automatic post-sign-in enrollment:** Catbird Chat (`catmos`) enrolls automatically after every sign-in or session restore on both web and desktop. `auth` calls single-flight `ensureChatEnrolled(did, grantedScopes)` ([src/lib/wasm.ts](src/lib/wasm.ts)), publishing state into `chatEnrollment` ([src/lib/stores/enrollment.ts](src/lib/stores/enrollment.ts)): `checking`, `enrolling`, `active`, `record_pending`, `needs_restore`, `blocked_spaces`, `blocked_scopes`, or `error`. The chat workspace initializes only when `chatUsable` (`active` or `record_pending`); `+page.svelte` routes first-time, blocked, or `needs_restore` sessions to `/welcome` ([src/lib/onboarding.ts](src/lib/onboarding.ts)).
+- **Fail-closed Spaces requirement:** AT Protocol Spaces support on the user's PDS is mandatory. A failed PDS probe enters `blocked_spaces`, leaves the local opt-in marker unset, and never opens a WASM or SQLCipher MLS store. Missing OAuth permissions enter `blocked_scopes` and trigger `upgradeScopes` returning to `/welcome`.
+- **Partridge (`blue.catbird.partridge.*`) cutover (`#38`):** Wire lexicons and required OAuth/Spaces scopes in [src/lib/labyrinth-ui.ts](src/lib/labyrinth-ui.ts) target the `blue.catbird.partridge.*` namespace (`atproto`, `blob:*/*`, `repo:blue.catbird.partridge.mailboxKeys`, `repo:blue.catbird.chat.device?action=create`, `repo:blue.catbird.chat.deviceRevocation?action=create`, `app.bsky.graph.block` create/delete, and the explicit `space:blue.catbird.partridge.mailbox` and `space:blue.catbird.partridge.conversation` scopes covering `circleOwnerState`, `readState`, `blue.catbird.partridge.mek`, and `authorRedaction`). Internal module filenames and command prefixes (`src/lib/labyrinth-ui.ts`, `commands::labyrinth_*`, sibling path `../../labyrinth`) retain their historical identifiers. Sessions holding retired `blue.catbird.labyrinth.*` or legacy wildcard Space scopes classify as `blocked_scopes` and must re-authorize; keep scope strings synchronized across `catbird-mls`, `CatbirdMLSCore`, Android, `catmos-cli`, and `nest`.
+- **Post-OAuth QR Partridge handoff and P0 S4 alerts:** Secondary devices authenticate via standard AT Protocol OAuth (the experimental AS device-delegation extension is stripped) and complete archive unlock/device approval through the stateless hybrid-PQ QR Partridge rendezvous handoff (with explicit check-code verification) or 6-digit OTC / Passkey PRF (`rpId` `passkey.catbird.blue`) / 40-character recovery code. Unrecognized own-account devices, pending sibling approvals, and peer identity changes surface persistent top-level alerts via [src/lib/stores/security-alerts.ts](src/lib/stores/security-alerts.ts) and [DeviceSecurityBanner.svelte](src/lib/components/DeviceSecurityBanner.svelte).
