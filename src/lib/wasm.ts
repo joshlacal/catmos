@@ -115,6 +115,7 @@ import {
 import { setWelcomeDone } from './onboarding.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
 import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
+import { requestStoragePersistence } from './storage-persistence.ts';
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -3185,6 +3186,10 @@ export function ensureChatEnrolled(
 	};
 	const flight = runEnrollment(accountDid, scopes, check)
 		.then(async (result) => {
+			// This browser now holds chat data: ask it not to evict it. Not awaited.
+			if (!isTauri && (chatUsable(result) || result.state === 'needs_restore')) {
+				void requestStoragePersistence();
+			}
 			if (chatUsable(result)) await backfillWelcomeFromConversations(accountDid);
 			return result;
 		})
