@@ -23,8 +23,10 @@
 		DEVICE_AWAITING_APPROVAL_COPY,
 		PROTECTION_UNAVAILABLE_COPY,
 		REPLACE_RECOVERY_CODE_CONFIRM,
-		RESTORED_BUT_AWAITING_APPROVAL_COPY
+		RESTORED_BUT_AWAITING_APPROVAL_COPY,
+		STORAGE_NOT_PERSISTENT_COPY
 	} from '#lib/backup-copy.ts';
+	import { readStoragePersistence, type StoragePersistence } from '#lib/storage-persistence.ts';
 	import {
 		approveLabyrinthSiblingDevice,
 		cancelOtcPairing,
@@ -124,6 +126,7 @@
 	let devicePendingApproval = $state(false);
 	let canRegisterPasskeyPrf = $state(false);
 	let passkeyReason = $state<string | null>(null);
+	let storagePersistence = $state<StoragePersistence | null>(null);
 	const preferPasskey = $derived(canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1));
 	let statusBanner = $state<string | null>(null);
 	let errorBanner = $state<string | null>(null);
@@ -274,6 +277,8 @@
 			const prfCap = await detectPasskeyPrfCapability();
 			canRegisterPasskeyPrf = prfCap.canRegisterPasskeyPrf;
 			passkeyReason = prfCap.reason;
+			// Read only: enrollment is what asks the browser to keep the data.
+			storagePersistence = await readStoragePersistence();
 		}
 
 		// The layout normally runs the restore; only start one if nobody has (e.g. Tauri deep link).
@@ -1020,6 +1025,14 @@
 								{/if}
 							</span>
 						</li>
+						{#if storagePersistence === 'best_effort'}
+							<li class="summary-item">
+								<span class="summary-icon warn" aria-hidden="true">
+									<Icon name="alert-triangle" size={15} />
+								</span>
+								<span>{STORAGE_NOT_PERSISTENT_COPY}</span>
+							</li>
+						{/if}
 					</ul>
 					<p class="summary-meta tabular-nums">
 						<span>Last synced {formatDeviceTimestamp(backfillSummary.lastSyncedAt)}</span>

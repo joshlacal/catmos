@@ -17,3 +17,7 @@ export const PROTECTION_UNAVAILABLE_COPY =
 /** Confirmation before replacing an existing recovery code. */
 export const REPLACE_RECOVERY_CODE_CONFIRM =
 	'Create a new recovery code? Your current recovery code will stop working. Make sure you save the new one.';
+
+/** Shown when the browser has not agreed to keep this site's data. */
+export const STORAGE_NOT_PERSISTENT_COPY =
+	'This browser may clear Catbird Chat data if your device runs low on space. Add a passkey or save a recovery code below so you can get your history back.';
