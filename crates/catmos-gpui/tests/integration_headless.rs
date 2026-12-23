@@ -1,0 +1,687 @@
+//! End-to-end headless GPUI integration suite for Catmos desktop (Task 11).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use catmos_desktop_core::{
+    AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopEvent, Message,
+    QuarantineStateView, ReactionEvent, WsConnectionStatus,
+};
+use catmos_gpui::app::{CatmosApp, init_app_globals};
+use catmos_gpui::audio::AudioPlayerController;
+use catmos_gpui::demo::{DemoConfig, DemoScreen};
+use catmos_gpui::gif::GifPlayerManager;
+use catmos_gpui::platform::{
+    HideApp, NewConversation, OpenCommandPalette, OpenSettings, ToggleInspector, ToggleSidebar,
+    TrayAvailability, TrayController,
+};
+use catmos_gpui::state::{
+    ActiveModal, AppRoute, AppStores, ChatEnrollment, ChatEnrollmentState, SettingsTab,
+    dispatch_desktop_event, reset_account_stores,
+};
+use catmos_gpui::theme::{AccentPalette, CatbirdTheme, ResolvedScheme, ThemeScheme};
+use catmos_gpui::views::chat::{CachedChatImage, ChatImageCache};
+use gpui::{Focusable, RenderImage, SystemNotificationResponse, TestAppContext, VisualTestContext};
+use image::{Frame, RgbaImage};
+use smallvec::SmallVec;
+
+struct NoopBrowser;
+impl BrowserOpener for NoopBrowser {
+    fn open_url(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn sample_user() -> AuthResponse {
+    AuthResponse {
+        did: "did:plc:self00000000000000000001".to_string(),
+        handle: "self.bsky.social".to_string(),
+        display_name: Some("Self".to_string()),
+        avatar: None,
+        granted_scopes: Vec::new(),
+    }
+}
+
+fn sample_conversations() -> Vec<Conversation> {
+    vec![
+        Conversation {
+            id: "c1".to_string(),
+            group_id: "g1".to_string(),
+            display_name: "Catbird Lounge".to_string(),
+            description: Some("Core E2EE team".to_string()),
+            members: vec![
+                "did:plc:self00000000000000000001".to_string(),
+                "did:plc:alice0000000000000000002".to_string(),
+            ],
+            last_message: Some("Hello world".to_string()),
+            last_message_at: Some("2026-12-23T12:00:00Z".to_string()),
+            unread_count: 0,
+            is_group: true,
+            avatar_data_url: None,
+        },
+        Conversation {
+            id: "c2".to_string(),
+            group_id: "g2".to_string(),
+            display_name: "Bob".to_string(),
+            description: None,
+            members: vec![
+                "did:plc:self00000000000000000001".to_string(),
+                "did:plc:bob000000000000000000003".to_string(),
+            ],
+            last_message: Some("Ping".to_string()),
+            last_message_at: Some("2026-12-23T11:55:00Z".to_string()),
+            unread_count: 0,
+            is_group: false,
+            avatar_data_url: None,
+        },
+    ]
+}
+
+fn sample_message(id: &str, cid: &str, sender: &str, content: &str, seq: u64) -> Message {
+    Message {
+        id: id.to_string(),
+        conversation_id: cid.to_string(),
+        sender_did: sender.to_string(),
+        sender_handle: "peer.bsky.social".to_string(),
+        content: content.to_string(),
+        timestamp: format!("2026-12-23T12:00:{seq:02}Z"),
+        sequence_number: seq,
+        status: "delivered".to_string(),
+        is_own: Some(sender == "did:plc:self00000000000000000001"),
+        message_type: "text".to_string(),
+        image: None,
+        audio: None,
+        audio_attachment: None,
+        embed: None,
+        reactions: HashMap::new(),
+    }
+}
+
+fn boot_headless_app(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<CatmosApp>,
+    &mut VisualTestContext,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+    cx.update(|cx| {
+        catmos_gpui::runtime::init(cx);
+        gpui_kit::init(cx);
+        init_app_globals(cx, engine, true);
+    });
+
+    let (app_view, visual_cx) =
+        cx.add_window_view(|window, cx| CatmosApp::new_with_auto_restore(window, cx, false));
+    (tmp, app_view, visual_cx)
+}
+
+#[gpui::test]
+async fn app_routes_auth_to_welcome_to_workspace_and_handles_notification_click(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
+
+    // 1. Initial route is Auth (ctl #2: no opt-in, no DB touched).
+    assert_eq!(
+        app_view.read_with(visual_cx, |v, cx| v.resolved_route(cx)),
+        AppRoute::Auth
+    );
+
+    // 2. OAuthSignedIn routes a non-opted-in account to Welcome.
+    visual_cx.update(|_window, cx| {
+        dispatch_desktop_event(DesktopEvent::OAuthSignedIn(sample_user()), cx);
+        let enrollment = AppStores::global(cx).enrollment.clone();
+        enrollment.update(cx, |e, cx| {
+            e.set(
+                ChatEnrollment {
+                    did: sample_user().did,
+                    state: ChatEnrollmentState::Active,
+                    first_device: true,
+                    protected: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        app_view.read_with(visual_cx, |v, cx| v.resolved_route(cx)),
+        AppRoute::Welcome
+    );
+    visual_cx.refresh().unwrap();
+
+    // 3. Completing Welcome transitions to Workspace (3-pane shell).
+    visual_cx.update(|_window, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores.prefs.update(cx, |p, cx| {
+            let _ = p.set_welcome_completed(&sample_user().did, true, cx);
+        });
+        stores
+            .ui
+            .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+        stores.conversations.update(cx, |c, cx| {
+            c.set_conversations(sample_conversations(), cx);
+            c.select(Some("c1".to_string()), cx);
+            c.set_connection_status(WsConnectionStatus::Connected, cx);
+        });
+        stores.messages.update(cx, |m, cx| {
+            m.set_messages(
+                "c1".to_string(),
+                vec![sample_message(
+                    "m1",
+                    "c1",
+                    "did:plc:alice0000000000000000002",
+                    "Welcome to Lounge",
+                    1,
+                )],
+                false,
+                cx,
+            );
+            m.set_messages(
+                "c2".to_string(),
+                vec![sample_message(
+                    "m2",
+                    "c2",
+                    "did:plc:bob000000000000000000003",
+                    "Ping",
+                    1,
+                )],
+                false,
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        app_view.read_with(visual_cx, |v, cx| v.resolved_route(cx)),
+        AppRoute::Workspace
+    );
+    visual_cx.refresh().unwrap();
+
+    // 4. Incoming message on non-selected conversation c2 posts a SystemNotification.
+    visual_cx.update(|_window, cx| {
+        dispatch_desktop_event(
+            DesktopEvent::IncomingMessage(sample_message(
+                "m3",
+                "c2",
+                "did:plc:bob000000000000000000003",
+                "Secret encrypted ping",
+                2,
+            )),
+            cx,
+        );
+    });
+    let shown = visual_cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].tag.as_ref(), "c2");
+    assert_eq!(shown[0].body.as_ref(), "Secret encrypted ping");
+
+    // 5. Clicking the notification selects conversation c2 and activates the window.
+    visual_cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "c2".into(),
+        action_id: None,
+    });
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("c2".to_string())
+    );
+    visual_cx.refresh().unwrap();
+}
+
+#[gpui::test]
+async fn workspace_actions_command_palette_inspector_settings_backup_and_themes(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
+
+    visual_cx.update(|window, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores
+            .auth
+            .update(cx, |a, cx| a.set_user(sample_user(), cx));
+        stores.prefs.update(cx, |p, cx| {
+            p.set_active_did(Some(sample_user().did), cx);
+            let _ = p.set_welcome_completed(&sample_user().did, true, cx);
+        });
+        stores
+            .ui
+            .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+        stores.conversations.update(cx, |c, cx| {
+            c.set_conversations(sample_conversations(), cx);
+            c.select(Some("c1".to_string()), cx);
+        });
+        stores.messages.update(cx, |m, cx| {
+            m.set_messages(
+                "c1".to_string(),
+                vec![sample_message(
+                    "m1",
+                    "c1",
+                    "did:plc:alice0000000000000000002",
+                    "First",
+                    1,
+                )],
+                false,
+                cx,
+            );
+            m.set_messages(
+                "c2".to_string(),
+                vec![sample_message(
+                    "m-target",
+                    "c2",
+                    "did:plc:bob000000000000000000003",
+                    "Jump target",
+                    2,
+                )],
+                false,
+                cx,
+            );
+        });
+        stores.quarantine.update(cx, |q, cx| {
+            q.set_quarantine(
+                "c1".to_string(),
+                QuarantineStateView {
+                    reason_tag: "fork_detected".to_string(),
+                    since_ms: 1_734_950_000_000,
+                    suspected_dids: vec![],
+                },
+                cx,
+            );
+        });
+        // Focus root CatmosApp so dispatched actions route cleanly through it.
+        let fh = app_view.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    visual_cx.refresh().unwrap();
+
+    // Open CommandPalette via action (Cmd/Ctrl+K) and jump to message in c2.
+    visual_cx.dispatch_action(OpenCommandPalette);
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::CommandPalette
+    );
+    visual_cx.refresh().unwrap();
+
+    let workspace = app_view.read_with(visual_cx, |app, _| app.workspace_view().clone());
+    workspace.update_in(visual_cx, |ws, _window, cx| {
+        ws.jump_to_message("c2".to_string(), "m-target".to_string(), cx);
+    });
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("c2".to_string())
+    );
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx)
+            .messages
+            .read(cx)
+            .highlight_message_id
+            .clone()),
+        Some("m-target".to_string())
+    );
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::None
+    );
+
+    // Toggle Sidebar & Inspector via actions.
+    visual_cx.dispatch_action(ToggleSidebar);
+    assert!(!visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).sidebar_open));
+    visual_cx.dispatch_action(ToggleSidebar);
+    assert!(visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).sidebar_open));
+
+    visual_cx.dispatch_action(ToggleInspector);
+    assert!(visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).inspector_open));
+    visual_cx.refresh().unwrap();
+
+    // Open NewConversation modal via action.
+    visual_cx.dispatch_action(NewConversation);
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::NewConversation
+    );
+    visual_cx.refresh().unwrap();
+
+    // Open Settings via action; TrayAvailability::Unavailable hides tray residency toggle.
+    visual_cx.update(|_window, cx| {
+        cx.set_global(TrayAvailability::Unavailable);
+    });
+    visual_cx.dispatch_action(OpenSettings);
+    assert_eq!(
+        visual_cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::Settings(SettingsTab::Appearance)
+    );
+    visual_cx.refresh().unwrap();
+    let shows_tray = workspace.read_with(visual_cx, |ws, cx| {
+        ws.settings_modal()
+            .expect("settings modal mounted")
+            .read(cx)
+            .shows_tray_residency_toggle(cx)
+    });
+    assert!(!shows_tray);
+
+    // Open BackupSettings modal and render cleanly.
+    visual_cx.update(|_window, cx| {
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| u.open_modal(ActiveModal::BackupSettings, cx));
+    });
+    visual_cx.refresh().unwrap();
+
+    // Dispatching HideApp in headless mode must be a safe no-op (never panic `TestPlatform::hide`).
+    visual_cx.dispatch_action(HideApp);
+
+    // Cycle Light, Dim, and True Black themes cleanly.
+    for (scheme, expected, accent) in [
+        (
+            ThemeScheme::Light,
+            ResolvedScheme::Light,
+            AccentPalette::Catbird,
+        ),
+        (ThemeScheme::Dim, ResolvedScheme::Dim, AccentPalette::Aurora),
+        (
+            ThemeScheme::TrueBlack,
+            ResolvedScheme::TrueBlack,
+            AccentPalette::Twilight,
+        ),
+    ] {
+        visual_cx.update(|_window, cx| {
+            let prefs = AppStores::global(cx).prefs.clone();
+            prefs.update(cx, |p, cx| {
+                p.set_scheme(scheme, cx);
+                p.set_accent(accent, cx);
+            });
+            assert_eq!(CatbirdTheme::global(cx).resolved_scheme, expected);
+            assert_eq!(CatbirdTheme::global(cx).accent, accent);
+        });
+        visual_cx.refresh().unwrap();
+    }
+}
+
+#[gpui::test]
+async fn workspace_conversation_switch_reaction_reply_and_sign_out_clears_all_caches(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
+
+    visual_cx.update(|_window, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores
+            .auth
+            .update(cx, |a, cx| a.set_user(sample_user(), cx));
+        stores
+            .ui
+            .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+        stores.conversations.update(cx, |c, cx| {
+            c.set_conversations(sample_conversations(), cx);
+            c.select(Some("c1".to_string()), cx);
+        });
+        let m1 = sample_message(
+            "m1",
+            "c1",
+            "did:plc:alice0000000000000000002",
+            "Check this out",
+            1,
+        );
+        stores.messages.update(cx, |m, cx| {
+            m.set_messages("c1".to_string(), vec![m1.clone()], false, cx);
+            m.set_reply_target("c1".to_string(), m1, cx);
+        });
+
+        // Reaction Add / Remove folds into MessageStore.
+        dispatch_desktop_event(
+            DesktopEvent::Reaction(ReactionEvent {
+                conversation_id: "c1".to_string(),
+                message_id: "m1".to_string(),
+                sender_did: sample_user().did,
+                emoji: "👍".to_string(),
+                action: "add".to_string(),
+            }),
+            cx,
+        );
+        assert_eq!(
+            stores.messages.read(cx).messages_for("c1")[0]
+                .reactions
+                .get("👍")
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Seed AudioPlayerController, GifPlayerManager, ChatImageCache, and TrayController.
+        let audio = cx.global::<AudioPlayerController>().clone();
+        audio
+            .load_and_play(
+                "voice-1".to_string(),
+                DecodedAudio {
+                    samples: Arc::new(vec![0.0f32; 4800]),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    duration_ms: 100,
+                },
+            )
+            .expect("load voice clip");
+        assert!(audio.is_cached("voice-1"));
+
+        let gif = GifPlayerManager::global(cx).clone();
+        assert!(gif.insert_cached_mp4(
+            "https://media.tenor.com/demo.mp4".to_string(),
+            bytes::Bytes::from_static(&[1, 2, 3, 4]),
+        ));
+        assert_eq!(gif.cache_bytes(), 4);
+
+        let img_cache = ChatImageCache::global_or_init(cx);
+        let render_img = Arc::new(RenderImage::new(SmallVec::from_elem(
+            Frame::new(RgbaImage::new(4, 4)),
+            1,
+        )));
+        img_cache.insert_image(
+            "blob-1".to_string(),
+            CachedChatImage {
+                render_image: render_img,
+                raw_bytes: vec![0u8; 64],
+                content_type: "image/png".to_string(),
+                width: 4,
+                height: 4,
+                byte_size: 64,
+            },
+        );
+        assert!(img_cache.image_cache_bytes() > 0);
+        cx.global::<TrayController>().set_unread(3);
+    });
+    visual_cx.refresh().unwrap();
+
+    // Switching conversation evicts AudioPlayerController cache.
+    visual_cx.update(|_window, cx| {
+        let convos = AppStores::global(cx).conversations.clone();
+        convos.update(cx, |c, cx| c.select(Some("c2".to_string()), cx));
+    });
+    visual_cx.refresh().unwrap();
+    assert!(!visual_cx.read(|cx| cx.global::<AudioPlayerController>().is_cached("voice-1")));
+
+    // Re-seed voice clip then sign out: all media caches & stores must clear.
+    visual_cx.update(|_window, cx| {
+        let audio = cx.global::<AudioPlayerController>().clone();
+        audio
+            .load_and_play(
+                "voice-2".to_string(),
+                DecodedAudio {
+                    samples: Arc::new(vec![0.0f32; 4800]),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    duration_ms: 100,
+                },
+            )
+            .expect("load voice-2");
+        reset_account_stores(cx);
+    });
+
+    visual_cx.read(|cx| {
+        assert!(!cx.global::<AudioPlayerController>().is_cached("voice-2"));
+        assert_eq!(GifPlayerManager::global(cx).cache_bytes(), 0);
+        assert_eq!(
+            ChatImageCache::try_global(cx).unwrap().image_cache_bytes(),
+            0
+        );
+        assert_eq!(AppStores::global(cx).ui.read(cx).route, AppRoute::Auth);
+        assert!(
+            AppStores::global(cx)
+                .conversations
+                .read(cx)
+                .items
+                .is_empty()
+        );
+    });
+    assert_eq!(
+        app_view.read_with(visual_cx, |v, cx| v.resolved_route(cx)),
+        AppRoute::Auth
+    );
+    visual_cx.refresh().unwrap();
+}
+
+#[gpui::test]
+async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    for (screen, scheme) in [
+        (DemoScreen::Auth, ThemeScheme::Light),
+        (DemoScreen::Welcome, ThemeScheme::Dim),
+        (DemoScreen::Workspace, ThemeScheme::Light),
+        (DemoScreen::Inspector, ThemeScheme::Dim),
+        (DemoScreen::CommandPalette, ThemeScheme::TrueBlack),
+        (
+            DemoScreen::Settings(SettingsTab::Appearance),
+            ThemeScheme::Dim,
+        ),
+        (DemoScreen::Backup, ThemeScheme::TrueBlack),
+    ] {
+        let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
+        let cfg = DemoConfig {
+            screen,
+            scheme,
+            accent: AccentPalette::Catbird,
+            welcome_step: None,
+        };
+        visual_cx.update(|_window, cx| {
+            cfg.apply_to_stores(cx);
+        });
+        visual_cx.refresh().unwrap();
+
+        let ws = app_view.read_with(visual_cx, |app, _| app.workspace_view().clone());
+        match screen {
+            DemoScreen::Inspector => {
+                ws.read_with(visual_cx, |ws, cx| {
+                    let inspector = ws.inspector().read(cx);
+                    assert_eq!(inspector.members().len(), 3);
+                    assert!(
+                        inspector.members_error().is_none(),
+                        "demo inspector must not show an unauthenticated members error"
+                    );
+                    assert!(
+                        inspector.action_error().is_none(),
+                        "demo inspector must not show an action error"
+                    );
+                });
+            }
+            DemoScreen::Backup => {
+                ws.read_with(visual_cx, |ws, cx| {
+                    let backup = ws
+                        .backup_modal()
+                        .expect("demo backup modal must be mounted")
+                        .read(cx);
+                    assert!(
+                        backup.status().is_some_and(|s| s.archive_established),
+                        "demo backup modal must display seeded archive_established status"
+                    );
+                    assert_eq!(backup.devices().len(), 2);
+                    assert!(
+                        backup.error_banner().is_none(),
+                        "demo backup modal must not show an unauthenticated error banner"
+                    );
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[gpui::test]
+async fn closed_window_notification_click_reopens_main_window_and_selects_conversation(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+    cx.update(|cx| {
+        catmos_gpui::runtime::init(cx);
+        gpui_kit::init(cx);
+        init_app_globals(cx, engine, true);
+
+        let stores = AppStores::global(cx).clone();
+        stores
+            .auth
+            .update(cx, |a, cx| a.set_user(sample_user(), cx));
+        stores.prefs.update(cx, |p, cx| {
+            p.set_active_did(Some(sample_user().did), cx);
+            let _ = p.set_welcome_completed(&sample_user().did, true, cx);
+        });
+        stores.conversations.update(cx, |c, cx| {
+            c.set_conversations(sample_conversations(), cx);
+            c.select(Some("c1".to_string()), cx);
+        });
+    });
+
+    // No window is open (macOS Dock closed-window state under QuitMode::Explicit).
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+
+    // Incoming message while closed still posts an OS SystemNotification and updates unread count.
+    cx.update(|cx| {
+        dispatch_desktop_event(
+            DesktopEvent::IncomingMessage(sample_message(
+                "m-bg",
+                "c2",
+                "did:plc:bob000000000000000000003",
+                "Message while Dock-idle",
+                9,
+            )),
+            cx,
+        );
+    });
+    assert_eq!(cx.shown_system_notifications().len(), 1);
+    assert_eq!(
+        cx.update(|cx| AppStores::global(cx).conversations.read(cx).total_unread()),
+        1
+    );
+
+    // Clicking the notification selects c2, switches to Workspace, and reopens the main window.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "c2".into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("c2".to_string())
+    );
+    assert_eq!(
+        cx.update(|cx| AppStores::global(cx).ui.read(cx).route),
+        AppRoute::Workspace
+    );
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+}

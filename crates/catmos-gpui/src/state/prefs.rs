@@ -179,6 +179,7 @@ impl PrefsState {
         if self.prefs.keep_in_tray != keep {
             self.prefs.keep_in_tray = keep;
             let _ = self.engine.prefs().save_preferences(&self.prefs);
+            crate::platform::lifecycle::sync_lifecycle_with_preferences(cx, &self.prefs);
             cx.notify();
         }
     }

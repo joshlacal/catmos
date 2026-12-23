@@ -1831,6 +1831,7 @@ mod tests {
     async fn welcome_flow_matches_web_step_plans_and_blocks_backup_during_restore(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         let needs_restore = enrollment_with(ChatEnrollmentState::NeedsRestore, true);
         assert_eq!(
             WelcomeFlow::compute_plan(&needs_restore),

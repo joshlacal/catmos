@@ -1,22 +1,253 @@
-//! Root `CatmosApp` GPUI shell routing Auth, Welcome, and Workspace views.
+//! Root `CatmosApp` GPUI shell routing Auth, Welcome, and the full 3-pane Workspace,
+//! plus startup global registration, action wiring, deep-link routing, and window hooks.
 
+use std::sync::Arc;
+
+use catmos_desktop_core::DesktopEngine;
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, px, size,
 };
 
-use crate::state::auth::{logout_flow, try_restore_session_flow};
-use crate::state::{AppRoute, AppStores, spawn_event_pump};
-use crate::theme::{CatbirdTheme, ThemeScheme};
+use crate::audio::AudioPlayerController;
+use crate::demo::{DemoConfig, DemoMode};
+use crate::gif::GifPlayerManager;
+use crate::platform::lifecycle::install_window_close_policy_with_hide;
+use crate::platform::{
+    APP_NAME, AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation,
+    NotificationRouter, OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar,
+    TrayAvailability, TrayController, hide_all_windows_to_tray, hide_window_to_tray,
+    install_app_identity, install_menus, restore_or_focus_window, should_hide_on_close,
+    sync_lifecycle_with_preferences,
+};
+use crate::state::auth::try_restore_session_flow;
+use crate::state::{ActiveModal, AppRoute, AppStores, SettingsTab, ToastKind, spawn_event_pump};
+use crate::theme::CatbirdTheme;
 use crate::views::auth::AuthScreen;
-use crate::views::welcome::WelcomeView;
+use crate::views::chat::ChatImageCache;
+use crate::views::welcome::{WelcomeStep, WelcomeView};
+use crate::views::workspace::WorkspaceView;
+
+/// Keeps the single app-lifetime `DesktopEvent` pump alive across window close/reopen
+/// (especially under macOS `QuitMode::Explicit`) and prevents duplicate pumps.
+struct EventPumpGuard(#[allow(dead_code)] Task<()>);
+impl gpui::Global for EventPumpGuard {}
+
+/// Registers all Catmos GPUI globals, platform integrations, theme, stores, and actions.
+///
+/// Pass `headless = true` in headless `#[gpui::test]` suites so audio/tray use deterministic
+/// in-memory backends without touching OS audio hardware or system tray daemons.
+pub fn init_app_globals(cx: &mut App, engine: Arc<DesktopEngine>, headless: bool) {
+    install_app_identity(cx);
+
+    let audio = if headless {
+        AudioPlayerController::new_headless()
+    } else {
+        AudioPlayerController::new()
+    };
+    cx.set_global(audio);
+    cx.set_global(GifPlayerManager::new());
+    cx.set_global(ChatImageCache::new());
+
+    let tray = if headless {
+        TrayController::unavailable("headless test environment")
+    } else {
+        TrayController::init_with_hide(
+            cx,
+            |cx| {
+                if !restore_or_focus_window(cx) {
+                    open_main_window(cx, false, None).detach();
+                }
+            },
+            |cx| {
+                if let Some(gif) = GifPlayerManager::try_global(cx) {
+                    gif.pause_all_for_window_hidden();
+                }
+                hide_all_windows_to_tray(cx);
+            },
+            |cx| cx.quit(),
+        )
+    };
+    cx.set_global(tray.availability());
+    cx.set_global(tray);
+
+    install_menus(cx);
+    NotificationRouter::install(cx, |convo_id, cx| {
+        let Some(stores) = AppStores::try_global(cx).cloned() else {
+            return;
+        };
+        if stores.auth.read(cx).user.is_some() {
+            stores
+                .ui
+                .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+        }
+        stores.conversations.update(cx, |convos, cx| {
+            convos.select(Some(convo_id.clone()), cx);
+        });
+        NotificationRouter::dismiss_conversation(cx, &convo_id).detach();
+        if !restore_or_focus_window(cx) {
+            open_main_window(cx, false, None).detach();
+        }
+    });
+
+    let prefs = engine.prefs().load_preferences();
+    CatbirdTheme::init(cx, &prefs, WindowAppearance::Light);
+    AppStores::install(cx, engine);
+    sync_lifecycle_with_preferences(cx, &prefs);
+
+    let event_pump = spawn_event_pump(cx);
+    cx.set_global(EventPumpGuard(event_pump));
+
+    install_global_actions(cx);
+    if headless {
+        // Override macOS `HideApp` from `install_menus` in headless test mode so
+        // dispatching `HideApp` never hits `TestPlatform::hide() -> unimplemented!()`.
+        cx.on_action(|_: &HideApp, _cx| {});
+    }
+}
+
+/// Registers app-level GPUI action handlers so menu bar commands and global shortcuts
+/// work reliably across macOS, Linux, and Windows (even when no window is focused on macOS).
+pub fn install_global_actions(cx: &mut App) {
+    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &AboutCatmos, cx| {
+        if let Some(stores) = AppStores::try_global(cx).cloned() {
+            stores.ui.update(cx, |ui, cx| {
+                ui.push_toast(
+                    "Catmos — End-to-end encrypted Catbird Chat (GPUI)",
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
+    });
+    cx.on_action(|_: &OpenCommandPalette, cx| {
+        toggle_workspace_modal(ActiveModal::CommandPalette, cx)
+    });
+    cx.on_action(|_: &NewConversation, cx| open_workspace_modal(ActiveModal::NewConversation, cx));
+    cx.on_action(|_: &OpenSettings, cx| {
+        open_workspace_modal(ActiveModal::Settings(SettingsTab::Appearance), cx)
+    });
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        if let Some(stores) = AppStores::try_global(cx).cloned() {
+            stores.ui.update(cx, |ui, cx| ui.toggle_sidebar(cx));
+        }
+    });
+    cx.on_action(|_: &ToggleInspector, cx| {
+        if let Some(stores) = AppStores::try_global(cx).cloned() {
+            stores.ui.update(cx, |ui, cx| ui.toggle_inspector(cx));
+        }
+    });
+}
+
+fn open_workspace_modal(modal: ActiveModal, cx: &mut App) {
+    let Some(stores) = AppStores::try_global(cx).cloned() else {
+        return;
+    };
+    if stores.auth.read(cx).user.is_none() {
+        return;
+    }
+    stores.ui.update(cx, |ui, cx| ui.open_modal(modal, cx));
+}
+
+fn toggle_workspace_modal(modal: ActiveModal, cx: &mut App) {
+    let Some(stores) = AppStores::try_global(cx).cloned() else {
+        return;
+    };
+    if stores.auth.read(cx).user.is_none() {
+        return;
+    }
+    stores.ui.update(cx, |ui, cx| {
+        if ui.active_modal == modal {
+            ui.close_modal(cx);
+        } else {
+            ui.open_modal(modal, cx);
+        }
+    });
+}
+
+/// Routes `catmos://` deep-link payloads forwarded from secondary launches or OS handlers.
+pub fn handle_deep_link(deep_link: &str, cx: &mut App) {
+    let Some(stores) = AppStores::try_global(cx).cloned() else {
+        return;
+    };
+    let trimmed = deep_link.trim();
+    if let Some(rest) = trimmed.strip_prefix("catmos://") {
+        let rest = rest.trim_start_matches('/');
+        if let Some(convo_id) = rest.strip_prefix("chat/") {
+            let convo_id = convo_id.split('?').next().unwrap_or("").trim();
+            if !convo_id.is_empty() && stores.auth.read(cx).user.is_some() {
+                stores
+                    .ui
+                    .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+                stores.conversations.update(cx, |c, cx| {
+                    c.select(Some(convo_id.to_string()), cx);
+                });
+            }
+        } else if rest.starts_with("welcome") {
+            let step = rest
+                .split_once("step=")
+                .and_then(|(_, after)| after.split('&').next())
+                .and_then(WelcomeStep::from_query);
+            if stores.auth.read(cx).user.is_some() {
+                stores
+                    .ui
+                    .update(cx, |ui, cx| ui.open_welcome_step(step, cx));
+            }
+        }
+    }
+}
+
+/// Opens the primary Catmos window wrapped in `gpui_kit::base::Root`.
+pub fn open_main_window(
+    cx: &mut App,
+    auto_restore: bool,
+    demo: Option<DemoConfig>,
+) -> Task<anyhow::Result<(gpui::AnyWindowHandle, Entity<CatmosApp>)>> {
+    let bounds = WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(720.0), px(520.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        if demo.is_some() {
+            cx.set_global(DemoMode(true));
+        }
+        if let Some(cfg) = &demo {
+            cfg.apply_to_stores(cx);
+        }
+        cx.new(|cx| {
+            let app = CatmosApp::new_with_auto_restore(window, cx, auto_restore && demo.is_none());
+            if demo.is_some() {
+                app.workspace_view.update(cx, |ws, cx| {
+                    ws.seed_demo_inspector_members(cx);
+                });
+            }
+            app
+        })
+    })
+}
 
 /// Top-level native desktop view hosted inside the main GPUI window.
 pub struct CatmosApp {
+    focus_handle: FocusHandle,
     auth_screen: Entity<AuthScreen>,
     welcome_view: Entity<WelcomeView>,
-    _event_pump: Task<()>,
+    workspace_view: Entity<WorkspaceView>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for CatmosApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl CatmosApp {
@@ -31,9 +262,26 @@ impl CatmosApp {
     ) -> Self {
         CatbirdTheme::set_window_appearance(cx, window.appearance());
 
+        let focus_handle = cx.focus_handle();
         let auth_screen = cx.new(|cx| AuthScreen::new(window, cx));
         let welcome_view = cx.new(|cx| WelcomeView::new(window, cx));
-        let event_pump = spawn_event_pump(cx);
+        let workspace_view = cx.new(|cx| WorkspaceView::new(window, cx));
+
+        install_window_close_policy_with_hide(
+            window,
+            cx,
+            |cx| {
+                AppStores::try_global(cx)
+                    .map(|s| s.prefs.read(cx).preferences().keep_in_tray)
+                    .unwrap_or(false)
+            },
+            |window, cx| {
+                if let Some(gif) = GifPlayerManager::try_global(cx) {
+                    gif.pause_all_for_window_hidden();
+                }
+                hide_window_to_tray(window, cx);
+            },
+        );
 
         let stores = AppStores::global(cx).clone();
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
@@ -43,17 +291,48 @@ impl CatmosApp {
         let appearance_sub = window.observe_window_appearance(|window, cx| {
             CatbirdTheme::set_window_appearance(cx, window.appearance());
         });
+        let activation_sub = cx.observe_window_activation(window, |_this, window, cx| {
+            if let Some(gif) = GifPlayerManager::try_global(cx) {
+                gif.set_window_visible(window.is_visible() && window.is_window_active());
+            }
+        });
+        let visibility_sub = cx.observe_window_visibility(window, |_this, vis, window, cx| {
+            if let Some(gif) = GifPlayerManager::try_global(cx) {
+                gif.set_window_visible(vis.is_visible() && window.is_window_active());
+            }
+        });
 
         if auto_restore {
             try_restore_session_flow(cx);
         }
 
         Self {
+            focus_handle,
             auth_screen,
             welcome_view,
-            _event_pump: event_pump,
-            _subscriptions: vec![ui_sub, auth_sub, enrollment_sub, prefs_sub, appearance_sub],
+            workspace_view,
+            _subscriptions: vec![
+                ui_sub,
+                auth_sub,
+                enrollment_sub,
+                prefs_sub,
+                appearance_sub,
+                activation_sub,
+                visibility_sub,
+            ],
         }
+    }
+
+    pub fn workspace_view(&self) -> &Entity<WorkspaceView> {
+        &self.workspace_view
+    }
+
+    pub fn auth_screen(&self) -> &Entity<AuthScreen> {
+        &self.auth_screen
+    }
+
+    pub fn welcome_view(&self) -> &Entity<WelcomeView> {
+        &self.welcome_view
     }
 
     pub fn resolved_route(&self, cx: &App) -> AppRoute {
@@ -78,147 +357,81 @@ impl CatmosApp {
         AppRoute::Workspace
     }
 
-    fn render_workspace_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = CatbirdTheme::global(cx).clone();
-        let c = theme.colors;
-        let stores = AppStores::global(cx).clone();
-        let auth = stores.auth.read(cx);
-        let handle = auth
-            .user
-            .as_ref()
-            .map(|u| format!("@{}", u.handle))
-            .unwrap_or_else(|| "Signed in".to_string());
-        let convo_count = stores.conversations.read(cx).items.len();
-        let min_h = theme.min_hit_target();
-
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .gap(theme.space_4())
-            .p(theme.space_6())
-            .bg(c.bg_app)
-            .text_color(c.text_primary)
-            .font_family(theme.primary_font_family())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space_4())
-                    .w_full()
-                    .max_w(px(460.0))
-                    .p(theme.space_6())
-                    .bg(c.bg_surface)
-                    .border_1()
-                    .border_color(c.border_subtle)
-                    .rounded(theme.radius_lg())
-                    .child(
-                        div()
-                            .text_size(theme.font_size_headline())
-                            .font_weight(FontWeight::BOLD)
-                            .child("Catbird Chat"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.font_size_body())
-                            .text_color(c.text_secondary)
-                            .child(format!(
-                                "Signed in as {handle} • {convo_count} encrypted conversation(s) loaded."
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space_2())
-                            .child(
-                                div()
-                                    .id("workspace-placeholder-welcome")
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.bg_container_high)
-                                    .border_1()
-                                    .border_color(c.border_subtle)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                        let ui = AppStores::global(cx).ui.clone();
-                                        ui.update(cx, |ui, cx| ui.open_welcome_step(None, cx));
-                                    }))
-                                    .child("Onboarding & Backup"),
-                            )
-                            .child(
-                                div()
-                                    .id("workspace-placeholder-signout")
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.accent)
-                                    .text_color(c.on_accent)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                        logout_flow(cx);
-                                    }))
-                                    .child("Sign out"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space_1())
-                            .children(ThemeScheme::ALL.into_iter().map(|scheme| {
-                                let id = format!("ws-scheme-{}", scheme.as_pref_str());
-                                div()
-                                    .id(gpui::SharedString::from(id))
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_h(min_h)
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.bg_elevated)
-                                    .border_1()
-                                    .border_color(c.border_subtle)
-                                    .text_size(theme.font_size_caption())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                        let prefs = AppStores::global(cx).prefs.clone();
-                                        prefs.update(cx, |p, cx| p.set_scheme(scheme, cx));
-                                    }))
-                                    .child(scheme.label())
-                            })),
-                    ),
-            )
+    fn handle_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keep_in_tray = AppStores::try_global(cx)
+            .map(|s| s.prefs.read(cx).preferences().keep_in_tray)
+            .unwrap_or(false);
+        let tray_available = cx
+            .try_global::<TrayAvailability>()
+            .copied()
+            .unwrap_or(TrayAvailability::Unavailable)
+            .is_available();
+        if should_hide_on_close(cx.platform_info().os, keep_in_tray, tray_available) {
+            if let Some(gif) = GifPlayerManager::try_global(cx) {
+                gif.pause_all_for_window_hidden();
+            }
+            hide_window_to_tray(window, cx);
+        } else {
+            window.remove_window();
+        }
     }
 }
 
 impl Render for CatmosApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.resolved_route(cx) {
+        let content = match self.resolved_route(cx) {
             AppRoute::Restoring | AppRoute::Auth => self.auth_screen.clone().into_any_element(),
             AppRoute::Welcome => self.welcome_view.clone().into_any_element(),
-            AppRoute::Workspace => self.render_workspace_placeholder(cx).into_any_element(),
-        }
+            AppRoute::Workspace => self.workspace_view.clone().into_any_element(),
+        };
+
+        div()
+            .id("catmos-app-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .on_action(cx.listener(|_this, _: &OpenCommandPalette, _w, cx| {
+                toggle_workspace_modal(ActiveModal::CommandPalette, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &NewConversation, _w, cx| {
+                open_workspace_modal(ActiveModal::NewConversation, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &OpenSettings, _w, cx| {
+                open_workspace_modal(ActiveModal::Settings(SettingsTab::Appearance), cx);
+            }))
+            .on_action(cx.listener(|_this, _: &ToggleSidebar, _w, cx| {
+                let ui = AppStores::global(cx).ui.clone();
+                ui.update(cx, |u, cx| u.toggle_sidebar(cx));
+            }))
+            .on_action(cx.listener(|_this, _: &ToggleInspector, _w, cx| {
+                let ui = AppStores::global(cx).ui.clone();
+                ui.update(cx, |u, cx| u.toggle_inspector(cx));
+            }))
+            .on_action(cx.listener(|_this, _: &QuitApp, _w, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.handle_close_window(window, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_this, _: &AboutCatmos, _w, cx| {
+                let ui = AppStores::global(cx).ui.clone();
+                ui.update(cx, |u, cx| {
+                    u.push_toast(
+                        "Catmos — End-to-end encrypted Catbird Chat (GPUI)",
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }))
+            .child(content)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
-    use gpui::{TestAppContext, WindowAppearance};
+    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine};
+    use gpui::TestAppContext;
     use std::sync::Arc;
 
     struct NoopBrowser;
@@ -230,14 +443,14 @@ mod tests {
 
     #[gpui::test]
     async fn catmos_app_routes_auth_to_welcome_to_workspace(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
 
         cx.update(|cx| {
             crate::runtime::init(cx);
             gpui_kit::init(cx);
-            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
-            AppStores::install(cx, engine);
+            init_app_globals(cx, engine, true);
         });
 
         let (app_view, cx) =

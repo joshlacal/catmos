@@ -221,6 +221,7 @@ struct ReportTarget {
 
 /// Right-hand Conversation Inspector panel for DM and Group conversations.
 pub struct ConversationInspectorView {
+    auto_load: bool,
     active_conversation_id: Option<String>,
     members: Vec<GroupMember>,
     members_loading: bool,
@@ -332,6 +333,7 @@ impl ConversationInspectorView {
         );
 
         let mut view = Self {
+            auto_load,
             active_conversation_id: initial_convo_id.clone(),
             members: Vec::new(),
             members_loading: false,
@@ -412,16 +414,29 @@ impl ConversationInspectorView {
             .find(|c| c.id == cid)
             .cloned();
         if let Some(convo) = convo {
-            if !convo.members.is_empty() {
+            let allow_fetch = self.auto_load && !crate::demo::DemoMode::is_active(cx);
+            if allow_fetch && !convo.members.is_empty() {
                 fetch_profiles_if_missing(convo.members.clone(), cx);
             }
-            if let Some(q) = AppStores::global(cx).quarantine.read(cx).get(&cid).cloned()
+            if allow_fetch
+                && let Some(q) = AppStores::global(cx).quarantine.read(cx).get(&cid).cloned()
                 && !q.suspected_dids.is_empty()
             {
                 fetch_profiles_if_missing(q.suspected_dids, cx);
             }
             if convo.is_group {
-                self.reload_members(cid, cx);
+                if allow_fetch {
+                    self.reload_members(cid, cx);
+                } else {
+                    self.load_members_seq = self.load_members_seq.wrapping_add(1);
+                    self.members_loading = false;
+                    self.members_error = None;
+                    if crate::demo::DemoMode::is_active(cx) && self.members.is_empty() {
+                        self.members = MemberList::fold_members_by_account(
+                            crate::demo::DemoConfig::sample_group_members(),
+                        );
+                    }
+                }
             } else {
                 self.load_members_seq = self.load_members_seq.wrapping_add(1);
                 self.members.clear();
@@ -489,6 +504,10 @@ impl ConversationInspectorView {
 
     pub fn members(&self) -> &[GroupMember] {
         &self.members
+    }
+
+    pub fn members_error(&self) -> Option<&str> {
+        self.members_error.as_deref()
     }
 
     pub fn action_error(&self) -> Option<&str> {

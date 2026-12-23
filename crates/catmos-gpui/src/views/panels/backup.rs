@@ -84,6 +84,7 @@ enum BackupConfirm {
 
 /// Full Encrypted Backup & Devices modal/view.
 pub struct BackupSettingsView {
+    auto_load: bool,
     focus_handle: FocusHandle,
     active_did: Option<String>,
     status: Option<LabyrinthBackupStatus>,
@@ -157,7 +158,9 @@ impl BackupSettingsView {
                 this.generated_recovery_code = None;
                 this.started_otc = None;
                 this.pending_confirm = None;
-                this.refresh_state(cx);
+                if this.auto_load && !crate::demo::DemoMode::is_active(cx) {
+                    this.refresh_state(cx);
+                }
             }
             cx.notify();
         });
@@ -191,6 +194,7 @@ impl BackupSettingsView {
         );
 
         let mut view = Self {
+            auto_load,
             focus_handle: cx.focus_handle(),
             active_did: initial_did.clone(),
             status: stores.enrollment.read(cx).current.status.clone(),

@@ -26,7 +26,11 @@ pub use quarantine::QuarantineStore;
 pub use typing::TypingStore;
 pub use ui::{ActiveModal, AppRoute, SettingsTab, ToastItem, ToastKind, UiState};
 
+use crate::audio::AudioPlayerController;
+use crate::gif::GifPlayerManager;
+use crate::platform::{NotificationRouter, TrayController};
 use crate::runtime;
+use crate::views::chat::ChatImageCache;
 
 /// Bundle of all GPUI state entities and the shared [`DesktopEngine`], stored as a GPUI [`Global`].
 #[derive(Clone)]
@@ -73,7 +77,7 @@ impl AppStores {
     }
 }
 
-/// Clears all account-scoped stores after sign-out or account data deletion.
+/// Clears all account-scoped stores and media/tray caches after sign-out or account data deletion.
 pub fn reset_account_stores(cx: &mut App) {
     let stores = AppStores::global(cx).clone();
     stores.auth.update(cx, |s, cx| s.reset(cx));
@@ -85,6 +89,97 @@ pub fn reset_account_stores(cx: &mut App) {
     stores.quarantine.update(cx, |s, cx| s.reset(cx));
     stores.prefs.update(cx, |s, cx| s.set_active_did(None, cx));
     stores.ui.update(cx, |s, cx| s.reset_for_sign_out(cx));
+
+    if let Some(audio) = cx.try_global::<AudioPlayerController>() {
+        audio.clear_on_sign_out();
+    }
+    if let Some(gif) = cx.try_global::<GifPlayerManager>() {
+        gif.clear_on_sign_out();
+    }
+    if let Some(cache) = ChatImageCache::try_global(cx).cloned() {
+        cache.clear_on_sign_out(cx);
+    }
+    if let Some(tray) = cx.try_global::<TrayController>() {
+        tray.set_unread(0);
+    }
+}
+
+fn notify_incoming_message(message: &catmos_desktop_core::Message, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    let convo_id = message.conversation_id.clone();
+
+    let (title, is_selected, total_unread) = {
+        let convos = stores.conversations.read(cx);
+        let is_selected = convos.selected_id.as_deref() == Some(convo_id.as_str());
+        let title = convos
+            .items
+            .iter()
+            .find(|c| c.id == convo_id)
+            .map(|c| c.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !message.sender_handle.trim().is_empty() {
+                    format!("@{}", message.sender_handle.trim())
+                } else {
+                    stores.profiles.read(cx).display_label(&message.sender_did)
+                }
+            });
+        (title, is_selected, convos.total_unread())
+    };
+
+    if let Some(tray) = cx.try_global::<TrayController>() {
+        tray.set_unread(total_unread);
+    }
+
+    let body = if message.image.is_some() && message.content.trim().is_empty() {
+        "Photo".to_string()
+    } else if (message.audio.is_some() || message.audio_attachment.is_some())
+        && message.content.trim().is_empty()
+    {
+        "Voice message".to_string()
+    } else {
+        conversations::extract_message_preview(Some(&message.content))
+    };
+
+    let (is_muted, prefs) = {
+        let prefs_state = stores.prefs.read(cx);
+        (
+            prefs_state.is_muted(&convo_id),
+            prefs_state.preferences().clone(),
+        )
+    };
+
+    if let Some(win_handle) = cx.windows().into_iter().next() {
+        let notified_with_window = win_handle.update(cx, |_view, window, cx| {
+            let is_focused = window.is_window_active() && is_selected;
+            NotificationRouter::notify_incoming(
+                cx,
+                Some(window),
+                &convo_id,
+                &title,
+                &body,
+                is_muted,
+                is_focused,
+                &prefs,
+            );
+        });
+        if notified_with_window.is_ok() {
+            return;
+        }
+    }
+
+    let window_active = cx.active_window().is_some();
+    let is_focused = window_active && is_selected;
+    NotificationRouter::notify_incoming(
+        cx,
+        None::<&gpui::Window>,
+        &convo_id,
+        &title,
+        &body,
+        is_muted,
+        is_focused,
+        &prefs,
+    );
 }
 
 /// Routes a single [`DesktopEvent`] to the affected GPUI entity stores.
@@ -104,9 +199,13 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             stores.conversations.update(cx, |convos, cx| {
                 convos.apply_incoming_message(&message, is_own, cx);
             });
+            let incoming_for_notify = if !is_own { Some(message.clone()) } else { None };
             stores.messages.update(cx, |msgs, cx| {
                 msgs.upsert_message(message, cx);
             });
+            if let Some(msg) = incoming_for_notify {
+                notify_incoming_message(&msg, cx);
+            }
         }
         DesktopEvent::RefreshGroup { conversation_id } => {
             conversations::refresh_conversations(cx);
@@ -253,6 +352,7 @@ mod tests {
     async fn dispatch_desktop_event_updates_conversations_messages_reactions_typing_and_quarantine(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
 

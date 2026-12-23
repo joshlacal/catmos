@@ -468,6 +468,7 @@ mod tests {
     async fn auth_screen_validates_identifier_and_renders_waiting_and_error_states(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
 

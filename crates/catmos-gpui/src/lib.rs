@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod demo;
 pub mod gif;
 pub mod platform;
 pub mod runtime;
