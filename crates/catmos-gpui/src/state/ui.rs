@@ -1,8 +1,17 @@
-//! Application navigation route, pane toggles, active modal, and toast queue (`UiState`).
+//! Application navigation route, pane toggles, split-pane widths, active modal,
+//! and toast queue (`UiState`).
 
 use gpui::Context;
 
 use crate::views::welcome::WelcomeStep;
+
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 292.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 240.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+
+pub const DEFAULT_INSPECTOR_WIDTH: f32 = 320.0;
+pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
+pub const MAX_INSPECTOR_WIDTH: f32 = 460.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppRoute {
@@ -47,13 +56,16 @@ pub struct ToastItem {
     pub kind: ToastKind,
 }
 
-/// Reactive GPUI store for top-level navigation, drawers, modals, and toasts.
+/// Reactive GPUI store for top-level navigation, drawers, resizable pane widths,
+/// modals, and toasts.
 #[derive(Debug)]
 pub struct UiState {
     pub route: AppRoute,
     pub welcome_step_override: Option<WelcomeStep>,
     pub sidebar_open: bool,
     pub inspector_open: bool,
+    pub sidebar_width: f32,
+    pub inspector_width: f32,
     pub active_modal: ActiveModal,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
@@ -72,9 +84,53 @@ impl UiState {
             welcome_step_override: None,
             sidebar_open: true,
             inspector_open: false,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
             active_modal: ActiveModal::None,
             toasts: Vec::new(),
             next_toast_id: 1,
+        }
+    }
+
+    /// Clamps a sidebar width (in logical pixels) to `[MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH]`.
+    pub fn clamp_sidebar_width(width: f32) -> f32 {
+        if !width.is_finite() {
+            return DEFAULT_SIDEBAR_WIDTH;
+        }
+        width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    }
+
+    /// Clamps an inspector width (in logical pixels) to `[MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH]`.
+    pub fn clamp_inspector_width(width: f32) -> f32 {
+        if !width.is_finite() {
+            return DEFAULT_INSPECTOR_WIDTH;
+        }
+        width.clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH)
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = Self::clamp_sidebar_width(width);
+        if (self.sidebar_width - clamped).abs() > f32::EPSILON {
+            self.sidebar_width = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn set_inspector_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = Self::clamp_inspector_width(width);
+        if (self.inspector_width - clamped).abs() > f32::EPSILON {
+            self.inspector_width = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_pane_widths(&mut self, cx: &mut Context<Self>) {
+        if (self.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() > f32::EPSILON
+            || (self.inspector_width - DEFAULT_INSPECTOR_WIDTH).abs() > f32::EPSILON
+        {
+            self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+            self.inspector_width = DEFAULT_INSPECTOR_WIDTH;
+            cx.notify();
         }
     }
 
@@ -153,5 +209,35 @@ impl UiState {
         self.inspector_open = false;
         self.active_modal = ActiveModal::None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_state_pane_widths_default_and_clamp_safely() {
+        let state = UiState::new();
+        assert_eq!(state.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(state.sidebar_width, 292.0);
+        assert_eq!(state.inspector_width, DEFAULT_INSPECTOR_WIDTH);
+        assert_eq!(state.inspector_width, 320.0);
+
+        assert_eq!(UiState::clamp_sidebar_width(100.0), MIN_SIDEBAR_WIDTH);
+        assert_eq!(UiState::clamp_sidebar_width(999.0), MAX_SIDEBAR_WIDTH);
+        assert_eq!(UiState::clamp_sidebar_width(310.0), 310.0);
+        assert_eq!(
+            UiState::clamp_sidebar_width(f32::NAN),
+            DEFAULT_SIDEBAR_WIDTH
+        );
+
+        assert_eq!(UiState::clamp_inspector_width(100.0), MIN_INSPECTOR_WIDTH);
+        assert_eq!(UiState::clamp_inspector_width(999.0), MAX_INSPECTOR_WIDTH);
+        assert_eq!(UiState::clamp_inspector_width(350.0), 350.0);
+        assert_eq!(
+            UiState::clamp_inspector_width(f32::INFINITY),
+            DEFAULT_INSPECTOR_WIDTH
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Native GPUI desktop client for Catmos (Catbird Chat).
 
 pub mod app;
+pub mod assets;
 pub mod audio;
 pub mod demo;
 pub mod gif;

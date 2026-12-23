@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    WindowControlArea, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 use rand::RngExt;
 
+use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::runtime;
 use crate::state::AppStores;
 use crate::state::auth::{logout_flow, upgrade_scopes_flow};
@@ -25,6 +26,15 @@ use crate::state::enrollment::{
 };
 use crate::state::ui::AppRoute;
 use crate::theme::{CatbirdTheme, ThemeScheme};
+
+fn scheme_icon(scheme: ThemeScheme) -> CatmosIcon {
+    match scheme {
+        ThemeScheme::System => CatmosIcon::Monitor,
+        ThemeScheme::Light => CatmosIcon::Sun,
+        ThemeScheme::Dim => CatmosIcon::Moon,
+        ThemeScheme::TrueBlack => CatmosIcon::Sparkles,
+    }
+}
 
 /// Ordered steps in the Catbird Chat onboarding wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -721,11 +731,12 @@ impl WelcomeView {
     }
 
     fn render_theme_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = CatbirdTheme::global(cx);
+        let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let current_scheme =
             ThemeScheme::from_pref_str(&AppStores::global(cx).prefs.read(cx).preferences().scheme);
         let min_h = theme.min_hit_target();
+        let hover_bg = theme.hover_surface();
 
         div()
             .flex()
@@ -733,39 +744,47 @@ impl WelcomeView {
             .w_full()
             .p(theme.space_1())
             .gap(theme.space_1())
-            .bg(c.bg_surface)
+            .bg(theme.floating_pill_bg())
             .border_1()
-            .border_color(c.border_subtle)
+            .border_color(theme.hairline_subtle())
             .rounded(theme.radius_md())
+            .shadow(theme.floating_shadow())
             .children(ThemeScheme::ALL.into_iter().map(|scheme| {
                 let selected = scheme == current_scheme;
                 let id = SharedString::from(format!("welcome-scheme-{}", scheme.as_pref_str()));
+                let fg = if selected {
+                    c.on_accent
+                } else {
+                    c.text_secondary
+                };
                 div()
                     .id(id)
                     .flex_1()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(6.0))
                     .min_h(min_h)
                     .px(theme.space_2())
                     .rounded(theme.radius_sm())
                     .cursor_pointer()
-                    .bg(if selected { c.accent } else { c.bg_surface })
-                    .text_color(if selected {
-                        c.on_accent
-                    } else {
-                        c.text_secondary
-                    })
+                    .text_color(fg)
                     .text_size(theme.font_size_caption())
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
+                    .when(selected, |el| {
+                        el.bg(c.accent).shadow(theme.floating_shadow())
+                    })
+                    .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |_this, _ev, _window, cx| {
                         let prefs = AppStores::global(cx).prefs.clone();
                         prefs.update(cx, |p, cx| p.set_scheme(scheme, cx));
                     }))
+                    .child(catmos_icon(scheme_icon(scheme), 14.0, fg))
                     .child(scheme.label())
             }))
     }
@@ -778,11 +797,15 @@ impl WelcomeView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
         let host_note = WelcomeFlow::host_from_message(enrollment.message.as_deref())
             .map(|h| format!(" ({h})"))
             .unwrap_or_default();
 
-        let (title, lede, primary_label, is_upgrade) = match enrollment.state {
+        let (title, lede, primary_label, is_upgrade, badge_icon, badge_color) = match enrollment
+            .state
+        {
             ChatEnrollmentState::BlockedSpaces => (
                 "Your Bluesky server can't store encrypted backups yet".to_string(),
                 format!(
@@ -795,6 +818,8 @@ impl WelcomeView {
                     "Check again"
                 },
                 false,
+                CatmosIcon::ShieldAlert,
+                c.warning,
             ),
             ChatEnrollmentState::BlockedScopes => (
                 "One more permission".to_string(),
@@ -806,6 +831,8 @@ impl WelcomeView {
                     "Continue to Bluesky"
                 },
                 true,
+                CatmosIcon::Lock,
+                c.accent_text,
             ),
             _ => (
                 "Setup hit a snag".to_string(),
@@ -824,6 +851,8 @@ impl WelcomeView {
                     "Retry"
                 },
                 false,
+                CatmosIcon::AlertTriangle,
+                c.danger,
             ),
         };
 
@@ -831,6 +860,19 @@ impl WelcomeView {
             .flex()
             .flex_col()
             .gap(theme.space_4())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(theme.radius_md())
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .child(catmos_icon(badge_icon, 20.0, badge_color)),
+            )
             .child(
                 div()
                     .text_size(theme.font_size_headline())
@@ -853,16 +895,20 @@ impl WelcomeView {
                         div()
                             .id("welcome-blocked-primary")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(theme.space_2())
                             .w_full()
                             .min_h(min_h)
                             .px(theme.space_4())
-                            .rounded(theme.radius_sm())
-                            .bg(c.accent)
+                            .rounded(theme.radius_md())
+                            .bg(theme.bubble_outgoing_gradient())
+                            .shadow(theme.floating_shadow())
                             .text_color(c.on_accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(c.accent_hover))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 if is_upgrade {
                                     this.handle_upgrade_scopes(cx);
@@ -870,27 +916,40 @@ impl WelcomeView {
                                     this.handle_retry_blocked(cx);
                                 }
                             }))
-                            .child(primary_label),
+                            .child(primary_label)
+                            .child(catmos_icon(
+                                if is_upgrade {
+                                    CatmosIcon::ExternalLink
+                                } else {
+                                    CatmosIcon::RefreshCw
+                                },
+                                15.0,
+                                c.on_accent,
+                            )),
                     )
                     .child(
                         div()
                             .id("welcome-blocked-signout")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(theme.space_2())
                             .w_full()
                             .min_h(min_h)
                             .px(theme.space_4())
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_container_high)
+                            .rounded(theme.radius_md())
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .text_color(c.text_primary)
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.handle_sign_out(cx);
                             }))
+                            .child(catmos_icon(CatmosIcon::LogOut, 15.0, c.text_secondary))
                             .child("Sign out"),
                     ),
             );
@@ -898,11 +957,16 @@ impl WelcomeView {
         if let Some(err) = &self.blocked_error {
             card = card.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded(theme.radius_md())
                     .bg(c.danger_bg)
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 15.0, c.danger))
                     .child(err.clone()),
             );
         }
@@ -919,6 +983,7 @@ impl WelcomeView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
 
         div()
             .flex()
@@ -939,17 +1004,35 @@ impl WelcomeView {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_elevated)
+                    .rounded(theme.radius_md())
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if classified {
                         c.encryption_shield
                     } else {
                         c.text_secondary
                     })
+                    .child(catmos_icon(
+                        if classified {
+                            CatmosIcon::ShieldCheck
+                        } else {
+                            CatmosIcon::Lock
+                        },
+                        16.0,
+                        if classified {
+                            c.encryption_shield
+                        } else {
+                            c.text_secondary
+                        },
+                    ))
                     .child(if classified {
                         "Encryption is ready on this device."
                     } else {
@@ -960,17 +1043,14 @@ impl WelcomeView {
                 div()
                     .id("welcome-hello-next")
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
                     .px(theme.space_4())
-                    .rounded(theme.radius_sm())
-                    .bg(if classified {
-                        c.accent
-                    } else {
-                        c.bg_container_high
-                    })
+                    .rounded(theme.radius_md())
                     .text_color(if classified {
                         c.on_accent
                     } else {
@@ -978,6 +1058,16 @@ impl WelcomeView {
                     })
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .when(classified, |el| {
+                        el.bg(theme.bubble_outgoing_gradient())
+                            .shadow(theme.floating_shadow())
+                            .hover(move |s| s.bg(c.accent_hover))
+                    })
+                    .when(!classified, |el| {
+                        el.bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                    })
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.advance_from_hello(cx);
                     }))
@@ -985,6 +1075,9 @@ impl WelcomeView {
                         "Get started"
                     } else {
                         "Setting up…"
+                    })
+                    .when(classified, |el| {
+                        el.child(catmos_icon(CatmosIcon::ArrowRight, 16.0, c.on_accent))
                     }),
             )
             .into_any_element()
@@ -994,6 +1087,8 @@ impl WelcomeView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         let mut container = div()
             .flex()
@@ -1016,11 +1111,16 @@ impl WelcomeView {
         if self.restore_busy {
             container = container.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded(theme.radius_md())
                     .bg(c.accent_soft)
                     .text_color(c.accent_text)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::RefreshCw, 14.0, c.accent_text))
                     .child("Restoring your chats…"),
             );
         }
@@ -1032,16 +1132,20 @@ impl WelcomeView {
                         div()
                             .id("welcome-restore-choose-code")
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_1())
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space_3())
                             .w_full()
                             .min_h(min_h)
                             .p(theme.space_3())
                             .rounded(theme.radius_md())
-                            .bg(c.bg_elevated)
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
+                            .shadow(theme.floating_shadow())
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.restore_mode = RestoreMode::Code;
                                 this.restore_error = None;
@@ -1049,61 +1153,135 @@ impl WelcomeView {
                             }))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Enter recovery code"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(theme.space_3())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded(theme.radius_sm())
+                                            .bg(theme.active_row_glass())
+                                            .child(catmos_icon(
+                                                CatmosIcon::Key,
+                                                17.0,
+                                                c.accent_text,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child("Enter recovery code"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_caption())
+                                                    .text_color(c.text_secondary)
+                                                    .child("The 40-character code you saved"),
+                                            ),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child("The 40-character code you saved"),
-                            ),
+                            .child(catmos_icon(
+                                CatmosIcon::ChevronRight,
+                                16.0,
+                                c.text_secondary,
+                            )),
                     )
                     .child(
                         div()
                             .id("welcome-restore-choose-pair")
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_1())
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space_3())
                             .w_full()
                             .min_h(min_h)
                             .p(theme.space_3())
                             .rounded(theme.radius_md())
-                            .bg(c.bg_elevated)
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
+                            .shadow(theme.floating_shadow())
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.begin_device_pairing(cx);
                             }))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Pair with another device"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(theme.space_3())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded(theme.radius_sm())
+                                            .bg(theme.active_row_glass())
+                                            .child(catmos_icon(
+                                                CatmosIcon::Smartphone,
+                                                17.0,
+                                                c.accent_text,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child("Pair with another device"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_caption())
+                                                    .text_color(c.text_secondary)
+                                                    .child("Link with a device you already use"),
+                                            ),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child("Link with a device you already use"),
-                            ),
+                            .child(catmos_icon(
+                                CatmosIcon::ChevronRight,
+                                16.0,
+                                c.text_secondary,
+                            )),
                     )
                     .child(
                         div()
                             .id("welcome-restore-signout")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .w_full()
                             .min_h(min_h)
-                            .rounded(theme.radius_sm())
+                            .rounded(theme.radius_md())
                             .text_color(c.text_secondary)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.handle_sign_out(cx);
                             }))
+                            .child(catmos_icon(CatmosIcon::LogOut, 15.0, c.text_secondary))
                             .child("Sign out"),
                     );
             }
@@ -1113,13 +1291,21 @@ impl WelcomeView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(theme.space_1())
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Recovery code"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(catmos_icon(CatmosIcon::Key, 14.0, c.text_secondary))
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Recovery code"),
+                                    ),
                             )
                             .child(Input::new(&self.restore_code_input).h(min_h)),
                     )
@@ -1127,36 +1313,46 @@ impl WelcomeView {
                         div()
                             .id("welcome-restore-code-submit")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(theme.space_2())
                             .w_full()
                             .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .bg(c.accent)
+                            .rounded(theme.radius_md())
+                            .bg(theme.bubble_outgoing_gradient())
+                            .shadow(theme.floating_shadow())
                             .text_color(c.on_accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(c.accent_hover))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.submit_restore_code(cx);
                             }))
-                            .child("Restore"),
+                            .child(catmos_icon(CatmosIcon::Lock, 15.0, c.on_accent))
+                            .child("Restore")
+                            .child(catmos_icon(CatmosIcon::ArrowRight, 15.0, c.on_accent)),
                     )
                     .child(
                         div()
                             .id("welcome-restore-code-back")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.0))
                             .w_full()
                             .min_h(min_h)
-                            .rounded(theme.radius_sm())
+                            .rounded(theme.radius_md())
                             .text_color(c.text_secondary)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.restore_mode = RestoreMode::Choose;
                                 this.restore_error = None;
                                 cx.notify();
                             }))
+                            .child(catmos_icon(CatmosIcon::ChevronLeft, 15.0, c.text_secondary))
                             .child("Back"),
                     );
             }
@@ -1175,9 +1371,10 @@ impl WelcomeView {
                             .w_full()
                             .p(theme.space_4())
                             .rounded(theme.radius_lg())
-                            .bg(c.bg_app)
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_prominent)
+                            .border_color(hairline)
+                            .shadow(theme.floating_shadow())
                             .text_size(theme.font_size_display())
                             .font_weight(FontWeight::BOLD)
                             .text_color(c.text_primary)
@@ -1192,10 +1389,10 @@ impl WelcomeView {
                                 .justify_between()
                                 .gap(theme.space_2())
                                 .p(theme.space_2())
-                                .rounded(theme.radius_sm())
-                                .bg(c.bg_elevated)
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .child(
                                     div()
                                         .flex()
@@ -1218,26 +1415,39 @@ impl WelcomeView {
                                     div()
                                         .id("welcome-pair-copy-session")
                                         .flex()
+                                        .flex_row()
                                         .items_center()
                                         .justify_center()
+                                        .gap(px(6.0))
                                         .min_h(min_h)
                                         .px(theme.space_3())
                                         .rounded(theme.radius_sm())
-                                        .bg(c.bg_container_high)
-                                        .text_color(c.text_primary)
+                                        .bg(theme.active_row_glass())
+                                        .text_color(c.accent_text)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
                                             this.copy_session_id(cx);
                                         }))
+                                        .child(catmos_icon(CatmosIcon::Copy, 14.0, c.accent_text))
                                         .child("Copy"),
                                 ),
                         );
                         if !self.pairing_copied.is_empty() {
                             container = container.child(
                                 div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(theme.font_size_caption())
                                     .text_color(c.encryption_shield)
+                                    .child(catmos_icon(
+                                        CatmosIcon::Check,
+                                        14.0,
+                                        c.encryption_shield,
+                                    ))
                                     .child(self.pairing_copied.clone()),
                             );
                         }
@@ -1260,18 +1470,31 @@ impl WelcomeView {
                         div()
                             .id("welcome-pair-complete")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(theme.space_2())
                             .w_full()
                             .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .bg(c.accent)
+                            .rounded(theme.radius_md())
+                            .bg(theme.bubble_outgoing_gradient())
+                            .shadow(theme.floating_shadow())
                             .text_color(c.on_accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(c.accent_hover))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.complete_device_pairing(cx);
                             }))
+                            .child(catmos_icon(
+                                if self.pairing_waiting {
+                                    CatmosIcon::RefreshCw
+                                } else {
+                                    CatmosIcon::Check
+                                },
+                                15.0,
+                                c.on_accent,
+                            ))
                             .child(if self.pairing_waiting {
                                 "Waiting for your other device…"
                             } else {
@@ -1290,11 +1513,16 @@ impl WelcomeView {
                 if let Some(err) = &self.pairing_error {
                     container = container.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
                             .p(theme.space_3())
-                            .rounded(theme.radius_sm())
+                            .rounded(theme.radius_md())
                             .bg(c.danger_bg)
                             .text_color(c.danger)
                             .text_size(theme.font_size_caption())
+                            .child(catmos_icon(CatmosIcon::AlertTriangle, 15.0, c.danger))
                             .child(err.clone()),
                     );
                     if self.pairing_offer.is_none() {
@@ -1302,17 +1530,23 @@ impl WelcomeView {
                             div()
                                 .id("welcome-pair-retry")
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(theme.space_2())
                                 .w_full()
                                 .min_h(min_h)
-                                .rounded(theme.radius_sm())
-                                .bg(c.bg_container_high)
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
                                 .text_color(c.text_primary)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.begin_device_pairing(cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::RefreshCw, 15.0, c.text_primary))
                                 .child("Try again"),
                         );
                     }
@@ -1322,18 +1556,22 @@ impl WelcomeView {
                     div()
                         .id("welcome-pair-back")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(4.0))
                         .w_full()
                         .min_h(min_h)
-                        .rounded(theme.radius_sm())
+                        .rounded(theme.radius_md())
                         .text_color(c.text_secondary)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.restore_mode = RestoreMode::Choose;
                             this.pairing_error = None;
                             cx.notify();
                         }))
+                        .child(catmos_icon(CatmosIcon::ChevronLeft, 15.0, c.text_secondary))
                         .child("Back"),
                 );
             }
@@ -1344,11 +1582,16 @@ impl WelcomeView {
         {
             container = container.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded(theme.radius_md())
                     .bg(c.danger_bg)
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 15.0, c.danger))
                     .child(err.clone()),
             );
         }
@@ -1367,6 +1610,17 @@ impl WelcomeView {
             .gap(theme.space_4())
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(theme.radius_md())
+                    .bg(theme.active_row_glass())
+                    .child(catmos_icon(CatmosIcon::Users, 21.0, c.accent_text)),
+            )
+            .child(
+                div()
                     .text_size(theme.font_size_headline())
                     .font_weight(FontWeight::BOLD)
                     .text_color(c.text_primary)
@@ -1382,19 +1636,24 @@ impl WelcomeView {
                 div()
                     .id("welcome-people-next")
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
-                    .rounded(theme.radius_sm())
-                    .bg(c.accent)
+                    .rounded(theme.radius_md())
+                    .bg(theme.bubble_outgoing_gradient())
+                    .shadow(theme.floating_shadow())
                     .text_color(c.on_accent)
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(c.accent_hover))
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.advance_step(cx);
                     }))
-                    .child("Continue"),
+                    .child("Continue")
+                    .child(catmos_icon(CatmosIcon::ArrowRight, 16.0, c.on_accent)),
             )
             .into_any_element()
     }
@@ -1403,11 +1662,30 @@ impl WelcomeView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         let mut container = div()
             .flex()
             .flex_col()
             .gap(theme.space_4())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(theme.radius_md())
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .child(catmos_icon(
+                        CatmosIcon::ShieldCheck,
+                        21.0,
+                        c.encryption_shield,
+                    )),
+            )
             .child(
                 div()
                     .text_size(theme.font_size_headline())
@@ -1434,16 +1712,18 @@ impl WelcomeView {
                         .flex_wrap()
                         .gap(theme.space_2())
                         .p(theme.space_3())
-                        .rounded(theme.radius_sm())
-                        .bg(c.bg_app)
+                        .rounded(theme.radius_md())
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(c.border_prominent)
+                        .border_color(hairline)
                         .children(groups.into_iter().map(|group| {
                             div()
                                 .px(theme.space_2())
                                 .py(theme.space_1())
                                 .rounded(theme.radius_xs())
-                                .bg(c.bg_surface)
+                                .bg(theme.frosted_card_bg())
+                                .border_1()
+                                .border_color(hairline)
                                 .text_color(c.text_primary)
                                 .text_size(theme.font_size_body())
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1460,19 +1740,23 @@ impl WelcomeView {
                                 .id("welcome-rc-copy")
                                 .flex_1()
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .min_h(min_h)
-                                .rounded(theme.radius_sm())
-                                .bg(c.bg_container_high)
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_color(c.text_primary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.copy_recovery_code(cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::Copy, 15.0, c.text_primary))
                                 .child("Copy"),
                         )
                         .child(
@@ -1480,19 +1764,23 @@ impl WelcomeView {
                                 .id("welcome-rc-save")
                                 .flex_1()
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .min_h(min_h)
-                                .rounded(theme.radius_sm())
-                                .bg(c.bg_container_high)
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_color(c.text_primary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.save_recovery_code_file(cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::Download, 15.0, c.text_primary))
                                 .child("Download .txt"),
                         ),
                 );
@@ -1500,8 +1788,13 @@ impl WelcomeView {
             if !self.protect_status.is_empty() {
                 container = container.child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(theme.font_size_caption())
                         .text_color(c.encryption_shield)
+                        .child(catmos_icon(CatmosIcon::Check, 14.0, c.encryption_shield))
                         .child(self.protect_status.clone()),
                 );
             }
@@ -1521,7 +1814,10 @@ impl WelcomeView {
                         .items_center()
                         .gap(theme.space_2())
                         .min_h(min_h)
+                        .px(theme.space_2())
+                        .rounded(theme.radius_sm())
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.protect_saved_checked = !this.protect_saved_checked;
                             cx.notify();
@@ -1533,7 +1829,7 @@ impl WelcomeView {
                                 .justify_center()
                                 .w(px(20.0))
                                 .h(px(20.0))
-                                .rounded(theme.radius_xs())
+                                .rounded(px(6.0))
                                 .border_1()
                                 .border_color(if saved_checked {
                                     c.accent
@@ -1543,11 +1839,11 @@ impl WelcomeView {
                                 .bg(if saved_checked {
                                     c.accent
                                 } else {
-                                    c.bg_app
+                                    theme.floating_pill_bg()
                                 })
-                                .text_color(c.on_accent)
-                                .text_size(theme.font_size_caption())
-                                .child(if saved_checked { "✓" } else { "" }),
+                                .when(saved_checked, |el| {
+                                    el.child(catmos_icon(CatmosIcon::Check, 13.0, c.on_accent))
+                                }),
                         )
                         .child(
                             div()
@@ -1560,16 +1856,13 @@ impl WelcomeView {
                     div()
                         .id("welcome-rc-continue")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(theme.space_2())
                         .w_full()
                         .min_h(min_h)
-                        .rounded(theme.radius_sm())
-                        .bg(if saved_checked {
-                            c.accent
-                        } else {
-                            c.bg_container_high
-                        })
+                        .rounded(theme.radius_md())
                         .text_color(if saved_checked {
                             c.on_accent
                         } else {
@@ -1577,12 +1870,25 @@ impl WelcomeView {
                         })
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .when(saved_checked, |el| {
+                            el.bg(theme.bubble_outgoing_gradient())
+                                .shadow(theme.floating_shadow())
+                                .hover(move |s| s.bg(c.accent_hover))
+                        })
+                        .when(!saved_checked, |el| {
+                            el.bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
+                        })
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             if this.protect_saved_checked {
                                 this.advance_step(cx);
                             }
                         }))
-                        .child("Continue"),
+                        .child("Continue")
+                        .when(saved_checked, |el| {
+                            el.child(catmos_icon(CatmosIcon::ArrowRight, 16.0, c.on_accent))
+                        }),
                 );
         } else {
             container = container
@@ -1590,20 +1896,33 @@ impl WelcomeView {
                     div()
                         .id("welcome-protect-create")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(theme.space_2())
                         .w_full()
                         .min_h(min_h)
-                        .rounded(theme.radius_sm())
-                        .bg(c.accent)
+                        .rounded(theme.radius_md())
+                        .bg(theme.bubble_outgoing_gradient())
+                        .shadow(theme.floating_shadow())
                         .text_color(c.on_accent)
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(c.accent_hover))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             if !this.protect_busy {
                                 this.create_recovery_code(cx);
                             }
                         }))
+                        .child(catmos_icon(
+                            if self.protect_busy {
+                                CatmosIcon::RefreshCw
+                            } else {
+                                CatmosIcon::Key
+                            },
+                            15.0,
+                            c.on_accent,
+                        ))
                         .child(if self.protect_busy {
                             "Creating…"
                         } else {
@@ -1624,9 +1943,10 @@ impl WelcomeView {
                         .justify_center()
                         .w_full()
                         .min_h(min_h)
-                        .rounded(theme.radius_sm())
+                        .rounded(theme.radius_md())
                         .text_color(c.text_secondary)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             if !this.protect_busy {
                                 this.advance_step(cx);
@@ -1639,11 +1959,16 @@ impl WelcomeView {
         if let Some(err) = &self.protect_error {
             container = container.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded(theme.radius_md())
                     .bg(c.danger_bg)
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 15.0, c.danger))
                     .child(err.clone()),
             );
         }
@@ -1663,34 +1988,59 @@ impl WelcomeView {
             .gap(theme.space_4())
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(52.0))
+                    .h(px(52.0))
+                    .rounded(theme.radius_pill())
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(theme.hairline_subtle())
+                    .shadow(theme.floating_shadow())
+                    .child(catmos_icon(
+                        CatmosIcon::ShieldCheck,
+                        26.0,
+                        c.encryption_shield,
+                    )),
+            )
+            .child(
+                div()
                     .text_size(theme.font_size_headline())
                     .font_weight(FontWeight::BOLD)
                     .text_color(c.text_primary)
+                    .text_center()
                     .child("You're all set"),
             )
             .child(
                 div()
                     .text_size(theme.font_size_body())
                     .text_color(c.text_secondary)
+                    .text_center()
                     .child("Start a chat with anyone you follow. Your messages stay between you."),
             )
             .child(
                 div()
                     .id("welcome-done-start")
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
-                    .rounded(theme.radius_sm())
-                    .bg(c.accent)
+                    .rounded(theme.radius_md())
+                    .bg(theme.bubble_outgoing_gradient())
+                    .shadow(theme.floating_shadow())
                     .text_color(c.on_accent)
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(c.accent_hover))
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.finish_welcome(cx);
                     }))
-                    .child("Start chatting"),
+                    .child("Start chatting")
+                    .child(catmos_icon(CatmosIcon::ArrowRight, 16.0, c.on_accent)),
             )
             .into_any_element()
     }
@@ -1700,6 +2050,7 @@ impl Render for WelcomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
+        let hairline = theme.hairline_subtle();
         let stores = AppStores::global(cx).clone();
         let display_name = stores.auth.read(cx).display_name();
         let enrollment = stores.enrollment.read(cx).current.clone();
@@ -1730,11 +2081,12 @@ impl Render for WelcomeView {
             .flex()
             .flex_col()
             .gap(theme.space_5())
-            .p(theme.space_6())
-            .bg(c.bg_surface)
+            .p(px(28.0))
+            .bg(theme.frosted_card_bg())
             .border_1()
-            .border_color(c.border_subtle)
-            .rounded(theme.radius_lg());
+            .border_color(hairline)
+            .rounded(theme.radius_xl())
+            .shadow(theme.modal_shadow());
 
         if plan.len() > 1 {
             card = card.child(
@@ -1747,15 +2099,15 @@ impl Render for WelcomeView {
                         let is_current = current_idx == Some(i);
                         let is_done = current_idx.is_some_and(|cur| i < cur);
                         div()
-                            .h(px(8.0))
-                            .w(if is_current { px(24.0) } else { px(8.0) })
+                            .h(px(6.0))
+                            .w(if is_current { px(26.0) } else { px(8.0) })
                             .rounded(theme.radius_pill())
                             .bg(if is_current {
                                 c.accent
                             } else if is_done {
-                                c.accent_soft
+                                c.encryption_shield
                             } else {
-                                c.border_prominent
+                                hairline
                             })
                     })),
             );
@@ -1763,39 +2115,42 @@ impl Render for WelcomeView {
 
         card = card.child(card_body);
 
+        let mac_drag_strip = cfg!(target_os = "macos").then(|| {
+            div()
+                .id("welcome-mac-drag-region")
+                .window_control_area(WindowControlArea::Drag)
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(44.0))
+        });
+
         div()
             .id("welcome-shell")
+            .relative()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space_6())
-            .bg(c.bg_app)
+            .px(theme.space_6())
+            .py(px(48.0))
+            .bg(theme.sidebar_glass_bg())
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
+            .when_some(mac_drag_strip, |el, strip| el.child(strip))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(440.0))
+                    .max_w(px(452.0))
                     .gap(theme.space_5())
                     .child(
                         div().flex().justify_center().child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(theme.tokens.control.avatar.xl))
-                                .h(px(theme.tokens.control.avatar.xl))
-                                .rounded(theme.radius_lg())
-                                .bg(c.accent)
-                                .text_color(c.on_accent)
-                                .text_size(theme.font_size_headline())
-                                .font_weight(FontWeight::EXTRA_BOLD)
-                                .child("C"),
+                            catbird_brand_mark(72.0, true).shadow(theme.brand_glow_shadow()),
                         ),
                     )
                     .child(card)

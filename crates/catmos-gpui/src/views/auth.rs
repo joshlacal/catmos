@@ -1,22 +1,35 @@
 //! Native GPUI sign-in screen (`AuthScreen`) matching `AuthScreen.svelte`.
 //!
-//! Supports Bluesky handle, `did:plc`/`did:web`, and `https://` PDS URLs,
-//! browser OAuth launch with waiting + Cancel state, actionable error banners
-//! with session restore retry, session restore spinner, and live theme scheme
-//! switching using `0.2.1` [`CatbirdTheme`] tokens.
+//! Features the Apple Messages / Zed-inspired airy translucent visual language:
+//! real Catbird bird mark (`catbird_brand_mark`) with soft ambient accent glow,
+//! frosted floating card with layered `BoxShadow` and delicate hairline,
+//! icon-led controls, Bluesky handle / DID / PDS validation, browser OAuth
+//! waiting + Cancel state, actionable error banners with session restore retry,
+//! and an icon-led theme segmented control.
 
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    WindowControlArea, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::state::AppStores;
 use crate::state::auth::{
     cancel_login_flow, start_login_flow, try_restore_session_flow, validate_login_identifier,
 };
 use crate::theme::{CatbirdTheme, ThemeScheme};
+
+fn scheme_icon(scheme: ThemeScheme) -> CatmosIcon {
+    match scheme {
+        ThemeScheme::System => CatmosIcon::Monitor,
+        ThemeScheme::Light => CatmosIcon::Sun,
+        ThemeScheme::Dim => CatmosIcon::Moon,
+        ThemeScheme::TrueBlack => CatmosIcon::Sparkles,
+    }
+}
 
 pub struct AuthScreen {
     identifier_input: Entity<InputState>,
@@ -111,11 +124,12 @@ impl AuthScreen {
     }
 
     fn render_theme_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = CatbirdTheme::global(cx);
+        let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let current_scheme =
             ThemeScheme::from_pref_str(&AppStores::global(cx).prefs.read(cx).preferences().scheme);
         let min_h = theme.min_hit_target();
+        let hover_bg = theme.hover_surface();
 
         div()
             .flex()
@@ -123,38 +137,46 @@ impl AuthScreen {
             .w_full()
             .p(theme.space_1())
             .gap(theme.space_1())
-            .bg(c.bg_surface)
+            .bg(theme.floating_pill_bg())
             .border_1()
-            .border_color(c.border_subtle)
+            .border_color(theme.hairline_subtle())
             .rounded(theme.radius_md())
+            .shadow(theme.floating_shadow())
             .children(ThemeScheme::ALL.into_iter().map(|scheme| {
                 let selected = scheme == current_scheme;
                 let id = SharedString::from(format!("auth-scheme-{}", scheme.as_pref_str()));
+                let fg = if selected {
+                    c.on_accent
+                } else {
+                    c.text_secondary
+                };
                 div()
                     .id(id)
                     .flex_1()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(6.0))
                     .min_h(min_h)
                     .px(theme.space_2())
                     .rounded(theme.radius_sm())
                     .cursor_pointer()
-                    .bg(if selected { c.accent } else { c.bg_surface })
-                    .text_color(if selected {
-                        c.on_accent
-                    } else {
-                        c.text_secondary
-                    })
+                    .text_color(fg)
                     .text_size(theme.font_size_caption())
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
+                    .when(selected, |el| {
+                        el.bg(c.accent).shadow(theme.floating_shadow())
+                    })
+                    .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.select_scheme(scheme, cx);
                     }))
+                    .child(catmos_icon(scheme_icon(scheme), 14.0, fg))
                     .child(scheme.label())
             }))
     }
@@ -171,14 +193,27 @@ impl Render for AuthScreen {
         let auth_error = auth.error.clone();
         let validation_error = self.validation_error.clone();
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         let body: gpui::AnyElement = if restoring {
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(theme.space_4())
-                .py(theme.space_6())
+                .gap(theme.space_3())
+                .py(theme.space_5())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .rounded(theme.radius_pill())
+                        .bg(theme.active_row_glass())
+                        .child(catmos_icon(CatmosIcon::Lock, 22.0, c.accent_text)),
+                )
                 .child(
                     div()
                         .text_size(theme.font_size_title())
@@ -190,6 +225,7 @@ impl Render for AuthScreen {
                     div()
                         .text_size(theme.font_size_caption())
                         .text_color(c.text_secondary)
+                        .text_center()
                         .child("Checking saved Bluesky credentials in your OS keyring."),
                 )
                 .into_any_element()
@@ -199,43 +235,53 @@ impl Render for AuthScreen {
                 .flex_col()
                 .items_center()
                 .gap(theme.space_4())
-                .py(theme.space_3())
+                .py(theme.space_2())
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(theme.space_2())
                         .px(theme.space_3())
-                        .py(theme.space_1())
+                        .py(px(6.0))
                         .rounded(theme.radius_pill())
                         .bg(c.accent_soft)
                         .text_color(c.accent_text)
                         .text_size(theme.font_size_caption())
                         .font_weight(FontWeight::SEMIBOLD)
+                        .child(catmos_icon(CatmosIcon::ExternalLink, 14.0, c.accent_text))
                         .child("Waiting for browser sign-in…"),
                 )
                 .child(
                     div()
                         .text_size(theme.font_size_body())
                         .text_color(c.text_primary)
+                        .text_center()
                         .child("Finish signing in using the browser window that opened."),
                 )
                 .child(
                     div()
                         .id("auth-cancel-oauth")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(theme.space_2())
                         .w_full()
                         .min_h(min_h)
                         .px(theme.space_4())
-                        .rounded(theme.radius_sm())
-                        .bg(c.bg_container_high)
+                        .rounded(theme.radius_md())
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(c.border_subtle)
+                        .border_color(hairline)
                         .text_color(c.text_primary)
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.cancel_waiting(cx);
                         }))
+                        .child(catmos_icon(CatmosIcon::X, 15.0, c.text_secondary))
                         .child("Cancel"),
                 )
                 .into_any_element()
@@ -244,13 +290,21 @@ impl Render for AuthScreen {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(theme.space_1())
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
-                            .child("Your Bluesky handle, DID, or PDS"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(catmos_icon(CatmosIcon::User, 14.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Your Bluesky handle, DID, or PDS"),
+                            ),
                     )
                     .child(
                         div()
@@ -263,15 +317,21 @@ impl Render for AuthScreen {
                     .child(
                         div()
                             .w_full()
+                            .pt(px(2.0))
                             .min_h(min_h)
                             .child(Input::new(&self.identifier_input).h(min_h)),
                     )
                     .when_some(validation_error, |el, err| {
                         el.child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
                                 .pt(theme.space_1())
                                 .text_size(theme.font_size_caption())
                                 .text_color(c.danger)
+                                .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                                 .child(err),
                         )
                     }),
@@ -284,36 +344,53 @@ impl Render for AuthScreen {
                         .flex_col()
                         .gap(theme.space_3())
                         .p(theme.space_3())
-                        .rounded(theme.radius_sm())
+                        .rounded(theme.radius_md())
                         .bg(c.danger_bg)
                         .border_1()
                         .border_color(c.danger)
                         .child(
                             div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.danger)
-                                .child(err),
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(theme.space_2())
+                                .child(div().pt(px(1.0)).child(catmos_icon(
+                                    CatmosIcon::AlertTriangle,
+                                    15.0,
+                                    c.danger,
+                                )))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.danger)
+                                        .child(err),
+                                ),
                         )
                         .child(
                             div()
                                 .id("auth-retry-restore")
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(theme.space_2())
                                 .w_full()
                                 .min_h(min_h)
                                 .px(theme.space_3())
                                 .rounded(theme.radius_sm())
-                                .bg(c.bg_elevated)
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_color(c.text_primary)
                                 .text_size(theme.font_size_caption())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.retry_restore(cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::RefreshCw, 14.0, c.text_primary))
                                 .child("Try restoring previous session"),
                         ),
                 );
@@ -323,17 +400,21 @@ impl Render for AuthScreen {
                 div()
                     .id("auth-submit")
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
                     .px(theme.space_4())
-                    .rounded(theme.radius_sm())
-                    .bg(c.accent)
+                    .rounded(theme.radius_md())
+                    .bg(theme.bubble_outgoing_gradient())
+                    .shadow(theme.floating_shadow())
                     .text_color(c.on_accent)
                     .text_size(theme.font_size_body())
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(c.accent_hover))
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.submit_login(window, cx);
                     }))
@@ -341,41 +422,65 @@ impl Render for AuthScreen {
                         "Signing in…"
                     } else {
                         "Continue with Bluesky"
-                    }),
+                    })
+                    .child(catmos_icon(
+                        if loading {
+                            CatmosIcon::RefreshCw
+                        } else {
+                            CatmosIcon::ArrowRight
+                        },
+                        16.0,
+                        c.on_accent,
+                    )),
             );
 
             form.into_any_element()
         };
 
+        let mac_drag_strip = cfg!(target_os = "macos").then(|| {
+            div()
+                .id("auth-mac-drag-region")
+                .window_control_area(WindowControlArea::Drag)
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(44.0))
+        });
+
         div()
             .id("auth-workspace")
+            .relative()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space_6())
-            .bg(c.bg_app)
+            .px(theme.space_6())
+            .py(px(48.0))
+            .bg(theme.sidebar_glass_bg())
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
+            .when_some(mac_drag_strip, |el, strip| el.child(strip))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(432.0))
+                    .max_w(px(440.0))
                     .gap(theme.space_5())
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(theme.space_5())
-                            .p(theme.space_6())
-                            .bg(c.bg_surface)
+                            .p(px(28.0))
+                            .bg(theme.frosted_card_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
-                            .rounded(theme.radius_lg())
+                            .border_color(hairline)
+                            .rounded(theme.radius_xl())
+                            .shadow(theme.modal_shadow())
                             .child(
                                 div()
                                     .flex()
@@ -383,37 +488,42 @@ impl Render for AuthScreen {
                                     .items_center()
                                     .gap(theme.space_2())
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(theme.tokens.control.avatar.xl))
-                                            .h(px(theme.tokens.control.avatar.xl))
-                                            .rounded(theme.radius_lg())
-                                            .bg(c.accent)
-                                            .text_color(c.on_accent)
-                                            .text_size(theme.font_size_headline())
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .child("C"),
+                                        catbird_brand_mark(72.0, true)
+                                            .shadow(theme.brand_glow_shadow()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(theme.font_size_title())
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_color(c.text_primary)
-                                            .child("Catbird Chat"),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .pt(theme.space_1())
+                                            .child(catmos_icon(
+                                                CatmosIcon::ShieldCheck,
+                                                14.0,
+                                                c.encryption_shield,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_caption())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.accent_text)
+                                                    .child("Catbird Chat"),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .text_size(theme.font_size_headline())
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(c.text_primary)
+                                            .text_center()
                                             .child("Private messages for the people you follow"),
                                     )
                                     .child(
                                         div()
                                             .text_size(theme.font_size_body())
                                             .text_color(c.text_secondary)
+                                            .text_center()
                                             .child("End-to-end encrypted chat that runs on your Bluesky account. No phone number. No new contact list."),
                                     ),
                             )
@@ -424,31 +534,47 @@ impl Render for AuthScreen {
                             .flex()
                             .flex_row()
                             .flex_wrap()
+                            .items_center()
                             .justify_center()
                             .gap(theme.space_4())
                             .text_size(theme.font_size_caption())
                             .text_color(c.text_secondary)
-                            .child("End-to-end encrypted")
-                            .child("•")
-                            .child("Backups in your own account")
-                            .child("•")
-                            .child("Built on the AT Protocol"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(catmos_icon(
+                                        CatmosIcon::ShieldCheck,
+                                        13.0,
+                                        c.encryption_shield,
+                                    ))
+                                    .child("End-to-end encrypted"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(catmos_icon(CatmosIcon::Lock, 13.0, c.text_secondary))
+                                    .child("Backups in your account"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(catmos_icon(CatmosIcon::Catbird, 13.0, c.accent_text))
+                                    .child("AT Protocol"),
+                            ),
                     )
                     .child(self.render_theme_switcher(cx)),
             )
     }
 }
-
-trait WhenSomeExt: Sized {
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl<E> WhenSomeExt for E {}
 
 #[cfg(test)]
 mod tests {

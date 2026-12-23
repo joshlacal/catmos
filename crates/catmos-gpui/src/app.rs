@@ -5,22 +5,22 @@ use std::sync::Arc;
 
 use catmos_desktop_core::DesktopEngine;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, div, point,
-    prelude::FluentBuilder as _, px, size,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, px, size,
 };
 
 use crate::audio::AudioPlayerController;
 use crate::demo::{DemoConfig, DemoMode};
 use crate::gif::GifPlayerManager;
+#[cfg(not(target_os = "macos"))]
+use crate::platform::APP_NAME;
 use crate::platform::lifecycle::install_window_close_policy_with_hide;
 use crate::platform::{
-    APP_NAME, AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation,
-    NotificationRouter, OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar,
-    TrayAvailability, TrayController, hide_all_windows_to_tray, hide_window_to_tray,
-    install_app_identity, install_menus, restore_or_focus_window, should_hide_on_close,
-    sync_lifecycle_with_preferences,
+    AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation, NotificationRouter,
+    OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar, TrayAvailability,
+    TrayController, hide_all_windows_to_tray, hide_window_to_tray, install_app_identity,
+    install_menus, restore_or_focus_window, should_hide_on_close, sync_lifecycle_with_preferences,
 };
 use crate::state::auth::try_restore_session_flow;
 use crate::state::{ActiveModal, AppRoute, AppStores, SettingsTab, ToastKind, spawn_event_pump};
@@ -200,6 +200,25 @@ pub fn handle_deep_link(deep_link: &str, cx: &mut App) {
     }
 }
 
+fn main_window_titlebar_options() -> TitlebarOptions {
+    #[cfg(target_os = "macos")]
+    {
+        TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(16.0), px(18.0))),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }
+    }
+}
+
 /// Opens the primary Catmos window wrapped in `gpui_kit::base::Root`.
 pub fn open_main_window(
     cx: &mut App,
@@ -207,14 +226,14 @@ pub fn open_main_window(
     demo: Option<DemoConfig>,
 ) -> Task<anyhow::Result<(gpui::AnyWindowHandle, Entity<CatmosApp>)>> {
     let bounds = WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx);
+    let window_background = CatbirdTheme::try_global(cx)
+        .map(CatbirdTheme::preferred_window_background)
+        .unwrap_or(WindowBackgroundAppearance::Opaque);
     let options = WindowOptions {
         window_bounds: Some(bounds),
         window_min_size: Some(size(px(720.0), px(520.0))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(APP_NAME.into()),
-            appears_transparent: cfg!(target_os = "macos"),
-            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(14.0), px(11.0))),
-        }),
+        window_background,
+        titlebar: Some(main_window_titlebar_options()),
         ..Default::default()
     };
 
@@ -243,6 +262,7 @@ pub struct CatmosApp {
     auth_screen: Entity<AuthScreen>,
     welcome_view: Entity<WelcomeView>,
     workspace_view: Entity<WorkspaceView>,
+    last_window_background: WindowBackgroundAppearance,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -263,6 +283,8 @@ impl CatmosApp {
         auto_restore: bool,
     ) -> Self {
         CatbirdTheme::set_window_appearance(cx, window.appearance());
+        let initial_bg = CatbirdTheme::global(cx).preferred_window_background();
+        window.set_background_appearance(initial_bg);
 
         let focus_handle = cx.focus_handle();
         let auth_screen = cx.new(|cx| AuthScreen::new(window, cx));
@@ -313,6 +335,7 @@ impl CatmosApp {
             auth_screen,
             welcome_view,
             workspace_view,
+            last_window_background: initial_bg,
             _subscriptions: vec![
                 ui_sub,
                 auth_sub,
@@ -380,41 +403,19 @@ impl CatmosApp {
 }
 
 impl Render for CatmosApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired_bg = CatbirdTheme::global(cx).preferred_window_background();
+        if desired_bg != self.last_window_background {
+            self.last_window_background = desired_bg;
+            window.set_background_appearance(desired_bg);
+        }
+
         let route = self.resolved_route(cx);
         let content = match route {
             AppRoute::Restoring | AppRoute::Auth => self.auth_screen.clone().into_any_element(),
             AppRoute::Welcome => self.welcome_view.clone().into_any_element(),
             AppRoute::Workspace => self.workspace_view.clone().into_any_element(),
         };
-
-        let mac_titlebar = cfg!(target_os = "macos").then(|| {
-            let theme = CatbirdTheme::global(cx);
-            let c = theme.colors;
-            let is_workspace = route == AppRoute::Workspace;
-            div()
-                .id("catmos-mac-titlebar")
-                .window_control_area(WindowControlArea::Drag)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .w_full()
-                .h(px(34.0))
-                .px(px(80.0))
-                .bg(if is_workspace { c.bg_surface } else { c.bg_app })
-                .when(is_workspace, |el| {
-                    el.border_b_1().border_color(c.border_subtle)
-                })
-                .child(
-                    div()
-                        .text_size(theme.font_size_caption())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.text_secondary)
-                        .child("Catbird Chat"),
-                )
-        });
 
         div()
             .id("catmos-app-root")
@@ -456,7 +457,6 @@ impl Render for CatmosApp {
                     );
                 });
             }))
-            .when_some(mac_titlebar, |el, bar| el.child(bar))
             .child(div().flex_1().min_h_0().w_full().child(content))
     }
 }

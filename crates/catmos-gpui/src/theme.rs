@@ -9,11 +9,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use catmos_desktop_core::DesktopPreferences;
-use gpui::{App, Global, Hsla, Pixels, Rgba, SharedString, WindowAppearance, px};
+use gpui::{
+    App, Background, BoxShadow, Global, Hsla, Pixels, Rgba, SharedString, WindowAppearance,
+    WindowBackgroundAppearance, linear_color_stop, linear_gradient, point, px,
+};
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode as KitThemeMode};
 use serde::Deserialize;
 
 const EMBEDDED_TOKENS_JSON: &str = include_str!("../../../src/lib/brand/tokens.json");
+
+// Brand squircle tile stops matching `catmos/src/lib/components/BrandMark.svelte`
+// (`linear-gradient(160deg, #dcebff 0%, #b9d6ff 100%)`).
+const BRAND_TILE_GRADIENT_START: &str = "#DCEBFF";
+const BRAND_TILE_GRADIENT_END: &str = "#B9D6FF";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -527,6 +535,46 @@ fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
     color
 }
 
+/// Detects whether the user requested Reduced Transparency via env override or OS preference.
+pub fn detect_system_reduce_transparency() -> bool {
+    if let Ok(val) = std::env::var("CATMOS_REDUCE_TRANSPARENCY") {
+        let lower = val.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        static MACOS_REDUCE_TRANSPARENCY: OnceLock<bool> = OnceLock::new();
+        *MACOS_REDUCE_TRANSPARENCY.get_or_init(|| {
+            std::process::Command::new("defaults")
+                .args(["read", "com.apple.universalaccess", "reduceTransparency"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
+                .unwrap_or(false)
+        })
+    }
+
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        false
+    }
+}
+
+/// Returns whether translucent window vibrancy should be enabled on the current OS,
+/// honoring High Contrast (`ContrastMode::More`), OS Reduce Transparency, and opaque
+/// Linux fallback.
+pub const fn compute_vibrancy_enabled(contrast: ContrastMode, reduce_transparency: bool) -> bool {
+    let os_supports_vibrancy = cfg!(any(target_os = "macos", target_os = "windows"));
+    os_supports_vibrancy && !matches!(contrast, ContrastMode::More) && !reduce_transparency
+}
+
 /// Concrete resolved colors for a `(ResolvedScheme, AccentPalette, ContrastMode)` triple.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedPalette {
@@ -689,6 +737,7 @@ pub struct CatbirdTheme {
     pub contrast: ContrastMode,
     pub density: DensityMode,
     pub window_appearance: WindowAppearance,
+    pub vibrancy_enabled: bool,
     pub colors: ResolvedPalette,
 }
 
@@ -703,8 +752,33 @@ impl CatbirdTheme {
         density: DensityMode,
         window_appearance: WindowAppearance,
     ) -> Self {
+        let vibrancy_enabled =
+            compute_vibrancy_enabled(contrast, detect_system_reduce_transparency());
+        Self::build_with_vibrancy(
+            tokens,
+            scheme,
+            accent,
+            contrast,
+            density,
+            window_appearance,
+            vibrancy_enabled,
+        )
+    }
+
+    /// Builds a [`CatbirdTheme`] with an explicit vibrancy flag (useful for tests
+    /// and platform fallback verification).
+    pub fn build_with_vibrancy(
+        tokens: Arc<BrandTokens>,
+        scheme: ThemeScheme,
+        accent: AccentPalette,
+        contrast: ContrastMode,
+        density: DensityMode,
+        window_appearance: WindowAppearance,
+        vibrancy_enabled: bool,
+    ) -> Self {
         let resolved_scheme = scheme.resolve(window_appearance);
         let colors = ResolvedPalette::resolve(&tokens, resolved_scheme, accent, contrast);
+        let effective_vibrancy = vibrancy_enabled && contrast != ContrastMode::More;
         Self {
             tokens,
             scheme,
@@ -713,6 +787,7 @@ impl CatbirdTheme {
             contrast,
             density,
             window_appearance,
+            vibrancy_enabled: effective_vibrancy,
             colors,
         }
     }
@@ -772,13 +847,14 @@ impl CatbirdTheme {
         if existing.window_appearance == appearance {
             return;
         }
-        let next = Self::build(
+        let next = Self::build_with_vibrancy(
             existing.tokens,
             existing.scheme,
             existing.accent,
             existing.contrast,
             existing.density,
             appearance,
+            existing.vibrancy_enabled,
         );
         cx.set_global(next.clone());
         next.sync_gpui_kit(cx);
@@ -787,13 +863,14 @@ impl CatbirdTheme {
 
     pub fn set_scheme(cx: &mut App, scheme: ThemeScheme) {
         if let Some(existing) = cx.try_global::<Self>().cloned() {
-            let next = Self::build(
+            let next = Self::build_with_vibrancy(
                 existing.tokens,
                 scheme,
                 existing.accent,
                 existing.contrast,
                 existing.density,
                 existing.window_appearance,
+                existing.vibrancy_enabled,
             );
             cx.set_global(next.clone());
             next.sync_gpui_kit(cx);
@@ -803,13 +880,14 @@ impl CatbirdTheme {
 
     pub fn set_accent(cx: &mut App, accent: AccentPalette) {
         if let Some(existing) = cx.try_global::<Self>().cloned() {
-            let next = Self::build(
+            let next = Self::build_with_vibrancy(
                 existing.tokens,
                 existing.scheme,
                 accent,
                 existing.contrast,
                 existing.density,
                 existing.window_appearance,
+                existing.vibrancy_enabled,
             );
             cx.set_global(next.clone());
             next.sync_gpui_kit(cx);
@@ -835,18 +913,302 @@ impl CatbirdTheme {
 
     pub fn set_density(cx: &mut App, density: DensityMode) {
         if let Some(existing) = cx.try_global::<Self>().cloned() {
-            let next = Self::build(
+            let next = Self::build_with_vibrancy(
                 existing.tokens,
                 existing.scheme,
                 existing.accent,
                 existing.contrast,
                 density,
                 existing.window_appearance,
+                existing.vibrancy_enabled,
             );
             cx.set_global(next.clone());
             next.sync_gpui_kit(cx);
             cx.refresh_windows();
         }
+    }
+
+    pub fn set_vibrancy_enabled(cx: &mut App, enabled: bool) {
+        if let Some(existing) = cx.try_global::<Self>().cloned() {
+            let next = Self::build_with_vibrancy(
+                existing.tokens,
+                existing.scheme,
+                existing.accent,
+                existing.contrast,
+                existing.density,
+                existing.window_appearance,
+                enabled,
+            );
+            cx.set_global(next.clone());
+            next.sync_gpui_kit(cx);
+            cx.refresh_windows();
+        }
+    }
+
+    /// Resolves the GPUI [`WindowBackgroundAppearance`] appropriate for the current
+    /// OS and vibrancy policy (`Blurred` on macOS, `MicaBackdrop` on Windows, `Opaque`
+    /// on Linux or when Reduce Transparency / High Contrast is active).
+    pub fn preferred_window_background(&self) -> WindowBackgroundAppearance {
+        if !self.vibrancy_enabled {
+            return WindowBackgroundAppearance::Opaque;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            WindowBackgroundAppearance::Blurred
+        }
+        #[cfg(target_os = "windows")]
+        {
+            WindowBackgroundAppearance::MicaBackdrop
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            WindowBackgroundAppearance::Opaque
+        }
+    }
+
+    /// Airy translucent sidebar backdrop letting native vibrancy breathe through,
+    /// falling back to opaque `bg_surface` on Linux or Reduce Transparency.
+    pub fn sidebar_glass_bg(&self) -> Hsla {
+        let base = self.colors.bg_surface;
+        if !self.vibrancy_enabled {
+            return base;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(base, 0.72),
+            ResolvedScheme::Dim => with_alpha(base, 0.74),
+            ResolvedScheme::TrueBlack => with_alpha(base, 0.84),
+        }
+    }
+
+    /// Clean, calm chat canvas backdrop (near-opaque when vibrancy is active to keep
+    /// message legibility razor-sharp, opaque when vibrancy is disabled).
+    pub fn chat_canvas_bg(&self) -> Hsla {
+        let base = self.colors.bg_app;
+        if !self.vibrancy_enabled {
+            return base;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(base, 0.96),
+            ResolvedScheme::Dim => with_alpha(base, 0.94),
+            ResolvedScheme::TrueBlack => with_alpha(base, 0.98),
+        }
+    }
+
+    /// Frosted translucent surface for unified chat headers and top bars.
+    pub fn glass_header_bg(&self) -> Hsla {
+        let base = match self.resolved_scheme {
+            ResolvedScheme::Light => self.colors.bg_elevated,
+            ResolvedScheme::Dim | ResolvedScheme::TrueBlack => self.colors.bg_surface,
+        };
+        if !self.vibrancy_enabled {
+            return base;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(base, 0.80),
+            ResolvedScheme::Dim => with_alpha(base, 0.80),
+            ResolvedScheme::TrueBlack => with_alpha(base, 0.88),
+        }
+    }
+
+    /// Floating capsule surface for composer pills, search fields, date pills, and segmented controls.
+    pub fn floating_pill_bg(&self) -> Hsla {
+        let base = self.colors.bg_elevated;
+        if !self.vibrancy_enabled {
+            return base;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(base, 0.88),
+            ResolvedScheme::Dim => with_alpha(base, 0.84),
+            ResolvedScheme::TrueBlack => with_alpha(base, 0.90),
+        }
+    }
+
+    /// Frosted card surface for Auth, Welcome, and floating modal sheets.
+    pub fn frosted_card_bg(&self) -> Hsla {
+        let base = match self.resolved_scheme {
+            ResolvedScheme::Light => self.colors.bg_elevated,
+            ResolvedScheme::Dim | ResolvedScheme::TrueBlack => self.colors.bg_surface,
+        };
+        if !self.vibrancy_enabled {
+            return base;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(base, 0.84),
+            ResolvedScheme::Dim => with_alpha(base, 0.82),
+            ResolvedScheme::TrueBlack => with_alpha(base, 0.88),
+        }
+    }
+
+    /// Soft neutral fill for incoming chat message bubbles.
+    pub fn bubble_incoming_bg(&self) -> Hsla {
+        match self.resolved_scheme {
+            ResolvedScheme::Light => self.colors.bg_surface,
+            ResolvedScheme::Dim | ResolvedScheme::TrueBlack => self.colors.bg_container_high,
+        }
+    }
+
+    /// Start and end color stops (`accent → gradient_partner` from `0.2.1` `tokens.json`)
+    /// used by [`Self::bubble_outgoing_gradient`], guaranteeing distinct stops across all
+    /// 7 palettes × 3 schemes.
+    pub fn bubble_outgoing_gradient_stops(&self) -> (Hsla, Hsla) {
+        let start = self.colors.accent;
+        let mut end = self.colors.gradient_partner;
+        if end == start {
+            // In dark schemes where `accentDark == gradientPartner`, gently shift the
+            // partner stop in the contrast-preserving direction so the gradient stays luminous.
+            let delta = if self.colors.on_accent.l < 0.5 {
+                0.05
+            } else {
+                -0.06
+            };
+            end = adjust_lightness(end, delta);
+        }
+        (start, end)
+    }
+
+    /// Luminous outgoing message bubble gradient using `accent → gradient_partner`
+    /// from `0.2.1` `tokens.json`, guaranteeing distinct stops across all 7 palettes × 3 schemes.
+    pub fn bubble_outgoing_gradient(&self) -> Background {
+        let (start, end) = self.bubble_outgoing_gradient_stops();
+        linear_gradient(
+            135.0,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        )
+    }
+
+    /// Official Catbird squircle tile backdrop stops (`#dcebff → #b9d6ff` from `BrandMark.svelte`).
+    pub fn brand_tile_gradient_stops() -> (Hsla, Hsla) {
+        (
+            parse_token_color(BRAND_TILE_GRADIENT_START),
+            parse_token_color(BRAND_TILE_GRADIENT_END),
+        )
+    }
+
+    /// Official Catbird squircle tile backdrop (`#dcebff → #b9d6ff` at 160° from `BrandMark.svelte`).
+    pub fn brand_tile_gradient() -> Background {
+        let (start, end) = Self::brand_tile_gradient_stops();
+        linear_gradient(
+            160.0,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        )
+    }
+
+    /// Whisper-thin translucent divider hairline (or `border_prominent` under High Contrast).
+    pub fn hairline_subtle(&self) -> Hsla {
+        if self.contrast == ContrastMode::More {
+            return self.colors.border_prominent;
+        }
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(self.colors.text_primary, 0.08),
+            ResolvedScheme::Dim => with_alpha(self.colors.text_primary, 0.09),
+            ResolvedScheme::TrueBlack => with_alpha(self.colors.text_primary, 0.12),
+        }
+    }
+
+    /// Subtle interactive hover fill for sidebar rows, buttons, and menu items.
+    pub fn hover_surface(&self) -> Hsla {
+        match self.resolved_scheme {
+            ResolvedScheme::Light => with_alpha(self.colors.text_primary, 0.05),
+            ResolvedScheme::Dim => with_alpha(self.colors.text_primary, 0.07),
+            ResolvedScheme::TrueBlack => with_alpha(self.colors.text_primary, 0.09),
+        }
+    }
+
+    /// Accent-tinted glass fill for active sidebar rows and selected chips.
+    pub fn active_row_glass(&self) -> Hsla {
+        let alpha = match (self.resolved_scheme, self.vibrancy_enabled) {
+            (ResolvedScheme::Light, true) => 0.14,
+            (ResolvedScheme::Light, false) => 0.16,
+            (ResolvedScheme::Dim, true) => 0.22,
+            (ResolvedScheme::Dim, false) => 0.24,
+            (ResolvedScheme::TrueBlack, true) => 0.24,
+            (ResolvedScheme::TrueBlack, false) => 0.26,
+        };
+        with_alpha(self.colors.accent, alpha)
+    }
+
+    fn shadow_ink(&self) -> Hsla {
+        parse_token_color(&self.tokens.color.true_black.background)
+    }
+
+    /// Layered soft drop shadow for modal dialogs and frosted Auth/Welcome cards.
+    pub fn modal_shadow(&self) -> Vec<BoxShadow> {
+        let ink = self.shadow_ink();
+        let (ambient_a, contact_a) = if self.resolved_scheme.is_dark() {
+            (0.42, 0.26)
+        } else {
+            (0.10, 0.05)
+        };
+        vec![
+            BoxShadow {
+                color: with_alpha(ink, ambient_a),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(36.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: with_alpha(ink, contact_a),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Lighter shadow for floating composer pills, segmented controls, popovers, and toasts.
+    pub fn floating_shadow(&self) -> Vec<BoxShadow> {
+        let ink = self.shadow_ink();
+        let (ambient_a, contact_a) = if self.resolved_scheme.is_dark() {
+            (0.32, 0.20)
+        } else {
+            (0.08, 0.04)
+        };
+        vec![
+            BoxShadow {
+                color: with_alpha(ink, ambient_a),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: with_alpha(ink, contact_a),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Soft ambient accent halo + crisp lift for the hero Catbird brand mark.
+    pub fn brand_glow_shadow(&self) -> Vec<BoxShadow> {
+        let ink = self.shadow_ink();
+        let (glow_a, lift_a) = if self.resolved_scheme.is_dark() {
+            (0.34, 0.32)
+        } else {
+            (0.24, 0.10)
+        };
+        vec![
+            BoxShadow {
+                color: with_alpha(self.colors.accent, glow_a),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: with_alpha(ink, lift_a),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
     }
 
     /// Projects Catbird's `0.2.1` tokens onto `gpui-kit`'s global [`KitTheme`].
@@ -1137,5 +1499,103 @@ mod tests {
             );
             assert_eq!(CatbirdTheme::global(cx).min_hit_target(), px(44.0));
         });
+    }
+
+    #[test]
+    fn airy_vibrancy_material_and_gradient_tokens_valid_across_all_palettes_and_schemes() {
+        let tokens = BrandTokens::shared();
+        let scheme_pairs = [
+            (ThemeScheme::Light, WindowAppearance::Light),
+            (ThemeScheme::Dim, WindowAppearance::Dark),
+            (ThemeScheme::TrueBlack, WindowAppearance::Dark),
+        ];
+
+        for (scheme, appearance) in scheme_pairs {
+            for accent in AccentPalette::ALL {
+                let vibrant = CatbirdTheme::build_with_vibrancy(
+                    Arc::clone(&tokens),
+                    scheme,
+                    accent,
+                    ContrastMode::System,
+                    DensityMode::Comfortable,
+                    appearance,
+                    true,
+                );
+                assert!(vibrant.vibrancy_enabled);
+                assert!(vibrant.sidebar_glass_bg().a > 0.0 && vibrant.sidebar_glass_bg().a < 1.0);
+                assert!(vibrant.chat_canvas_bg().a > 0.9 && vibrant.chat_canvas_bg().a < 1.0);
+                assert!(vibrant.glass_header_bg().a > 0.0 && vibrant.glass_header_bg().a < 1.0);
+                assert!(vibrant.floating_pill_bg().a > 0.0 && vibrant.floating_pill_bg().a < 1.0);
+                assert!(vibrant.frosted_card_bg().a > 0.0 && vibrant.frosted_card_bg().a < 1.0);
+                assert_eq!(vibrant.bubble_incoming_bg().a, 1.0);
+                assert!(vibrant.hairline_subtle().a > 0.0 && vibrant.hairline_subtle().a < 0.2);
+                assert!(vibrant.hover_surface().a > 0.0 && vibrant.hover_surface().a < 0.15);
+                assert!(vibrant.active_row_glass().a > 0.0 && vibrant.active_row_glass().a < 0.3);
+
+                let grad = vibrant.bubble_outgoing_gradient();
+                let (grad_start, grad_end) = vibrant.bubble_outgoing_gradient_stops();
+                assert!(
+                    grad.as_solid().is_none(),
+                    "outgoing bubble gradient must be a linear gradient for {scheme:?}/{accent:?}"
+                );
+                assert_ne!(
+                    grad_start, grad_end,
+                    "gradient stops must stay distinct for {scheme:?}/{accent:?}"
+                );
+                assert_eq!(grad_start.a, 1.0);
+                assert_eq!(grad_end.a, 1.0);
+
+                assert!(!vibrant.modal_shadow().is_empty());
+                assert!(!vibrant.floating_shadow().is_empty());
+                assert!(!vibrant.brand_glow_shadow().is_empty());
+
+                // Opaque fallback (Linux or Reduce Transparency)
+                let opaque = CatbirdTheme::build_with_vibrancy(
+                    Arc::clone(&tokens),
+                    scheme,
+                    accent,
+                    ContrastMode::System,
+                    DensityMode::Comfortable,
+                    appearance,
+                    false,
+                );
+                assert!(!opaque.vibrancy_enabled);
+                assert_eq!(
+                    opaque.preferred_window_background(),
+                    WindowBackgroundAppearance::Opaque
+                );
+                assert_eq!(opaque.sidebar_glass_bg().a, 1.0);
+                assert_eq!(opaque.chat_canvas_bg().a, 1.0);
+                assert_eq!(opaque.glass_header_bg().a, 1.0);
+                assert_eq!(opaque.floating_pill_bg().a, 1.0);
+                assert_eq!(opaque.frosted_card_bg().a, 1.0);
+
+                // High Contrast forces vibrancy off and promotes hairline to prominent border
+                let more_contrast = CatbirdTheme::build_with_vibrancy(
+                    Arc::clone(&tokens),
+                    scheme,
+                    accent,
+                    ContrastMode::More,
+                    DensityMode::Comfortable,
+                    appearance,
+                    true,
+                );
+                assert!(!more_contrast.vibrancy_enabled);
+                assert_eq!(
+                    more_contrast.hairline_subtle(),
+                    more_contrast.colors.border_prominent
+                );
+            }
+        }
+
+        // Brand tile gradient is a non-solid linear gradient with distinct stops.
+        let tile_grad = CatbirdTheme::brand_tile_gradient();
+        let (tile_start, tile_end) = CatbirdTheme::brand_tile_gradient_stops();
+        assert!(tile_grad.as_solid().is_none());
+        assert_ne!(tile_start, tile_end);
+
+        // Policy helper disables vibrancy on Reduce Transparency or High Contrast.
+        assert!(!compute_vibrancy_enabled(ContrastMode::More, false));
+        assert!(!compute_vibrancy_enabled(ContrastMode::System, true));
     }
 }

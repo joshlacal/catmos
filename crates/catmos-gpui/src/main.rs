@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use catmos_desktop_core::{DesktopEngine, SystemBrowserOpener, resolve_data_dir};
 use catmos_gpui::app::{handle_deep_link, init_app_globals, open_main_window};
+use catmos_gpui::assets::CatmosAssets;
 use catmos_gpui::demo::{DemoConfig, DemoTempDirGuard};
 use catmos_gpui::platform::{install_reopen_handler, restore_or_focus_window};
 use catmos_gpui::runtime;
@@ -61,7 +62,7 @@ fn main() {
         DesktopEngine::new(data_dir, Arc::new(SystemBrowserOpener))
     };
 
-    let app = gpui_platform::application();
+    let app = gpui_platform::application().with_assets(CatmosAssets);
     install_reopen_handler(&app, |cx| {
         if !restore_or_focus_window(cx) {
             open_main_window(cx, false, None).detach();
