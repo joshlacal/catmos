@@ -251,7 +251,16 @@ impl ComposerView {
             .as_deref()
             .and_then(|cid| AppStores::global(cx).prefs.read(cx).draft_for(cid))
             .unwrap_or_default();
+        let placeholder = AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected()
+            .map(|conversation| super::sidebar::resolve_conversation_title(conversation, cx))
+            .filter(|name| !name.is_empty() && name.chars().count() <= 32)
+            .map(|name| format!("Message {name}…"))
+            .unwrap_or_else(|| "Message…".to_string());
         self.input_state.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
             state.set_value(restored, window, cx);
         });
         cx.notify();
@@ -1088,7 +1097,7 @@ impl Render for ComposerView {
                     .items_center()
                     .gap(px(10.0))
                     .px(px(6.0))
-                    .py(px(4.0))
+                    .py(px(2.0))
                     .rounded_2xl()
                     .bg(pill_bg)
                     .border_1()
@@ -1236,6 +1245,7 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-floating-pill")
+                    .debug_selector(|| "composer-input".to_owned())
                     .mx_4()
                     .mb_4()
                     .mt_2()

@@ -161,6 +161,7 @@ pub(crate) fn render_keycap(label: impl Into<SharedString>, theme: &CatbirdTheme
 
 /// Renders a themed circular or squircle avatar badge sized from `theme.tokens.control.avatar`.
 pub(crate) fn render_avatar_badge(
+    photo: Option<std::sync::Arc<gpui::RenderImage>>,
     label: &str,
     seed: &str,
     size_px: f32,
@@ -177,6 +178,15 @@ pub(crate) fn render_avatar_badge(
     } else {
         theme.radius_pill()
     };
+    if let Some(photo) = photo {
+        use gpui::StyledImage;
+        return gpui::img(photo)
+            .size(px(size_px))
+            .flex_shrink_0()
+            .rounded(radius)
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element();
+    }
     let text_size = if size_px >= 56.0 {
         theme.font_size_headline()
     } else if size_px >= theme.tokens.control.avatar.lg {
@@ -197,6 +207,7 @@ pub(crate) fn render_avatar_badge(
         .text_size(text_size)
         .font_weight(FontWeight::BOLD)
         .child(avatar_initials(label))
+        .into_any_element()
 }
 
 /// Renders an accessible switch pill honoring the 44px hit-target floor and `CatbirdTheme` tokens.

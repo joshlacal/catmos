@@ -13,6 +13,15 @@ pub const DEFAULT_INSPECTOR_WIDTH: f32 = 320.0;
 pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
 pub const MAX_INSPECTOR_WIDTH: f32 = 460.0;
 
+/// Actual pane widths for this frame. A temporary squeeze should not
+/// overwrite the widths the user chose with the splitters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChatLayout {
+    pub sidebar: f32,
+    pub conversation: f32,
+    pub inspector: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppRoute {
     #[default]
@@ -92,6 +101,26 @@ impl UiState {
         }
     }
 
+    pub(crate) fn chat_layout(&self, viewport: f32, selected: bool) -> ChatLayout {
+        const MIN_CHAT: f32 = 400.0;
+        let available = (viewport - MIN_CHAT).max(0.0);
+        let inspector = if self.inspector_open && selected {
+            self.inspector_width.min(available)
+        } else {
+            0.0
+        };
+        let sidebar = if self.sidebar_open && available - inspector >= MIN_SIDEBAR_WIDTH {
+            self.sidebar_width.min(available - inspector)
+        } else {
+            0.0
+        };
+        ChatLayout {
+            sidebar,
+            conversation: viewport - sidebar - inspector,
+            inspector,
+        }
+    }
+
     /// Clamps a sidebar width (in logical pixels) to `[MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH]`.
     pub fn clamp_sidebar_width(width: f32) -> f32 {
         if !width.is_finite() {
@@ -156,6 +185,16 @@ impl UiState {
         cx.notify();
     }
 
+    /// Bringing back an automatically hidden sidebar takes priority over
+    /// Details if this window can only fit one side panel.
+    pub(crate) fn toggle_chat_sidebar(&mut self, viewport: f32, cx: &mut Context<Self>) {
+        self.sidebar_open = self.chat_layout(viewport, true).sidebar == 0.0;
+        if self.sidebar_open && self.chat_layout(viewport, true).sidebar == 0.0 {
+            self.inspector_open = false;
+        }
+        cx.notify();
+    }
+
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = !self.inspector_open;
         cx.notify();
@@ -215,6 +254,32 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_details_protect_the_conversation_and_restore_the_saved_widths() {
+        let ui = UiState {
+            sidebar_open: true,
+            inspector_open: true,
+            ..UiState::default()
+        };
+        let narrow = ui.chat_layout(720.0, true);
+        assert_eq!(
+            (narrow.sidebar, narrow.conversation, narrow.inspector),
+            (0.0, 400.0, 320.0)
+        );
+        let wide = ui.chat_layout(1200.0, true);
+        assert_eq!(
+            (wide.sidebar, wide.conversation, wide.inspector),
+            (292.0, 588.0, 320.0)
+        );
+        let empty = ui.chat_layout(720.0, false);
+        assert_eq!((empty.sidebar, empty.inspector), (292.0, 0.0));
+        for w in (720..=1400).step_by(10) {
+            let layout = ui.chat_layout(w as f32, true);
+            assert!(layout.conversation >= 400.0);
+            assert!(layout.sidebar == 0.0 || layout.sidebar >= MIN_SIDEBAR_WIDTH);
+        }
+    }
 
     #[test]
     fn ui_state_pane_widths_default_and_clamp_safely() {

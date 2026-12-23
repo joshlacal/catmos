@@ -33,7 +33,7 @@ use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
     CachedChatImage, ChatImageCache, bgra_frame_to_render_image, format_date_separator_iso,
-    local_calendar_date, transcode_to_png, validate_avatar_url, with_alpha,
+    local_calendar_date, transcode_to_png, with_alpha,
 };
 use crate::views::chat::message_bubble::{
     ClusterPosition, LightboxImage, MessageBubbleActions, MessageBubbleRenderProps,
@@ -105,9 +105,21 @@ impl MessageRowItem {
             ) => {
                 ca != cb
                     || a.content != b.content
-                    || a.reactions.len() != b.reactions.len()
+                    || a.is_own != b.is_own
+                    || a.sender_did != b.sender_did
+                    || a.message_type != b.message_type
+                    || a.status != b.status
+                    || a.timestamp != b.timestamp
+                    || a.reactions != b.reactions
                     || a.image.is_some() != b.image.is_some()
-                    || a.audio.is_some() != b.audio.is_some()
+                    || a.audio
+                        .as_ref()
+                        .or(a.audio_attachment.as_ref())
+                        .map(|voice| &voice.transcript)
+                        != b.audio
+                            .as_ref()
+                            .or(b.audio_attachment.as_ref())
+                            .map(|voice| &voice.transcript)
                     || a.embed != b.embed
             }
             _ => true,
@@ -173,17 +185,27 @@ fn within_cluster_window(prev: &Message, next: &Message) -> bool {
 
 /// Computes cluster positions (`Single`, `First`, `Middle`, `Last`) for chronological messages.
 pub fn compute_cluster_positions(messages: &[Message]) -> Vec<ClusterPosition> {
-    let len = messages.len();
-    (0..len)
+    cluster_positions_with_divider(messages, None)
+}
+
+fn cluster_positions_with_divider(
+    messages: &[Message],
+    divider: Option<&str>,
+) -> Vec<ClusterPosition> {
+    let mut same_prev = false;
+    (0..messages.len())
         .map(|i| {
-            let same_prev = i > 0 && within_cluster_window(&messages[i - 1], &messages[i]);
-            let same_next = i + 1 < len && within_cluster_window(&messages[i], &messages[i + 1]);
-            match (same_prev, same_next) {
+            let same_next = messages.get(i + 1).is_some_and(|next| {
+                Some(next.id.as_str()) != divider && within_cluster_window(&messages[i], next)
+            });
+            let position = match (same_prev, same_next) {
                 (false, false) => ClusterPosition::Single,
                 (false, true) => ClusterPosition::First,
                 (true, true) => ClusterPosition::Middle,
                 (true, false) => ClusterPosition::Last,
-            }
+            };
+            same_prev = same_next;
+            position
         })
         .collect()
 }
@@ -843,8 +865,8 @@ impl MessageListView {
             .filter(|r| matches!(r, MessageRowItem::Message { .. }))
             .count();
 
-        let clusters = compute_cluster_positions(&msgs);
-        let divider_target = self.unread_divider_before_id.get(&cid).cloned();
+        let divider_target = self.unread_divider_before_id.get(&cid).map(String::as_str);
+        let clusters = cluster_positions_with_divider(&msgs, divider_target);
         let mut next_rows = Vec::with_capacity(msgs.len() + 4);
         if has_more {
             next_rows.push(MessageRowItem::LoadOlderButton {
@@ -859,7 +881,7 @@ impl MessageListView {
                 last_date_key = Some(date_key.clone());
                 next_rows.push(MessageRowItem::DateSeparator { date_key, label });
             }
-            if divider_target.as_deref() == Some(message.id.as_str()) {
+            if divider_target == Some(message.id.as_str()) {
                 next_rows.push(MessageRowItem::UnreadDivider);
             }
             next_rows.push(MessageRowItem::Message {
@@ -912,8 +934,20 @@ impl MessageListView {
             self.list_state.reset(self.rows.len());
         } else if let Some((old_range, new_count)) = compute_row_splice_diff(&self.rows, &next_rows)
         {
+            // A prepend can turn the old first bubble into a continuation.
+            // Its key survives the splice, but the sender row no longer does.
+            let first_retained = old_range.start + new_count;
+            let remeasure = self
+                .rows
+                .get(old_range.end)
+                .zip(next_rows.get(first_retained))
+                .is_some_and(|(old, new)| old.layout_fingerprint_changed(new));
             self.rows = next_rows;
             self.list_state.splice(old_range, new_count);
+            if remeasure {
+                self.list_state
+                    .remeasure_items(first_retained..first_retained + 1);
+            }
         } else {
             let changed_indices: Vec<usize> = self
                 .rows
@@ -1079,12 +1113,7 @@ impl MessageListView {
         .detach();
     }
 
-    fn render_row(
-        &mut self,
-        ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
@@ -1142,24 +1171,22 @@ impl MessageListView {
                 )))
                 .flex()
                 .flex_row()
-                .justify_center()
+                .items_center()
                 .w_full()
+                .gap(px(14.0))
                 .px(theme.space_4())
-                .pt(px(14.0))
-                .pb(px(6.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .child(div().flex_1().h(px(1.0)).bg(c.border_prominent))
                 .child(
                     div()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(hairline)
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.text_secondary)
                         .child(label),
                 )
+                .child(div().flex_1().h(px(1.0)).bg(c.border_prominent))
                 .into_any_element(),
 
             MessageRowItem::UnreadDivider => div()
@@ -1197,13 +1224,32 @@ impl MessageListView {
                 let highlighted = stores.messages.read(cx).highlight_message_id.as_deref()
                     == Some(message.id.as_str());
 
-                let sender_avatar = stores
-                    .profiles
+                let compact_actions = stores
+                    .ui
                     .read(cx)
-                    .get(&message.sender_did)
-                    .and_then(|p| p.avatar.as_deref())
-                    .and_then(validate_avatar_url)
-                    .and_then(|u| self.media_cache.get_avatar(&u));
+                    .chat_layout(window.viewport_size().width.into(), true)
+                    .conversation
+                    < super::message_bubble::COMPACT_ACTIONS_BELOW;
+                let is_own =
+                    message.is_own.unwrap_or_else(|| {
+                        stores.auth.read(cx).current_did().is_some_and(|did| {
+                            normalize_did(did) == normalize_did(&message.sender_did)
+                        })
+                    });
+                let (_, show_avatar) =
+                    super::message_bubble::sender_identity(is_own, is_group, cluster);
+                let sender_avatar = if show_avatar
+                    && !matches!(message.message_type.as_str(), "event" | "system")
+                {
+                    let url = stores
+                        .profiles
+                        .read(cx)
+                        .get(&normalize_did(&message.sender_did))
+                        .and_then(|profile| profile.avatar.clone());
+                    self.media_cache.avatar_for(url.as_deref(), window, cx)
+                } else {
+                    None
+                };
 
                 let (cached_image, image_error) = match message.image.as_ref() {
                     Some(att) => (
@@ -1347,6 +1393,7 @@ impl MessageListView {
                             == Some(message.id.as_str()),
                         context_menu_open: self.open_context_menu_msg_id.as_deref()
                             == Some(message.id.as_str()),
+                        compact_actions,
                         sender_avatar,
                         cached_image,
                         image_error,
@@ -1641,7 +1688,7 @@ impl Render for MessageListView {
                 )
             })
             .child(body)
-            // Animated typing indicator pill with 3 smooth staggered pulsing dots
+            // Keep the typing indicator on the canvas, just above the composer.
             .when_some(typing_text, |el, text| {
                 let display_typing = text.trim_end_matches('…').to_string();
                 let active_dot = anim_phase % 3;
@@ -1660,12 +1707,8 @@ impl Render for MessageListView {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded_full()
-                                .bg(pill_bg)
-                                .border_1()
-                                .border_color(hairline)
+                                .px(px(6.0))
+                                .py(px(3.0))
                                 .child(
                                     div()
                                         .flex()
@@ -1689,8 +1732,7 @@ impl Render for MessageListView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(theme.font_size_caption())
                                         .text_color(c.text_secondary)
                                         .child(display_typing),
                                 ),
@@ -1793,6 +1835,28 @@ mod tests {
             embed: None,
             reactions: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn unread_boundary_reintroduces_the_same_sender() {
+        use ClusterPosition::*;
+        let messages = ["a", "b", "c", "d"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| make_message(id, i as u64, "did:plc:alice", "Hello"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compute_cluster_positions(&messages),
+            [First, Middle, Middle, Last]
+        );
+        assert_eq!(
+            cluster_positions_with_divider(&messages, Some("c")),
+            [First, Last, First, Last]
+        );
+        assert_eq!(
+            cluster_positions_with_divider(&messages, Some("d")),
+            [First, Middle, Last, Single]
+        );
     }
 
     #[test]

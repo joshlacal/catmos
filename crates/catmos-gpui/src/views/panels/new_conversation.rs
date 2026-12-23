@@ -25,6 +25,7 @@ use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::ui::ToastKind;
 use crate::theme::CatbirdTheme;
+use crate::views::chat::ChatImageCache;
 use crate::views::panels::{
     ConditionalStyleExt, is_same_account_did, modal_backdrop_color, normalize_did,
     render_avatar_badge, render_icon_close_button, with_alpha,
@@ -542,7 +543,7 @@ impl NewConversationDialog {
 }
 
 impl Render for NewConversationDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -783,6 +784,7 @@ impl Render for NewConversationDialog {
                     .child("Searching Bluesky accounts…"),
             );
         } else if !self.search_results.is_empty() {
+            let avatars = ChatImageCache::global_or_init(cx);
             search_section = search_section.child(
                 div()
                     .flex()
@@ -894,6 +896,7 @@ impl Render for NewConversationDialog {
                                     .items_center()
                                     .gap(theme.space_2())
                                     .child(render_avatar_badge(
+                                        avatars.avatar_for(user.avatar.as_deref(), window, cx),
                                         &name,
                                         &user.did,
                                         theme.tokens.control.avatar.sm,

@@ -11,8 +11,8 @@ use catmos_desktop_core::media::{BgraFrame, decode_image_to_bgra};
 use catmos_desktop_core::media_gif::{build_gif_http_client, validate_gif_url};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use gpui::{
-    AnyElement, App, FontWeight, Global, Hsla, IntoElement, ObjectFit, ParentElement, RenderImage,
-    Styled, StyledImage, Window, div, img, px,
+    AnyElement, App, Context, FontWeight, Global, Hsla, IntoElement, ObjectFit, ParentElement,
+    RenderImage, Styled, StyledImage, Window, div, img, px,
 };
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
@@ -414,6 +414,50 @@ impl ChatImageCache {
         Some(entry.render_image)
     }
 
+    /// The first visible consumer loads a photo. Refresh the shared window so
+    /// the sidebar, header and group timeline can all use the same decode.
+    pub fn avatar_for<T: 'static>(
+        &self,
+        url: Option<&str>,
+        window: &Window,
+        cx: &mut Context<T>,
+    ) -> Option<Arc<RenderImage>> {
+        let raw = url?;
+        if crate::demo::DemoMode::is_active(cx) {
+            return self.get_avatar(raw);
+        }
+        let key = validate_avatar_url(raw)?;
+        if let Some(image) = self.get_avatar(&key) {
+            return Some(image);
+        }
+        if !self.claim_avatar_fetch(&key) {
+            return None;
+        }
+
+        let loader = self.clone();
+        let url = key.clone();
+        let task = crate::runtime::spawn(
+            cx,
+            async move { loader.fetch_and_decode_avatar(&url).await },
+        );
+        let cache = self.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let outcome = task.await;
+            let _ = cx.update(|window, _| {
+                if let Ok(Ok((image, bytes))) = outcome {
+                    for previous in cache.insert_avatar(key, image, bytes) {
+                        let _ = window.drop_image(previous);
+                    }
+                    window.refresh();
+                } else {
+                    cache.mark_avatar_failed(key);
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
     pub fn claim_avatar_fetch(&self, url: &str) -> bool {
         let Some(valid_url) = validate_avatar_url(url) else {
             return false;
@@ -766,7 +810,13 @@ pub fn render_avatar_badge(
             .rounded(radius)
             .overflow_hidden()
             .bg(bg)
-            .child(img(render_image).w(dim).h(dim).object_fit(ObjectFit::Cover))
+            .child(
+                img(render_image)
+                    .w(dim)
+                    .h(dim)
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            )
             .into_any_element()
     } else {
         let font_size = px((size_px * 0.38).max(11.0));

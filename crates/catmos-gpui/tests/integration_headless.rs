@@ -548,6 +548,171 @@ async fn workspace_conversation_switch_reaction_reply_and_sign_out_clears_all_ca
     visual_cx.refresh().unwrap();
 }
 
+// GPUI only records element geometry in debug builds.
+#[cfg(debug_assertions)]
+fn show_demo(cx: &mut VisualTestContext, screen: DemoScreen, width: f32) {
+    cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.)));
+    cx.update(|_, cx| {
+        DemoConfig {
+            screen,
+            scheme: ThemeScheme::Dim,
+            accent: AccentPalette::Catbird,
+            welcome_step: None,
+        }
+        .apply_to_stores(cx);
+    });
+    cx.refresh().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn group_labels_render_above_the_first_bubble_and_stay_out_of_dms(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, px, size};
+
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 1200.);
+    let name = cx
+        .debug_bounds("msg-sender-demo-m1")
+        .expect("Alice above link");
+    let first = cx.debug_bounds("msg-bubble-demo-m1").expect("link");
+    let second = cx.debug_bounds("msg-bubble-demo-m1b").expect("follow-up");
+    assert!(name.bottom() <= first.top());
+    assert!(name.left() >= first.left() && name.left() < first.right());
+    assert!(cx.debug_bounds("msg-sender-demo-m1b").is_none());
+    assert_eq!(first.left(), second.left());
+    assert_eq!(second.top() - first.bottom(), px(4.));
+    assert!(cx.debug_bounds("msg-bubble-demo-m2").is_some());
+    assert!(cx.debug_bounds("msg-sender-demo-m2").is_none());
+    let bob = cx
+        .debug_bounds("msg-sender-demo-m3")
+        .expect("Bob above voice");
+    assert!(bob.bottom() <= cx.debug_bounds("msg-bubble-demo-m3").unwrap().top());
+
+    cx.simulate_resize(size(px(720.), px(620.)));
+    cx.refresh().unwrap();
+    let compact = cx
+        .debug_bounds("msg-bubble-demo-m3")
+        .expect("narrow voice note");
+    assert!(compact.right() < px(720.));
+    cx.simulate_mouse_move(compact.center(), None, Modifiers::none());
+    cx.refresh().unwrap();
+    let more = cx
+        .debug_bounds("msg-action-more-demo-m3")
+        .expect("compact controls");
+    cx.simulate_click(more.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    let bar = cx
+        .debug_bounds("msg-actions-demo-m3")
+        .expect("expanded controls");
+    assert!(bar.top() >= cx.debug_bounds("msg-bubble-demo-m3").unwrap().bottom());
+
+    let alice = cx.debug_bounds("sidebar-convo-demo-alice").unwrap();
+    cx.simulate_click(alice.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("msg-bubble-demo-alice-text-1").is_some());
+    assert!(cx.debug_bounds("msg-sender-demo-alice-text-1").is_none());
+    assert!(cx.debug_bounds("msg-sender-demo-alice-text-2").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn narrow_details_keep_links_reply_attribution_and_failure_status_visible(
+    cx: &mut TestAppContext,
+) {
+    use catmos_gpui::views::chat::format_reply_payload;
+    use gpui::px;
+
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let initial = cx.debug_bounds("composer-input").unwrap();
+    cx.update(|window, cx| {
+        let stores = AppStores::global(cx).clone();
+        let room = "demo-lounge";
+        let mut link = stores.messages.read(cx).messages_for(room)[4].clone();
+        link.content = format!("https://catbird.blue/{}", "long-segment-".repeat(18));
+        link.embed = None;
+        let mut reply = stores.messages.read(cx).messages_for(room)[6].clone();
+        reply.content = format_reply_payload("Revisiting this on my laptop.", &link);
+        reply.status = "failed".into();
+        let mut author = stores
+            .profiles
+            .read(cx)
+            .get(&link.sender_did)
+            .unwrap()
+            .clone();
+        author.display_name = Some("A very long display name ".repeat(8));
+        stores.profiles.update(cx, |p, cx| p.upsert(author, cx));
+        stores.messages.update(cx, |m, cx| {
+            m.set_messages(room.into(), vec![link, reply], false, cx)
+        });
+        composer.update(cx, |composer, cx| {
+            composer.set_text("Line one\nLine two\nLine three", window, cx)
+        });
+    });
+    cx.refresh().unwrap();
+
+    let link = cx.debug_bounds("msg-link-demo-m1-0").expect("long link");
+    let stamp = cx.debug_bounds("msg-stamp-demo-m1").unwrap();
+    let name = cx.debug_bounds("msg-sender-demo-m1").unwrap();
+    assert!(
+        name.right() <= px(400.) && name.size.height <= px(18.),
+        "{name:?}"
+    );
+    assert!(
+        link.right() <= stamp.left() && stamp.right() <= px(400.),
+        "{link:?} {stamp:?}"
+    );
+
+    let author = cx.debug_bounds("msg-reply-author-demo-m2").unwrap();
+    let reply = cx.debug_bounds("msg-bubble-demo-m2").unwrap();
+    let status = cx.debug_bounds("msg-failed-demo-m2").unwrap();
+    let text = cx.debug_bounds("msg-text-demo-m2").unwrap();
+    assert!(author.bottom() <= reply.top() && author.right() <= px(400.));
+    assert!(text.right() <= status.left() && status.right() <= reply.right());
+    let input = cx.debug_bounds("composer-input").unwrap();
+    assert!(input.top() > reply.bottom());
+    assert!(
+        input.size.height > initial.size.height,
+        "{initial:?} {input:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn smallest_chat_keeps_voice_controls_clickable_during_playback(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, px};
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    let audio = cx.read(|cx| cx.global::<AudioPlayerController>().clone());
+    audio
+        .load_and_play(
+            "demo-voice-blob".into(),
+            DecodedAudio {
+                samples: Arc::new(vec![0.0; 48_000]),
+                sample_rate: 48_000,
+                channels: 1,
+                duration_ms: 1000,
+            },
+        )
+        .unwrap();
+    audio.seek_ratio(0.5);
+    cx.refresh().unwrap();
+    let player = cx.debug_bounds("msg-voice-demo-voice-blob").unwrap();
+    let button = cx.debug_bounds("msg-voice-play-demo-voice-blob").unwrap();
+    assert!(player.right() < px(400.));
+    assert!(button.size.height >= px(44.) && button.size.width >= px(44.));
+    assert!(audio.snapshot().is_playing);
+    cx.simulate_click(button.center(), Modifiers::none());
+    assert!(!audio.snapshot().is_playing);
+    cx.simulate_click(button.center(), Modifiers::none());
+    assert!(audio.snapshot().is_playing);
+}
+
 #[gpui::test]
 async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
     cx: &mut TestAppContext,

@@ -25,6 +25,7 @@ use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::ui::ToastKind;
 use crate::theme::CatbirdTheme;
+use crate::views::chat::media_cache::{ChatImageCache, render_avatar_badge as chat_avatar};
 use crate::views::panels::{
     ConditionalStyleExt, is_same_account_did, mono_font_family, normalize_did, render_avatar_badge,
     render_icon_close_button, short_did, truncate_middle, with_alpha,
@@ -2037,7 +2038,7 @@ impl ConversationInspectorView {
         )
     }
 
-    fn render_member_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_member_rows(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -2045,6 +2046,7 @@ impl ConversationInspectorView {
         let hover_bg = theme.hover_surface();
         let active_glass = theme.active_row_glass();
         let is_caller_admin = self.is_current_user_admin(cx);
+        let avatars = ChatImageCache::global_or_init(cx);
         let my_did = AppStores::global(cx)
             .auth
             .read(cx)
@@ -2067,6 +2069,12 @@ impl ConversationInspectorView {
                 let display_name = self.member_display_name(member, cx);
                 let handle = self.member_handle_label(member, cx);
                 let did = member.did.clone();
+                let photo = AppStores::global(cx)
+                    .profiles
+                    .read(cx)
+                    .get(&did)
+                    .and_then(|profile| profile.avatar.clone());
+                let portrait = avatars.avatar_for(photo.as_deref(), window, cx);
                 let is_busy = self
                     .processing_did
                     .as_deref()
@@ -2251,11 +2259,11 @@ impl ConversationInspectorView {
                             .flex_row()
                             .items_center()
                             .gap(theme.space_2())
-                            .child(render_avatar_badge(
+                            .child(chat_avatar(
+                                portrait,
                                 &display_name,
                                 &did,
                                 theme.tokens.control.avatar.sm,
-                                false,
                                 &theme,
                             ))
                             .child(
@@ -2368,7 +2376,7 @@ impl ConversationInspectorView {
 }
 
 impl Render for ConversationInspectorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -2376,7 +2384,11 @@ impl Render for ConversationInspectorView {
         let hover_bg = theme.hover_surface();
         let active_glass = theme.active_row_glass();
         let mono_font = mono_font_family(cx);
-        let inspector_width = AppStores::global(cx).ui.read(cx).inspector_width;
+        let inspector_width = AppStores::global(cx)
+            .ui
+            .read(cx)
+            .chat_layout(window.viewport_size().width.into(), true)
+            .inspector;
 
         let Some(convo) = self.current_conversation(cx) else {
             return div()
@@ -2791,6 +2803,15 @@ impl Render for ConversationInspectorView {
                 );
         }
 
+        let photo = dm_peer
+            .as_deref()
+            .and_then(|peer| stores.profiles.read(cx).get(peer))
+            .and_then(|profile| profile.avatar.clone());
+        let hero_image = ChatImageCache::global_or_init(cx).avatar_for(
+            photo.as_deref().or(convo.avatar_data_url.as_deref()),
+            window,
+            cx,
+        );
         let hero_block = div()
             .flex()
             .flex_col()
@@ -2806,6 +2827,7 @@ impl Render for ConversationInspectorView {
                     .border_color(hairline)
                     .shadow(theme.floating_shadow())
                     .child(render_avatar_badge(
+                        hero_image,
                         &title,
                         dm_peer.as_deref().unwrap_or(&convo.id),
                         64.0,
@@ -2968,6 +2990,7 @@ impl Render for ConversationInspectorView {
 
         // Soft borderless grouped E2EE & Security card
         let mut security_card = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .rounded_xl()
@@ -3245,7 +3268,7 @@ impl Render for ConversationInspectorView {
                         ),
                 );
             } else {
-                members_section = members_section.child(self.render_member_rows(cx));
+                members_section = members_section.child(self.render_member_rows(window, cx));
             }
 
             scroll_body = scroll_body.child(members_section);
@@ -3299,7 +3322,7 @@ impl Render for ConversationInspectorView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(52.0))
+                    .h(theme.chat_bar_height())
                     .flex_shrink_0()
                     .px(theme.space_4())
                     .bg(theme.glass_header_bg())

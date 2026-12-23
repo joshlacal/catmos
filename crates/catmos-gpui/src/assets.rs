@@ -14,12 +14,10 @@ use gpui::{
     Svg, div, img, px, svg,
 };
 
-use crate::theme::CatbirdTheme;
-
-/// Embedded 256×256 transparent Catbird bird mark (`static/brand/bird-256.webp`).
+/// Current Catbird portrait at sidebar and link-preview sizes.
 pub const BRAND_BIRD_256_PATH: &str = "brand/bird-256.webp";
 
-/// Embedded 512×512 Retina transparent Catbird bird mark (`static/brand/bird-512.webp`).
+/// Retina portrait for sign-in and welcome.
 pub const BRAND_BIRD_512_PATH: &str = "brand/bird-512.webp";
 
 const BRAND_BIRD_256_BYTES: &[u8] = include_bytes!("../assets/brand/bird-256.webp");
@@ -188,41 +186,21 @@ pub fn catmos_icon(icon: CatmosIcon, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// Renders the real Catbird bird mark (`bird-256.webp` / `bird-512.webp`), optionally
-/// framed inside the `#dcebff → #b9d6ff` squircle tile from `BrandMark.svelte`.
+/// The current artwork already includes its blue tile and rounded mask.
+/// In the title bar the small circular crop matches conversation portraits.
 pub fn catbird_brand_mark(size: f32, tile: bool) -> Div {
-    let bird_path = if size > 64.0 {
+    let path = if size > 64.0 {
         BRAND_BIRD_512_PATH
     } else {
         BRAND_BIRD_256_PATH
     };
-
-    let bird_img = img(bird_path).size_full().object_fit(ObjectFit::Contain);
-
-    if tile {
-        let radius = (size * 0.24).round();
-        let inset = (size * 0.10).round().max(2.0);
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .w(px(size))
-            .h(px(size))
-            .p(px(inset))
-            .rounded(px(radius))
-            .bg(CatbirdTheme::brand_tile_gradient())
-            .child(bird_img)
-    } else {
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .w(px(size))
-            .h(px(size))
-            .child(bird_img)
-    }
+    let radius = px(size * if tile { 0.23 } else { 0.5 });
+    div().flex_shrink_0().size(px(size)).rounded(radius).child(
+        img(path)
+            .size_full()
+            .rounded(radius)
+            .object_fit(ObjectFit::Contain),
+    )
 }
 
 #[cfg(test)]

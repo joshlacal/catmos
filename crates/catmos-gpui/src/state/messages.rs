@@ -212,6 +212,11 @@ impl MessageStore {
 
 /// Loads the latest page of messages for `conversation_id` via `DesktopEngine`.
 pub fn load_conversation_messages(conversation_id: String, cx: &mut App) {
+    // The sidebar and command palette can both select a demo room. Its
+    // history is already in memory and the temporary engine has none.
+    if crate::demo::DemoMode::is_active(cx) {
+        return;
+    }
     let stores = AppStores::global(cx).clone();
     stores.messages.update(cx, |store, cx| {
         store.set_loading(&conversation_id, true, cx)

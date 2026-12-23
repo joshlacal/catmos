@@ -19,6 +19,7 @@ use crate::state::{
     ActiveModal, AppRoute, AppStores, ChatEnrollment, ChatEnrollmentState, SettingsTab,
 };
 use crate::theme::{AccentPalette, ThemeScheme};
+use crate::views::chat::media_cache::{ChatImageCache, bgra_frame_to_render_image};
 use crate::views::welcome::WelcomeStep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,50 @@ pub struct DemoConfig {
     pub scheme: ThemeScheme,
     pub accent: AccentPalette,
     pub welcome_step: Option<WelcomeStep>,
+}
+
+/// Seed local photos through the normal avatar cache. These opaque keys
+/// never leave the offline demo or reach the remote fetcher.
+fn demo_photo(cache: &ChatImageCache, name: &str, bytes: &[u8]) -> Option<String> {
+    let key = format!("demo://avatars/{name}");
+    let frame = catmos_desktop_core::media::decode_image_to_bgra(bytes).ok()?;
+    let size = frame.bgra.len();
+    cache.insert_avatar(key.clone(), bgra_frame_to_render_image(frame)?, size);
+    Some(key)
+}
+
+fn demo_text(
+    room: &str,
+    sender: &str,
+    content: &str,
+    timestamp: String,
+    sequence_number: u64,
+) -> Message {
+    Message {
+        id: format!("{room}-text-{sequence_number}"),
+        conversation_id: room.to_owned(),
+        sender_did: sender.to_owned(),
+        sender_handle: String::new(),
+        content: content.to_owned(),
+        timestamp,
+        sequence_number,
+        status: "delivered".to_owned(),
+        is_own: Some(false),
+        message_type: "text".to_owned(),
+        image: None,
+        audio: None,
+        audio_attachment: None,
+        embed: None,
+        reactions: HashMap::new(),
+    }
+}
+
+/// Optional logical window size for reproducible offline layout checks.
+pub(crate) fn parse_window_size(value: &str) -> Option<(u16, u16)> {
+    let (width, height) = value.trim().split_once('x')?;
+    let width = width.parse().ok()?;
+    let height = height.parse().ok()?;
+    (width >= 720 && height >= 520).then_some((width, height))
 }
 
 impl DemoConfig {
@@ -223,6 +268,7 @@ impl DemoConfig {
             }
         });
 
+        let cache = ChatImageCache::global_or_init(cx);
         stores.profiles.update(cx, |profiles, cx| {
             profiles.upsert_many(
                 vec![
@@ -236,13 +282,21 @@ impl DemoConfig {
                         did: alice_did.clone(),
                         handle: "alice.bsky.social".to_string(),
                         display_name: Some("Alice".to_string()),
-                        avatar: None,
+                        avatar: demo_photo(
+                            &cache,
+                            "alice",
+                            include_bytes!("../assets/demo/alice.webp"),
+                        ),
                     },
                     ProfileView {
                         did: bob_did.clone(),
                         handle: "bob.bsky.social".to_string(),
                         display_name: Some("Bob".to_string()),
-                        avatar: None,
+                        avatar: demo_photo(
+                            &cache,
+                            "bob",
+                            include_bytes!("../assets/demo/bob.webp"),
+                        ),
                     },
                 ],
                 cx,
@@ -269,50 +323,166 @@ impl DemoConfig {
             );
         });
 
+        // Anchor demo timestamps against today's local date so the timeline reliably
+        // showcases both "Yesterday" and "Today" date separators regardless of time of day.
+        let today_local = Local::now().date_naive();
+        let yesterday_local = today_local - Duration::days(1);
+        let iso_at = |date: chrono::NaiveDate, h: u32, m: u32| -> String {
+            let naive = date.and_time(NaiveTime::from_hms_opt(h, m, 0).expect("valid demo time"));
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|| format!("{date}T{h:02}:{m:02}:00Z"))
+        };
+        let alice_preview = "Did the GPUI build land yet?";
+        let ops_preview = "macOS Metal + Linux wgpu + Windows DX11 green";
+        let mut rooms = vec![
+            Conversation {
+                id: "demo-lounge".to_string(),
+                group_id: "group-demo-lounge-0010".to_string(),
+                display_name: "Catbird Lounge".to_string(),
+                description: Some("Post-quantum 0x0010 MLS engineering room".to_string()),
+                members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
+                last_message: Some("Voice note (0:14)".to_string()),
+                last_message_at: Some(iso_at(today_local, 10, 18)),
+                unread_count: 0,
+                is_group: true,
+                avatar_data_url: demo_photo(
+                    &cache,
+                    "lounge",
+                    include_bytes!("../assets/brand/bird-256.webp"),
+                ),
+            },
+            Conversation {
+                id: "demo-alice".to_string(),
+                group_id: "group-demo-alice".to_string(),
+                display_name: "Alice".to_string(),
+                description: None,
+                members: vec![own_did.clone(), alice_did.clone()],
+                last_message: Some(alice_preview.to_owned()),
+                last_message_at: Some(iso_at(today_local, 10, 13)),
+                unread_count: 2,
+                is_group: false,
+                avatar_data_url: None,
+            },
+            Conversation {
+                id: "demo-ops".to_string(),
+                group_id: "group-demo-ops".to_string(),
+                display_name: "Release Ops".to_string(),
+                description: Some("3-OS packaging & interop".to_string()),
+                members: vec![own_did.clone(), bob_did.clone()],
+                last_message: Some(ops_preview.to_owned()),
+                last_message_at: Some(iso_at(today_local, 9, 40)),
+                unread_count: 5,
+                is_group: true,
+                avatar_data_url: None,
+            },
+        ];
+        // Exercise a filled sidebar with both real image decodes and initial fallbacks.
+        for (slug, title, preview, days, bytes) in [
+            (
+                "film",
+                "Film Club",
+                "Next screening: Inland Empire?",
+                2,
+                include_bytes!("../assets/demo/film.webp").as_slice(),
+            ),
+            (
+                "ben",
+                "Ben Ortiz",
+                "Pushed the color tweak.",
+                3,
+                include_bytes!("../assets/demo/ben.webp").as_slice(),
+            ),
+            (
+                "walks",
+                "Weekend Walks",
+                "Trail looks great after the snow.",
+                4,
+                include_bytes!("../assets/demo/walks.webp").as_slice(),
+            ),
+            (
+                "maya",
+                "Maya Bell",
+                "Can you send the raw shots?",
+                5,
+                include_bytes!("../assets/demo/maya.webp").as_slice(),
+            ),
+            (
+                "studio",
+                "Studio",
+                "Layout v3 is ready for review.",
+                6,
+                include_bytes!("../assets/demo/studio.webp").as_slice(),
+            ),
+        ] {
+            let is_group = !matches!(slug, "ben" | "maya");
+            let peer = format!("did:example:{slug}");
+            let photo = demo_photo(&cache, slug, bytes);
+            if !is_group {
+                stores.profiles.update(cx, |profiles, cx| {
+                    profiles.upsert(
+                        ProfileView {
+                            did: peer.clone(),
+                            handle: format!("{slug}.example"),
+                            display_name: Some(title.to_owned()),
+                            avatar: photo.clone(),
+                        },
+                        cx,
+                    )
+                });
+            }
+            let id = format!("demo-{slug}");
+            let date = today_local - Duration::days(days);
+            let timestamp = iso_at(date, 16, 20);
+            let sender = if is_group { alice_did.clone() } else { peer };
+            let mut members = vec![own_did.clone(), sender.clone()];
+            let mut history = Vec::new();
+            if is_group {
+                members.push(bob_did.clone());
+            }
+            if slug == "film" {
+                // A short reply followed by a second bubble from the same sender.
+                let question = demo_text(
+                    &id,
+                    &bob_did,
+                    "Are we doing a double feature?",
+                    iso_at(date, 16, 15),
+                    1,
+                );
+                let reply = crate::views::chat::format_reply_payload(
+                    "I can make the late show.",
+                    &question,
+                );
+                history.push(question);
+                history.push(demo_text(&id, &sender, &reply, iso_at(date, 16, 19), 2));
+            }
+            rooms.push(Conversation {
+                id: id.clone(),
+                group_id: format!("group-{id}"),
+                display_name: title.to_owned(),
+                description: None,
+                members,
+                last_message: Some(preview.to_owned()),
+                last_message_at: Some(timestamp.clone()),
+                unread_count: 0,
+                is_group,
+                avatar_data_url: if is_group { photo } else { None },
+            });
+            history.push(demo_text(
+                &id,
+                &sender,
+                preview,
+                timestamp,
+                history.len() as u64 + 1,
+            ));
+            stores.messages.update(cx, |messages, cx| {
+                messages.set_messages(id, history, false, cx)
+            });
+        }
         stores.conversations.update(cx, |convos, cx| {
-            convos.set_conversations(
-                vec![
-                    Conversation {
-                        id: "demo-lounge".to_string(),
-                        group_id: "group-demo-lounge-0010".to_string(),
-                        display_name: "Catbird Lounge".to_string(),
-                        description: Some("Post-quantum 0x0010 MLS engineering room".to_string()),
-                        members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
-                        last_message: Some("Voice note (0:14)".to_string()),
-                        last_message_at: Some("2026-12-23T15:10:00Z".to_string()),
-                        unread_count: 0,
-                        is_group: true,
-                        avatar_data_url: None,
-                    },
-                    Conversation {
-                        id: "demo-alice".to_string(),
-                        group_id: "group-demo-alice".to_string(),
-                        display_name: "Alice".to_string(),
-                        description: None,
-                        members: vec![own_did.clone(), alice_did.clone()],
-                        last_message: Some("Did the GPUI build land yet?".to_string()),
-                        last_message_at: Some("2026-12-23T15:04:00Z".to_string()),
-                        unread_count: 2,
-                        is_group: false,
-                        avatar_data_url: None,
-                    },
-                    Conversation {
-                        id: "demo-ops".to_string(),
-                        group_id: "group-demo-ops".to_string(),
-                        display_name: "Release Ops".to_string(),
-                        description: Some("3-OS packaging & interop".to_string()),
-                        members: vec![own_did.clone(), bob_did.clone()],
-                        last_message: Some(
-                            "macOS Metal + Linux wgpu + Windows DX11 green".to_string(),
-                        ),
-                        last_message_at: Some("2026-12-23T14:40:00Z".to_string()),
-                        unread_count: 5,
-                        is_group: true,
-                        avatar_data_url: None,
-                    },
-                ],
-                cx,
-            );
+            convos.set_conversations(rooms, cx);
             convos.select(Some("demo-lounge".to_string()), cx);
             convos.set_connection_status(WsConnectionStatus::Connected, cx);
         });
@@ -328,18 +498,6 @@ impl DemoConfig {
             })
             .collect();
 
-        // Anchor demo timestamps against today's local date so the timeline reliably
-        // showcases both "Yesterday" and "Today" date separator pills regardless of time of day.
-        let today_local = Local::now().date_naive();
-        let yesterday_local = today_local - Duration::days(1);
-        let iso_at = |date: chrono::NaiveDate, h: u32, m: u32| -> String {
-            let naive = date.and_time(NaiveTime::from_hms_opt(h, m, 0).expect("valid demo time"));
-            Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-                .unwrap_or_else(|| format!("{date}T{h:02}:{m:02}:00Z"))
-        };
         let ts_yesterday_sys = iso_at(yesterday_local, 17, 40);
         let ts_yesterday_bob = iso_at(yesterday_local, 17, 44);
         let ts_today_alice_1 = iso_at(today_local, 10, 12);
@@ -349,17 +507,32 @@ impl DemoConfig {
 
         stores.messages.update(cx, |msgs, cx| {
             msgs.set_messages(
+                "demo-alice".into(),
+                vec![
+                    demo_text("demo-alice", &alice_did, "I’ve got the laptop open.", iso_at(today_local, 10, 12), 1),
+                    demo_text("demo-alice", &alice_did, alice_preview, ts_today_alice_2.clone(), 2),
+                ],
+                false, cx,
+            );
+            msgs.set_messages(
+                "demo-ops".into(),
+                vec![demo_text("demo-ops", &bob_did, ops_preview, iso_at(today_local, 9, 40), 1)],
+                false, cx,
+            );
+            msgs.set_messages(
                 "demo-lounge".to_string(),
                 vec![
+                    demo_text("demo-lounge", &bob_did, "Nice. How about voice notes?", iso_at(yesterday_local, 17, 36), 1),
+                    demo_text("demo-lounge", &alice_did, "I’ll send one from the laptop in the morning.", iso_at(yesterday_local, 17, 38), 2),
                     Message {
                         id: "demo-m0".to_string(),
                         conversation_id: "demo-lounge".to_string(),
                         sender_did: alice_did.clone(),
                         sender_handle: String::new(),
-                        content: "Encrypted with OpenMLS 0x0010 post-quantum cipher suite"
+                        content: "End-to-end encryption enabled"
                             .to_string(),
                         timestamp: ts_yesterday_sys,
-                        sequence_number: 1,
+                        sequence_number: 3,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "system".to_string(),
@@ -377,7 +550,7 @@ impl DemoConfig {
                         content: "Ready for the Apple Messages vibrancy & SVG icon pass tomorrow?"
                             .to_string(),
                         timestamp: ts_yesterday_bob,
-                        sequence_number: 2,
+                        sequence_number: 4,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "text".to_string(),
@@ -394,7 +567,7 @@ impl DemoConfig {
                         sender_handle: "alice.bsky.social".to_string(),
                         content: "Native GPUI 0.3 shell at 120 FPS with Catbird tokens! https://catbird.blue".to_string(),
                         timestamp: ts_today_alice_1,
-                        sequence_number: 3,
+                        sequence_number: 5,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "text".to_string(),
@@ -418,7 +591,7 @@ impl DemoConfig {
                         sender_handle: "alice.bsky.social".to_string(),
                         content: "Look how crisp the frosted sidebar and clustered bubbles feel now.".to_string(),
                         timestamp: ts_today_alice_2,
-                        sequence_number: 4,
+                        sequence_number: 6,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "text".to_string(),
@@ -435,7 +608,7 @@ impl DemoConfig {
                         sender_handle: "josh.catbird.blue".to_string(),
                         content: "Zero WebView, zero FFmpeg — full Metal vibrancy, 48 kHz Opus voice notes, and streaming H.264 MP4 GIFs.".to_string(),
                         timestamp: ts_today_own,
-                        sequence_number: 5,
+                        sequence_number: 7,
                         status: "delivered".to_string(),
                         is_own: Some(true),
                         message_type: "text".to_string(),
@@ -452,7 +625,7 @@ impl DemoConfig {
                         sender_handle: "bob.bsky.social".to_string(),
                         content: String::new(),
                         timestamp: ts_today_voice,
-                        sequence_number: 6,
+                        sequence_number: 8,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "audio".to_string(),
@@ -557,3 +730,17 @@ impl DemoMode {
 /// Keeps the temporary demo directory alive for the lifetime of a `--demo` run.
 pub struct DemoTempDirGuard(pub Arc<tempfile::TempDir>);
 impl gpui::Global for DemoTempDirGuard {}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_window_size;
+
+    #[test]
+    fn demo_sizes_respect_the_window_minimum() {
+        assert_eq!(parse_window_size("720x520"), Some((720, 520)));
+        assert_eq!(parse_window_size(" 1200x800 "), Some((1200, 800)));
+        for invalid in ["600x520", "720x430", "1024", "800x600x2", "-1x600"] {
+            assert_eq!(parse_window_size(invalid), None);
+        }
+    }
+}

@@ -215,7 +215,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn begin_pane_resize(&mut self, pane: ResizePane, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn begin_pane_resize(
+        &mut self,
+        pane: ResizePane,
+        ev: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let ui = AppStores::global(cx).ui.clone();
         if ev.click_count >= 2 {
             self.active_resize = None;
@@ -223,9 +229,19 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        // Measure the divider the user actually grabbed, even if the
+        // window is currently too small for their saved pane widths.
+        let selected = AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .is_some();
+        let layout = ui
+            .read(cx)
+            .chat_layout(window.viewport_size().width.into(), selected);
         let start_width = match pane {
-            ResizePane::Sidebar => ui.read(cx).sidebar_width,
-            ResizePane::Inspector => ui.read(cx).inspector_width,
+            ResizePane::Sidebar => layout.sidebar,
+            ResizePane::Inspector => layout.inspector,
         };
         self.active_resize = Some(ActivePaneResize {
             pane,
@@ -295,8 +311,8 @@ impl WorkspaceView {
                 .cursor(CursorStyle::ResizeLeftRight)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, ev, _window, cx| {
-                        this.begin_pane_resize(pane, ev, cx);
+                    cx.listener(move |this, ev, window, cx| {
+                        this.begin_pane_resize(pane, ev, window, cx);
                     }),
                 )
                 .child(
@@ -731,7 +747,7 @@ impl WorkspaceView {
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(52.0))
+                .h(theme.chat_bar_height())
         });
 
         div()
@@ -860,17 +876,10 @@ impl Render for WorkspaceView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let stores = AppStores::global(cx);
-        let (sidebar_open, inspector_open, sidebar_width, inspector_width, toasts) = {
-            let ui = stores.ui.read(cx);
-            (
-                ui.sidebar_open,
-                ui.inspector_open,
-                ui.sidebar_width,
-                ui.inspector_width,
-                ui.toasts.clone(),
-            )
-        };
         let has_selected_convo = stores.conversations.read(cx).selected_id.is_some();
+        let ui = stores.ui.read(cx);
+        let layout = ui.chat_layout(window.viewport_size().width.into(), has_selected_convo);
+        let toasts = ui.toasts.clone();
 
         let center_pane: gpui::AnyElement = if has_selected_convo {
             div()
@@ -898,11 +907,11 @@ impl Render for WorkspaceView {
 
         let mut main_row = div().flex().flex_row().flex_1().min_h_0().w_full();
 
-        if sidebar_open {
+        if layout.sidebar > 0.0 {
             main_row = main_row
                 .child(
                     div()
-                        .w(px(sidebar_width))
+                        .w(px(layout.sidebar))
                         .min_w(px(MIN_SIDEBAR_WIDTH))
                         .max_w(px(MAX_SIDEBAR_WIDTH))
                         .flex_shrink_0()
@@ -918,7 +927,7 @@ impl Render for WorkspaceView {
 
         main_row = main_row.child(center_pane);
 
-        if inspector_open && has_selected_convo {
+        if layout.inspector > 0.0 {
             main_row = main_row
                 .child(self.render_resize_handle(
                     "workspace-inspector-resize-handle",
@@ -927,7 +936,7 @@ impl Render for WorkspaceView {
                 ))
                 .child(
                     div()
-                        .w(px(inspector_width))
+                        .w(px(layout.inspector))
                         .min_w(px(MIN_INSPECTOR_WIDTH))
                         .max_w(px(MAX_INSPECTOR_WIDTH))
                         .flex_shrink_0()

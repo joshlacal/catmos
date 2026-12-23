@@ -18,11 +18,6 @@ use serde::Deserialize;
 
 const EMBEDDED_TOKENS_JSON: &str = include_str!("../../../src/lib/brand/tokens.json");
 
-// Brand squircle tile stops matching `catmos/src/lib/components/BrandMark.svelte`
-// (`linear-gradient(160deg, #dcebff 0%, #b9d6ff 100%)`).
-const BRAND_TILE_GRADIENT_START: &str = "#DCEBFF";
-const BRAND_TILE_GRADIENT_END: &str = "#B9D6FF";
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrandTokens {
@@ -699,7 +694,14 @@ impl ResolvedPalette {
         let warning = parse_token_color(&tokens.color.semantic.warning);
         let danger = parse_token_color(&tokens.color.semantic.danger);
         let danger_bg = with_alpha(danger, if is_dark { 0.16 } else { 0.10 });
-        let encryption_shield = parse_token_color(&tokens.color.semantic.encryption_shield);
+        // The semantic green works as a status dot. The small label and shield
+        // need a deeper shade on light surfaces, especially over their own tint.
+        let shield = parse_token_color(&tokens.color.semantic.encryption_shield);
+        let encryption_shield = if is_dark {
+            shield
+        } else {
+            adjust_lightness(shield, -0.235)
+        };
 
         Self {
             bg_app,
@@ -1058,49 +1060,51 @@ impl CatbirdTheme {
         }
     }
 
-    /// Start and end color stops (`accent → gradient_partner` from `0.2.1` `tokens.json`)
-    /// used by [`Self::bubble_outgoing_gradient`], guaranteeing distinct stops across all
-    /// 7 palettes × 3 schemes.
+    /// The light accent text token is the palette's stronger shade. Use it
+    /// behind white text, including in Dim where the default blue is too pale.
+    /// Keep the gradient subtle so the timestamp stays readable at either end.
     pub fn bubble_outgoing_gradient_stops(&self) -> (Hsla, Hsla) {
-        let start = self.colors.accent;
-        let mut end = self.colors.gradient_partner;
-        if end == start {
-            // In dark schemes where `accentDark == gradientPartner`, gently shift the
-            // partner stop in the contrast-preserving direction so the gradient stays luminous.
-            let delta = if self.colors.on_accent.l < 0.5 {
-                0.05
-            } else {
-                -0.06
-            };
-            end = adjust_lightness(end, delta);
+        if self.colors.on_accent.l > 0.5 {
+            let strong = parse_token_color(&self.tokens.palette(self.accent).accent_text);
+            (strong, adjust_lightness(strong, -0.035))
+        } else {
+            let accent = self.colors.accent;
+            (accent, adjust_lightness(accent, 0.035))
         }
-        (start, end)
     }
 
-    /// Luminous outgoing message bubble gradient using `accent → gradient_partner`
-    /// from `0.2.1` `tokens.json`, guaranteeing distinct stops across all 7 palettes × 3 schemes.
+    /// Dark incoming bubbles use the highest surface, one step brighter
+    /// than the canvas for which the brand's link token was designed.
+    pub fn incoming_link_color(&self) -> Hsla {
+        if self.resolved_scheme.is_dark() {
+            adjust_lightness(self.colors.accent_text, 0.05)
+        } else {
+            self.colors.accent_text
+        }
+    }
+
+    /// Compact, aligned sidebar, conversation and inspector toolbars.
+    pub fn chat_bar_height(&self) -> Pixels {
+        self.min_hit_target().max(px(48.0))
+    }
+
+    /// Sender labels sit on the canvas, independently of the bubble fill.
+    pub fn sender_label_color(&self, seed: &str) -> Hsla {
+        let palette = self.tokens.palette(AccentPalette::for_seed(seed));
+        if self.contrast == ContrastMode::More {
+            self.colors.text_primary
+        } else if self.resolved_scheme.is_dark() {
+            adjust_lightness(parse_token_color(&palette.accent_text_dark), 0.065)
+        } else {
+            adjust_lightness(parse_token_color(&palette.accent_text), -0.035)
+        }
+    }
+
+    /// Near-solid outgoing bubble fill with a small shift in lightness.
     pub fn bubble_outgoing_gradient(&self) -> Background {
         let (start, end) = self.bubble_outgoing_gradient_stops();
         linear_gradient(
             135.0,
-            linear_color_stop(start, 0.0),
-            linear_color_stop(end, 1.0),
-        )
-    }
-
-    /// Official Catbird squircle tile backdrop stops (`#dcebff → #b9d6ff` from `BrandMark.svelte`).
-    pub fn brand_tile_gradient_stops() -> (Hsla, Hsla) {
-        (
-            parse_token_color(BRAND_TILE_GRADIENT_START),
-            parse_token_color(BRAND_TILE_GRADIENT_END),
-        )
-    }
-
-    /// Official Catbird squircle tile backdrop (`#dcebff → #b9d6ff` at 160° from `BrandMark.svelte`).
-    pub fn brand_tile_gradient() -> Background {
-        let (start, end) = Self::brand_tile_gradient_stops();
-        linear_gradient(
-            160.0,
             linear_color_stop(start, 0.0),
             linear_color_stop(end, 1.0),
         )
@@ -1512,8 +1516,24 @@ mod tests {
         });
     }
 
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        fn luminance(color: Hsla) -> f32 {
+            let to_linear = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let rgb = color.to_rgb();
+            0.2126 * to_linear(rgb.r) + 0.7152 * to_linear(rgb.g) + 0.0722 * to_linear(rgb.b)
+        }
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     #[test]
-    fn airy_vibrancy_material_and_gradient_tokens_valid_across_all_palettes_and_schemes() {
+    fn vibrancy_material_and_gradient_tokens_valid_across_all_palettes_and_schemes() {
         let tokens = BrandTokens::shared();
         let scheme_pairs = [
             (ThemeScheme::Light, WindowAppearance::Light),
@@ -1540,6 +1560,17 @@ mod tests {
                 assert!(vibrant.frosted_card_bg().a > 0.0 && vibrant.frosted_card_bg().a < 1.0);
                 assert_eq!(vibrant.modal_surface_bg().a, 1.0);
                 assert_eq!(vibrant.bubble_incoming_bg().a, 1.0);
+                let incoming = vibrant.bubble_incoming_bg();
+                for foreground in [vibrant.incoming_link_color(), vibrant.colors.text_secondary] {
+                    assert!(
+                        contrast_ratio(incoming, foreground) >= 4.5,
+                        "incoming text {scheme:?}/{accent:?}"
+                    );
+                }
+                let shield = vibrant.colors.encryption_shield;
+                let badge = vibrant.colors.bg_surface.blend(with_alpha(shield, 0.15));
+                let ratio = contrast_ratio(shield, badge);
+                assert!(ratio >= 4.5, "encryption label {scheme:?} contrast {ratio}");
                 assert!(vibrant.hairline_subtle().a > 0.0 && vibrant.hairline_subtle().a < 0.2);
                 assert!(vibrant.hover_surface().a > 0.0 && vibrant.hover_surface().a < 0.15);
                 assert!(vibrant.active_row_glass().a > 0.0 && vibrant.active_row_glass().a < 0.3);
@@ -1556,6 +1587,13 @@ mod tests {
                 );
                 assert_eq!(grad_start.a, 1.0);
                 assert_eq!(grad_end.a, 1.0);
+                for stop in [grad_start, grad_end] {
+                    let ratio = contrast_ratio(stop, vibrant.colors.on_accent);
+                    assert!(
+                        ratio >= 4.5,
+                        "outgoing chat text {scheme:?}/{accent:?} contrast {ratio}"
+                    );
+                }
 
                 assert!(!vibrant.modal_shadow().is_empty());
                 assert!(!vibrant.floating_shadow().is_empty());
@@ -1599,12 +1637,6 @@ mod tests {
                 );
             }
         }
-
-        // Brand tile gradient is a non-solid linear gradient with distinct stops.
-        let tile_grad = CatbirdTheme::brand_tile_gradient();
-        let (tile_start, tile_end) = CatbirdTheme::brand_tile_gradient_stops();
-        assert!(tile_grad.as_solid().is_none());
-        assert_ne!(tile_start, tile_end);
 
         // Policy helper disables vibrancy on Reduce Transparency or High Contrast.
         assert!(!compute_vibrancy_enabled(ContrastMode::More, false));

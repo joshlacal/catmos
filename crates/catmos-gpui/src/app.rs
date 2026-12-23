@@ -206,7 +206,7 @@ fn main_window_titlebar_options() -> TitlebarOptions {
         TitlebarOptions {
             title: None,
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(16.0), px(20.0))),
+            traffic_light_position: Some(gpui::point(px(16.0), px(17.0))),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -225,7 +225,12 @@ pub fn open_main_window(
     auto_restore: bool,
     demo: Option<DemoConfig>,
 ) -> Task<anyhow::Result<(gpui::AnyWindowHandle, Entity<CatmosApp>)>> {
-    let bounds = WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx);
+    let (width, height) = demo
+        .as_ref()
+        .and_then(|_| std::env::var("CATMOS_GPUI_DEMO_SIZE").ok())
+        .and_then(|value| crate::demo::parse_window_size(&value))
+        .unwrap_or((1200, 800));
+    let bounds = WindowBounds::centered(None, size(px(width.into()), px(height.into())), cx);
     let window_background = CatbirdTheme::try_global(cx)
         .map(CatbirdTheme::preferred_window_background)
         .unwrap_or(WindowBackgroundAppearance::Opaque);
@@ -432,9 +437,17 @@ impl Render for CatmosApp {
             .on_action(cx.listener(|_this, _: &OpenSettings, _w, cx| {
                 open_workspace_modal(ActiveModal::Settings(SettingsTab::Appearance), cx);
             }))
-            .on_action(cx.listener(|_this, _: &ToggleSidebar, _w, cx| {
-                let ui = AppStores::global(cx).ui.clone();
-                ui.update(cx, |u, cx| u.toggle_sidebar(cx));
+            .on_action(cx.listener(|_this, _: &ToggleSidebar, window, cx| {
+                let stores = AppStores::global(cx);
+                let selected = stores.conversations.read(cx).selected_id.is_some();
+                let ui = stores.ui.clone();
+                ui.update(cx, |u, cx| {
+                    if selected {
+                        u.toggle_chat_sidebar(window.viewport_size().width.into(), cx);
+                    } else {
+                        u.toggle_sidebar(cx);
+                    }
+                });
             }))
             .on_action(cx.listener(|_this, _: &ToggleInspector, _w, cx| {
                 let ui = AppStores::global(cx).ui.clone();

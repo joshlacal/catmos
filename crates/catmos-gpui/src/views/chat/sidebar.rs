@@ -307,25 +307,27 @@ impl SidebarView {
         });
         load_conversation_messages(conversation_id.clone(), cx);
 
-        // Pull quarantine state for the newly selected conversation (handles pre-existing state).
-        let engine = stores.engine.clone();
-        let quarantine_entity = stores.quarantine.clone();
-        let cid_for_q = conversation_id.clone();
-        let q_task = runtime::spawn(
-            cx,
-            async move { engine.get_quarantine_state(cid_for_q).await },
-        );
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(state)) = q_task.await {
-                cx.update(|cx| {
-                    quarantine_entity.update(cx, |q, cx| match state {
-                        Some(view) => q.set_quarantine(conversation_id.clone(), view, cx),
-                        None => q.clear_quarantine(&conversation_id, cx),
+        // The offline demo seeds its own quarantine state.
+        if !crate::demo::DemoMode::is_active(cx) {
+            let engine = stores.engine.clone();
+            let quarantine_entity = stores.quarantine.clone();
+            let cid_for_q = conversation_id.clone();
+            let q_task = runtime::spawn(
+                cx,
+                async move { engine.get_quarantine_state(cid_for_q).await },
+            );
+            cx.spawn(async move |_, cx| {
+                if let Ok(Ok(state)) = q_task.await {
+                    cx.update(|cx| {
+                        quarantine_entity.update(cx, |q, cx| match state {
+                            Some(view) => q.set_quarantine(conversation_id.clone(), view, cx),
+                            None => q.clear_quarantine(&conversation_id, cx),
+                        });
                     });
-                });
-            }
-        })
-        .detach();
+                }
+            })
+            .detach();
+        }
 
         if let Some(cb) = self.on_select_conversation.clone() {
             let cid = stores
@@ -619,42 +621,6 @@ impl SidebarView {
         }
     }
 
-    fn ensure_avatar_loaded(&self, url: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = url else {
-            return;
-        };
-        let Some(safe_url) = validate_avatar_url(raw) else {
-            return;
-        };
-        if !self.media_cache.claim_avatar_fetch(&safe_url) {
-            return;
-        }
-        let cache = self.media_cache.clone();
-        let url_for_fetch = safe_url.clone();
-        let task = runtime::spawn(cx, async move {
-            cache.fetch_and_decode_avatar(&url_for_fetch).await
-        });
-        let cache_store = self.media_cache.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = task.await;
-            let _ = cx.update(|window, cx| {
-                match outcome {
-                    Ok(Ok((img, bytes))) => {
-                        let evicted = cache_store.insert_avatar(safe_url, img, bytes);
-                        for prev in evicted {
-                            let _ = window.drop_image(prev);
-                        }
-                    }
-                    _ => {
-                        cache_store.mark_avatar_failed(safe_url);
-                    }
-                }
-                let _ = this.update(cx, |_, cx| cx.notify());
-            });
-        })
-        .detach();
-    }
-
     fn render_conversation_row(
         &self,
         convo: &Conversation,
@@ -673,11 +639,11 @@ impl SidebarView {
         let avatar_url = peer
             .and_then(|did| stores.profiles.read(cx).get(did))
             .and_then(|p| p.avatar.clone());
-        self.ensure_avatar_loaded(avatar_url.as_deref(), window, cx);
-        let avatar_img = avatar_url
-            .as_deref()
-            .and_then(validate_avatar_url)
-            .and_then(|u| self.media_cache.get_avatar(&u));
+        let avatar_img = self.media_cache.avatar_for(
+            avatar_url.as_deref().or(convo.avatar_data_url.as_deref()),
+            window,
+            cx,
+        );
 
         let time_label = convo
             .last_message_at
@@ -718,13 +684,15 @@ impl SidebarView {
 
         div()
             .id(SharedString::from(format!("sidebar-convo-{}", convo.id)))
+            .debug_selector(|| format!("sidebar-convo-{}", convo.id))
             .flex()
             .flex_col()
             .gap(theme.space_1())
             .w_full()
             .min_h(theme.min_hit_target())
+            .flex_shrink_0()
             .px(theme.space_3())
-            .py(px(8.0))
+            .py(if is_pinned { px(8.0) } else { px(4.0) })
             .rounded_xl()
             .when(is_selected, |el| el.bg(active_bg))
             .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
@@ -764,7 +732,7 @@ impl SidebarView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(1.0))
                             .child(
                                 div()
                                     .flex()
@@ -780,11 +748,8 @@ impl SidebarView {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_size(theme.font_size_body())
-                                            .font_weight(if unread_count > 0 || is_selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
+                                            .line_height(px(19.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(title),
                                     )
@@ -817,6 +782,7 @@ impl SidebarView {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_size(theme.font_size_caption())
+                                            .line_height(px(17.0))
                                             .text_color(c.text_secondary)
                                             .child(preview),
                                     )
@@ -1075,7 +1041,6 @@ impl Render for SidebarView {
         let hairline = theme.hairline_subtle();
         let hover_bg = theme.hover_surface();
         let pill_bg = theme.floating_pill_bg();
-        let active_glass = theme.active_row_glass();
 
         let stores = AppStores::global(cx).clone();
         let selected_id = stores.conversations.read(cx).selected_id.clone();
@@ -1216,12 +1181,9 @@ impl Render for SidebarView {
                 );
             } else {
                 for follow in quick_follows.into_iter().take(8) {
-                    self.ensure_avatar_loaded(follow.avatar.as_deref(), window, cx);
-                    let avatar_img = follow
-                        .avatar
-                        .as_deref()
-                        .and_then(validate_avatar_url)
-                        .and_then(|u| self.media_cache.get_avatar(&u));
+                    let avatar_img =
+                        self.media_cache
+                            .avatar_for(follow.avatar.as_deref(), window, cx);
                     let label = follow.display_label();
                     let handle = format!("@{}", follow.handle.trim_start_matches('@'));
                     let is_starting = self.starting_dm_did.as_deref() == Some(follow.did.as_str());
@@ -1236,8 +1198,9 @@ impl Render for SidebarView {
                             .gap(theme.space_2())
                             .w_full()
                             .min_h(min_h)
-                            .px(theme.space_2())
-                            .py(px(6.0))
+                            .flex_shrink_0()
+                            .px(theme.space_3())
+                            .py(px(4.0))
                             .rounded_xl()
                             .hover(move |s| s.bg(hover_bg))
                             .cursor_pointer()
@@ -1262,8 +1225,9 @@ impl Render for SidebarView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(theme.font_size_caption())
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(theme.font_size_body())
+                                            .line_height(px(19.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(label),
                                     )
@@ -1282,32 +1246,36 @@ impl Render for SidebarView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
+                                    .justify_center()
+                                    .size(px(26.0))
                                     .rounded_full()
-                                    .bg(active_glass)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.accent_text)
+                                    .bg(hover_bg)
                                     .child(catmos_icon(
                                         if is_starting {
                                             CatmosIcon::RefreshCw
                                         } else {
                                             CatmosIcon::SquarePen
                                         },
-                                        11.5,
-                                        c.accent_text,
-                                    ))
-                                    .child(if is_starting { "…" } else { "Chat" }),
+                                        13.0,
+                                        c.text_secondary,
+                                    )),
                             ),
                     );
                 }
             }
         }
 
+        // Reserve space for the traffic lights and both toolbar buttons.
+        // Keep the full app name even at the smallest sidebar width.
+        let show_mark = !cfg!(target_os = "macos")
+            || stores
+                .ui
+                .read(cx)
+                .chat_layout(window.viewport_size().width.into(), selected_id.is_some())
+                .sidebar
+                >= 268.0;
         let top_left_padding = if cfg!(target_os = "macos") {
-            px(80.0)
+            px(84.0)
         } else {
             theme.space_3()
         };
@@ -1323,7 +1291,7 @@ impl Render for SidebarView {
             .border_color(hairline)
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
-            // Unified 52px macOS titlebar-aligned top chrome row
+            // Align with the conversation and Details toolbars.
             .child(
                 div()
                     .id("sidebar-top-chrome")
@@ -1331,7 +1299,7 @@ impl Render for SidebarView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(52.0))
+                    .h(theme.chat_bar_height())
                     .flex_shrink_0()
                     .pl(top_left_padding)
                     .pr(px(6.0))
@@ -1346,7 +1314,7 @@ impl Render for SidebarView {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(catbird_brand_mark(22.0, false))
+                            .when(show_mark, |el| el.child(catbird_brand_mark(22.0, false)))
                             .child(
                                 div()
                                     .overflow_hidden()
@@ -1430,14 +1398,14 @@ impl Render for SidebarView {
             )
             // Sleek pill search bar
             .child(
-                div().px(px(12.0)).pb(px(8.0)).child(
+                div().px(px(14.0)).pb(px(4.0)).child(
                     div()
                         .id("sidebar-search-pill")
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .h(px(36.0))
+                        .h(px(32.0))
                         .px(px(12.0))
                         .rounded_full()
                         .bg(pill_bg)

@@ -30,6 +30,7 @@ use crate::state::{AppStores, reset_account_stores};
 use crate::theme::{
     AccentPalette, CatbirdTheme, ContrastMode, DensityMode, ThemeScheme, hex_to_hsla,
 };
+use crate::views::chat::ChatImageCache;
 use crate::views::panels::{
     ConditionalStyleExt, modal_backdrop_color, mono_font_family, normalize_did,
     render_avatar_badge, render_icon_close_button, render_keycap, render_switch_control, short_did,
@@ -897,7 +898,7 @@ impl SettingsDialogView {
             .child(grouped_card)
     }
 
-    fn render_account_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_account_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -918,6 +919,8 @@ impl SettingsDialogView {
             })
             .unwrap_or_else(|| "Not signed in".to_string());
         let did = auth.current_did().map(normalize_did).unwrap_or_default();
+        let url = auth.user.as_ref().and_then(|user| user.avatar.clone());
+        let photo = ChatImageCache::global_or_init(cx).avatar_for(url.as_deref(), window, cx);
 
         let mut stack = div()
             .flex()
@@ -936,6 +939,7 @@ impl SettingsDialogView {
                     .border_1()
                     .border_color(hairline)
                     .child(render_avatar_badge(
+                        photo,
                         &display_name,
                         &did,
                         theme.tokens.control.avatar.lg,
@@ -1297,7 +1301,7 @@ impl SettingsDialogView {
 }
 
 impl Render for SettingsDialogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -1315,7 +1319,7 @@ impl Render for SettingsDialogView {
         let panel_body: gpui::AnyElement = match self.active_tab {
             SettingsTab::Appearance => self.render_appearance_tab(cx).into_any_element(),
             SettingsTab::Notifications => self.render_notifications_tab(cx).into_any_element(),
-            SettingsTab::Account => self.render_account_tab(cx).into_any_element(),
+            SettingsTab::Account => self.render_account_tab(window, cx).into_any_element(),
             SettingsTab::Shortcuts => self.render_shortcuts_tab(cx).into_any_element(),
         };
 

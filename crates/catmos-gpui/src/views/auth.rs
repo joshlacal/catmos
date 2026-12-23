@@ -567,7 +567,7 @@ impl Render for AuthScreen {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .child(catmos_icon(CatmosIcon::Catbird, 13.0, c.accent_text))
+                                    .child(catbird_brand_mark(14.0, false))
                                     .child("AT Protocol"),
                             ),
                     )

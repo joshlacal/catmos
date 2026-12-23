@@ -1,0 +1,65 @@
+# Catmos desktop visual review · 23 December 2026
+
+This pass brings the tighter conversation from study 2 into the existing Mac window. It keeps the 292 pt sidebar, translucent surfaces and 15 pt message text. Each incoming group of messages has one name above the first bubble, with a portrait beside it. The running app fits the same four messages into 340 pt, freeing 261.5 pt for earlier history. Use the Names page of the comparison to check a group, a quoted reply and a direct conversation together.
+
+## Evidence and scale
+
+The review uses the native Rust desktop app with its offline fixture. Local evidence paths below are relative to `~/Documents/Codex/2026-12-23/catmos-design/native/`. The design brief is `../hybrid/Catmos-hybrid.md` with the additional requirement that sender names sit outside the bubbles.
+
+| Evidence | File | Pixels | Scale at a 1200 × 800 pt window |
+| --- | --- | --- | --- |
+| Approved visual reference with name placement | `target.png` | 1536 × 1024 | 1.28 px/pt |
+| Previous native app at `6680b282` | `iterations/baseline.png` | 2400 × 1600 | 2 px/pt |
+| Final native app | `workspace-dim.png` | 2400 × 1600 | 2 px/pt |
+
+The primary view is Catbird Lounge in Dim with the default Catbird accent, the conversation list visible, Details closed and the thread at the bottom. The renderer uses logical points. For a common coordinate system equivalent to 1200 × 800 CSS pixels, divide the reference coordinates by 1.28 and native coordinates by 2. This is an AppKit window with GPUI rendering. There is no browser or CSS layout. Some secondary captures include an extra point of window height. Exact pixel dimensions and checksums are in `verified.txt`.
+
+- `reference-check.pdf` page 1 compares the full windows at the same scale. Page 2 aligns crops of the same messages, including the sender line, link, reactions, outgoing timestamp and voice note.
+- `Catmos-before-and-after.pdf` lets the reader switch between native builds and inspect Names, Details, Narrow, Light and True Black. The Names page is also available as `Catmos-names.png`.
+- `measure.py` reads the native captures. `measurements.json` records the distance from the center of the Today divider to the bottom of Bob’s voice note. Extra demo history above Today is excluded.
+
+| Native measurement | Before | After |
+| --- | ---: | ---: |
+| Four messages under Today | 601.5 pt | 340 pt |
+| Alice’s one-line follow-up | 65.5 pt | 30 pt |
+| Default sidebar width | 292 pt | 292 pt |
+
+The four-message sample is 43.5% shorter. The reference estimated about 331 pt. The extra 9 pt preserves readable spacing around the names, preview and controls. Consecutive bubbles from one sender are 4 pt apart. A new group has 10 pt of separation. The reply arrow and author sit above the bubble while the excerpt stays clickable inside. The direct conversation uses its header to identify the other person.
+
+## Comparison history
+
+| Finding | Change | Post-fix evidence |
+| --- | --- | --- |
+| The original link duplicated its address. Separate status rows, large insets and a wrapped voice player left little room for history in `iterations/baseline.png`. | Align timestamps and receipts with the message where they fit. Show a matching trailing URL once in a titled preview, preserve the original for copying and keep playback controls together. | `workspace-dim.png`, `reference-check.pdf` page 2 |
+| The first compact pass in `iterations/first.png` still used initials and thin demo history. Group and reply attribution needed separate checks. | Use available portraits with initials as fallback. Seed previous messages, a quoted exchange and a direct conversation. Keep sender and quoted author above the bubble. | `workspace-dim.png`, `reply-thread.png`, `direct.png`, `back-to-lounge.png` |
+| The bright outgoing fill and colored text needed more contrast across themes. | Adjust both gradient ends, incoming links and the encryption label. Test those color pairs at 4.5:1 or better across all seven accents and three appearances. | `workspace-light.png`, `workspace-black.png`, `workspace-sunrise.png`, theme tests |
+| Opening Details at 720 × 520 pt shortened the room title and collapsed the security section in `iterations/detailsmin.png`. The app title was clipped at the intermediate width in `iterations/split.png`. | Keep at least 400 pt for chat. Let Details take the sidebar’s place when needed. Preserve scrollable sections, simplify the compact header and show the sidebar again when space allows. | `details-minimum.png`, `narrow-sidebar.png`, `split-light.png` at 960 × 660 pt, `details-dim.png` |
+| A side action bar competed with message content at minimum width. | Open actions below the selected message and keep reactions and the reply draft accessible. | `narrow-menu.png`, `narrow-reactions.png`, `narrow-reply.png` |
+| Search used initials for rooms with available artwork in `iterations/search-initials.png`. | Reuse the same cached pictures and fallback as the sidebar. | `search.png` shows matching portraits and the Release Ops initials. |
+
+No unresolved high or medium priority visual findings remain in the reviewed states. The sign-in, welcome, settings and backup screens are captured in `auth.png`, `welcome.png`, `settings.png` and `backup.png`.
+
+## Artwork
+
+The Catbird artwork comes from the main branch’s `Catbird/Resources/AppIcon.icon` at Catbird change `24b0715f0`. The desktop assets include two WebP portrait sizes, four PNGs, ten macOS icon renditions and seven Windows icon sizes. The seven generated demo images in `crates/catmos-gpui/assets/demo/` only illustrate offline fixtures. Normal conversations use their own available images or initials.
+
+## Reproduce and verify
+
+From this repository with the shared build coordinator identity set, use the pinned Rust toolchain.
+
+```sh
+export PATH="$(dirname "$(rustup which rustc)"):$PATH"
+export CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_NO_PKG=1
+~/.cargo/bin/ctl run --slot cargo -- cargo fmt --all -- --check
+~/.cargo/bin/ctl run --slot cargo -- cargo clippy --locked --workspace --all-targets -- -D warnings
+~/.cargo/bin/ctl run --slot cargo -- cargo test --locked -p catmos-desktop-core -p catmos-gpui
+~/.cargo/bin/ctl run --slot cargo -- cargo run --locked -p catmos-gpui -- --demo
+```
+
+Select Film Club to check a quoted reply, Alice to check direct messages, then Catbird Lounge to check grouping. Open search and compare the portraits. Open Details, narrow the window, hover the voice note and open its actions. The reaction picker and Reply each have a separate capture. To start directly at minimum size, set `CATMOS_GPUI_DEMO_SCREEN=inspector` and `CATMOS_GPUI_DEMO_SIZE=720x520` on the demo command. Use `CATMOS_GPUI_DEMO_THEME=light` or `true_black` to compare appearances.
+
+The format check and workspace Clippy passed. All 51 desktop-core tests, 78 GPUI library tests and 9 integration tests passed. The headless tests in [integration_headless.rs](crates/catmos-gpui/tests/integration_headless.rs) check label and bubble bounds, grouping, conversation switching, long content, delivery failure, a growing draft and voice controls with a synthetic clip. The final debug build and the copy used for all 19 Retina captures have matching SHA-256 hashes. The capture logs contain no panic or error entries.
+
+The existing Apple debug linker warning about the size of `__eh_frame` appeared on both builds. This review covers the offline macOS demo. Live profile downloads, signed-in messaging, installers and other operating systems were outside the review.
+
+final result: passed

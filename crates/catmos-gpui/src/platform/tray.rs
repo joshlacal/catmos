@@ -121,13 +121,19 @@ pub fn format_tray_tooltip(count: u32) -> String {
 pub fn render_tray_icon_rgba(unread_count: u32) -> (Vec<u8>, u32, u32) {
     let w = TRAY_ICON_DIM;
     let h = TRAY_ICON_DIM;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-
-    // Catbird brand primary blue (#2563EB) rounded speech/shield glyph with crisp white interior.
-    let cx = 15.5_f32;
-    let cy = 16.0_f32;
-    let outer_r = 12.5_f32;
-    let inner_r = 6.5_f32;
+    // Reuse the packaged mark. Only the unread overlay changes at runtime.
+    static PORTRAIT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let mut rgba = PORTRAIT
+        .get_or_init(|| {
+            let image = image::load_from_memory(include_bytes!("../../assets/icons/32x32.png"))
+                .expect("bundled tray portrait is a valid PNG");
+            assert_eq!((image.width(), image.height()), (w, h));
+            image.to_rgba8().into_raw()
+        })
+        .clone();
+    if unread_count == 0 {
+        return (rgba, w, h);
+    }
 
     // Unread notification dot centered at top-right (24.5, 7.5), radius 5.5 px.
     let dot_cx = 24.5_f32;
@@ -139,35 +145,13 @@ pub fn render_tray_icon_rgba(unread_count: u32) -> (Vec<u8>, u32, u32) {
         for x in 0..w {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            let dx = fx - cx;
-            let dy = fy - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            let mut px = [0u8, 0u8, 0u8, 0u8];
-            if dist <= outer_r {
-                // Brand blue ring with white core for visibility on light & dark panels.
-                if dist <= inner_r {
-                    px = [255, 255, 255, 255];
-                } else {
-                    px = [37, 99, 235, 255];
-                }
-            }
-
-            if unread_count > 0 {
-                let ddx = fx - dot_cx;
-                let ddy = fy - dot_cy;
-                let ddist = (ddx * ddx + ddy * ddy).sqrt();
-                if ddist <= dot_r {
-                    // Semantic danger red (#EF4444) unread badge dot.
-                    px = [239, 68, 68, 255];
-                } else if ddist <= dot_ring_r && px[3] > 0 {
-                    // Clean white halo separating the badge dot from the main icon.
-                    px = [255, 255, 255, 255];
-                }
-            }
-
             let idx = ((y * w + x) * 4) as usize;
-            rgba[idx..idx + 4].copy_from_slice(&px);
+            let dist = (fx - dot_cx).hypot(fy - dot_cy);
+            if dist <= dot_r {
+                rgba[idx..idx + 4].copy_from_slice(&[239, 68, 68, 255]);
+            } else if dist <= dot_ring_r && rgba[idx + 3] > 0 {
+                rgba[idx..idx + 4].copy_from_slice(&[255; 4]);
+            }
         }
     }
 
@@ -203,9 +187,7 @@ fn build_native_tray_icon() -> Result<Option<(TrayIcon, Menu)>, String> {
     // On macOS, `muda::Menu::new()` panics if called off the main thread, whereas
     // `TrayIconBuilder::build()` returns `Err(Error::NotMainThread)`. Build the tray icon first on
     // macOS so off-main-thread callers fail cleanly without panicking, then attach the menu.
-    // Use full-color `with_icon` across all 3 OSes so the Catbird brand blue ring + white core
-    // renders identically (AppKit template mode paints solely from alpha and would flatten the
-    // filled white core into a solid disc).
+    // Preserve the portrait and unread dot. Template rendering only uses alpha.
     #[cfg(target_os = "macos")]
     {
         let tray = TrayIconBuilder::new()

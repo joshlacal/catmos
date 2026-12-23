@@ -23,6 +23,7 @@ use crate::state::conversations::extract_message_preview;
 use crate::state::messages::load_conversation_messages;
 use crate::state::ui::{ActiveModal, SettingsTab};
 use crate::theme::CatbirdTheme;
+use crate::views::chat::{ChatImageCache, sidebar::dm_peer_did};
 use crate::views::panels::{
     ConditionalStyleExt, is_same_account_did, modal_backdrop_color, normalize_did,
     render_avatar_badge, render_icon_close_button, render_keycap, short_did, with_alpha,
@@ -96,6 +97,7 @@ pub enum CommandPaletteItem {
         subtitle: String,
         is_group: bool,
         avatar_seed: String,
+        avatar_url: Option<String>,
     },
     Message {
         hit: SearchHit,
@@ -293,12 +295,19 @@ impl CommandPaletteView {
                     preview
                 }
             };
+            let peer = dm_peer_did(&convo, stores.auth.read(cx).current_did());
+            let avatar_seed = peer.unwrap_or(&convo.id).to_owned();
+            let avatar_url = peer
+                .and_then(|did| profiles.get(did))
+                .and_then(|profile| profile.avatar.clone())
+                .or(convo.avatar_data_url);
             out.push(CommandPaletteItem::Conversation {
-                id: convo.id.clone(),
+                id: convo.id,
                 title,
                 subtitle,
                 is_group: convo.is_group,
-                avatar_seed: convo.id.clone(),
+                avatar_seed,
+                avatar_url,
             });
             if out.len() >= max_convos {
                 break;
@@ -520,7 +529,7 @@ impl CommandPaletteView {
 }
 
 impl Render for CommandPaletteView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -529,7 +538,8 @@ impl Render for CommandPaletteView {
         let active_glass = theme.active_row_glass();
         let query = self.query(cx);
         let items = self.items(cx);
-        let prefs = AppStores::global(cx).prefs.read(cx);
+        let prefs = AppStores::global(cx).prefs.clone();
+        let avatars = ChatImageCache::global_or_init(cx);
         let active_idx = if items.is_empty() {
             0
         } else {
@@ -648,9 +658,11 @@ impl Render for CommandPaletteView {
                         subtitle,
                         is_group,
                         avatar_seed,
+                        avatar_url,
                     } => {
-                        let is_pinned = prefs.is_pinned(id);
-                        let is_muted = prefs.is_muted(id);
+                        let is_pinned = prefs.read(cx).is_pinned(id);
+                        let is_muted = prefs.read(cx).is_muted(id);
+                        let photo = avatars.avatar_for(avatar_url.as_deref(), window, cx);
                         div()
                             .id(SharedString::from(format!("palette-row-{idx}")))
                             .flex()
@@ -668,6 +680,7 @@ impl Render for CommandPaletteView {
                                 this.activate_index(idx, cx);
                             }))
                             .child(render_avatar_badge(
+                                photo,
                                 title,
                                 avatar_seed,
                                 theme.tokens.control.avatar.sm,

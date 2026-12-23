@@ -17,7 +17,7 @@ use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
-    ChatImageCache, format_timestamp_ms, render_avatar_badge, validate_avatar_url, with_alpha,
+    ChatImageCache, format_timestamp_ms, render_avatar_badge, with_alpha,
 };
 use crate::views::chat::sidebar::{dm_peer_did, resolve_conversation_title};
 
@@ -725,7 +725,7 @@ impl ChatHeaderView {
 }
 
 impl Render for ChatHeaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -734,12 +734,13 @@ impl Render for ChatHeaderView {
         let active_glass = theme.active_row_glass();
         let stores = AppStores::global(cx);
         let selected = stores.conversations.read(cx).selected().cloned();
-        let (sidebar_open, inspector_open) = {
-            let ui = stores.ui.read(cx);
-            (ui.sidebar_open, ui.inspector_open)
-        };
+        let ui = stores.ui.read(cx);
+        let layout = ui.chat_layout(window.viewport_size().width.into(), selected.is_some());
+        let sidebar_open = layout.sidebar > 0.0;
+        let inspector_open = layout.inspector > 0.0;
+        let compact_header = layout.conversation < 500.0;
         let left_padding = if !sidebar_open && cfg!(target_os = "macos") {
-            px(80.0)
+            px(84.0)
         } else {
             theme.space_4()
         };
@@ -752,7 +753,7 @@ impl Render for ChatHeaderView {
                 .items_center()
                 .gap(theme.space_2())
                 .w_full()
-                .h(px(52.0))
+                .h(theme.chat_bar_height())
                 .flex_shrink_0()
                 .pl(left_padding)
                 .pr(theme.space_4())
@@ -811,11 +812,15 @@ impl Render for ChatHeaderView {
         let title = resolve_conversation_title(&convo, cx);
         let peer = dm_peer_did(&convo, own_did);
         let peer_profile = peer.and_then(|did| stores.profiles.read(cx).get(did).cloned());
-        let avatar_img = peer_profile
-            .as_ref()
-            .and_then(|p| p.avatar.as_deref())
-            .and_then(validate_avatar_url)
-            .and_then(|u| self.media_cache.get_avatar(&u));
+        let has_quarantine = stores.quarantine.read(cx).get(&convo.id).is_some();
+        let avatar_img = self.media_cache.avatar_for(
+            peer_profile
+                .as_ref()
+                .and_then(|p| p.avatar.as_deref())
+                .or(convo.avatar_data_url.as_deref()),
+            window,
+            cx,
+        );
 
         let subtitle = if convo.is_group {
             let count = convo.members.len();
@@ -843,7 +848,6 @@ impl Render for ChatHeaderView {
             },
         );
         let seed = peer.unwrap_or(&convo.id);
-        let has_quarantine = stores.quarantine.read(cx).get(&convo.id).is_some();
 
         div()
             .id(SharedString::from(format!("chat-header-{}", convo.id)))
@@ -857,11 +861,19 @@ impl Render for ChatHeaderView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.space_3())
+                    .gap(if compact_header {
+                        px(4.0)
+                    } else {
+                        theme.space_3()
+                    })
                     .w_full()
-                    .h(px(52.0))
+                    .h(theme.chat_bar_height())
                     .pl(left_padding)
-                    .pr(theme.space_3())
+                    .pr(if compact_header {
+                        px(6.0)
+                    } else {
+                        theme.space_3()
+                    })
                     .bg(theme.glass_header_bg())
                     .border_b_1()
                     .border_color(hairline)
@@ -877,8 +889,14 @@ impl Render for ChatHeaderView {
                                 .w(min_h)
                                 .h(min_h)
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.toggle_sidebar(cx);
+                                .on_click(cx.listener(|_, _ev, window, cx| {
+                                    let ui = AppStores::global(cx).ui.clone();
+                                    ui.update(cx, |u, cx| {
+                                        u.toggle_chat_sidebar(
+                                            window.viewport_size().width.into(),
+                                            cx,
+                                        )
+                                    });
                                 }))
                                 .child(
                                     div()
@@ -904,13 +922,13 @@ impl Render for ChatHeaderView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(if compact_header { px(6.0) } else { px(10.0) })
                             .min_w_0()
                             .child(render_avatar_badge(
                                 avatar_img,
                                 &title,
                                 seed,
-                                theme.tokens.control.avatar.sm,
+                                if compact_header { 30.0 } else { 36.0 },
                                 &theme,
                             ))
                             .child(
@@ -924,7 +942,8 @@ impl Render for ChatHeaderView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(15.0))
+                                            .text_size(px(16.0))
+                                            .line_height(px(20.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(title),
@@ -934,7 +953,8 @@ impl Render for ChatHeaderView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
                                             .text_color(c.text_secondary)
                                             .child(subtitle),
                                     ),
@@ -946,7 +966,7 @@ impl Render for ChatHeaderView {
                             .id("chat-header-drag-spacer")
                             .window_control_area(WindowControlArea::Drag)
                             .flex_1()
-                            .min_w(px(16.0))
+                            .min_w(if compact_header { px(4.0) } else { px(16.0) })
                             .h_full(),
                     )
                     .child(
@@ -975,7 +995,7 @@ impl Render for ChatHeaderView {
                                         13.0,
                                         c.encryption_shield,
                                     ))
-                                    .child("Encrypted"),
+                                    .when(!compact_header, |el| el.child("Encrypted")),
                             )
                             .child(
                                 div()
