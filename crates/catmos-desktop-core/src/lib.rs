@@ -14,6 +14,7 @@ pub mod mls;
 pub(crate) mod native_archive_auth;
 pub mod native_keyring;
 pub mod prefs;
+pub mod realtime;
 pub mod recovery;
 pub mod service;
 pub mod types;
@@ -22,9 +23,13 @@ pub use catbird_mls;
 pub use events::{DesktopEvent, platform_change_kind};
 pub use mls::{
     DesktopChangeObserver, DesktopKeyStore, DesktopMlsManager, DesktopTransport,
-    LabyrinthArchiveRestoreSummary,
+    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary,
 };
 pub use prefs::{DesktopPreferences, PrefsStore};
+pub use realtime::{
+    EventStreamItem, RealtimeReconnectBackoff, RealtimeStreamController,
+    RealtimeSubscriptionTicket, TypingThrottle, TypingTracker, recv_event_or_resync,
+};
 pub use service::{
     BrowserOpener, DesktopEngine, DesktopResult, SystemBrowserOpener, resolve_data_dir,
 };

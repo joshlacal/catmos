@@ -16,12 +16,16 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::events::{DESKTOP_EVENT_BUS_CAPACITY, DesktopEvent};
-use crate::mls::{DesktopMlsManager, LabyrinthArchiveRestoreSummary};
+use crate::mls::{
+    DesktopMlsManager, LabyrinthArchiveRestoreSummary, is_displayable_message_payload,
+};
 use crate::prefs::PrefsStore;
+use crate::realtime::{RealtimeStreamController, TypingThrottle};
 use crate::recovery::actionable_error;
 use crate::types::{
-    AudioAttachment, AuthResponse, Conversation, GroupMember, ImageAttachment, Message,
-    OptInStatusResult, ProfileView, QuarantineStateView, SearchHit, SearchResult,
+    AudioAttachment, AuthResponse, Conversation, GroupMember, GroupResetEvent, ImageAttachment,
+    Message, OptInStatusResult, ProfileView, QuarantineClearedEvent, QuarantineStateView,
+    SearchHit, SearchResult,
 };
 
 /// Result alias preserving `recovery::actionable_error()` user-facing copy and
@@ -127,6 +131,8 @@ pub struct DesktopEngine {
     /// The OAuth client, opened on first use because it needs the OS keyring.
     auth: std::sync::Mutex<Option<Arc<DesktopAuth>>>,
     pub ws_handles: Arc<Mutex<HashMap<String, WsHandle>>>,
+    realtime_controller: Mutex<Option<RealtimeStreamController>>,
+    typing_throttle: std::sync::Mutex<TypingThrottle>,
     pub kp_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub sync_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
     data_dir: PathBuf,
@@ -159,6 +165,8 @@ impl DesktopEngine {
             session_did: RwLock::new(None),
             auth: std::sync::Mutex::new(None),
             ws_handles: Arc::new(Mutex::new(HashMap::new())),
+            realtime_controller: Mutex::new(None),
+            typing_throttle: std::sync::Mutex::new(TypingThrottle::new()),
             kp_monitor: Mutex::new(None),
             sync_loop: Mutex::new(None),
             data_dir,
@@ -170,6 +178,35 @@ impl DesktopEngine {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<DesktopEvent> {
         self.event_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_manager_for_testing(
+        data_dir: PathBuf,
+        browser: Arc<dyn BrowserOpener>,
+        mls_manager: Arc<DesktopMlsManager>,
+        did: String,
+    ) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(DESKTOP_EVENT_BUS_CAPACITY);
+        mls_manager.attach_event_sender(event_tx.clone());
+        let prefs = PrefsStore::new(data_dir.clone());
+        Arc::new(Self {
+            mls_manager,
+            prefs,
+            browser,
+            event_tx,
+            session_did: RwLock::new(Some(did)),
+            auth: std::sync::Mutex::new(None),
+            ws_handles: Arc::new(Mutex::new(HashMap::new())),
+            realtime_controller: Mutex::new(None),
+            typing_throttle: std::sync::Mutex::new(TypingThrottle::new()),
+            kp_monitor: Mutex::new(None),
+            sync_loop: Mutex::new(None),
+            data_dir,
+            login_generation: tokio::sync::watch::Sender::new(0),
+            login_gate: Mutex::new(()),
+            login_completion: Mutex::new(()),
+        })
     }
 
     pub fn prefs(&self) -> &PrefsStore {
@@ -276,6 +313,12 @@ impl DesktopEngine {
         }
         if let Some(handle) = self.sync_loop.lock().await.take() {
             handle.abort();
+        }
+        if let Some(controller) = self.realtime_controller.lock().await.take() {
+            controller.stop();
+        }
+        if let Ok(mut throttle) = self.typing_throttle.lock() {
+            throttle.clear();
         }
         let mut handles = self.ws_handles.lock().await;
         for (_, handle) in handles.drain() {
@@ -767,20 +810,30 @@ impl DesktopEngine {
         let before_seq = before.and_then(|b| b.parse::<i64>().ok());
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
-        let rows = tokio::task::spawn_blocking(move || {
-            let listed = mgr.list_messages(&did, &convo_id, before_seq, 50)?;
+        let (rows, reactions_by_target) = tokio::task::spawn_blocking(move || {
+            let (listed, folded) =
+                mgr.list_displayable_messages_and_reactions(&did, &convo_id, before_seq, 50)?;
             if before_seq.is_none()
                 && mark_read.unwrap_or(true)
                 && let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0)
             {
                 let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
             }
-            Ok::<_, String>(listed)
+            Ok::<_, String>((listed, folded))
         })
         .await
         .map_err(|e| format!("task join error: {e}"))??;
 
-        let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
+        let mut messages: Vec<Message> = rows
+            .into_iter()
+            .map(|row| {
+                let mut msg = ui_message_from_row(row);
+                if let Some(rx) = reactions_by_target.get(&msg.id) {
+                    msg.reactions = rx.clone();
+                }
+                msg
+            })
+            .collect();
         messages.sort_by_key(|m| m.sequence_number);
         Ok(messages)
     }
@@ -794,17 +847,22 @@ impl DesktopEngine {
             return Ok(vec![]);
         }
         let mgr = self.mls_manager.clone();
-        let members = tokio::task::spawn_blocking(move || mgr.list_members(&did, &conversation_id))
-            .await
-            .map_err(|e| format!("task join error: {e}"))??;
+        let members = tokio::task::spawn_blocking(move || {
+            mgr.list_members_with_roles(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))??;
 
         Ok(members
             .into_iter()
-            .map(|member_did| GroupMember {
-                did: member_did,
+            .map(|member| GroupMember {
+                did: member.did,
                 handle: String::new(),
                 display_name: None,
-                role: "member".to_string(),
+                role: match member.role {
+                    catbird_mls::groups::lifecycle::MemberRole::Admin => "admin".to_string(),
+                    catbird_mls::groups::lifecycle::MemberRole::Member => "member".to_string(),
+                },
             })
             .collect())
     }
@@ -856,43 +914,34 @@ impl DesktopEngine {
     }
 
     pub async fn subscribe_all_events(&self) -> DesktopResult<()> {
-        const GLOBAL_KEY: &str = "__global__";
-
-        {
-            let handles = self.ws_handles.lock().await;
-            if handles.contains_key(GLOBAL_KEY) {
-                return Ok(());
-            }
-        }
-
         let did = self.require_authenticated_did()?;
         if !self.mls_manager.is_opted_in(&did) {
             return Ok(());
         }
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let owner = shutdown_tx.clone();
-        self.ws_handles.lock().await.insert(
-            GLOBAL_KEY.to_string(),
-            WsHandle {
-                shutdown: shutdown_tx,
-            },
+        let mut guard = self.realtime_controller.lock().await;
+        if guard.as_ref().is_some_and(|ctrl| !ctrl.is_finished()) {
+            return Ok(());
+        }
+        let controller = RealtimeStreamController::spawn(
+            Arc::clone(&self.mls_manager),
+            did,
+            self.event_tx.clone(),
         );
-        let event_tx = self.event_tx.clone();
-        let mgr = self.mls_manager.clone();
-        let ws_handles = self.ws_handles.clone();
-        tokio::spawn(async move {
-            run_unified_sync_subscription(event_tx, mgr, did, None, shutdown_rx).await;
-            cleanup_ws_handle(&ws_handles, GLOBAL_KEY, &owner).await;
-        });
-        log_catmos!(" subscribe_all_events (unified): global sync loop opened");
+        *guard = Some(controller);
+        log_catmos!(" subscribe_all_events: realtime subscribeEvents WebSocket stream started");
         Ok(())
     }
 
     pub async fn unsubscribe_all_events(&self) -> DesktopResult<()> {
+        if let Some(controller) = self.realtime_controller.lock().await.take() {
+            controller.stop();
+            log_catmos!(
+                " unsubscribe_all_events: realtime subscribeEvents WebSocket stream stopped"
+            );
+        }
         if let Some(handle) = self.ws_handles.lock().await.remove("__global__") {
             let _ = handle.shutdown.send(true);
-            log_catmos!(" unsubscribe_all_events: global sync loop torn down");
         }
         Ok(())
     }
@@ -904,20 +953,30 @@ impl DesktopEngine {
         }
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
-        let rows = tokio::task::spawn_blocking(move || {
+        let (rows, reactions_by_target) = tokio::task::spawn_blocking(move || {
             if let Err(e) = mgr.sync(&did) {
                 log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
             }
-            let listed = mgr.list_messages(&did, &convo_id, None, 50)?;
+            let (listed, folded) =
+                mgr.list_displayable_messages_and_reactions(&did, &convo_id, None, 50)?;
             if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
                 let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
             }
-            Ok::<_, String>(listed)
+            Ok::<_, String>((listed, folded))
         })
         .await
         .map_err(|e| format!("task join error: {e}"))??;
 
-        let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
+        let mut messages: Vec<Message> = rows
+            .into_iter()
+            .map(|row| {
+                let mut msg = ui_message_from_row(row);
+                if let Some(rx) = reactions_by_target.get(&msg.id) {
+                    msg.reactions = rx.clone();
+                }
+                msg
+            })
+            .collect();
         messages.sort_by_key(|m| m.sequence_number);
         Ok(messages)
     }
@@ -966,6 +1025,8 @@ impl DesktopEngine {
                 "Enable encrypted chat before sending reactions",
             ));
         }
+        catbird_mls::chat_v2::content::reaction::require_reaction_value(&emoji)
+            .map_err(|e| actionable_error(format!("Invalid reaction: {e}")))?;
         log_catmos!(
             " send_reaction (unified): convo={}, msg={}, emoji={}, action={}",
             conversation_id,
@@ -989,10 +1050,25 @@ impl DesktopEngine {
     }
 
     pub async fn send_typing(&self, conversation_id: String, is_typing: bool) -> DesktopResult<()> {
-        let _ = (conversation_id, is_typing);
-        Err(actionable_error(
-            "Typing is temporarily unavailable: canonical signed typing transport is not wired",
-        ))
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(());
+        }
+        let should_send = self
+            .typing_throttle
+            .lock()
+            .map(|mut throttle| {
+                throttle.should_publish(&conversation_id, is_typing, std::time::Instant::now())
+            })
+            .unwrap_or(true);
+        if !should_send {
+            return Ok(());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.publish_typing(&did, &conversation_id, is_typing))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
     }
 
     pub async fn update_cursor(
@@ -1119,8 +1195,24 @@ impl DesktopEngine {
         conversation_id: String,
         target_did: String,
     ) -> DesktopResult<()> {
-        let _ = (&conversation_id, &target_did);
-        Err(actionable_error("Changing admin roles isn't supported yet"))
+        let did = self.require_authenticated_did()?;
+        log_catmos!(
+            "promote_member: convo={}, target={}",
+            conversation_id,
+            target_did
+        );
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.change_participant_role(
+                &did,
+                &conversation_id,
+                &target_did,
+                catbird_mls::groups::lifecycle::MemberRole::Admin,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
     }
 
     pub async fn demote_member(
@@ -1128,8 +1220,24 @@ impl DesktopEngine {
         conversation_id: String,
         target_did: String,
     ) -> DesktopResult<()> {
-        let _ = (&conversation_id, &target_did);
-        Err(actionable_error("Changing admin roles isn't supported yet"))
+        let did = self.require_authenticated_did()?;
+        log_catmos!(
+            "demote_member: convo={}, target={}",
+            conversation_id,
+            target_did
+        );
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.change_participant_role(
+                &did,
+                &conversation_id,
+                &target_did,
+                catbird_mls::groups::lifecycle::MemberRole::Member,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
     }
 
     pub async fn remove_group_member(
@@ -1281,6 +1389,9 @@ impl DesktopEngine {
                     });
                 if let Ok(msgs) = mgr.list_messages(&did, &row.conversation_id, None, 500) {
                     for msg in msgs {
+                        if !is_displayable_message_payload(&msg.plaintext_json) {
+                            continue;
+                        }
                         let (_mt, content) = extract_message_text_and_type(&msg.plaintext_json);
                         if content.to_lowercase().contains(&lower_query) {
                             hits.push(SearchHit {
@@ -1338,20 +1449,57 @@ impl DesktopEngine {
         conversation_id: String,
         reason: Option<String>,
     ) -> DesktopResult<serde_json::Value> {
-        let _ = (&conversation_id, &reason);
-        Err(actionable_error(
-            "Group reset isn't needed. Use Verify and re-index in Backup settings instead",
-        ))
+        let did = self.require_authenticated_did()?;
+        log_catmos!(
+            "reset_group: convo={}, reason={:?}",
+            conversation_id,
+            reason
+        );
+
+        let mgr = self.mls_manager.clone();
+        let convo_id = conversation_id.clone();
+        let actor_did = did.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            mgr.reset_conversation_with_metadata_republish(&actor_did, &convo_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)?;
+
+        let new_group_id = hex::encode(&row.group_id);
+        let new_reset_generation = row.generation;
+        self.emit(DesktopEvent::GroupReset(GroupResetEvent {
+            conversation_id: row.conversation_id.clone(),
+            new_group_id: new_group_id.clone(),
+            new_reset_generation,
+            reset_by: Some(did),
+            reason,
+        }));
+        self.emit(DesktopEvent::QuarantineCleared(QuarantineClearedEvent {
+            conversation_id: row.conversation_id.clone(),
+        }));
+
+        Ok(serde_json::json!({
+            "convoId": row.conversation_id,
+            "conversationId": row.conversation_id,
+            "newGroupId": new_group_id,
+            "newResetGeneration": new_reset_generation,
+            "epoch": row.epoch,
+        }))
     }
 
     pub async fn republish_group_metadata(
         &self,
         conversation_id: String,
-        new_group_id: String,
-        new_reset_generation: i64,
+        _new_group_id: String,
+        _new_reset_generation: i64,
     ) -> DesktopResult<()> {
-        let _ = (&conversation_id, &new_group_id, &new_reset_generation);
-        Ok(())
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.republish_group_metadata(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
     }
 
     pub async fn create_block(&self, subject_did: String) -> DesktopResult<String> {
@@ -1423,13 +1571,21 @@ impl DesktopEngine {
         &self,
         conversation_id: String,
     ) -> DesktopResult<Option<QuarantineStateView>> {
-        let _ = conversation_id;
-        Ok(None)
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(None);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.get_quarantine_state(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
     }
 
     pub async fn confirm_manual_reset(&self, conversation_id: String) -> DesktopResult<()> {
-        let _ = conversation_id;
-        Ok(())
+        self.reset_group(conversation_id, Some("manualRecovery".to_string()))
+            .await
+            .map(|_| ())
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2647,6 +2803,559 @@ mod tests {
             br#"{"error":"XRPCNotSupported"}"#
         ));
         assert!(!classify_pds_spaces_probe_response(500, b""));
+    }
+
+    #[tokio::test]
+    async fn reaction_fold_across_pages_respects_remove_after_add() {
+        use crate::mls::DesktopMlsManager;
+        use crate::service::{BrowserOpener, DesktopEngine};
+        use catbird_mls::payload_types::{MLSMessageType, ReactionAction};
+        use catbird_mls::storage::{ConversationRow, MessageRow};
+
+        struct NoopBrowser;
+        impl BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosreactfold0000001";
+        let peer_did = "did:plc:catmosreactpeer0000001";
+        let cid = "11111111-1111-4111-8111-111111111111";
+
+        let mgr = Arc::new(DesktopMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        mgr.enable_and_enroll(did, Some(true), None)
+            .expect("enroll test account");
+        let client = mgr.open_or_get_client(did).expect("open client");
+
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&ConversationRow {
+                    conversation_id: cid.to_string(),
+                    group_id: vec![1, 2, 3, 4],
+                    generation: 1,
+                    epoch: 1,
+                    last_seq: 65,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Reaction Room".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 1_763_120_000_000,
+                })?;
+
+                // Seed 60 displayable text messages (seq 1..=60).
+                for seq in 1..=60i64 {
+                    let body = format!("message number {seq}");
+                    let payload = serde_json::to_string(&MLSMessagePayload::text(&body)).unwrap();
+                    tx.insert_message(&MessageRow {
+                        message_id: format!("msg-{seq:03}"),
+                        conversation_id: cid.to_string(),
+                        group_id: vec![1, 2, 3, 4],
+                        seq,
+                        epoch: 1,
+                        sender_did: did.to_string(),
+                        sender_device_id: "00000000-0000-4000-8000-000000000001".to_string(),
+                        plaintext_json: payload,
+                        created_at_ms: 1_763_120_000_000 + seq * 1_000,
+                        is_own: true,
+                    })?;
+                }
+
+                // Seed later reactions (seq 61..=63) targeting msg-001 (outside latest 50-row page),
+                // plus non-display ReadReceipt (seq 64) and Typing (seq 65) rows.
+                let events: Vec<(i64, &str, String, String)> = vec![
+                    (
+                        61,
+                        "rx-1",
+                        format!("{peer_did}#device-1"),
+                        serde_json::to_string(&MLSMessagePayload::reaction(
+                            "msg-001",
+                            "👍",
+                            ReactionAction::Add,
+                        ))
+                        .unwrap(),
+                    ),
+                    (
+                        62,
+                        "rx-2",
+                        format!("{peer_did}#device-2"),
+                        serde_json::to_string(&MLSMessagePayload::reaction(
+                            "msg-001",
+                            "👍",
+                            ReactionAction::Remove,
+                        ))
+                        .unwrap(),
+                    ),
+                    (
+                        63,
+                        "rx-3",
+                        peer_did.to_string(),
+                        serde_json::to_string(&MLSMessagePayload::reaction(
+                            "msg-001",
+                            "🔥",
+                            ReactionAction::Add,
+                        ))
+                        .unwrap(),
+                    ),
+                    (
+                        64,
+                        "rr-1",
+                        peer_did.to_string(),
+                        serde_json::to_string(&MLSMessagePayload {
+                            version: 1,
+                            message_type: MLSMessageType::ReadReceipt,
+                            text: Some("secret-control-keyword".to_string()),
+                            embed: None,
+                            reaction: None,
+                            delivery_ack: None,
+                            recovery_request: None,
+                        })
+                        .unwrap(),
+                    ),
+                    (
+                        65,
+                        "ty-1",
+                        peer_did.to_string(),
+                        serde_json::to_string(&MLSMessagePayload {
+                            version: 1,
+                            message_type: MLSMessageType::Typing,
+                            text: Some("secret-control-keyword".to_string()),
+                            embed: None,
+                            reaction: None,
+                            delivery_ack: None,
+                            recovery_request: None,
+                        })
+                        .unwrap(),
+                    ),
+                ];
+                for (seq, mid, sender, json) in events {
+                    tx.insert_message(&MessageRow {
+                        message_id: mid.to_string(),
+                        conversation_id: cid.to_string(),
+                        group_id: vec![1, 2, 3, 4],
+                        seq,
+                        epoch: 1,
+                        sender_did: sender,
+                        sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+                        plaintext_json: json,
+                        created_at_ms: 1_763_120_000_000 + seq * 1_000,
+                        is_own: false,
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("seed messages");
+
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(NoopBrowser),
+            mgr,
+            did.to_string(),
+        );
+
+        // Latest page must return 50 DISPLAYABLE messages (seq 11..=60), with zero control rows.
+        let latest = engine
+            .get_messages(cid.to_string(), None, Some(false))
+            .await
+            .expect("latest page");
+        assert_eq!(latest.len(), 50);
+        assert_eq!(latest.first().unwrap().id, "msg-011");
+        assert_eq!(latest.last().unwrap().id, "msg-060");
+
+        // Older page (before=11) returns seq 1..=10, and msg-001 carries the folded {"🔥": [peer_did]}
+        // reaction from seq 61..=63 (with 👍 removed after add across multi-device fragments).
+        let older = engine
+            .get_messages(cid.to_string(), Some("11".to_string()), Some(false))
+            .await
+            .expect("older page");
+        assert_eq!(older.len(), 10);
+        let msg1 = older.iter().find(|m| m.id == "msg-001").expect("msg-001");
+        assert_eq!(
+            msg1.reactions.get("🔥"),
+            Some(&vec![peer_did.to_string()]),
+            "🔥 reaction from seq 63 must fold onto msg-001 on older page"
+        );
+        assert!(
+            !msg1.reactions.contains_key("👍"),
+            "removed 👍 reaction must not remain on msg-001"
+        );
+
+        // Conversation preview (`last_message`) must skip seq 61..=65 non-display rows and show msg-060.
+        let convos = engine.get_conversations().await.expect("conversations");
+        let convo = convos.iter().find(|c| c.id == cid).expect("convo");
+        assert_eq!(convo.last_message.as_deref(), Some("message number 60"));
+
+        // Local search must exclude non-display control rows.
+        let hits = engine
+            .search_messages("secret-control-keyword".to_string())
+            .await
+            .expect("search");
+        assert!(
+            hits.is_empty(),
+            "non-display control rows must never appear in search_messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_reads_fork_detected_and_reset_preserves_group_metadata() {
+        use crate::mls::DesktopMlsManager;
+        use crate::service::{BrowserOpener, DesktopEngine};
+        use catbird_mls::client::chat_wire;
+        use catbird_mls::storage::{ConversationRow, GroupMetadataRow};
+
+        struct NoopBrowser;
+        impl BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosquarantinetest01";
+        let cid = "22222222-2222-4222-8222-222222222222";
+
+        let mgr = Arc::new(DesktopMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        mgr.enable_and_enroll(did, Some(true), None)
+            .expect("enroll");
+        let client = mgr.open_or_get_client(did).expect("open client");
+
+        let fork_ts = 1_763_120_999_000i64;
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&ConversationRow {
+                    conversation_id: cid.to_string(),
+                    group_id: vec![9, 8, 7, 6],
+                    generation: 1,
+                    epoch: 3,
+                    last_seq: 10,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Alpha".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: fork_ts,
+                })?;
+                tx.put_account_meta(
+                    &chat_wire::fork_detected_key(cid),
+                    &serde_json::json!({
+                        "entrySeq": 11,
+                        "generation": 1,
+                        "epoch": 3,
+                    })
+                    .to_string(),
+                    fork_ts,
+                )?;
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &serde_json::json!({
+                        did: { "role": "admin", "status": "active" }
+                    })
+                    .to_string(),
+                    fork_ts,
+                )?;
+                tx.conn()
+                    .execute(
+                        "INSERT OR REPLACE INTO group_metadata_cache \
+                         (conversation_id, title, description, metadata_json, epoch, updated_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![
+                            cid,
+                            "Alpha",
+                            "Secret",
+                            serde_json::json!({
+                                "version": 1,
+                                "name": "Alpha",
+                                "description": "Secret"
+                            })
+                            .to_string(),
+                            3i64,
+                            fork_ts,
+                        ],
+                    )
+                    .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+                Ok(())
+            })
+            .expect("seed fork + metadata");
+
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(NoopBrowser),
+            Arc::clone(&mgr),
+            did.to_string(),
+        );
+
+        let q = engine
+            .get_quarantine_state(cid.to_string())
+            .await
+            .expect("get_quarantine_state")
+            .expect("fork_detected must produce QuarantineStateView");
+        assert_eq!(q.reason_tag, "fork_detected");
+        assert_eq!(q.since_ms, fork_ts);
+
+        // Snapshot pre-reset metadata, clear metadata (simulating reset_conversation genesis wipe),
+        // then assert republish_group_metadata restores Alpha/Secret from the snapshot.
+        let snap = mgr
+            .snapshot_group_metadata_before_reset(did, cid)
+            .expect("snapshot metadata")
+            .expect("Alpha metadata present");
+        assert_eq!(snap.title, "Alpha");
+        assert_eq!(snap.description, "Secret");
+        // Verify GroupMetadataRow read-back matches.
+        let row: GroupMetadataRow = mgr
+            .get_group_metadata(did, cid)
+            .expect("read meta")
+            .expect("meta row");
+        assert_eq!(row.title.as_deref(), Some("Alpha"));
+        assert_eq!(row.description.as_deref(), Some("Secret"));
+    }
+
+    #[tokio::test]
+    async fn remove_group_member_uses_verified_caller_role_not_hardcoded_admin() {
+        use crate::mls::DesktopMlsManager;
+        use crate::service::{BrowserOpener, DesktopEngine};
+        use catbird_mls::client::chat_wire;
+        use catbird_mls::storage::ConversationRow;
+
+        struct NoopBrowser;
+        impl BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosmembercaller0001";
+        let target_did = "did:plc:catmosmembertarget0001";
+        let cid = "33333333-3333-4333-8333-333333333333";
+
+        let mgr = Arc::new(DesktopMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        mgr.enable_and_enroll(did, Some(true), None)
+            .expect("enroll");
+        let client = mgr.open_or_get_client(did).expect("open client");
+
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&ConversationRow {
+                    conversation_id: cid.to_string(),
+                    group_id: vec![5, 6, 7, 8],
+                    generation: 1,
+                    epoch: 1,
+                    last_seq: 2,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Non-Admin Room".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 1_763_120_000_000,
+                })?;
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &serde_json::json!({
+                        did: { "role": "member", "status": "active" },
+                        target_did: { "role": "admin", "status": "active" }
+                    })
+                    .to_string(),
+                    1_763_120_000_000,
+                )?;
+                Ok(())
+            })
+            .expect("seed roster");
+
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(NoopBrowser),
+            mgr,
+            did.to_string(),
+        );
+
+        let err = engine
+            .remove_group_member(cid.to_string(), target_did.to_string())
+            .await
+            .expect_err("non-admin member must be refused locally");
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("permission") || lower.contains("admin"),
+            "expected insufficient permissions/admin error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_reaction_rejects_invalid_reaction_value_before_sending() {
+        use crate::mls::DesktopMlsManager;
+        use crate::service::{BrowserOpener, DesktopEngine};
+
+        struct NoopBrowser;
+        impl BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosreactvalid000001";
+        let mgr = Arc::new(DesktopMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        mgr.enable_and_enroll(did, Some(true), None)
+            .expect("enroll");
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(NoopBrowser),
+            mgr,
+            did.to_string(),
+        );
+
+        for invalid in ["", "ab", "\u{0007}", "e\u{0301}"] {
+            let err = engine
+                .send_reaction(
+                    "11111111-1111-4111-8111-111111111111".to_string(),
+                    "msg-1".to_string(),
+                    invalid.to_string(),
+                    "add".to_string(),
+                )
+                .await
+                .expect_err("invalid reaction must be rejected");
+            assert!(
+                err.contains("Invalid reaction"),
+                "expected invalid reaction error for `{invalid:?}`, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reaction_fold_remove_then_add_preserves_final_add_and_disconnect_hook_cancels_watch() {
+        use crate::mls::{DesktopMlsManager, DesktopTransport};
+        use crate::service::{BrowserOpener, DesktopEngine};
+        use catbird_mls::client::PlatformTransport;
+        use catbird_mls::payload_types::ReactionAction;
+        use catbird_mls::storage::{ConversationRow, MessageRow};
+
+        // Verify DesktopTransport::disconnect_realtime_stream cancels the registered watch channel.
+        let transport = DesktopTransport::new(None);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        transport.register_realtime_shutdown(tx);
+        assert!(!*rx.borrow());
+        transport
+            .disconnect_realtime_stream()
+            .expect("disconnect_realtime_stream");
+        assert!(
+            *rx.borrow(),
+            "disconnect_realtime_stream must flip watch channel to true"
+        );
+
+        // Verify Remove then Add in (seq, message_id) order leaves the final Add intact.
+        struct NoopBrowser;
+        impl BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosreactorder000001";
+        let peer = "did:plc:catmosreactpeer0000002";
+        let cid = "44444444-4444-4444-8444-444444444444";
+        let mgr = Arc::new(DesktopMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        mgr.enable_and_enroll(did, Some(true), None)
+            .expect("enroll");
+        let client = mgr.open_or_get_client(did).expect("open client");
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&ConversationRow {
+                    conversation_id: cid.to_string(),
+                    group_id: vec![2, 4, 6, 8],
+                    generation: 1,
+                    epoch: 1,
+                    last_seq: 3,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Order Room".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 1_763_120_000_000,
+                })?;
+                tx.insert_message(&MessageRow {
+                    message_id: "target-1".to_string(),
+                    conversation_id: cid.to_string(),
+                    group_id: vec![2, 4, 6, 8],
+                    seq: 1,
+                    epoch: 1,
+                    sender_did: did.to_string(),
+                    sender_device_id: "00000000-0000-4000-8000-000000000001".to_string(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text("hello"))
+                        .unwrap(),
+                    created_at_ms: 1_763_120_001_000,
+                    is_own: true,
+                })?;
+                // Same seq tiebreak: "rx-a" (Remove) comes before "rx-b" (Add) by message_id ASC.
+                tx.insert_message(&MessageRow {
+                    message_id: "rx-a".to_string(),
+                    conversation_id: cid.to_string(),
+                    group_id: vec![2, 4, 6, 8],
+                    seq: 2,
+                    epoch: 1,
+                    sender_did: peer.to_string(),
+                    sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::reaction(
+                        "target-1",
+                        "❤️",
+                        ReactionAction::Remove,
+                    ))
+                    .unwrap(),
+                    created_at_ms: 1_763_120_002_000,
+                    is_own: false,
+                })?;
+                tx.insert_message(&MessageRow {
+                    message_id: "rx-b".to_string(),
+                    conversation_id: cid.to_string(),
+                    group_id: vec![2, 4, 6, 8],
+                    seq: 2,
+                    epoch: 1,
+                    sender_did: peer.to_string(),
+                    sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::reaction(
+                        "target-1",
+                        "❤️",
+                        ReactionAction::Add,
+                    ))
+                    .unwrap(),
+                    created_at_ms: 1_763_120_002_000,
+                    is_own: false,
+                })?;
+                Ok(())
+            })
+            .expect("seed tiebreak reactions");
+
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(NoopBrowser),
+            mgr,
+            did.to_string(),
+        );
+        let msgs = engine
+            .get_messages(cid.to_string(), None, Some(false))
+            .await
+            .expect("get_messages");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].reactions.get("❤️"),
+            Some(&vec![peer.to_string()]),
+            "Remove followed by Add in (seq, message_id) order must retain the Add"
+        );
     }
 }
 

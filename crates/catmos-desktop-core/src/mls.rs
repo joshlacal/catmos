@@ -597,6 +597,7 @@ pub struct DesktopTransport {
     offline_space_records: Mutex<std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>>,
     warm_send_auth: Arc<Mutex<Option<WarmSendServiceAuth>>>,
     warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
+    realtime_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl DesktopTransport {
@@ -625,6 +626,23 @@ impl DesktopTransport {
             offline_space_records: Mutex::new(std::collections::BTreeMap::new()),
             warm_send_auth: Arc::new(Mutex::new(None)),
             warming_send_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            realtime_shutdown: Mutex::new(None),
+        }
+    }
+
+    pub fn register_realtime_shutdown(&self, tx: tokio::sync::watch::Sender<bool>) {
+        if let Ok(mut guard) = self.realtime_shutdown.lock()
+            && let Some(prev) = guard.replace(tx)
+        {
+            let _ = prev.send(true);
+        }
+    }
+
+    pub fn clear_realtime_shutdown(&self, owner: &tokio::sync::watch::Sender<bool>) {
+        if let Ok(mut guard) = self.realtime_shutdown.lock()
+            && guard.as_ref().is_some_and(|cur| cur.same_channel(owner))
+        {
+            *guard = None;
         }
     }
 
@@ -1246,6 +1264,11 @@ impl PlatformTransport for DesktopTransport {
     }
 
     fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        if let Ok(mut guard) = self.realtime_shutdown.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(true);
+        }
         Ok(())
     }
 }
@@ -1302,6 +1325,13 @@ pub struct LabyrinthArchiveRestoreSummary {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMetadataSnapshot {
+    pub title: String,
+    pub description: String,
+    pub space_avatar: Option<catbird_mls::groups::metadata_v1::SpaceAvatarPointer>,
+}
+
 fn collect_archive_candidate_conversation_ids(
     local_ids: impl IntoIterator<Item = String>,
     account_meta_kind_keys: impl IntoIterator<Item = String>,
@@ -1338,6 +1368,7 @@ pub struct DesktopMlsManager {
     observer: Arc<DesktopChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    pre_reset_metadata: Mutex<HashMap<(String, String), GroupMetadataSnapshot>>,
     open_attempts: AtomicUsize,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
@@ -1352,6 +1383,7 @@ impl DesktopMlsManager {
             observer: Arc::new(DesktopChangeObserver::with_sender(event_tx)),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             live_test_transport: None,
@@ -1367,6 +1399,7 @@ impl DesktopMlsManager {
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             live_test_transport: None,
@@ -1386,6 +1419,7 @@ impl DesktopMlsManager {
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             live_test_transport: None,
@@ -1407,6 +1441,7 @@ impl DesktopMlsManager {
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
@@ -1415,6 +1450,14 @@ impl DesktopMlsManager {
                 home_ds_did.into(),
             )),
         }
+    }
+
+    pub fn register_realtime_shutdown(&self, tx: tokio::sync::watch::Sender<bool>) {
+        self.transport.register_realtime_shutdown(tx);
+    }
+
+    pub fn clear_realtime_shutdown(&self, owner: &tokio::sync::watch::Sender<bool>) {
+        self.transport.clear_realtime_shutdown(owner);
     }
 
     #[cfg(test)]
@@ -2420,11 +2463,7 @@ impl DesktopMlsManager {
                 .ok()
                 .flatten();
             let recent_msgs = client
-                .list_messages(
-                    &row.conversation_id,
-                    None,
-                    if members.is_empty() { 50 } else { 1 },
-                )
+                .list_messages(&row.conversation_id, None, 50)
                 .unwrap_or_default();
             if members.is_empty() && !recent_msgs.is_empty() {
                 let mut seen = BTreeSet::new();
@@ -2439,7 +2478,44 @@ impl DesktopMlsManager {
                     members.push(self_did);
                 }
             }
-            let last_msg = recent_msgs.into_iter().last();
+            let last_msg = client
+                .db()
+                .read_tx(|tx| {
+                    let mut stmt = tx
+                        .conn()
+                        .prepare(
+                            "SELECT message_id, conversation_id, group_id, epoch, seq, \
+                             sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
+                             FROM messages WHERE conversation_id = ?1 \
+                             ORDER BY seq DESC, message_id DESC",
+                        )
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![&row.conversation_id], |r| {
+                            Ok(catbird_mls::storage::MessageRow {
+                                message_id: r.get(0)?,
+                                conversation_id: r.get(1)?,
+                                group_id: r.get(2)?,
+                                epoch: r.get(3)?,
+                                seq: r.get(4)?,
+                                sender_did: r.get(5)?,
+                                sender_device_id: r.get(6)?,
+                                plaintext_json: r.get(7)?,
+                                created_at_ms: r.get(8)?,
+                                is_own: r.get::<_, i64>(9)? != 0,
+                            })
+                        })
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    for row_res in rows {
+                        let m = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
+                        if is_displayable_message_payload(&m.plaintext_json) {
+                            return Ok(Some(m));
+                        }
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten();
             out.push((row, members, meta, last_msg));
         }
         Ok(out)
@@ -2533,11 +2609,244 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    /// Queries up to `limit` **displayable** messages (excluding `Reaction`, `Edit`,
+    /// `ReadReceipt`, `Typing`, `DeliveryAck`, `AdminRoster`, `AdminAction`,
+    /// `RecoveryRequest`, and `Unknown`) plus ALL reactions for `conversation_id`
+    /// folded deterministically in ascending `(seq, message_id)` order across pages.
+    #[allow(clippy::type_complexity)]
+    pub fn list_displayable_messages_and_reactions(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<
+        (
+            Vec<catbird_mls::storage::MessageRow>,
+            HashMap<String, HashMap<String, Vec<String>>>,
+        ),
+        String,
+    > {
+        let client = self.open_or_get_client(did)?;
+        let cap = limit.max(1) as usize;
+        client
+            .db()
+            .read_tx(|tx| {
+                let conn = tx.conn();
+                let mut displayable = Vec::with_capacity(cap);
+                let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<catbird_mls::storage::MessageRow> {
+                    Ok(catbird_mls::storage::MessageRow {
+                        message_id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        group_id: row.get(2)?,
+                        epoch: row.get(3)?,
+                        seq: row.get(4)?,
+                        sender_did: row.get(5)?,
+                        sender_device_id: row.get(6)?,
+                        plaintext_json: row.get(7)?,
+                        created_at_ms: row.get(8)?,
+                        is_own: row.get::<_, i64>(9)? != 0,
+                    })
+                };
+
+                if let Some(before) = before_seq {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT message_id, conversation_id, group_id, epoch, seq, \
+                             sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
+                             FROM messages \
+                             WHERE conversation_id = ?1 AND seq < ?2 \
+                             ORDER BY seq DESC, message_id DESC",
+                        )
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![conversation_id, before], map_row)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    for row_res in rows {
+                        let row = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
+                        if is_displayable_message_payload(&row.plaintext_json) {
+                            displayable.push(row);
+                            if displayable.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT message_id, conversation_id, group_id, epoch, seq, \
+                             sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
+                             FROM messages \
+                             WHERE conversation_id = ?1 \
+                             ORDER BY seq DESC, message_id DESC",
+                        )
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![conversation_id], map_row)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    for row_res in rows {
+                        let row = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
+                        if is_displayable_message_payload(&row.plaintext_json) {
+                            displayable.push(row);
+                            if displayable.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                }
+                displayable.reverse();
+
+                let folded = fold_reactions_in_tx(conn, conversation_id)?;
+                Ok((displayable, folded))
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Scans recent displayable messages and reaction rows across all local conversations
+    /// so the realtime stream loop can emit `IncomingMessage` / `Reaction` events.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_recent_messages_and_reactions(
+        &self,
+        did: &str,
+    ) -> Result<
+        (
+            Vec<(
+                catbird_mls::storage::MessageRow,
+                HashMap<String, Vec<String>>,
+            )>,
+            Vec<(String, String, String, String, String, String)>,
+        ),
+        String,
+    > {
+        let client = self.open_or_get_client(did)?;
+        let convos = client
+            .list_conversations(None, 200)
+            .map_err(|e| e.to_string())?;
+        client
+            .db()
+            .read_tx(|tx| {
+                let conn = tx.conn();
+                let mut displayable_out = Vec::new();
+                let mut reaction_out = Vec::new();
+                for convo in convos {
+                    let cid = &convo.conversation_id;
+                    let folded = fold_reactions_in_tx(conn, cid)?;
+                    let mut recent = tx.list_messages(cid, None, 25)?;
+                    recent.sort_by(|a, b| {
+                        a.seq
+                            .cmp(&b.seq)
+                            .then_with(|| a.message_id.cmp(&b.message_id))
+                    });
+                    for row in recent {
+                        if let Ok(payload) =
+                            serde_json::from_str::<MLSMessagePayload>(&row.plaintext_json)
+                            && payload.message_type
+                                == catbird_mls::payload_types::MLSMessageType::Reaction
+                            && let Some(rx) = payload.reaction
+                        {
+                            let action = match rx.action {
+                                catbird_mls::payload_types::ReactionAction::Add => "add",
+                                catbird_mls::payload_types::ReactionAction::Remove => "remove",
+                            };
+                            reaction_out.push((
+                                row.conversation_id,
+                                row.message_id,
+                                normalize_sender_did(&row.sender_did),
+                                rx.message_id,
+                                rx.emoji,
+                                action.to_string(),
+                            ));
+                            continue;
+                        }
+                        if is_displayable_message_payload(&row.plaintext_json) {
+                            let rx_map = folded.get(&row.message_id).cloned().unwrap_or_default();
+                            displayable_out.push((row, rx_map));
+                        }
+                    }
+                }
+                Ok((displayable_out, reaction_out))
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn prepare_subscription_ticket(&self, did: &str) -> Result<String, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .prepare_subscription_ticket()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn apply_realtime_event_frame(&self, did: &str, frame_bytes: &[u8]) -> Result<u32, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .apply_realtime_event_frame(frame_bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn publish_typing(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        is_typing: bool,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .publish_typing(conversation_id, is_typing)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn list_members(&self, did: &str, conversation_id: &str) -> Result<Vec<String>, String> {
         let client = self.open_or_get_client(did)?;
         client
             .list_members(conversation_id)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn list_members_with_roles(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<catbird_mls::client::ConversationMemberInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_members_with_roles(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn change_participant_role(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+        role: catbird_mls::groups::lifecycle::MemberRole,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .change_participant_role(conversation_id, target_did, role)
+            .map_err(|e| e.to_string())
+    }
+
+    fn verified_caller_role(
+        &self,
+        client: &CatbirdMlsClient,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<catbird_mls::groups::lifecycle::MemberRole, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let key = catbird_mls::client::chat_wire::conversation_roster_key(conversation_id);
+        let stored = client
+            .db()
+            .read_tx(|tx| tx.get_account_meta(&key))
+            .map_err(|e| e.to_string())?;
+        if let Some(raw) = stored
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(row) = val.get(&normalized)
+            && row.get("status").and_then(|v| v.as_str()) == Some("active")
+            && row.get("role").and_then(|v| v.as_str()) == Some("admin")
+        {
+            return Ok(catbird_mls::groups::lifecycle::MemberRole::Admin);
+        }
+        Ok(catbird_mls::groups::lifecycle::MemberRole::Member)
     }
 
     pub fn add_group_members(
@@ -2559,12 +2868,9 @@ impl DesktopMlsManager {
         target_did: &str,
     ) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
+        let caller_role = self.verified_caller_role(&client, did, conversation_id)?;
         client
-            .remove_group_member(
-                catbird_mls::groups::lifecycle::MemberRole::Admin,
-                conversation_id,
-                target_did,
-            )
+            .remove_group_member(caller_role, conversation_id, target_did)
             .map_err(|e| e.to_string())
     }
 
@@ -2576,6 +2882,126 @@ impl DesktopMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .get_group_metadata(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn snapshot_group_metadata_before_reset(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Option<GroupMetadataSnapshot>, String> {
+        let client = self.open_or_get_client(did)?;
+        let Some(row) = client
+            .get_group_metadata(conversation_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let snapshot = GroupMetadataSnapshot {
+            title: row.title.clone().unwrap_or_default(),
+            description: row.description.clone().unwrap_or_default(),
+            space_avatar: catbird_mls::client::chat_wire::space_avatar_from_metadata_row(&row),
+        };
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+        if let Ok(mut guard) = self.pre_reset_metadata.lock() {
+            guard.insert((normalized, conversation_id.to_string()), snapshot.clone());
+        }
+        Ok(Some(snapshot))
+    }
+
+    pub fn reset_conversation_with_metadata_republish(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<catbird_mls::storage::ConversationRow, String> {
+        let pre_meta = self.snapshot_group_metadata_before_reset(did, conversation_id)?;
+        let client = self.open_or_get_client(did)?;
+        let reset_row = client
+            .reset_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        if let Some(meta) = pre_meta
+            && (!meta.title.is_empty()
+                || !meta.description.is_empty()
+                || meta.space_avatar.is_some())
+        {
+            client
+                .update_group_metadata(
+                    conversation_id,
+                    meta.title,
+                    meta.description,
+                    meta.space_avatar,
+                )
+                .map_err(|e| e.to_string())?;
+            let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+            if let Ok(mut guard) = self.pre_reset_metadata.lock() {
+                guard.remove(&(normalized, conversation_id.to_string()));
+            }
+        }
+        Ok(reset_row)
+    }
+
+    pub fn republish_group_metadata(&self, did: &str, conversation_id: &str) -> Result<(), String> {
+        let normalized = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+        let cached = self
+            .pre_reset_metadata
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&(normalized, conversation_id.to_string())));
+        let snapshot = match cached {
+            Some(snap) => Some(snap),
+            None => self.snapshot_group_metadata_before_reset(did, conversation_id)?,
+        };
+        let Some(meta) = snapshot else {
+            return Ok(());
+        };
+        if meta.title.is_empty() && meta.description.is_empty() && meta.space_avatar.is_none() {
+            return Ok(());
+        }
+        let client = self.open_or_get_client(did)?;
+        client
+            .update_group_metadata(
+                conversation_id,
+                meta.title,
+                meta.description,
+                meta.space_avatar,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_quarantine_state(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Option<crate::types::QuarantineStateView>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .db()
+            .read_tx(|tx| read_quarantine_state_in_tx(tx.conn(), conversation_id))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn list_quarantined_conversations(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, crate::types::QuarantineStateView)>, String> {
+        let client = self.open_or_get_client(did)?;
+        let convos = client
+            .list_conversations(None, 200)
+            .map_err(|e| e.to_string())?;
+        client
+            .db()
+            .read_tx(|tx| {
+                let mut out = Vec::new();
+                for row in convos {
+                    if let Some(state) =
+                        read_quarantine_state_in_tx(tx.conn(), &row.conversation_id)?
+                    {
+                        out.push((row.conversation_id, state));
+                    }
+                }
+                Ok(out)
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -2632,6 +3058,179 @@ impl DesktopMlsManager {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+/// Returns `true` iff `plaintext_json` represents a user-displayable message
+/// bubble (`Text` or `System`), filtering out `Reaction`, `Edit`, `ReadReceipt`,
+/// `Typing`, `DeliveryAck`, `AdminRoster`, `AdminAction`, `RecoveryRequest`, and
+/// `Unknown` control payloads from message lists, `last_message`, and search.
+pub(crate) fn is_displayable_message_payload(plaintext_json: &str) -> bool {
+    if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
+        return matches!(
+            payload.message_type,
+            catbird_mls::payload_types::MLSMessageType::Text
+                | catbird_mls::payload_types::MLSMessageType::System
+        );
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(plaintext_json)
+        && let Some(mt) = val
+            .get("messageType")
+            .or_else(|| val.get("type"))
+            .and_then(|v| v.as_str())
+    {
+        return matches!(mt, "text" | "system" | "image" | "voice");
+    }
+    true
+}
+
+fn normalize_sender_did(raw: &str) -> String {
+    let bare = raw.split('#').next().unwrap_or(raw).trim();
+    normalize_account_did(bare).unwrap_or_else(|_| bare.to_string())
+}
+
+/// Folds ALL `MLSMessageType::Reaction` rows in `conversation_id` ordered by
+/// `(seq ASC, message_id ASC)` keyed by `(normalize_account_did(sender_did), emoji)`.
+fn fold_reactions_in_tx(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+) -> Result<HashMap<String, HashMap<String, Vec<String>>>, MLSError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sender_did, plaintext_json FROM messages \
+             WHERE conversation_id = ?1 AND plaintext_json LIKE '%\"reaction\"%' \
+             ORDER BY seq ASC, message_id ASC",
+        )
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params![conversation_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+
+    let mut folded: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, BTreeSet<String>>,
+    > = std::collections::BTreeMap::new();
+
+    for row_res in rows {
+        let (sender_did, plaintext_json) =
+            row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
+        let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(&plaintext_json) else {
+            continue;
+        };
+        if payload.message_type != catbird_mls::payload_types::MLSMessageType::Reaction {
+            continue;
+        }
+        let Some(rx) = payload.reaction else {
+            continue;
+        };
+        if rx.message_id.trim().is_empty() || rx.emoji.is_empty() {
+            continue;
+        }
+        let normalized_sender = normalize_sender_did(&sender_did);
+        if normalized_sender.is_empty() {
+            continue;
+        }
+        match rx.action {
+            catbird_mls::payload_types::ReactionAction::Add => {
+                folded
+                    .entry(rx.message_id)
+                    .or_default()
+                    .entry(rx.emoji)
+                    .or_default()
+                    .insert(normalized_sender);
+            }
+            catbird_mls::payload_types::ReactionAction::Remove => {
+                if let Some(by_emoji) = folded.get_mut(&rx.message_id) {
+                    if let Some(senders) = by_emoji.get_mut(&rx.emoji) {
+                        senders.remove(&normalized_sender);
+                        if senders.is_empty() {
+                            by_emoji.remove(&rx.emoji);
+                        }
+                    }
+                    if by_emoji.is_empty() {
+                        folded.remove(&rx.message_id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(folded
+        .into_iter()
+        .map(|(target_id, by_emoji)| {
+            let map = by_emoji
+                .into_iter()
+                .map(|(emoji, senders)| (emoji, senders.into_iter().collect()))
+                .collect();
+            (target_id, map)
+        })
+        .collect())
+}
+
+fn read_quarantine_state_in_tx(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+) -> Result<Option<crate::types::QuarantineStateView>, MLSError> {
+    use rusqlite::OptionalExtension;
+
+    let fork_key = catbird_mls::client::chat_wire::fork_detected_key(conversation_id);
+    let fork_row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT value_json, updated_at_ms FROM account_meta WHERE key = ?1",
+            rusqlite::params![fork_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+
+    if let Some((value_json, since_ms)) = fork_row {
+        let suspected_dids = serde_json::from_str::<serde_json::Value>(&value_json)
+            .ok()
+            .and_then(|v| {
+                v.get("suspectedDids")
+                    .and_then(|arr| arr.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        return Ok(Some(crate::types::QuarantineStateView {
+            reason_tag: "fork_detected".to_string(),
+            since_ms,
+            suspected_dids,
+        }));
+    }
+
+    let convo_row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT state_tag, needs_rejoin, updated_at_ms FROM conversations \
+             WHERE conversation_id = ?1",
+            rusqlite::params![conversation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+
+    if let Some((state_tag, needs_rejoin, updated_at_ms)) = convo_row
+        && (needs_rejoin != 0 || matches!(state_tag.as_str(), "quarantined" | "needs_rejoin"))
+    {
+        let reason_tag = if state_tag == "quarantined" {
+            "quarantined".to_string()
+        } else {
+            "needs_rejoin".to_string()
+        };
+        return Ok(Some(crate::types::QuarantineStateView {
+            reason_tag,
+            since_ms: updated_at_ms,
+            suspected_dids: Vec::new(),
+        }));
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
