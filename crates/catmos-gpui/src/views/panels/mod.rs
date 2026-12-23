@@ -18,9 +18,12 @@ pub use settings::{SettingsDialog, SettingsDialogView};
 
 use catbird_mls::client::normalize_account_did;
 use gpui::{
-    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
+    App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, Styled, div, px,
 };
+use gpui_kit::component::theme::Theme as KitTheme;
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::theme::CatbirdTheme;
 
 /// Normalizes an account DID, stripping any `#device` fragment.
@@ -77,15 +80,83 @@ pub(crate) fn avatar_initials(name: &str) -> String {
         .collect()
 }
 
+/// Returns a copy of `color` with its alpha clamped to `[0.0, 1.0]`.
+pub(crate) fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
+/// Resolves the platform monospace font family from `gpui-kit` (falling back to Menlo).
+pub(crate) fn mono_font_family(cx: &App) -> SharedString {
+    if cx.has_global::<KitTheme>() {
+        KitTheme::global(cx).mono_font_family.clone()
+    } else {
+        SharedString::from("Menlo")
+    }
+}
+
+/// Abbreviates a long hex/identifier string in the middle (`head…tail`) for compact monospace display.
+pub(crate) fn truncate_middle(raw: &str, head: usize, tail: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= head + tail + 1 {
+        return trimmed.to_string();
+    }
+    let start: String = trimmed.chars().take(head).collect();
+    let end: String = trimmed.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start}…{end}")
+}
+
 /// Derives a translucent modal scrim strictly from `CatbirdTheme` tokens (no hardcoded colors).
 pub(crate) fn modal_backdrop_color(theme: &CatbirdTheme) -> Hsla {
     let mut scrim = theme.colors.bg_app;
     scrim.a = if theme.resolved_scheme.is_dark() {
-        0.72
+        0.58
     } else {
-        0.52
+        0.36
     };
     scrim
+}
+
+/// Renders a crisp 44px-hit-target circular icon close button using [`CatmosIcon::X`].
+pub(crate) fn render_icon_close_button(
+    id: impl Into<SharedString>,
+    theme: &CatbirdTheme,
+) -> Stateful<Div> {
+    let c = theme.colors;
+    let min_h = theme.min_hit_target();
+    let hover_bg = theme.hover_surface();
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(min_h)
+        .min_h(min_h)
+        .flex_shrink_0()
+        .rounded(theme.radius_pill())
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(catmos_icon(CatmosIcon::X, 16.0, c.text_secondary))
+}
+
+/// Renders a sleek translucent keyboard shortcut keycap pill (`⌘N`, `Esc`, etc.).
+pub(crate) fn render_keycap(label: impl Into<SharedString>, theme: &CatbirdTheme) -> Div {
+    let c = theme.colors;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(theme.radius_xs())
+        .bg(theme.floating_pill_bg())
+        .border_1()
+        .border_color(theme.hairline_subtle())
+        .text_size(theme.font_size_caption())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c.text_secondary)
+        .child(label.into())
 }
 
 /// Renders a themed circular or squircle avatar badge sized from `theme.tokens.control.avatar`.
@@ -98,9 +169,20 @@ pub(crate) fn render_avatar_badge(
 ) -> impl IntoElement {
     let (bg, fg) = theme.avatar_colors(seed);
     let radius = if is_group {
-        theme.radius_md()
+        if size_px >= 56.0 {
+            theme.radius_lg()
+        } else {
+            theme.radius_md()
+        }
     } else {
         theme.radius_pill()
+    };
+    let text_size = if size_px >= 56.0 {
+        theme.font_size_headline()
+    } else if size_px >= theme.tokens.control.avatar.lg {
+        theme.font_size_title()
+    } else {
+        theme.font_size_caption()
     };
     div()
         .flex()
@@ -112,11 +194,7 @@ pub(crate) fn render_avatar_badge(
         .rounded(radius)
         .bg(bg)
         .text_color(fg)
-        .text_size(if size_px >= theme.tokens.control.avatar.lg {
-            theme.font_size_title()
-        } else {
-            theme.font_size_caption()
-        })
+        .text_size(text_size)
         .font_weight(FontWeight::BOLD)
         .child(avatar_initials(label))
 }
@@ -127,14 +205,21 @@ pub(crate) fn render_switch_control(
     checked: bool,
     disabled: bool,
     theme: &CatbirdTheme,
-) -> gpui::Stateful<gpui::Div> {
+) -> Stateful<Div> {
     let c = theme.colors;
     let track_bg = if disabled {
-        c.bg_container_high
+        theme.hover_surface()
     } else if checked {
         c.accent
     } else {
-        c.border_prominent
+        with_alpha(
+            c.text_primary,
+            if theme.resolved_scheme.is_dark() {
+                0.18
+            } else {
+                0.16
+            },
+        )
     };
     let thumb_color = if checked && !disabled {
         c.on_accent
@@ -164,7 +249,7 @@ pub(crate) fn render_switch_control(
                 .border_color(if checked && !disabled {
                     c.accent
                 } else {
-                    c.border_subtle
+                    theme.hairline_subtle()
                 })
                 .when(checked, |el| el.justify_end())
                 .when(!checked, |el| el.justify_start())
@@ -173,7 +258,8 @@ pub(crate) fn render_switch_control(
                         .w(px(theme.tokens.space.s5))
                         .h(px(theme.tokens.space.s5))
                         .rounded(theme.radius_pill())
-                        .bg(thumb_color),
+                        .bg(thumb_color)
+                        .shadow(theme.floating_shadow()),
                 ),
         )
 }

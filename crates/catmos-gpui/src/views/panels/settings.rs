@@ -18,6 +18,7 @@ use gpui::{
     Styled, Subscription, Window, div, px,
 };
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::platform::{
     DesktopOs, TrayAvailability, shortcut_cheatsheet, should_show_tray_residency_setting,
     sync_lifecycle_with_preferences,
@@ -30,9 +31,37 @@ use crate::theme::{
     AccentPalette, CatbirdTheme, ContrastMode, DensityMode, ThemeScheme, hex_to_hsla,
 };
 use crate::views::panels::{
-    ConditionalStyleExt, modal_backdrop_color, normalize_did, render_avatar_badge,
-    render_switch_control, short_did,
+    ConditionalStyleExt, modal_backdrop_color, mono_font_family, normalize_did,
+    render_avatar_badge, render_icon_close_button, render_keycap, render_switch_control, short_did,
+    truncate_middle, with_alpha,
 };
+
+fn scheme_icon(scheme: ThemeScheme) -> CatmosIcon {
+    match scheme {
+        ThemeScheme::System => CatmosIcon::Monitor,
+        ThemeScheme::Light => CatmosIcon::Sun,
+        ThemeScheme::Dim => CatmosIcon::Moon,
+        ThemeScheme::TrueBlack => CatmosIcon::Sparkles,
+    }
+}
+
+fn tab_icon(tab: SettingsTab) -> CatmosIcon {
+    match tab {
+        SettingsTab::Appearance => CatmosIcon::Palette,
+        SettingsTab::Notifications => CatmosIcon::Bell,
+        SettingsTab::Account => CatmosIcon::User,
+        SettingsTab::Shortcuts => CatmosIcon::Keyboard,
+    }
+}
+
+fn tab_title(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::Appearance => "Appearance",
+        SettingsTab::Notifications => "Notifications",
+        SettingsTab::Account => "Account",
+        SettingsTab::Shortcuts => "Shortcuts",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccountConfirm {
@@ -310,6 +339,9 @@ impl SettingsDialogView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
         let prefs = AppStores::global(cx).prefs.read(cx).preferences().clone();
         let active_scheme = ThemeScheme::from_pref_str(&prefs.scheme);
         let active_accent = AccentPalette::from_pref_str(&prefs.accent);
@@ -321,7 +353,7 @@ impl SettingsDialogView {
             .flex()
             .flex_col()
             .gap(theme.space_5())
-            // Scheme selector
+            // Sleek icon-led Theme segmented control
             .child(
                 div()
                     .flex()
@@ -330,8 +362,8 @@ impl SettingsDialogView {
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_secondary)
                             .child("Theme"),
                     )
                     .child(
@@ -340,15 +372,20 @@ impl SettingsDialogView {
                             .flex_row()
                             .p(theme.space_1())
                             .gap(theme.space_1())
-                            .rounded(theme.radius_md())
-                            .bg(c.bg_elevated)
+                            .rounded_xl()
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .children(ThemeScheme::ALL.into_iter().map(|scheme| {
                                 let selected = scheme == active_scheme;
                                 let label = match scheme {
                                     ThemeScheme::TrueBlack => "True Black",
                                     other => other.label(),
+                                };
+                                let fg = if selected {
+                                    c.on_accent
+                                } else {
+                                    c.text_secondary
                                 };
                                 div()
                                     .id(SharedString::from(format!(
@@ -357,17 +394,14 @@ impl SettingsDialogView {
                                     )))
                                     .flex_1()
                                     .flex()
+                                    .flex_row()
                                     .items_center()
                                     .justify_center()
+                                    .gap(px(6.0))
                                     .min_h(min_h)
                                     .px(theme.space_2())
                                     .rounded(theme.radius_sm())
-                                    .bg(if selected { c.accent } else { c.bg_elevated })
-                                    .text_color(if selected {
-                                        c.on_accent
-                                    } else {
-                                        c.text_secondary
-                                    })
+                                    .text_color(fg)
                                     .text_size(theme.font_size_caption())
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
@@ -375,14 +409,19 @@ impl SettingsDialogView {
                                         FontWeight::MEDIUM
                                     })
                                     .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.bg(c.accent).shadow(theme.floating_shadow())
+                                    })
+                                    .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         this.set_scheme(scheme, cx);
                                     }))
+                                    .child(catmos_icon(scheme_icon(scheme), 14.0, fg))
                                     .child(label)
                             })),
                     ),
             )
-            // 7 Catbird Accents with live token swatches
+            // Refined 7 Catbird accent swatches with SVG Check inside the active swatch
             .child(
                 div()
                     .flex()
@@ -391,8 +430,8 @@ impl SettingsDialogView {
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_secondary)
                             .child("Accent color"),
                     )
                     .child(
@@ -401,6 +440,11 @@ impl SettingsDialogView {
                             .flex_row()
                             .flex_wrap()
                             .gap(theme.space_2())
+                            .p(theme.space_3())
+                            .rounded_xl()
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
                             .children(AccentPalette::ALL.into_iter().map(|accent| {
                                 let selected = accent == active_accent;
                                 let palette = theme.tokens.palette(accent);
@@ -427,16 +471,20 @@ impl SettingsDialogView {
                                     .items_center()
                                     .gap(theme.space_2())
                                     .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
-                                    .bg(if selected {
-                                        c.accent_soft
-                                    } else {
-                                        c.bg_elevated
-                                    })
-                                    .border_1()
-                                    .border_color(if selected { c.accent } else { c.border_subtle })
+                                    .pl(theme.space_2())
+                                    .pr(theme.space_3())
+                                    .rounded(theme.radius_pill())
                                     .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.bg(active_glass)
+                                            .border_1()
+                                            .border_color(with_alpha(swatch_bg, 0.45))
+                                    })
+                                    .when(!selected, |el| {
+                                        el.border_1()
+                                            .border_color(hairline)
+                                            .hover(move |s| s.bg(hover_bg))
+                                    })
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         this.set_accent(accent, cx);
                                     }))
@@ -445,14 +493,18 @@ impl SettingsDialogView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(theme.tokens.space.s5))
-                                            .h(px(theme.tokens.space.s5))
+                                            .w(px(24.0))
+                                            .h(px(24.0))
                                             .rounded(theme.radius_pill())
                                             .bg(swatch_bg)
-                                            .text_color(swatch_fg)
-                                            .text_size(theme.font_size_caption())
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(if selected { "✓" } else { "" }),
+                                            .when(selected, |el| el.shadow(theme.floating_shadow()))
+                                            .when(selected, |el| {
+                                                el.child(catmos_icon(
+                                                    CatmosIcon::Check,
+                                                    13.0,
+                                                    swatch_fg,
+                                                ))
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -476,10 +528,18 @@ impl SettingsDialogView {
                     .gap(theme.space_2())
                     .child(
                         div()
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
-                            .child("Contrast"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(catmos_icon(CatmosIcon::Contrast, 13.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_secondary)
+                                    .child("Contrast"),
+                            ),
                     )
                     .child(
                         div()
@@ -487,10 +547,10 @@ impl SettingsDialogView {
                             .flex_row()
                             .p(theme.space_1())
                             .gap(theme.space_1())
-                            .rounded(theme.radius_md())
-                            .bg(c.bg_elevated)
+                            .rounded_xl()
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .children(
                                 [
                                     (ContrastMode::System, "System"),
@@ -510,15 +570,22 @@ impl SettingsDialogView {
                                         .justify_center()
                                         .min_h(min_h)
                                         .rounded(theme.radius_sm())
-                                        .bg(if selected { c.accent } else { c.bg_elevated })
                                         .text_color(if selected {
                                             c.on_accent
                                         } else {
                                             c.text_secondary
                                         })
                                         .text_size(theme.font_size_caption())
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
                                         .cursor_pointer()
+                                        .when(selected, |el| {
+                                            el.bg(c.accent).shadow(theme.floating_shadow())
+                                        })
+                                        .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.set_contrast(mode, cx);
                                         }))
@@ -536,8 +603,8 @@ impl SettingsDialogView {
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_secondary)
                             .child("Message density"),
                     )
                     .child(
@@ -546,10 +613,10 @@ impl SettingsDialogView {
                             .flex_row()
                             .p(theme.space_1())
                             .gap(theme.space_1())
-                            .rounded(theme.radius_md())
-                            .bg(c.bg_elevated)
+                            .rounded_xl()
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .children(
                                 [
                                     (DensityMode::Comfortable, "Comfortable"),
@@ -569,15 +636,22 @@ impl SettingsDialogView {
                                         .justify_center()
                                         .min_h(min_h)
                                         .rounded(theme.radius_sm())
-                                        .bg(if selected { c.accent } else { c.bg_elevated })
                                         .text_color(if selected {
                                             c.on_accent
                                         } else {
                                             c.text_secondary
                                         })
                                         .text_size(theme.font_size_caption())
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
                                         .cursor_pointer()
+                                        .when(selected, |el| {
+                                            el.bg(c.accent).shadow(theme.floating_shadow())
+                                        })
+                                        .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.set_density(mode, cx);
                                         }))
@@ -592,13 +666,18 @@ impl SettingsDialogView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
         let prefs = AppStores::global(cx).prefs.read(cx).preferences().clone();
         let show_tray_residency = self.shows_tray_residency_toggle(cx);
 
-        let mut stack = div()
+        let mut grouped_card = div()
             .flex()
             .flex_col()
-            .gap(theme.space_4())
+            .rounded_xl()
+            .bg(theme.floating_pill_bg())
+            .border_1()
+            .border_color(hairline)
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -607,29 +686,46 @@ impl SettingsDialogView {
                     .justify_between()
                     .gap(theme.space_3())
                     .min_h(min_h)
-                    .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
-                    .border_1()
-                    .border_color(c.border_subtle)
+                    .px(theme.space_4())
+                    .py(theme.space_3())
                     .child(
                         div()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(theme.font_size_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Enable OS notifications"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.active_row_glass())
+                                    .child(catmos_icon(CatmosIcon::Bell, 16.0, c.accent_text)),
                             )
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child("Deliver native alerts when messages arrive in unmuted conversations."),
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_fine())
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Enable OS notifications"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child("Deliver native alerts when messages arrive in unmuted conversations."),
+                                    ),
                             ),
                     )
                     .child(
@@ -652,33 +748,60 @@ impl SettingsDialogView {
                     .justify_between()
                     .gap(theme.space_3())
                     .min_h(min_h)
-                    .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
-                    .border_1()
-                    .border_color(c.border_subtle)
+                    .px(theme.space_4())
+                    .py(theme.space_3())
+                    .border_t_1()
+                    .border_color(hairline)
                     .child(
                         div()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(theme.font_size_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if prefs.notifications_enabled {
-                                        c.text_primary
-                                    } else {
-                                        c.text_secondary
-                                    })
-                                    .child("Show message previews"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.hover_surface())
+                                    .child(catmos_icon(
+                                        if prefs.notifications_enabled {
+                                            CatmosIcon::Lock
+                                        } else {
+                                            CatmosIcon::BellOff
+                                        },
+                                        15.0,
+                                        c.text_secondary,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child("Display decrypted message text in notifications. Turn off for private lock screens."),
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_fine())
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if prefs.notifications_enabled {
+                                                c.text_primary
+                                            } else {
+                                                c.text_secondary
+                                            })
+                                            .child("Show message previews"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child("Display decrypted message text in notifications. Turn off for private lock screens."),
+                                    ),
                             ),
                     )
                     .child(
@@ -696,7 +819,7 @@ impl SettingsDialogView {
 
         // Opt-in tray residency toggle: ONLY visible on Windows/Linux when TrayAvailability::Available.
         if show_tray_residency {
-            stack = stack.child(
+            grouped_card = grouped_card.child(
                 div()
                     .id("settings-tray-residency-row")
                     .flex()
@@ -705,29 +828,52 @@ impl SettingsDialogView {
                     .justify_between()
                     .gap(theme.space_3())
                     .min_h(min_h)
-                    .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
-                    .border_1()
-                    .border_color(c.border_subtle)
+                    .px(theme.space_4())
+                    .py(theme.space_3())
+                    .border_t_1()
+                    .border_color(hairline)
                     .child(
                         div()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(theme.font_size_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Keep running in system tray"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.hover_surface())
+                                    .child(catmos_icon(
+                                        CatmosIcon::Monitor,
+                                        15.0,
+                                        c.text_secondary,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child("Minimize to the system tray instead of quitting when you close the window."),
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_fine())
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Keep running in system tray"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child("Minimize to the system tray instead of quitting when you close the window."),
+                                    ),
                             ),
                     )
                     .child(
@@ -744,13 +890,20 @@ impl SettingsDialogView {
             );
         }
 
-        stack
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_4())
+            .child(grouped_card)
     }
 
     fn render_account_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let mono_font = mono_font_family(cx);
         let auth = AppStores::global(cx).auth.read(cx);
         let display_name = auth.display_name();
         let handle = auth
@@ -770,7 +923,7 @@ impl SettingsDialogView {
             .flex()
             .flex_col()
             .gap(theme.space_4())
-            // Profile card
+            // Profile grouped card
             .child(
                 div()
                     .flex()
@@ -778,10 +931,10 @@ impl SettingsDialogView {
                     .items_center()
                     .gap(theme.space_3())
                     .p(theme.space_4())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .child(render_avatar_badge(
                         &display_name,
                         &did,
@@ -792,6 +945,7 @@ impl SettingsDialogView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(theme.space_fine())
@@ -811,79 +965,116 @@ impl SettingsDialogView {
                             .when(!did.is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .font_family(mono_font)
                                         .text_size(theme.font_size_caption())
                                         .text_color(c.text_secondary)
-                                        .child(did.clone()),
+                                        .child(truncate_middle(&did, 16, 8)),
                                 )
                             }),
                     )
                     .when(!did.is_empty(), |el| {
+                        let icon = if self.copied_did {
+                            CatmosIcon::Check
+                        } else {
+                            CatmosIcon::Copy
+                        };
+                        let fg = if self.copied_did {
+                            c.encryption_shield
+                        } else {
+                            c.text_primary
+                        };
                         el.child(
                             div()
                                 .id("settings-copy-did")
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .min_h(min_h)
                                 .px(theme.space_3())
                                 .rounded(theme.radius_sm())
-                                .bg(c.bg_container_high)
+                                .bg(theme.frosted_card_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.copy_did(cx);
                                 }))
+                                .child(catmos_icon(icon, 14.0, fg))
                                 .child(if self.copied_did { "Copied" } else { "Copy DID" }),
                         )
                     }),
             )
-            // Encrypted Backup entry
+            // Icon-led Encrypted Backup row
             .child(
                 div()
+                    .id("settings-open-backup")
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .gap(theme.space_3())
+                    .min_h(min_h)
                     .p(theme.space_4())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.open_backup_settings(cx);
+                    }))
                     .child(
                         div()
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
-                            .child("Encrypted backup & devices"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.text_secondary)
-                            .child("Manage your recovery code, link another device, verify archived history, and revoke old devices."),
-                    )
-                    .child(
-                        div()
-                            .id("settings-open-backup")
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .w_full()
-                            .min_h(min_h)
-                            .px(theme.space_4())
-                            .rounded(theme.radius_sm())
-                            .bg(c.accent)
-                            .text_color(c.on_accent)
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_backup_settings(cx);
-                            }))
-                            .child("Open Encrypted Backup"),
-                    ),
+                            .gap(theme.space_3())
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md())
+                                    .bg(with_alpha(c.encryption_shield, 0.14))
+                                    .child(catmos_icon(
+                                        CatmosIcon::ShieldCheck,
+                                        18.0,
+                                        c.encryption_shield,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_fine())
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Encrypted backup & devices"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child("Recovery code, device linking, archived history, and device revocation."),
+                                    ),
+                            ),
+                    )
+                    .child(catmos_icon(CatmosIcon::ChevronRight, 16.0, c.text_secondary)),
             );
 
         if let Some(confirm) = self.account_confirm {
@@ -907,16 +1098,41 @@ impl SettingsDialogView {
                     .flex_col()
                     .gap(theme.space_3())
                     .p(theme.space_4())
-                    .rounded(theme.radius_md())
-                    .bg(if danger { c.danger_bg } else { c.bg_elevated })
+                    .rounded_xl()
+                    .bg(if danger {
+                        c.danger_bg
+                    } else {
+                        theme.floating_pill_bg()
+                    })
                     .border_1()
-                    .border_color(if danger { c.danger } else { c.border_prominent })
+                    .border_color(if danger {
+                        with_alpha(c.danger, 0.35)
+                    } else {
+                        hairline
+                    })
+                    .shadow(theme.floating_shadow())
                     .child(
                         div()
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
-                            .child(title),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .child(catmos_icon(
+                                if danger {
+                                    CatmosIcon::AlertTriangle
+                                } else {
+                                    CatmosIcon::LogOut
+                                },
+                                16.0,
+                                if danger { c.danger } else { c.accent_text },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_body())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.text_primary)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
@@ -946,11 +1162,13 @@ impl SettingsDialogView {
                                     .justify_center()
                                     .min_h(min_h)
                                     .rounded(theme.radius_sm())
-                                    .bg(c.bg_surface)
+                                    .bg(theme.frosted_card_bg())
                                     .border_1()
-                                    .border_color(c.border_subtle)
+                                    .border_color(hairline)
                                     .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.cancel_account_confirm(cx);
                                     }))
@@ -993,20 +1211,25 @@ impl SettingsDialogView {
                         .id("settings-sign-out")
                         .flex_1()
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(8.0))
                         .min_h(min_h)
                         .px(theme.space_3())
-                        .rounded(theme.radius_sm())
-                        .bg(c.bg_elevated)
+                        .rounded_xl()
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(c.border_subtle)
+                        .border_color(hairline)
                         .text_size(theme.font_size_body())
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_primary)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.request_sign_out(cx);
                         }))
+                        .child(catmos_icon(CatmosIcon::LogOut, 15.0, c.text_secondary))
                         .child("Sign out"),
                 )
                 .child(
@@ -1014,14 +1237,16 @@ impl SettingsDialogView {
                         .id("settings-delete-account-data")
                         .flex_1()
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(8.0))
                         .min_h(min_h)
                         .px(theme.space_3())
-                        .rounded(theme.radius_sm())
+                        .rounded_xl()
                         .bg(c.danger_bg)
                         .border_1()
-                        .border_color(c.danger)
+                        .border_color(with_alpha(c.danger, 0.28))
                         .text_size(theme.font_size_body())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.danger)
@@ -1029,6 +1254,7 @@ impl SettingsDialogView {
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.request_delete_account_data(cx);
                         }))
+                        .child(catmos_icon(CatmosIcon::Trash, 15.0, c.danger))
                         .child("Delete account data"),
                 ),
         )
@@ -1038,43 +1264,34 @@ impl SettingsDialogView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
         let entries = shortcut_cheatsheet(self.effective_os(cx));
 
         div()
             .flex()
             .flex_col()
-            .gap(theme.space_2())
-            .children(entries.into_iter().map(|entry| {
+            .rounded_xl()
+            .bg(theme.floating_pill_bg())
+            .border_1()
+            .border_color(hairline)
+            .overflow_hidden()
+            .children(entries.into_iter().enumerate().map(|(idx, entry)| {
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .min_h(min_h)
-                    .px(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_elevated)
-                    .border_1()
-                    .border_color(c.border_subtle)
+                    .px(theme.space_4())
+                    .py(theme.space_2())
+                    .when(idx > 0, |el| el.border_t_1().border_color(hairline))
                     .child(
                         div()
                             .text_size(theme.font_size_body())
                             .text_color(c.text_primary)
                             .child(entry.label),
                     )
-                    .child(
-                        div()
-                            .px(theme.space_2())
-                            .py(theme.space_1())
-                            .rounded(theme.radius_xs())
-                            .bg(c.bg_container_high)
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
-                            .child(entry.shortcut),
-                    )
+                    .child(render_keycap(entry.shortcut, &theme))
             }))
     }
 }
@@ -1084,12 +1301,15 @@ impl Render for SettingsDialogView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
 
         let tabs = [
-            (SettingsTab::Appearance, "Appearance"),
-            (SettingsTab::Notifications, "Notifications"),
-            (SettingsTab::Account, "Account"),
-            (SettingsTab::Shortcuts, "Shortcuts"),
+            SettingsTab::Appearance,
+            SettingsTab::Notifications,
+            SettingsTab::Account,
+            SettingsTab::Shortcuts,
         ];
 
         let panel_body: gpui::AnyElement = match self.active_tab {
@@ -1114,76 +1334,73 @@ impl Render for SettingsDialogView {
                 div()
                     .id("settings-dialog-card")
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .w_full()
-                    .max_w(px(720.0))
+                    .max_w(px(740.0))
+                    .h(px(600.0))
                     .max_h(px(620.0))
-                    .rounded(theme.radius_lg())
-                    .bg(c.bg_surface)
+                    .rounded_2xl()
+                    .overflow_hidden()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.modal_shadow())
                     .text_color(c.text_primary)
+                    // Left translucent macOS System Settings sidebar rail
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(theme.space_5())
-                            .py(theme.space_4())
-                            .border_b_1()
-                            .border_color(c.border_subtle)
+                            .flex_col()
+                            .w(px(204.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .bg(theme.sidebar_glass_bg())
+                            .border_r_1()
+                            .border_color(hairline)
                             .child(
                                 div()
-                                    .text_size(theme.font_size_title())
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-close")
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .rounded(theme.radius_sm())
-                                    .text_color(c.text_secondary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.close(cx);
-                                    }))
-                                    .child("×"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_row()
-                            .min_h(px(0.0))
+                                    .gap(theme.space_2())
+                                    .h(px(56.0))
+                                    .px(theme.space_4())
+                                    .border_b_1()
+                                    .border_color(hairline)
+                                    .child(catmos_icon(CatmosIcon::Settings, 16.0, c.accent_text))
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_title())
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Settings"),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .w(px(184.0))
-                                    .flex_shrink_0()
                                     .p(theme.space_3())
-                                    .gap(theme.space_1())
-                                    .border_r_1()
-                                    .border_color(c.border_subtle)
-                                    .children(tabs.into_iter().map(|(tab, label)| {
+                                    .gap(px(4.0))
+                                    .children(tabs.into_iter().map(|tab| {
                                         let active = self.active_tab == tab;
+                                        let label = tab_title(tab);
+                                        let icon_color = if active {
+                                            c.accent_text
+                                        } else {
+                                            c.text_secondary
+                                        };
                                         div()
                                             .id(SharedString::from(format!("settings-tab-{label}")))
                                             .flex()
+                                            .flex_row()
                                             .items_center()
+                                            .gap(theme.space_2())
                                             .min_h(min_h)
                                             .px(theme.space_3())
-                                            .rounded(theme.radius_sm())
-                                            .bg(if active { c.accent_soft } else { c.bg_surface })
+                                            .rounded_xl()
                                             .text_color(if active {
-                                                c.accent_text
+                                                c.text_primary
                                             } else {
                                                 c.text_secondary
                                             })
@@ -1194,11 +1411,60 @@ impl Render for SettingsDialogView {
                                                 FontWeight::MEDIUM
                                             })
                                             .cursor_pointer()
+                                            .when(active, |el| el.bg(active_glass))
+                                            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
                                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                                 this.set_tab(tab, cx);
                                             }))
+                                            .child(catmos_icon(tab_icon(tab), 16.0, icon_color))
                                             .child(label)
                                     })),
+                            ),
+                    )
+                    // Right translucent content column with header + close button
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .h_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(56.0))
+                                    .px(theme.space_5())
+                                    .bg(theme.glass_header_bg())
+                                    .border_b_1()
+                                    .border_color(hairline)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(theme.space_2())
+                                            .child(catmos_icon(
+                                                tab_icon(self.active_tab),
+                                                16.0,
+                                                c.accent_text,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_title())
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child(tab_title(self.active_tab)),
+                                            ),
+                                    )
+                                    .child(
+                                        render_icon_close_button("settings-close", &theme)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.close(cx);
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()

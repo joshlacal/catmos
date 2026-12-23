@@ -16,6 +16,7 @@ use gpui::{
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::runtime;
 use crate::state::AppStores;
 use crate::state::conversations::extract_message_preview;
@@ -24,7 +25,7 @@ use crate::state::ui::{ActiveModal, SettingsTab};
 use crate::theme::CatbirdTheme;
 use crate::views::panels::{
     ConditionalStyleExt, is_same_account_did, modal_backdrop_color, normalize_did,
-    render_avatar_badge, short_did,
+    render_avatar_badge, render_icon_close_button, render_keycap, short_did, with_alpha,
 };
 
 /// Callback invoked when the user activates an encrypted message [`SearchHit`].
@@ -74,6 +75,14 @@ impl CommandPaletteAction {
             (Self::OpenSettings, false) => "Ctrl+,",
             (Self::ToggleInspector, true) => "⌘I",
             (Self::ToggleInspector, false) => "Ctrl+I",
+        }
+    }
+
+    pub const fn icon(self) -> CatmosIcon {
+        match self {
+            Self::NewConversation => CatmosIcon::SquarePen,
+            Self::OpenSettings => CatmosIcon::Settings,
+            Self::ToggleInspector => CatmosIcon::PanelRight,
         }
     }
 }
@@ -515,8 +524,12 @@ impl Render for CommandPaletteView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
         let query = self.query(cx);
         let items = self.items(cx);
+        let prefs = AppStores::global(cx).prefs.read(cx);
         let active_idx = if items.is_empty() {
             0
         } else {
@@ -530,15 +543,20 @@ impl Render for CommandPaletteView {
             .flex_col()
             .overflow_y_scroll()
             .p(theme.space_2())
-            .gap(theme.space_1());
+            .gap(px(2.0));
 
         if self.loading_messages && !query.is_empty() {
             results_list = results_list.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .px(theme.space_3())
                     .py(theme.space_2())
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_secondary)
+                    .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.accent_text))
                     .child("Searching encrypted local messages…"),
             );
         }
@@ -546,12 +564,19 @@ impl Render for CommandPaletteView {
         if let Some(err) = self.search_error.clone() {
             results_list = results_list.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .px(theme.space_3())
                     .py(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .rounded_xl()
                     .bg(c.danger_bg)
+                    .border_1()
+                    .border_color(with_alpha(c.danger, 0.28))
                     .text_size(theme.font_size_caption())
                     .text_color(c.danger)
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                     .child(err),
             );
         }
@@ -559,12 +584,33 @@ impl Render for CommandPaletteView {
         if items.is_empty() {
             results_list = results_list.child(
                 div()
-                    .p(theme.space_5())
-                    .text_size(theme.font_size_body())
-                    .text_color(c.text_secondary)
-                    .child(format!(
-                        "No conversations, messages, or actions match \"{query}\"."
-                    )),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(theme.space_2())
+                    .py(theme.space_6())
+                    .px(theme.space_5())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(theme.radius_pill())
+                            .bg(theme.floating_pill_bg())
+                            .child(catmos_icon(CatmosIcon::Search, 18.0, c.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .text_color(c.text_secondary)
+                            .text_center()
+                            .child(format!(
+                                "No conversations, messages, or actions match \"{query}\"."
+                            )),
+                    ),
             );
         } else {
             let mut last_section: Option<&'static str> = None;
@@ -588,7 +634,7 @@ impl Render for CommandPaletteView {
                             .pt(theme.space_2())
                             .pb(theme.space_1())
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_secondary)
                             .child(section),
                     );
@@ -597,10 +643,86 @@ impl Render for CommandPaletteView {
                 let is_active = idx == active_idx;
                 let row = match item {
                     CommandPaletteItem::Conversation {
+                        id,
                         title,
                         subtitle,
                         is_group,
                         avatar_seed,
+                    } => {
+                        let is_pinned = prefs.is_pinned(id);
+                        let is_muted = prefs.is_muted(id);
+                        div()
+                            .id(SharedString::from(format!("palette-row-{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .py(theme.space_2())
+                            .rounded_xl()
+                            .cursor_pointer()
+                            .when(is_active, |el| el.bg(active_glass))
+                            .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.activate_index(idx, cx);
+                            }))
+                            .child(render_avatar_badge(
+                                title,
+                                avatar_seed,
+                                theme.tokens.control.avatar.sm,
+                                *is_group,
+                                &theme,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child(title.clone()),
+                                            )
+                                            .when(is_pinned, |el| {
+                                                el.child(catmos_icon(
+                                                    CatmosIcon::Pin,
+                                                    12.0,
+                                                    c.accent_text,
+                                                ))
+                                            })
+                                            .when(is_muted, |el| {
+                                                el.child(catmos_icon(
+                                                    CatmosIcon::BellOff,
+                                                    12.0,
+                                                    c.text_secondary,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(subtitle.clone()),
+                                    ),
+                            )
+                            .when(is_active, |el| {
+                                el.child(catmos_icon(CatmosIcon::ArrowRight, 14.0, c.accent_text))
+                            })
+                    }
+                    CommandPaletteItem::Message {
+                        conversation_title,
+                        sender_name,
+                        preview,
                         ..
                     } => div()
                         .id(SharedString::from(format!("palette-row-{idx}")))
@@ -611,77 +733,57 @@ impl Render for CommandPaletteView {
                         .min_h(min_h)
                         .px(theme.space_3())
                         .py(theme.space_2())
-                        .rounded(theme.radius_sm())
-                        .bg(if is_active {
-                            c.accent_soft
-                        } else {
-                            c.bg_surface
-                        })
+                        .rounded_xl()
                         .cursor_pointer()
+                        .when(is_active, |el| el.bg(active_glass))
+                        .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.activate_index(idx, cx);
                         }))
-                        .child(render_avatar_badge(
-                            title,
-                            avatar_seed,
-                            theme.tokens.control.avatar.sm,
-                            *is_group,
-                            &theme,
-                        ))
                         .child(
                             div()
-                                .flex_1()
                                 .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(theme.font_size_body())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c.text_primary)
-                                        .child(title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.font_size_caption())
-                                        .text_color(c.text_secondary)
-                                        .child(subtitle.clone()),
-                                ),
-                        ),
-                    CommandPaletteItem::Message {
-                        conversation_title,
-                        sender_name,
-                        preview,
-                        ..
-                    } => div()
-                        .id(SharedString::from(format!("palette-row-{idx}")))
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space_fine())
-                        .min_h(min_h)
-                        .px(theme.space_3())
-                        .py(theme.space_2())
-                        .rounded(theme.radius_sm())
-                        .bg(if is_active {
-                            c.accent_soft
-                        } else {
-                            c.bg_surface
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.activate_index(idx, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.accent_text)
-                                .child(format!("{conversation_title} · {sender_name}")),
+                                .items_center()
+                                .justify_center()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .flex_shrink_0()
+                                .rounded(theme.radius_sm())
+                                .bg(if is_active {
+                                    c.accent
+                                } else {
+                                    theme.floating_pill_bg()
+                                })
+                                .child(catmos_icon(
+                                    CatmosIcon::Lock,
+                                    14.0,
+                                    if is_active {
+                                        c.on_accent
+                                    } else {
+                                        c.encryption_shield
+                                    },
+                                )),
                         )
                         .child(
                             div()
-                                .text_size(theme.font_size_body())
-                                .text_color(c.text_primary)
-                                .child(preview.clone()),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(theme.space_fine())
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.accent_text)
+                                        .child(format!("{conversation_title} · {sender_name}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_body())
+                                        .text_color(c.text_primary)
+                                        .child(preview.clone()),
+                                ),
                         ),
                     CommandPaletteItem::Action { action, shortcut } => div()
                         .id(SharedString::from(format!("palette-row-{idx}")))
@@ -689,38 +791,58 @@ impl Render for CommandPaletteView {
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(theme.space_3())
                         .min_h(min_h)
                         .px(theme.space_3())
                         .py(theme.space_2())
-                        .rounded(theme.radius_sm())
-                        .bg(if is_active {
-                            c.accent_soft
-                        } else {
-                            c.bg_surface
-                        })
+                        .rounded_xl()
                         .cursor_pointer()
+                        .when(is_active, |el| el.bg(active_glass))
+                        .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.activate_index(idx, cx);
                         }))
                         .child(
                             div()
-                                .text_size(theme.font_size_body())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c.text_primary)
-                                .child(action.label()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.space_3())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme.radius_sm())
+                                        .bg(if is_active {
+                                            c.accent
+                                        } else {
+                                            theme.floating_pill_bg()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active { c.accent } else { hairline })
+                                        .child(catmos_icon(
+                                            action.icon(),
+                                            15.0,
+                                            if is_active {
+                                                c.on_accent
+                                            } else {
+                                                c.accent_text
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_body())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_primary)
+                                        .child(action.label()),
+                                ),
                         )
-                        .child(
-                            div()
-                                .px(theme.space_2())
-                                .py(theme.space_fine())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_elevated)
-                                .border_1()
-                                .border_color(c.border_subtle)
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_secondary)
-                                .child(*shortcut),
-                        ),
+                        .child(render_keycap(*shortcut, &theme)),
                 };
 
                 results_list = results_list.child(row);
@@ -745,44 +867,64 @@ impl Render for CommandPaletteView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(592.0))
-                    .max_h(px(560.0))
-                    .rounded(theme.radius_lg())
-                    .bg(c.bg_surface)
+                    .max_w(px(600.0))
+                    .max_h(px(548.0))
+                    .rounded_2xl()
+                    .overflow_hidden()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.modal_shadow())
                     .text_color(c.text_primary)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_2())
+                            .gap(theme.space_3())
                             .px(theme.space_4())
-                            .py(theme.space_3())
+                            .py(theme.space_2())
                             .border_b_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
+                            .child(catmos_icon(CatmosIcon::Search, 18.0, c.text_secondary))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_h(min_h)
-                                    .child(Input::new(&self.query_input).h(min_h)),
+                                div().flex_1().min_h(min_h).child(
+                                    Input::new(&self.query_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .h(min_h),
+                                ),
                             )
+                            .when(!query.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("command-palette-clear")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px(theme.space_2())
+                                        .py(px(4.0))
+                                        .rounded(theme.radius_pill())
+                                        .bg(theme.floating_pill_bg())
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.query_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.on_query_changed(cx);
+                                        }))
+                                        .child("Clear"),
+                                )
+                            })
                             .child(
-                                div()
-                                    .id("command-palette-close")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .rounded(theme.radius_sm())
-                                    .text_color(c.text_secondary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                render_icon_close_button("command-palette-close", &theme).on_click(
+                                    cx.listener(|this, _ev, _window, cx| {
                                         this.close(cx);
-                                    }))
-                                    .child("×"),
+                                    }),
+                                ),
                             ),
                     )
                     .child(results_list)
@@ -792,15 +934,101 @@ impl Render for CommandPaletteView {
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(theme.space_3())
                             .px(theme.space_4())
                             .py(theme.space_2())
+                            .bg(theme.glass_header_bg())
                             .border_t_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .text_size(theme.font_size_caption())
                             .text_color(c.text_secondary)
-                            .child("↑ ↓ Navigate · Enter Select · Esc Close")
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(theme.space_3())
+                                    .child(catmos_icon(CatmosIcon::Command, 13.0, c.text_secondary))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .px(px(5.0))
+                                                    .py(px(3.0))
+                                                    .rounded(theme.radius_xs())
+                                                    .bg(theme.floating_pill_bg())
+                                                    .border_1()
+                                                    .border_color(hairline)
+                                                    .child(catmos_icon(
+                                                        CatmosIcon::ArrowUp,
+                                                        11.0,
+                                                        c.text_secondary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .px(px(5.0))
+                                                    .py(px(3.0))
+                                                    .rounded(theme.radius_xs())
+                                                    .bg(theme.floating_pill_bg())
+                                                    .border_1()
+                                                    .border_color(hairline)
+                                                    .child(catmos_icon(
+                                                        CatmosIcon::ArrowDown,
+                                                        11.0,
+                                                        c.text_secondary,
+                                                    )),
+                                            )
+                                            .child("Navigate"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(render_keycap("Enter", &theme))
+                                            .child("Select"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(render_keycap("Esc", &theme))
+                                            .child("Close"),
+                                    ),
+                            )
                             .when(self.searched_messages && !query.is_empty(), |el| {
-                                el.child(format!("{} message hit(s)", self.message_hits.len()))
+                                el.child(
+                                    div()
+                                        .px(theme.space_2())
+                                        .py(px(2.0))
+                                        .rounded(theme.radius_pill())
+                                        .bg(active_glass)
+                                        .text_color(c.accent_text)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "{} message hit{}",
+                                            self.message_hits.len(),
+                                            if self.message_hits.len() == 1 {
+                                                ""
+                                            } else {
+                                                "s"
+                                            }
+                                        )),
+                                )
                             }),
                     ),
             )

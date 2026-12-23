@@ -18,6 +18,7 @@ use gpui::{
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::runtime;
 use crate::state::AppStores;
 use crate::state::conversations::refresh_conversations;
@@ -26,7 +27,7 @@ use crate::state::ui::ToastKind;
 use crate::theme::CatbirdTheme;
 use crate::views::panels::{
     ConditionalStyleExt, is_same_account_did, modal_backdrop_color, normalize_did,
-    render_avatar_badge,
+    render_avatar_badge, render_icon_close_button, with_alpha,
 };
 
 /// Message shown when the user tries to select or message an account that has not opted into Catbird Chat.
@@ -545,6 +546,9 @@ impl Render for NewConversationDialog {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
 
         let mut form_body = div()
             .id("new-convo-scroll")
@@ -555,7 +559,7 @@ impl Render for NewConversationDialog {
             .p(theme.space_5())
             .gap(theme.space_4());
 
-        // Mode segmented toggle
+        // Direct vs Group frosted segmented control
         form_body =
             form_body.child(
                 div()
@@ -564,10 +568,10 @@ impl Render for NewConversationDialog {
                     .w_full()
                     .p(theme.space_1())
                     .gap(theme.space_1())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .children([CreationMode::Direct, CreationMode::Group].into_iter().map(
                         |mode| {
                             let active = self.mode == mode;
@@ -575,20 +579,26 @@ impl Render for NewConversationDialog {
                                 CreationMode::Direct => "new-convo-mode-direct",
                                 CreationMode::Group => "new-convo-mode-group",
                             };
+                            let icon = match mode {
+                                CreationMode::Direct => CatmosIcon::User,
+                                CreationMode::Group => CatmosIcon::Users,
+                            };
+                            let fg = if active {
+                                c.on_accent
+                            } else {
+                                c.text_secondary
+                            };
                             div()
                                 .id(id)
                                 .flex_1()
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .min_h(min_h)
                                 .rounded(theme.radius_sm())
-                                .bg(if active { c.accent } else { c.bg_elevated })
-                                .text_color(if active {
-                                    c.on_accent
-                                } else {
-                                    c.text_secondary
-                                })
+                                .text_color(fg)
                                 .text_size(theme.font_size_body())
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
@@ -596,63 +606,85 @@ impl Render for NewConversationDialog {
                                     FontWeight::MEDIUM
                                 })
                                 .cursor_pointer()
+                                .when(active, |el| el.bg(c.accent).shadow(theme.floating_shadow()))
+                                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.set_mode(mode, cx);
                                 }))
+                                .child(catmos_icon(icon, 15.0, fg))
                                 .child(mode.label())
                         },
                     )),
             );
 
-        // Group metadata inputs
+        // Group metadata inputs inside a soft grouped frosted card
         if self.mode == CreationMode::Group {
-            form_body = form_body
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space_1())
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.text_primary)
-                                .child("Group name"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_h(min_h)
-                                .child(Input::new(&self.group_name_input).h(min_h)),
-                        )
-                        .when_some(self.name_error.clone(), |el, err| {
-                            el.child(
+            form_body = form_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_3())
+                    .p(theme.space_3())
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_1())
+                            .child(
                                 div()
                                     .text_size(theme.font_size_caption())
-                                    .text_color(c.danger)
-                                    .child(err),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Group name"),
                             )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space_1())
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.text_primary)
-                                .child("Description (optional)"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_h(min_h)
-                                .child(Input::new(&self.group_description_input).h(min_h)),
-                        ),
-                );
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h(min_h)
+                                    .child(Input::new(&self.group_name_input).h(min_h)),
+                            )
+                            .when_some(self.name_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.danger)
+                                        .child(catmos_icon(
+                                            CatmosIcon::AlertTriangle,
+                                            13.0,
+                                            c.danger,
+                                        ))
+                                        .child(err),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_1())
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Description (optional)"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h(min_h)
+                                    .child(Input::new(&self.group_description_input).h(min_h)),
+                            ),
+                    ),
+            );
         }
 
         // Selected recipient chips
@@ -675,26 +707,28 @@ impl Render for NewConversationDialog {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_1())
+                            .gap(px(6.0))
                             .min_h(min_h)
                             .px(theme.space_3())
                             .rounded(theme.radius_pill())
-                            .bg(c.accent_soft)
+                            .bg(active_glass)
                             .text_color(c.accent_text)
                             .text_size(theme.font_size_caption())
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.selected_members
                                     .retain(|u| !is_same_account_did(&u.did, &did));
                                 cx.notify();
                             }))
-                            .child(format!("{label} ×"))
+                            .child(label)
+                            .child(catmos_icon(CatmosIcon::X, 12.0, c.accent_text))
                     })),
             );
         }
 
-        // Bluesky user search input + results with opt-in badges
+        // Bluesky user search input + results with opt-in eligibility badges
         let mut search_section = div()
             .flex()
             .flex_col()
@@ -703,7 +737,7 @@ impl Render for NewConversationDialog {
                 div()
                     .text_size(theme.font_size_caption())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_primary)
+                    .text_color(c.text_secondary)
                     .child(if self.mode == CreationMode::Direct {
                         "Recipient"
                     } else {
@@ -712,43 +746,129 @@ impl Render for NewConversationDialog {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
-                    .child(Input::new(&self.search_input).h(min_h)),
+                    .px(theme.space_3())
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .child(catmos_icon(CatmosIcon::Search, 16.0, c.text_secondary))
+                    .child(
+                        div().flex_1().min_h(min_h).child(
+                            Input::new(&self.search_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .h(min_h),
+                        ),
+                    ),
             );
 
         if self.searching {
             search_section = search_section.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .px(theme.space_2())
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_secondary)
+                    .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.accent_text))
                     .child("Searching Bluesky accounts…"),
             );
         } else if !self.search_results.is_empty() {
-            search_section =
-                search_section.child(div().flex().flex_col().gap(theme.space_1()).children(
-                    self.search_results.iter().enumerate().map(|(idx, user)| {
+            search_section = search_section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(theme.space_1())
+                    .gap(px(2.0))
+                    .rounded_xl()
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .children(self.search_results.iter().enumerate().map(|(idx, user)| {
                         let selected = self
                             .selected_members
                             .iter()
                             .any(|u| is_same_account_did(&u.did, &user.did));
                         let opted_in = self.opt_in_for(&user.did);
                         let ineligible = opted_in == Some(false);
-                        let (badge_text, badge_bg, badge_fg) = match opted_in {
-                            Some(true) => ("On Catbird Chat", c.accent_soft, c.encryption_shield),
-                            Some(false) => (
-                                "Not on Catbird Chat yet",
-                                c.bg_container_high,
-                                c.text_secondary,
-                            ),
-                            None => ("Checking…", c.bg_container_high, c.text_secondary),
-                        };
                         let name = user
                             .display_name
                             .clone()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| user.handle.clone());
                         let candidate = user.clone();
+
+                        let badge_pill: gpui::AnyElement = if selected {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(theme.space_2())
+                                .py(px(3.0))
+                                .rounded(theme.radius_pill())
+                                .bg(with_alpha(c.encryption_shield, 0.16))
+                                .text_color(c.encryption_shield)
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(catmos_icon(CatmosIcon::Check, 13.0, c.encryption_shield))
+                                .child("Selected")
+                                .into_any_element()
+                        } else {
+                            match opted_in {
+                                Some(true) => div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(theme.space_2())
+                                    .py(px(3.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(with_alpha(c.encryption_shield, 0.14))
+                                    .text_color(c.encryption_shield)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(catmos_icon(
+                                        CatmosIcon::ShieldCheck,
+                                        13.0,
+                                        c.encryption_shield,
+                                    ))
+                                    .child("On Catbird Chat")
+                                    .into_any_element(),
+                                Some(false) => div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(theme.space_2())
+                                    .py(px(3.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(hover_bg)
+                                    .text_color(c.text_secondary)
+                                    .text_size(theme.font_size_caption())
+                                    .child(catmos_icon(CatmosIcon::Info, 12.0, c.text_secondary))
+                                    .child("Not on Catbird Chat yet")
+                                    .into_any_element(),
+                                None => div()
+                                    .px(theme.space_2())
+                                    .py(px(3.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(hover_bg)
+                                    .text_color(c.text_secondary)
+                                    .text_size(theme.font_size_caption())
+                                    .child("Checking…")
+                                    .into_any_element(),
+                            }
+                        };
 
                         div()
                             .id(SharedString::from(format!("new-convo-result-{idx}")))
@@ -761,14 +881,9 @@ impl Render for NewConversationDialog {
                             .px(theme.space_3())
                             .py(theme.space_2())
                             .rounded(theme.radius_sm())
-                            .bg(if selected {
-                                c.accent_soft
-                            } else {
-                                c.bg_elevated
-                            })
-                            .border_1()
-                            .border_color(if selected { c.accent } else { c.border_subtle })
                             .cursor_pointer()
+                            .when(selected, |el| el.bg(active_glass))
+                            .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.toggle_member(candidate.clone(), cx);
                             }))
@@ -808,22 +923,13 @@ impl Render for NewConversationDialog {
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .px(theme.space_2())
-                                    .py(theme.space_fine())
-                                    .rounded(theme.radius_pill())
-                                    .bg(badge_bg)
-                                    .text_color(badge_fg)
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if selected { "Selected ✓" } else { badge_text }),
-                            )
-                    }),
-                ));
+                            .child(badge_pill)
+                    })),
+            );
         } else if self.searched {
             search_section = search_section.child(
                 div()
+                    .px(theme.space_2())
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_secondary)
                     .child("No matching Bluesky accounts found."),
@@ -833,8 +939,13 @@ impl Render for NewConversationDialog {
         if let Some(err) = self.members_error.clone() {
             search_section = search_section.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .text_size(theme.font_size_caption())
                     .text_color(c.danger)
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 13.0, c.danger))
                     .child(err),
             );
         }
@@ -844,13 +955,18 @@ impl Render for NewConversationDialog {
         if let Some(err) = self.submit_error.clone() {
             form_body = form_body.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded_xl()
                     .bg(c.danger_bg)
                     .border_1()
-                    .border_color(c.danger)
+                    .border_color(with_alpha(c.danger, 0.28))
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                     .child(err),
             );
         }
@@ -874,10 +990,12 @@ impl Render for NewConversationDialog {
                     .w_full()
                     .max_w(px(520.0))
                     .max_h(px(640.0))
-                    .rounded(theme.radius_lg())
-                    .bg(c.bg_surface)
+                    .rounded_2xl()
+                    .overflow_hidden()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.modal_shadow())
                     .text_color(c.text_primary)
                     .child(
                         div()
@@ -886,30 +1004,30 @@ impl Render for NewConversationDialog {
                             .items_center()
                             .justify_between()
                             .px(theme.space_5())
-                            .py(theme.space_4())
+                            .py(theme.space_3())
+                            .bg(theme.glass_header_bg())
                             .border_b_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .child(
                                 div()
-                                    .text_size(theme.font_size_title())
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("New conversation"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(theme.space_2())
+                                    .child(catmos_icon(CatmosIcon::SquarePen, 18.0, c.accent_text))
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_title())
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("New conversation"),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .id("new-convo-close")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .rounded(theme.radius_sm())
-                                    .text_color(c.text_secondary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                render_icon_close_button("new-convo-close", &theme).on_click(
+                                    cx.listener(|this, _ev, _window, cx| {
                                         this.close(cx);
-                                    }))
-                                    .child("×"),
+                                    }),
+                                ),
                             ),
                     )
                     .child(form_body)
@@ -920,9 +1038,10 @@ impl Render for NewConversationDialog {
                             .justify_end()
                             .gap(theme.space_2())
                             .px(theme.space_5())
-                            .py(theme.space_4())
+                            .py(theme.space_3())
+                            .bg(theme.glass_header_bg())
                             .border_t_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .child(
                                 div()
                                     .id("new-convo-cancel")
@@ -931,12 +1050,14 @@ impl Render for NewConversationDialog {
                                     .justify_center()
                                     .min_h(min_h)
                                     .px(theme.space_4())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.bg_elevated)
+                                    .rounded(theme.radius_md())
+                                    .bg(theme.floating_pill_bg())
                                     .border_1()
-                                    .border_color(c.border_subtle)
+                                    .border_color(hairline)
                                     .text_size(theme.font_size_body())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.close(cx);
                                     }))
@@ -946,19 +1067,34 @@ impl Render for NewConversationDialog {
                                 div()
                                     .id("new-convo-submit")
                                     .flex()
+                                    .flex_row()
                                     .items_center()
                                     .justify_center()
+                                    .gap(px(6.0))
                                     .min_h(min_h)
                                     .px(theme.space_4())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.accent)
+                                    .rounded(theme.radius_md())
+                                    .bg(theme.bubble_outgoing_gradient())
+                                    .shadow(theme.floating_shadow())
                                     .text_color(c.on_accent)
                                     .text_size(theme.font_size_body())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(c.accent_hover))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.submit(cx);
                                     }))
+                                    .child(catmos_icon(
+                                        if self.creating {
+                                            CatmosIcon::RefreshCw
+                                        } else if self.mode == CreationMode::Direct {
+                                            CatmosIcon::Send
+                                        } else {
+                                            CatmosIcon::Users
+                                        },
+                                        15.0,
+                                        c.on_accent,
+                                    ))
                                     .child(if self.creating {
                                         "Creating…"
                                     } else if self.mode == CreationMode::Direct {

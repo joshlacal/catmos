@@ -12,11 +12,12 @@ use catmos_desktop_core::{Conversation, GroupMember, QuarantineStateView, Search
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px,
+    Window, WindowControlArea, div, px,
 };
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::runtime;
 use crate::state::AppStores;
 use crate::state::conversations::refresh_conversations;
@@ -25,8 +26,8 @@ use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::ui::ToastKind;
 use crate::theme::CatbirdTheme;
 use crate::views::panels::{
-    ConditionalStyleExt, is_same_account_did, normalize_did, render_avatar_badge,
-    render_switch_control, short_did,
+    ConditionalStyleExt, is_same_account_did, mono_font_family, normalize_did, render_avatar_badge,
+    render_icon_close_button, short_did, truncate_middle, with_alpha,
 };
 
 /// Last-admin protection feedback surfaced when trying to demote the sole active admin.
@@ -258,8 +259,10 @@ pub struct ConversationInspectorView {
     report_busy: bool,
     report_error: Option<String>,
 
-    // Security details disclosure
+    // Security details disclosure & quick UI states
     security_expanded: bool,
+    copied_group_id: bool,
+    expanded_member_did: Option<String>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -364,6 +367,8 @@ impl ConversationInspectorView {
             report_busy: false,
             report_error: None,
             security_expanded: true,
+            copied_group_id: false,
+            expanded_member_did: None,
             _subscriptions: vec![
                 convo_sub,
                 auth_sub,
@@ -397,6 +402,8 @@ impl ConversationInspectorView {
         self.pending_confirm = None;
         self.report_target = None;
         self.report_error = None;
+        self.copied_group_id = false;
+        self.expanded_member_did = None;
 
         let Some(cid) = next_id else {
             self.load_members_seq = self.load_members_seq.wrapping_add(1);
@@ -805,6 +812,7 @@ impl ConversationInspectorView {
             convo.group_id.clone()
         };
         cx.write_to_clipboard(ClipboardItem::new_string(group_id));
+        self.copied_group_id = true;
         self.status_notice = Some("Group ID copied to clipboard.".to_string());
         AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
             ui.push_toast("Group ID copied.", ToastKind::Success, cx);
@@ -1446,8 +1454,10 @@ impl ConversationInspectorView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
-        let (title, body, action_label, is_danger) = match confirm {
+        let (title, body, action_label, is_danger, icon) = match confirm {
             InspectorConfirm::Promote { name, .. } => (
                 format!("Promote {name} to admin?"),
                 format!(
@@ -1455,18 +1465,21 @@ impl ConversationInspectorView {
                 ),
                 "Promote to admin",
                 false,
+                CatmosIcon::Shield,
             ),
             InspectorConfirm::Demote { name, .. } => (
                 format!("Demote {name} to member?"),
                 format!("{name} will stay in this group without admin permissions."),
                 "Demote to member",
                 false,
+                CatmosIcon::Shield,
             ),
             InspectorConfirm::Remove { name, .. } => (
                 format!("Remove {name}?"),
                 format!("{name} will be removed from this group and stop receiving new messages."),
                 "Remove member",
                 true,
+                CatmosIcon::Trash,
             ),
             InspectorConfirm::Block {
                 name,
@@ -1484,6 +1497,7 @@ impl ConversationInspectorView {
                 },
                 "Block user",
                 true,
+                CatmosIcon::Ban,
             ),
             InspectorConfirm::Leave { is_group } => (
                 if *is_group {
@@ -1504,6 +1518,7 @@ impl ConversationInspectorView {
                     "Leave conversation"
                 },
                 true,
+                CatmosIcon::LogOut,
             ),
             InspectorConfirm::ResetGroup { title } => (
                 format!("Reset encryption for {title}?"),
@@ -1511,6 +1526,7 @@ impl ConversationInspectorView {
                     .to_string(),
                 "Reset session",
                 false,
+                CatmosIcon::RefreshCw,
             ),
         };
 
@@ -1519,24 +1535,37 @@ impl ConversationInspectorView {
             .flex_col()
             .gap(theme.space_3())
             .p(theme.space_3())
-            .rounded(theme.radius_md())
+            .rounded_xl()
             .bg(if is_danger {
                 c.danger_bg
             } else {
-                c.bg_elevated
+                theme.frosted_card_bg()
             })
             .border_1()
             .border_color(if is_danger {
-                c.danger
+                with_alpha(c.danger, 0.35)
             } else {
-                c.border_prominent
+                hairline
             })
+            .shadow(theme.floating_shadow())
             .child(
                 div()
-                    .text_size(theme.font_size_body())
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c.text_primary)
-                    .child(title),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .child(catmos_icon(
+                        icon,
+                        15.0,
+                        if is_danger { c.danger } else { c.accent_text },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_primary)
+                            .child(title),
+                    ),
             )
             .child(
                 div()
@@ -1559,13 +1588,14 @@ impl ConversationInspectorView {
                             .min_h(min_h)
                             .px(theme.space_3())
                             .rounded(theme.radius_sm())
-                            .bg(c.bg_surface)
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .text_size(theme.font_size_caption())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_primary)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.cancel_confirm(cx);
                             }))
@@ -1606,22 +1636,33 @@ impl ConversationInspectorView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         div()
             .flex()
             .flex_col()
             .gap(theme.space_3())
             .p(theme.space_3())
-            .rounded(theme.radius_md())
-            .bg(c.bg_elevated)
+            .rounded_xl()
+            .bg(theme.frosted_card_bg())
             .border_1()
-            .border_color(c.border_prominent)
+            .border_color(hairline)
+            .shadow(theme.floating_shadow())
             .child(
                 div()
-                    .text_size(theme.font_size_body())
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c.text_primary)
-                    .child(format!("Report {} as spam", target.name)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .child(catmos_icon(CatmosIcon::Flag, 15.0, c.danger))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_primary)
+                            .child(format!("Report {} as spam", target.name)),
+                    ),
             )
             .child(
                 div()
@@ -1651,12 +1692,13 @@ impl ConversationInspectorView {
                             .justify_center()
                             .min_h(min_h)
                             .rounded(theme.radius_sm())
-                            .bg(c.bg_surface)
+                            .bg(theme.floating_pill_bg())
                             .border_1()
-                            .border_color(c.border_subtle)
+                            .border_color(hairline)
                             .text_size(theme.font_size_caption())
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 if !this.report_busy {
                                     this.report_target = None;
@@ -1703,16 +1745,24 @@ impl ConversationInspectorView {
             .flex_col()
             .gap(theme.space_2())
             .p(theme.space_3())
-            .rounded(theme.radius_md())
-            .bg(c.bg_elevated)
+            .rounded_xl()
+            .bg(with_alpha(c.warning, 0.12))
             .border_1()
-            .border_color(c.warning)
+            .border_color(with_alpha(c.warning, 0.34))
             .child(
                 div()
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c.warning)
-                    .child(format!("Quarantine active ({})", quarantine.reason_tag)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(catmos_icon(CatmosIcon::ShieldAlert, 14.0, c.warning))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.warning)
+                            .child(format!("Quarantine active ({})", quarantine.reason_tag)),
+                    ),
             )
             .child(
                 div()
@@ -1753,28 +1803,58 @@ impl ConversationInspectorView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
 
         let mut card = div()
             .flex()
             .flex_col()
             .gap(theme.space_2())
             .p(theme.space_3())
-            .rounded(theme.radius_md())
-            .bg(c.bg_elevated)
+            .rounded_xl()
+            .bg(theme.frosted_card_bg())
             .border_1()
-            .border_color(c.border_subtle)
+            .border_color(hairline)
+            .shadow(theme.floating_shadow())
             .child(
                 div()
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_primary)
-                    .child("Add group members"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(catmos_icon(CatmosIcon::UserPlus, 14.0, c.accent_text))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child("Add group members"),
+                    ),
             )
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .w_full()
                     .min_h(min_h)
-                    .child(Input::new(&self.add_search_input).h(min_h)),
+                    .px(theme.space_2())
+                    .rounded(theme.radius_sm())
+                    .bg(theme.floating_pill_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .child(catmos_icon(CatmosIcon::Search, 14.0, c.text_secondary))
+                    .child(
+                        div().flex_1().min_h(min_h).child(
+                            Input::new(&self.add_search_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .h(min_h),
+                        ),
+                    ),
             );
 
         if !self.add_selected.is_empty() {
@@ -1796,20 +1876,23 @@ impl ConversationInspectorView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_1())
+                            .gap(px(4.0))
                             .px(theme.space_2())
                             .py(theme.space_1())
                             .rounded(theme.radius_pill())
-                            .bg(c.accent_soft)
+                            .bg(active_glass)
                             .text_color(c.accent_text)
                             .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.add_selected
                                     .retain(|u| !is_same_account_did(&u.did, &did));
                                 cx.notify();
                             }))
-                            .child(format!("{label} ×"))
+                            .child(label)
+                            .child(catmos_icon(CatmosIcon::X, 11.0, c.accent_text))
                     })),
             );
         }
@@ -1823,7 +1906,7 @@ impl ConversationInspectorView {
             );
         } else if !self.add_search_results.is_empty() {
             card = card.child(
-                div().flex().flex_col().gap(theme.space_1()).children(
+                div().flex().flex_col().gap(px(2.0)).children(
                     self.add_search_results
                         .iter()
                         .enumerate()
@@ -1855,14 +1938,9 @@ impl ConversationInspectorView {
                                 .px(theme.space_2())
                                 .py(theme.space_1())
                                 .rounded(theme.radius_sm())
-                                .bg(if selected {
-                                    c.accent_soft
-                                } else {
-                                    c.bg_surface
-                                })
-                                .border_1()
-                                .border_color(if selected { c.accent } else { c.border_subtle })
                                 .cursor_pointer()
+                                .when(selected, |el| el.bg(active_glass))
+                                .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.toggle_add_candidate(candidate.clone(), cx);
                                 }))
@@ -1885,13 +1963,11 @@ impl ConversationInspectorView {
                                         ),
                                 )
                                 .when(selected, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(theme.font_size_caption())
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(c.accent_text)
-                                            .child("✓"),
-                                    )
+                                    el.child(catmos_icon(
+                                        CatmosIcon::Check,
+                                        14.0,
+                                        c.encryption_shield,
+                                    ))
                                 })
                         }),
                 ),
@@ -1921,11 +1997,13 @@ impl ConversationInspectorView {
                         .justify_center()
                         .min_h(min_h)
                         .rounded(theme.radius_sm())
-                        .bg(c.bg_surface)
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(c.border_subtle)
+                        .border_color(hairline)
                         .text_size(theme.font_size_caption())
+                        .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.add_members_open = false;
                             this.add_error = None;
@@ -1963,6 +2041,9 @@ impl ConversationInspectorView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
         let is_caller_admin = self.is_current_user_admin(cx);
         let my_did = AppStores::global(cx)
             .auth
@@ -1973,7 +2054,11 @@ impl ConversationInspectorView {
         div()
             .flex()
             .flex_col()
-            .gap(theme.space_2())
+            .rounded_xl()
+            .bg(theme.frosted_card_bg())
+            .border_1()
+            .border_color(hairline)
+            .overflow_hidden()
             .children(self.members.iter().enumerate().map(|(idx, member)| {
                 let is_admin = MemberList::is_admin_role(&member.role);
                 let is_self = my_did
@@ -1986,8 +2071,19 @@ impl ConversationInspectorView {
                     .processing_did
                     .as_deref()
                     .is_some_and(|p| is_same_account_did(p, &did));
+                let has_actions = !is_self || is_caller_admin;
+                let is_expanded = self
+                    .expanded_member_did
+                    .as_deref()
+                    .is_some_and(|e| is_same_account_did(e, &did));
+                let toggle_did = did.clone();
 
-                let mut action_bar = div().flex().flex_row().flex_wrap().gap(theme.space_1());
+                let mut action_bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .pt(theme.space_2());
 
                 if is_caller_admin {
                     if is_admin {
@@ -1996,32 +2092,34 @@ impl ConversationInspectorView {
                         let demote_did = did.clone();
                         let demote_name = display_name.clone();
                         let allowed = demote_check.is_ok();
+                        let fg = if allowed {
+                            c.text_primary
+                        } else {
+                            c.text_secondary
+                        };
                         action_bar = action_bar.child(
                             div()
                                 .id(SharedString::from(format!("member-demote-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .min_h(min_h)
                                 .px(theme.space_2())
-                                .rounded(theme.radius_xs())
-                                .bg(if allowed {
-                                    c.bg_container_high
-                                } else {
-                                    c.bg_surface
-                                })
+                                .rounded(theme.radius_sm())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
-                                .text_color(if allowed {
-                                    c.text_primary
-                                } else {
-                                    c.text_secondary
-                                })
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.request_demote(&demote_did, demote_name.clone(), cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::Shield, 12.0, fg))
                                 .child("Demote"),
                         );
                     } else {
@@ -2031,19 +2129,23 @@ impl ConversationInspectorView {
                             div()
                                 .id(SharedString::from(format!("member-promote-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .min_h(min_h)
                                 .px(theme.space_2())
-                                .rounded(theme.radius_xs())
-                                .bg(c.accent_soft)
+                                .rounded(theme.radius_sm())
+                                .bg(active_glass)
                                 .text_size(theme.font_size_caption())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.accent_text)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.request_promote(&promote_did, promote_name.clone(), cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::UserPlus, 12.0, c.accent_text))
                                 .child("Promote"),
                         );
                     }
@@ -2055,18 +2157,22 @@ impl ConversationInspectorView {
                             div()
                                 .id(SharedString::from(format!("member-remove-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .min_h(min_h)
                                 .px(theme.space_2())
-                                .rounded(theme.radius_xs())
+                                .rounded(theme.radius_sm())
                                 .bg(c.danger_bg)
                                 .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.danger)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.request_remove(&remove_did, remove_name.clone(), cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::Trash, 12.0, c.danger))
                                 .child("Remove"),
                         );
                     }
@@ -2082,37 +2188,44 @@ impl ConversationInspectorView {
                             div()
                                 .id(SharedString::from(format!("member-block-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .min_h(min_h)
                                 .px(theme.space_2())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_container_high)
+                                .rounded(theme.radius_sm())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
                                 .text_color(c.text_primary)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.request_block(&block_did, block_name.clone(), cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::Ban, 12.0, c.text_secondary))
                                 .child("Block"),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("member-report-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .min_h(min_h)
                                 .px(theme.space_2())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_container_high)
+                                .rounded(theme.radius_sm())
+                                .bg(theme.floating_pill_bg())
                                 .border_1()
-                                .border_color(c.border_subtle)
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
                                 .text_color(c.text_secondary)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, window, cx| {
                                     this.open_report_spam(
                                         report_did.clone(),
@@ -2121,6 +2234,7 @@ impl ConversationInspectorView {
                                         cx,
                                     );
                                 }))
+                                .child(catmos_icon(CatmosIcon::Flag, 12.0, c.text_secondary))
                                 .child("Report"),
                         );
                 }
@@ -2128,12 +2242,9 @@ impl ConversationInspectorView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(theme.space_2())
-                    .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
-                    .border_1()
-                    .border_color(c.border_subtle)
+                    .px(theme.space_3())
+                    .py(theme.space_2())
+                    .when(idx > 0, |el| el.border_t_1().border_color(hairline))
                     .child(
                         div()
                             .flex()
@@ -2150,14 +2261,16 @@ impl ConversationInspectorView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
-                                            .gap(theme.space_1())
+                                            .gap(px(5.0))
                                             .child(
                                                 div()
                                                     .text_size(theme.font_size_body())
@@ -2168,23 +2281,32 @@ impl ConversationInspectorView {
                                             .when(is_admin, |el| {
                                                 el.child(
                                                     div()
-                                                        .px(theme.space_1())
-                                                        .py(theme.space_fine())
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
                                                         .rounded(theme.radius_pill())
-                                                        .bg(c.accent_soft)
+                                                        .bg(active_glass)
                                                         .text_color(c.accent_text)
                                                         .text_size(theme.font_size_caption())
                                                         .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(catmos_icon(
+                                                            CatmosIcon::Shield,
+                                                            10.0,
+                                                            c.accent_text,
+                                                        ))
                                                         .child("Admin"),
                                                 )
                                             })
                                             .when(is_self, |el| {
                                                 el.child(
                                                     div()
-                                                        .px(theme.space_1())
-                                                        .py(theme.space_fine())
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
                                                         .rounded(theme.radius_pill())
-                                                        .bg(c.bg_container_high)
+                                                        .bg(hover_bg)
                                                         .text_color(c.text_secondary)
                                                         .text_size(theme.font_size_caption())
                                                         .child("You"),
@@ -2201,9 +2323,46 @@ impl ConversationInspectorView {
                                                 handle
                                             }),
                                     ),
-                            ),
+                            )
+                            .when(has_actions, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("member-menu-{idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .min_w(min_h)
+                                        .min_h(min_h)
+                                        .flex_shrink_0()
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .when(is_expanded, |btn| btn.bg(active_glass))
+                                        .when(!is_expanded, |btn| {
+                                            btn.hover(move |s| s.bg(hover_bg))
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if this.expanded_member_did.as_deref().is_some_and(
+                                                |e| is_same_account_did(e, &toggle_did),
+                                            ) {
+                                                this.expanded_member_did = None;
+                                            } else {
+                                                this.expanded_member_did = Some(toggle_did.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(catmos_icon(
+                                            CatmosIcon::MoreHorizontal,
+                                            16.0,
+                                            if is_expanded {
+                                                c.accent_text
+                                            } else {
+                                                c.text_secondary
+                                            },
+                                        )),
+                                )
+                            }),
                     )
-                    .when(!is_self || is_caller_admin, |el| el.child(action_bar))
+                    .when(has_actions && is_expanded, |el| el.child(action_bar))
             }))
     }
 }
@@ -2213,21 +2372,35 @@ impl Render for ConversationInspectorView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
+        let mono_font = mono_font_family(cx);
+        let inspector_width = AppStores::global(cx).ui.read(cx).inspector_width;
 
         let Some(convo) = self.current_conversation(cx) else {
             return div()
                 .id("inspector-empty")
                 .flex()
                 .flex_col()
-                .w(px(320.0))
+                .items_center()
+                .justify_center()
+                .gap(theme.space_2())
+                .w(px(inspector_width))
                 .h_full()
-                .bg(c.bg_surface)
+                .bg(theme.sidebar_glass_bg())
                 .border_l_1()
-                .border_color(c.border_subtle)
+                .border_color(hairline)
                 .p(theme.space_4())
                 .text_color(c.text_secondary)
                 .font_family(theme.primary_font_family())
-                .child("Select a conversation to view details.")
+                .child(catmos_icon(CatmosIcon::Info, 20.0, c.text_secondary))
+                .child(
+                    div()
+                        .text_size(theme.font_size_caption())
+                        .text_center()
+                        .child("Select a conversation to view details."),
+                )
                 .into_any_element();
         };
 
@@ -2248,6 +2421,16 @@ impl Render for ConversationInspectorView {
             convo.members.len()
         };
         let dm_peer = self.other_dm_did(&convo, cx);
+        let dm_handle = dm_peer.as_deref().and_then(|peer| {
+            stores.profiles.read(cx).get(peer).and_then(|p| {
+                let h = p.handle.trim();
+                if !h.is_empty() && !h.starts_with("did:") {
+                    Some(format!("@{h}"))
+                } else {
+                    None
+                }
+            })
+        });
 
         let mut scroll_body = div()
             .id("inspector-scroll")
@@ -2261,11 +2444,17 @@ impl Render for ConversationInspectorView {
         if let Some(notice) = self.status_notice.clone() {
             scroll_body = scroll_body.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(c.accent_soft)
-                    .text_color(c.accent_text)
+                    .rounded_xl()
+                    .bg(with_alpha(c.encryption_shield, 0.14))
+                    .text_color(c.encryption_shield)
                     .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(catmos_icon(CatmosIcon::Check, 14.0, c.encryption_shield))
                     .child(notice),
             );
         }
@@ -2273,13 +2462,18 @@ impl Render for ConversationInspectorView {
         if let Some(err) = self.action_error.clone() {
             scroll_body = scroll_body.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded_xl()
                     .bg(c.danger_bg)
                     .border_1()
-                    .border_color(c.danger)
+                    .border_color(with_alpha(c.danger, 0.28))
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                     .child(err),
             );
         }
@@ -2292,101 +2486,404 @@ impl Render for ConversationInspectorView {
             scroll_body = scroll_body.child(self.render_report_card(&target, cx));
         }
 
-        // Identity & Admin-gated metadata editor
-        let mut identity_section = div()
+        // Apple Messages-inspired Hero Profile Block + Quick-Action Icon Row
+        let avatar_ring_radius = if convo.is_group {
+            px(theme.tokens.radius.lg + 3.0)
+        } else {
+            theme.radius_pill()
+        };
+        let subtitle = if convo.is_group {
+            format!(
+                "{member_count} member{}",
+                if member_count == 1 { "" } else { "s" }
+            )
+        } else {
+            dm_handle.unwrap_or_else(|| "Direct message".to_string())
+        };
+
+        let mut quick_actions = div()
             .flex()
-            .flex_col()
-            .gap(theme.space_3())
-            .pb(theme.space_4())
-            .border_b_1()
-            .border_color(c.border_subtle)
+            .flex_row()
+            .w_full()
+            .gap(theme.space_2())
+            .pt(theme.space_1())
+            // Pin / Unpin tile
             .child(
                 div()
+                    .id("inspector-pin-toggle")
+                    .flex_1()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .items_center()
-                    .gap(theme.space_3())
-                    .child(render_avatar_badge(
-                        &title,
-                        dm_peer.as_deref().unwrap_or(&convo.id),
-                        theme.tokens.control.avatar.lg,
-                        convo.is_group,
-                        &theme,
+                    .justify_center()
+                    .gap(px(5.0))
+                    .min_h(px(58.0))
+                    .py(theme.space_2())
+                    .px(px(4.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(if is_pinned {
+                        with_alpha(c.accent, 0.28)
+                    } else {
+                        hairline
+                    })
+                    .cursor_pointer()
+                    .when(is_pinned, |el| el.bg(active_glass))
+                    .when(!is_pinned, |el| {
+                        el.bg(theme.frosted_card_bg())
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_pin(cx);
+                    }))
+                    .child(catmos_icon(
+                        CatmosIcon::Pin,
+                        17.0,
+                        if is_pinned {
+                            c.accent_text
+                        } else {
+                            c.text_primary
+                        },
                     ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(theme.font_size_title())
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c.text_primary)
-                                    .child(title.clone()),
-                            )
-                            .when_some(convo.description.clone(), |el, desc| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .text_size(theme.font_size_caption())
-                                        .text_color(c.text_secondary)
-                                        .child(desc),
-                                )
-                            }),
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_pinned {
+                                c.accent_text
+                            } else {
+                                c.text_secondary
+                            })
+                            .child(if is_pinned { "Pinned" } else { "Pin" }),
+                    ),
+            )
+            // Mute / Unmute tile
+            .child(
+                div()
+                    .id("inspector-mute-toggle")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .min_h(px(58.0))
+                    .py(theme.space_2())
+                    .px(px(4.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(if is_muted {
+                        with_alpha(c.accent, 0.28)
+                    } else {
+                        hairline
+                    })
+                    .cursor_pointer()
+                    .when(is_muted, |el| el.bg(active_glass))
+                    .when(!is_muted, |el| {
+                        el.bg(theme.frosted_card_bg())
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_mute(cx);
+                    }))
+                    .child(catmos_icon(
+                        if is_muted {
+                            CatmosIcon::BellOff
+                        } else {
+                            CatmosIcon::Bell
+                        },
+                        17.0,
+                        if is_muted {
+                            c.accent_text
+                        } else {
+                            c.text_primary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_muted {
+                                c.accent_text
+                            } else {
+                                c.text_secondary
+                            })
+                            .child(if is_muted { "Muted" } else { "Mute" }),
                     ),
             );
 
-        if convo.is_group && !self.editing_metadata {
-            identity_section = identity_section.child(
+        if convo.is_group && is_admin {
+            quick_actions = quick_actions
+                .child(
+                    div()
+                        .id("inspector-edit-metadata-btn")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .min_h(px(58.0))
+                        .py(theme.space_2())
+                        .px(px(4.0))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(if self.editing_metadata {
+                            with_alpha(c.accent, 0.28)
+                        } else {
+                            hairline
+                        })
+                        .cursor_pointer()
+                        .when(self.editing_metadata, |el| el.bg(active_glass))
+                        .when(!self.editing_metadata, |el| {
+                            el.bg(theme.frosted_card_bg())
+                                .hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            if this.editing_metadata {
+                                this.cancel_edit_metadata(cx);
+                            } else {
+                                this.begin_edit_metadata(window, cx);
+                            }
+                        }))
+                        .child(catmos_icon(
+                            CatmosIcon::Edit,
+                            17.0,
+                            if self.editing_metadata {
+                                c.accent_text
+                            } else {
+                                c.text_primary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if self.editing_metadata {
+                                    c.accent_text
+                                } else {
+                                    c.text_secondary
+                                })
+                                .child("Edit"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inspector-add-members-toggle")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .min_h(px(58.0))
+                        .py(theme.space_2())
+                        .px(px(4.0))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(if self.add_members_open {
+                            with_alpha(c.accent, 0.28)
+                        } else {
+                            hairline
+                        })
+                        .cursor_pointer()
+                        .when(self.add_members_open, |el| el.bg(active_glass))
+                        .when(!self.add_members_open, |el| {
+                            el.bg(theme.frosted_card_bg())
+                                .hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.toggle_add_members_picker(window, cx);
+                        }))
+                        .child(catmos_icon(
+                            CatmosIcon::UserPlus,
+                            17.0,
+                            if self.add_members_open {
+                                c.accent_text
+                            } else {
+                                c.text_primary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if self.add_members_open {
+                                    c.accent_text
+                                } else {
+                                    c.text_secondary
+                                })
+                                .child("Add"),
+                        ),
+                );
+        } else if !convo.is_group
+            && let Some(peer_did) = dm_peer.clone()
+        {
+            let report_did = peer_did.clone();
+            let report_name = title.clone();
+            let block_did = peer_did;
+            let block_name = title.clone();
+            quick_actions = quick_actions
+                .child(
+                    div()
+                        .id("inspector-dm-report")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .min_h(px(58.0))
+                        .py(theme.space_2())
+                        .px(px(4.0))
+                        .rounded_xl()
+                        .bg(theme.frosted_card_bg())
+                        .border_1()
+                        .border_color(hairline)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.open_report_spam(
+                                report_did.clone(),
+                                report_name.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(catmos_icon(CatmosIcon::Flag, 17.0, c.text_primary))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_secondary)
+                                .child("Report"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inspector-dm-block")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .min_h(px(58.0))
+                        .py(theme.space_2())
+                        .px(px(4.0))
+                        .rounded_xl()
+                        .bg(theme.frosted_card_bg())
+                        .border_1()
+                        .border_color(hairline)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(c.danger_bg))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.request_block(&block_did, block_name.clone(), cx);
+                        }))
+                        .child(catmos_icon(CatmosIcon::Ban, 17.0, c.danger))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.danger)
+                                .child("Block"),
+                        ),
+                );
+        }
+
+        let hero_block = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(theme.space_2())
+            .pt(theme.space_2())
+            .child(
                 div()
-                    .id("inspector-edit-metadata-btn")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w_full()
-                    .min_h(min_h)
-                    .px(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(if is_admin {
-                        c.bg_container_high
-                    } else {
-                        c.bg_elevated
-                    })
+                    .p(px(3.0))
+                    .rounded(avatar_ring_radius)
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_admin {
-                        c.text_primary
-                    } else {
-                        c.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.begin_edit_metadata(window, cx);
-                    }))
-                    .child(if is_admin {
-                        "Edit group details"
-                    } else {
-                        "Edit group details (Admin only)"
-                    }),
-            );
-        } else if convo.is_group && self.editing_metadata {
-            identity_section = identity_section.child(
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
+                    .child(render_avatar_badge(
+                        &title,
+                        dm_peer.as_deref().unwrap_or(&convo.id),
+                        64.0,
+                        convo.is_group,
+                        &theme,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(theme.font_size_title())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_primary)
+                            .text_center()
+                            .child(title.clone()),
+                    )
+                    .when_some(
+                        convo.description.clone().filter(|d| !d.trim().is_empty()),
+                        |el, desc| {
+                            el.child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .text_color(c.text_secondary)
+                                    .text_center()
+                                    .child(desc),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.text_secondary)
+                            .text_center()
+                            .child(subtitle),
+                    ),
+            )
+            .child(quick_actions);
+
+        scroll_body = scroll_body.child(hero_block);
+
+        // Admin inline metadata editor card when open
+        if convo.is_group && self.editing_metadata {
+            scroll_body = scroll_body.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(theme.space_2())
+                    .p(theme.space_3())
+                    .rounded_xl()
+                    .bg(theme.frosted_card_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(catmos_icon(CatmosIcon::Edit, 14.0, c.accent_text))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Edit group details"),
+                            ),
+                    )
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
+                            .text_color(c.text_secondary)
                             .child("Group name"),
                     )
                     .child(
@@ -2398,8 +2895,7 @@ impl Render for ConversationInspectorView {
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
+                            .text_color(c.text_secondary)
                             .child("Description"),
                     )
                     .child(
@@ -2421,6 +2917,7 @@ impl Render for ConversationInspectorView {
                             .flex()
                             .flex_row()
                             .gap(theme.space_2())
+                            .pt(theme.space_1())
                             .child(
                                 div()
                                     .id("inspector-edit-cancel")
@@ -2430,11 +2927,13 @@ impl Render for ConversationInspectorView {
                                     .justify_center()
                                     .min_h(min_h)
                                     .rounded(theme.radius_sm())
-                                    .bg(c.bg_elevated)
+                                    .bg(theme.floating_pill_bg())
                                     .border_1()
-                                    .border_color(c.border_subtle)
+                                    .border_color(hairline)
                                     .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.cancel_edit_metadata(cx);
                                     }))
@@ -2466,73 +2965,16 @@ impl Render for ConversationInspectorView {
                     ),
             );
         }
-        scroll_body = scroll_body.child(identity_section);
 
-        // Preferences switches (Pin & Mute)
-        let prefs_section = div()
+        // Soft borderless grouped E2EE & Security card
+        let mut security_card = div()
             .flex()
             .flex_col()
-            .gap(theme.space_2())
-            .pb(theme.space_4())
-            .border_b_1()
-            .border_color(c.border_subtle)
-            .child(
-                div()
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c.text_secondary)
-                    .child("Preferences"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .min_h(min_h)
-                    .child(
-                        div()
-                            .text_size(theme.font_size_body())
-                            .text_color(c.text_primary)
-                            .child("Pin conversation"),
-                    )
-                    .child(
-                        render_switch_control("inspector-pin-toggle", is_pinned, false, &theme)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.toggle_pin(cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .min_h(min_h)
-                    .child(
-                        div()
-                            .text_size(theme.font_size_body())
-                            .text_color(c.text_primary)
-                            .child("Mute notifications"),
-                    )
-                    .child(
-                        render_switch_control("inspector-mute-toggle", is_muted, false, &theme)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.toggle_mute(cx);
-                            })),
-                    ),
-            );
-        scroll_body = scroll_body.child(prefs_section);
-
-        // Encryption, Group ID & Quarantine diagnostics
-        let mut security_section = div()
-            .flex()
-            .flex_col()
-            .gap(theme.space_2())
-            .pb(theme.space_4())
-            .border_b_1()
-            .border_color(c.border_subtle)
+            .rounded_xl()
+            .bg(theme.frosted_card_bg())
+            .border_1()
+            .border_color(hairline)
+            .overflow_hidden()
             .child(
                 div()
                     .id("inspector-security-toggle")
@@ -2540,55 +2982,121 @@ impl Render for ConversationInspectorView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(theme.space_2())
                     .min_h(min_h)
+                    .px(theme.space_3())
+                    .py(theme.space_2())
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.security_expanded = !this.security_expanded;
                         cx.notify();
                     }))
                     .child(
                         div()
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_secondary)
-                            .child("Encryption & security"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(with_alpha(c.encryption_shield, 0.14))
+                                    .child(catmos_icon(
+                                        CatmosIcon::ShieldCheck,
+                                        15.0,
+                                        c.encryption_shield,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child("Encryption & security"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.encryption_shield)
+                                            .child("MLS end-to-end encrypted"),
+                                    ),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.encryption_shield)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("MLS E2EE"),
-                    ),
+                    .child(catmos_icon(
+                        if self.security_expanded {
+                            CatmosIcon::ChevronDown
+                        } else {
+                            CatmosIcon::ChevronRight
+                        },
+                        14.0,
+                        c.text_secondary,
+                    )),
             );
 
         if let Some(q) = quarantine.as_ref() {
-            security_section = security_section.child(self.render_quarantine_block(q, &theme));
+            security_card = security_card.child(
+                div()
+                    .px(theme.space_3())
+                    .pb(theme.space_3())
+                    .child(self.render_quarantine_block(q, &theme)),
+            );
         }
 
         if self.security_expanded {
-            security_section = security_section
+            let copy_icon = if self.copied_group_id {
+                CatmosIcon::Check
+            } else {
+                CatmosIcon::Copy
+            };
+            let copy_color = if self.copied_group_id {
+                c.encryption_shield
+            } else {
+                c.text_secondary
+            };
+
+            security_card = security_card
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(theme.space_1())
-                        .p(theme.space_3())
-                        .rounded(theme.radius_sm())
-                        .bg(c.bg_elevated)
-                        .border_1()
-                        .border_color(c.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_2())
+                        .px(theme.space_3())
+                        .py(theme.space_2())
+                        .border_t_1()
+                        .border_color(hairline)
                         .child(
                             div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_secondary)
-                                .child("Group ID"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_primary)
-                                .child(group_id_display),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(c.text_secondary)
+                                        .child("Group ID"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font)
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.text_primary)
+                                        .child(truncate_middle(&group_id_display, 10, 8)),
+                                ),
                         )
                         .child(
                             div()
@@ -2596,20 +3104,15 @@ impl Render for ConversationInspectorView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .min_w(min_h)
                                 .min_h(min_h)
-                                .mt(theme.space_1())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_container_high)
-                                .border_1()
-                                .border_color(c.border_subtle)
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.text_primary)
+                                .rounded(theme.radius_sm())
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.copy_group_id(cx);
                                 }))
-                                .child("Copy Group ID"),
+                                .child(catmos_icon(copy_icon, 15.0, copy_color)),
                         ),
                 )
                 .when(convo.is_group, |el| {
@@ -2617,84 +3120,71 @@ impl Render for ConversationInspectorView {
                         div()
                             .id("inspector-reset-group")
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .w_full()
                             .min_h(min_h)
                             .px(theme.space_3())
-                            .rounded(theme.radius_sm())
-                            .bg(if is_admin {
-                                c.bg_container_high
-                            } else {
-                                c.bg_elevated
-                            })
-                            .border_1()
-                            .border_color(c.border_subtle)
+                            .border_t_1()
+                            .border_color(hairline)
                             .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_admin {
                                 c.text_primary
                             } else {
                                 c.text_secondary
                             })
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.request_reset_group(cx);
                             }))
+                            .child(catmos_icon(
+                                CatmosIcon::RefreshCw,
+                                13.0,
+                                if is_admin {
+                                    c.accent_text
+                                } else {
+                                    c.text_secondary
+                                },
+                            ))
                             .child(if is_admin {
                                 "Reset encryption session"
                             } else {
-                                "Reset encryption session (Admin only)"
+                                "Reset session (Admin only)"
                             }),
                     )
                 });
         }
-        scroll_body = scroll_body.child(security_section);
+        scroll_body = scroll_body.child(security_card);
 
-        // Members section (Groups) or Peer Moderation (1:1 DM)
+        // Members section (Groups)
         if convo.is_group {
-            let mut members_section = div()
-                .flex()
-                .flex_col()
-                .gap(theme.space_2())
-                .pb(theme.space_4())
-                .border_b_1()
-                .border_color(c.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(c.text_secondary)
-                                .child(format!("Members ({member_count})")),
-                        )
-                        .when(is_admin, |el| {
-                            el.child(
+            let mut members_section = div().flex().flex_col().gap(theme.space_2()).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(catmos_icon(CatmosIcon::Users, 14.0, c.text_secondary))
+                            .child(
                                 div()
-                                    .id("inspector-add-members-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_h(min_h)
-                                    .px(theme.space_2())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.accent_soft)
-                                    .text_color(c.accent_text)
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.toggle_add_members_picker(window, cx);
-                                    }))
-                                    .child("+ Add"),
-                            )
-                        }),
-                );
+                                    .text_color(c.text_secondary)
+                                    .child(format!("Members ({member_count})")),
+                            ),
+                    ),
+            );
 
             if self.add_members_open {
                 members_section = members_section.child(self.render_add_members_picker(cx));
@@ -2703,6 +3193,11 @@ impl Render for ConversationInspectorView {
             if self.members_loading && self.members.is_empty() {
                 members_section = members_section.child(
                     div()
+                        .p(theme.space_3())
+                        .rounded_xl()
+                        .bg(theme.frosted_card_bg())
+                        .border_1()
+                        .border_color(hairline)
                         .text_size(theme.font_size_caption())
                         .text_color(c.text_secondary)
                         .child("Loading members…"),
@@ -2715,8 +3210,10 @@ impl Render for ConversationInspectorView {
                         .flex_col()
                         .gap(theme.space_2())
                         .p(theme.space_3())
-                        .rounded(theme.radius_sm())
+                        .rounded_xl()
                         .bg(c.danger_bg)
+                        .border_1()
+                        .border_color(with_alpha(c.danger, 0.28))
                         .child(
                             div()
                                 .text_size(theme.font_size_caption())
@@ -2727,16 +3224,23 @@ impl Render for ConversationInspectorView {
                             div()
                                 .id("inspector-members-retry")
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .min_h(min_h)
                                 .rounded(theme.radius_sm())
-                                .bg(c.bg_surface)
+                                .bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.reload_members(retry_cid.clone(), cx);
                                 }))
+                                .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.text_primary))
                                 .child("Retry"),
                         ),
                 );
@@ -2745,73 +3249,6 @@ impl Render for ConversationInspectorView {
             }
 
             scroll_body = scroll_body.child(members_section);
-        } else if let Some(peer_did) = dm_peer {
-            let block_did = peer_did.clone();
-            let block_name = title.clone();
-            let report_did = peer_did;
-            let report_name = title;
-            scroll_body = scroll_body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space_2())
-                    .pb(theme.space_4())
-                    .border_b_1()
-                    .border_color(c.border_subtle)
-                    .child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_secondary)
-                            .child("Safety & moderation"),
-                    )
-                    .child(
-                        div()
-                            .id("inspector-dm-block")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w_full()
-                            .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_elevated)
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.danger)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.request_block(&block_did, block_name.clone(), cx);
-                            }))
-                            .child("Block user"),
-                    )
-                    .child(
-                        div()
-                            .id("inspector-dm-report")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w_full()
-                            .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_elevated)
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.open_report_spam(
-                                    report_did.clone(),
-                                    report_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("Report spam"),
-                    ),
-            );
         }
 
         // Leave conversation button
@@ -2819,15 +3256,17 @@ impl Render for ConversationInspectorView {
             div()
                 .id("inspector-leave-convo")
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
+                .gap(px(8.0))
                 .w_full()
                 .min_h(min_h)
                 .px(theme.space_3())
-                .rounded(theme.radius_sm())
+                .rounded_xl()
                 .bg(c.danger_bg)
                 .border_1()
-                .border_color(c.danger)
+                .border_color(with_alpha(c.danger, 0.28))
                 .text_size(theme.font_size_body())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.danger)
@@ -2835,6 +3274,7 @@ impl Render for ConversationInspectorView {
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.request_leave(cx);
                 }))
+                .child(catmos_icon(CatmosIcon::LogOut, 15.0, c.danger))
                 .child(if convo.is_group {
                     "Leave group"
                 } else {
@@ -2846,11 +3286,11 @@ impl Render for ConversationInspectorView {
             .id("conversation-inspector")
             .flex()
             .flex_col()
-            .w(px(320.0))
+            .w(px(inspector_width))
             .h_full()
-            .bg(c.bg_surface)
+            .bg(theme.sidebar_glass_bg())
             .border_l_1()
-            .border_color(c.border_subtle)
+            .border_color(hairline)
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
             .child(
@@ -2859,35 +3299,33 @@ impl Render for ConversationInspectorView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .h(px(52.0))
+                    .flex_shrink_0()
                     .px(theme.space_4())
-                    .py(theme.space_3())
+                    .bg(theme.glass_header_bg())
                     .border_b_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .child(
                         div()
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
-                            .child("Conversation details"),
-                    )
-                    .child(
-                        div()
-                            .id("inspector-close-btn")
+                            .flex_1()
+                            .h_full()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .min_w(min_h)
-                            .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .text_color(c.text_secondary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|_this, _ev, _window, cx| {
+                            .window_control_area(WindowControlArea::Drag)
+                            .text_size(theme.font_size_body())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child("Details"),
+                    )
+                    .child(
+                        render_icon_close_button("inspector-close-btn", &theme).on_click(
+                            cx.listener(|_this, _ev, _window, cx| {
                                 AppStores::global(cx)
                                     .ui
                                     .clone()
                                     .update(cx, |ui, cx| ui.toggle_inspector(cx));
-                            }))
-                            .child("×"),
+                            }),
+                        ),
                     ),
             )
             .child(scroll_body)
