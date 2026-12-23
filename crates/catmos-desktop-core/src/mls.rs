@@ -1314,7 +1314,7 @@ impl PlatformChangeObserver for DesktopChangeObserver {
 }
 
 #[cfg(test)]
-type LiveTestTransportOverride = (Arc<dyn PlatformTransport>, String, String, String);
+type LiveTestTransportOverride = (Arc<dyn PlatformTransport>, String, String, String, bool);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1448,6 +1448,34 @@ impl DesktopMlsManager {
                 pds_endpoint.into(),
                 home_ds_endpoint.into(),
                 home_ds_did.into(),
+                false,
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_offline_with_transport_for_testing(
+        data_dir: PathBuf,
+        transport: Arc<dyn PlatformTransport>,
+        pds_endpoint: impl Into<String>,
+        home_ds_endpoint: impl Into<String>,
+        home_ds_did: impl Into<String>,
+    ) -> Self {
+        Self {
+            data_dir,
+            keystore: Arc::new(DesktopKeyStore::new_in_memory()),
+            transport: Arc::new(DesktopTransport::new(Some(true))),
+            observer: Arc::new(DesktopChangeObserver::new()),
+            clients: Mutex::new(HashMap::new()),
+            read_state_watermarks: Mutex::new(HashMap::new()),
+            pre_reset_metadata: Mutex::new(HashMap::new()),
+            open_attempts: AtomicUsize::new(0),
+            live_test_transport: Some((
+                catbird_mls::client::traits::in_memory_public_reads(transport),
+                pds_endpoint.into(),
+                home_ds_endpoint.into(),
+                home_ds_did.into(),
+                true,
             )),
         }
     }
@@ -1569,7 +1597,8 @@ impl DesktopMlsManager {
             Arc::clone(&self.observer) as Arc<dyn PlatformChangeObserver>;
 
         #[cfg(test)]
-        if let Some((live_tx, pds_url, ds_url, ds_did)) = &self.live_test_transport {
+        if let Some((live_tx, pds_url, ds_url, ds_did, offline_archive)) = &self.live_test_transport
+        {
             let live_cfg = CatbirdMlsClientConfig {
                 storage_root: self.data_dir.to_string_lossy().to_string(),
                 account_did: normalized.to_string(),
@@ -1578,7 +1607,12 @@ impl DesktopMlsManager {
                 home_ds_endpoint: ds_url.clone(),
                 pds_endpoint: pds_url.clone(),
             };
-            return CatbirdMlsClient::open(
+            let open_fn = if *offline_archive {
+                CatbirdMlsClient::open_offline_archive_for_test
+            } else {
+                CatbirdMlsClient::open
+            };
+            return open_fn(
                 live_cfg,
                 Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
                 Arc::clone(live_tx),
@@ -2293,6 +2327,7 @@ impl DesktopMlsManager {
         self.send_message(did, conversation_id, &payload_json)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_voice_message(
         &self,
         did: &str,
@@ -2301,9 +2336,32 @@ impl DesktopMlsManager {
         duration_ms: u64,
         waveform: Vec<f32>,
         content_type: String,
+        transcript: Option<String>,
     ) -> Result<catbird_mls::storage::MessageRow, String> {
+        if audio_data.is_empty() {
+            return Err("Voice recording is empty".to_string());
+        }
+        if audio_data.len() > crate::media_voice::VOICE_PLAINTEXT_MAX_BYTES {
+            return Err(format!(
+                "Voice message too large (max {} bytes plaintext)",
+                crate::media_voice::VOICE_PLAINTEXT_MAX_BYTES
+            ));
+        }
+        let mime = if content_type.trim().is_empty() {
+            crate::media_voice::VOICE_OGG_OPUS_MIME.to_string()
+        } else {
+            content_type
+        };
+        if mime.to_ascii_lowercase().starts_with("audio/ogg") && !audio_data.starts_with(b"OggS") {
+            return Err(
+                "Voice payload must be raw unencrypted Ogg/Opus (missing OggS header; do not pass pre-encrypted ciphertext)"
+                    .to_string(),
+            );
+        }
+        // CRITICAL: Pass raw unencrypted `audio_data` (`prepared.opus_data`) so
+        // `upload_conversation_attachment` encrypts it exactly once (AES-256-GCM).
         let uploaded =
-            self.upload_conversation_attachment(did, conversation_id, audio_data, content_type)?;
+            self.upload_conversation_attachment(did, conversation_id, audio_data, mime)?;
         let embed = MLSEmbedData::audio(MLSAudioEmbed {
             blob_id: uploaded.locator,
             key: uploaded.symmetric_key,
@@ -2313,7 +2371,7 @@ impl DesktopMlsManager {
             size: uploaded.ciphertext_size,
             duration_ms: duration_ms.max(1),
             waveform,
-            transcript: None,
+            transcript,
         })
         .map_err(|e| format!("build voice embed: {e}"))?;
         let payload = MLSMessagePayload::text_with_embed("", embed);

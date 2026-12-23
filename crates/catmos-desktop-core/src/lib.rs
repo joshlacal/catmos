@@ -6,6 +6,9 @@
 
 pub mod auth;
 pub mod events;
+pub mod media;
+pub mod media_gif;
+pub mod media_voice;
 pub mod mls;
 #[cfg(test)]
 #[allow(clippy::collapsible_if)]
@@ -21,6 +24,22 @@ pub mod types;
 
 pub use catbird_mls;
 pub use events::{DesktopEvent, platform_change_kind};
+pub use media::{
+    BgraFrame, IMAGE_DECODE_MAX_PIXELS, IMAGE_MAX_DIMENSION, IMAGE_PLAINTEXT_MAX_BYTES, MediaError,
+    PreparedImage, decode_image_to_bgra, prepare_outbound_image, sniff_image_mime,
+};
+pub use media_gif::{
+    GIF_FETCH_TIMEOUT, GIF_MAX_DIMENSION, GIF_MAX_DOWNLOAD_BYTES, GIF_MAX_DURATION_SECS,
+    GIF_MAX_PIXELS, GIF_MAX_REDIRECTS, GIF_MAX_SAMPLES, GIF_MIN_FRAME_DELAY, GifEmbedInfo,
+    GifFallbackRequired, GifStreamDecoder, TimedBgraFrame, build_gif_http_client,
+    fetch_gif_mp4_bounded, gif_redirect_policy, is_disallowed_ip, parse_gif_embed,
+    validate_gif_url,
+};
+pub use media_voice::{
+    DecodedAudio, MAX_DECODED_PCM_BYTES, MAX_DECODED_SAMPLES, MAX_VOICE_DURATION_MS,
+    MAX_VOICE_DURATION_SECS, MAX_VOICE_INPUT_BYTES, VOICE_OGG_OPUS_MIME, VOICE_PLAINTEXT_MAX_BYTES,
+    decode_voice_audio,
+};
 pub use mls::{
     DesktopChangeObserver, DesktopKeyStore, DesktopMlsManager, DesktopTransport,
     GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary,

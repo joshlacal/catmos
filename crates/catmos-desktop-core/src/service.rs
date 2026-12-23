@@ -662,8 +662,8 @@ impl DesktopEngine {
         if !content_type.starts_with("image/") {
             return Err(format!("Unsupported image content type: {content_type}"));
         }
-        if data.len() > 10 * 1024 * 1024 {
-            return Err("Image too large (max 10MB)".to_string());
+        if data.len() > crate::media::IMAGE_PLAINTEXT_MAX_BYTES {
+            return Err("Image too large (max 10 MiB ciphertext)".to_string());
         }
         log_catmos!(
             " send_image (Space attachment): convo={} bytes={} type={} dims={}x{}",
@@ -705,16 +705,31 @@ impl DesktopEngine {
         transcript: Option<String>,
     ) -> DesktopResult<Message> {
         let did = self.require_authenticated_did()?;
-        let _ = transcript;
         if audio_data.is_empty() {
             return Err("Voice recording is empty".to_string());
         }
-        if audio_data.len() > 15 * 1024 * 1024 {
-            return Err("Voice message too large (max 15MB)".to_string());
+        if audio_data.len() > crate::media_voice::VOICE_PLAINTEXT_MAX_BYTES {
+            return Err(format!(
+                "Voice message too large (max {} bytes plaintext / 8 MiB ciphertext)",
+                crate::media_voice::VOICE_PLAINTEXT_MAX_BYTES
+            ));
         }
         let mime = content_type
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "audio/webm;codecs=opus".to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::media_voice::VOICE_OGG_OPUS_MIME)
+            .to_string();
+        let lower_mime = mime.to_ascii_lowercase();
+        if !lower_mime.starts_with("audio/") {
+            return Err(format!("Unsupported voice content type: {mime}"));
+        }
+        if lower_mime.starts_with("audio/ogg") && !audio_data.starts_with(b"OggS") {
+            return Err(
+                "Voice payload must be raw unencrypted Ogg/Opus (missing OggS header; do not pass pre-encrypted ciphertext)"
+                    .to_string(),
+            );
+        }
         log_catmos!(
             " send_voice (Space attachment): convo={} bytes={} duration_ms={} type={}",
             conversation_id,
@@ -726,7 +741,15 @@ impl DesktopEngine {
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
         let row = tokio::task::spawn_blocking(move || {
-            mgr.send_voice_message(&did, &convo_id, audio_data, duration_ms, waveform, mime)
+            mgr.send_voice_message(
+                &did,
+                &convo_id,
+                audio_data,
+                duration_ms,
+                waveform,
+                mime,
+                transcript,
+            )
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?

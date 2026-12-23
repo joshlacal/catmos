@@ -13,6 +13,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
+audiopus = "0.3.0-rc.0"
 base64 = "0.23.1"
 bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
@@ -23,14 +24,17 @@ getrandom = "0.4.3"
 hex = "0.4.3"
 http = "1"
 httparse = "1.10.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 keyring = { package = "keyring-core", version = "1.0.1" }
 open = "5"
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["query", "json", "rustls"] }
 rusqlite = { version = "0.41", default-features = false }
+rust_h264 = "0.6.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "isomp4", "wav", "aac", "pcm", "ogg", "opt-simd", "exp-video-codecs"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
@@ -38,6 +42,7 @@ tracing = "0.1.44"
 url = "2.5"
 urlencoding = "2.1.3"
 uuid = { version = "1.29.0", features = ["v4"] }
+yuv = "0.8.23"
 
 # Sibling workspace crates
 catbird_mls = { path = "../catbird-mls" }
