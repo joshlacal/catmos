@@ -992,7 +992,7 @@ impl Render for NewConversationDialog {
                     .max_h(px(640.0))
                     .rounded_2xl()
                     .overflow_hidden()
-                    .bg(theme.frosted_card_bg())
+                    .bg(theme.modal_surface_bg())
                     .border_1()
                     .border_color(hairline)
                     .shadow(theme.modal_shadow())

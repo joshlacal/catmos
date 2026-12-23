@@ -685,3 +685,59 @@ async fn closed_window_notification_click_reopens_main_window_and_selects_conver
     );
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
 }
+
+#[gpui::test]
+async fn workspace_split_pane_widths_clamp_and_render_with_vibrancy(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, _app_view, visual_cx) = boot_headless_app(cx);
+
+    visual_cx.update(|_window, cx| {
+        let cfg = DemoConfig {
+            screen: DemoScreen::Inspector,
+            scheme: ThemeScheme::Dim,
+            accent: AccentPalette::Catbird,
+            welcome_step: None,
+        };
+        cfg.apply_to_stores(cx);
+        CatbirdTheme::set_vibrancy_enabled(cx, true);
+        assert!(CatbirdTheme::global(cx).vibrancy_enabled);
+
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| {
+            u.set_sidebar_width(120.0, cx);
+            u.set_inspector_width(900.0, cx);
+        });
+        assert_eq!(
+            ui.read(cx).sidebar_width,
+            catmos_gpui::state::ui::MIN_SIDEBAR_WIDTH
+        );
+        assert_eq!(
+            ui.read(cx).inspector_width,
+            catmos_gpui::state::ui::MAX_INSPECTOR_WIDTH
+        );
+
+        ui.update(cx, |u, cx| {
+            u.set_sidebar_width(340.0, cx);
+            u.set_inspector_width(360.0, cx);
+        });
+        assert_eq!(ui.read(cx).sidebar_width, 340.0);
+        assert_eq!(ui.read(cx).inspector_width, 360.0);
+    });
+    visual_cx.refresh().unwrap();
+
+    // Verify reset_pane_widths restores defaults and empty workspace renders with vibrancy.
+    visual_cx.update(|_window, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores.ui.update(cx, |u, cx| u.reset_pane_widths(cx));
+        assert_eq!(
+            stores.ui.read(cx).sidebar_width,
+            catmos_gpui::state::ui::DEFAULT_SIDEBAR_WIDTH
+        );
+        assert_eq!(
+            stores.ui.read(cx).inspector_width,
+            catmos_gpui::state::ui::DEFAULT_INSPECTOR_WIDTH
+        );
+        stores.conversations.update(cx, |c, cx| c.select(None, cx));
+    });
+    visual_cx.refresh().unwrap();
+}

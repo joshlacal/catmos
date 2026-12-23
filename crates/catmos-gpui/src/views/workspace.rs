@@ -1,26 +1,34 @@
 //! Main 3-pane Catmos workspace shell (`WorkspaceView`):
-//! collapsible Sidebar (280–340 px), primary Chat Pane (`ChatHeaderView` +
-//! `QuarantineBanner` + `MessageListView` + `ComposerView`, or `EmptyWorkspace`),
-//! toggleable right `ConversationInspectorView` (320 px), `ConnectionStatus`
-//! strip, `ToastHost`, and modal overlays (`NewConversationDialog`,
-//! `CommandPaletteView`, `SettingsDialogView`, `BackupSettingsView`).
+//! collapsible & draggable translucent Sidebar, clean chat canvas stage
+//! (`ChatHeaderView` + `QuarantineBanner` + `MessageListView` + `ComposerView`,
+//! or `EmptyWorkspace`), toggleable & draggable right `ConversationInspectorView`,
+//! `ConnectionStatus` strip, frosted `ToastHost`, and modal overlays
+//! (`NewConversationDialog`, `CommandPaletteView`, `SettingsDialogView`,
+//! `BackupSettingsView`).
 
 use std::sync::Arc;
 
 use catmos_desktop_core::WsConnectionStatus;
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    App, AppContext, Context, CursorStyle, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea, div,
+    prelude::FluentBuilder as _, px,
 };
 
+use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::audio::AudioPlayerController;
 use crate::demo::{DemoConfig, DemoMode};
 use crate::platform::{DesktopOs, NotificationRouter, TrayController};
 use crate::runtime;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
+use crate::state::ui::{
+    MAX_INSPECTOR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SIDEBAR_WIDTH,
+};
 use crate::state::{ActiveModal, AppStores, ChatEnrollmentState, ToastItem, ToastKind};
 use crate::theme::CatbirdTheme;
+use crate::views::chat::media_cache::with_alpha;
 use crate::views::chat::{ChatHeaderView, ComposerView, MessageListView, SidebarView};
 use crate::views::panels::{
     BackupSettingsView, CommandPaletteView, ConversationInspectorView, NewConversationDialog,
@@ -28,9 +36,18 @@ use crate::views::panels::{
 };
 use crate::views::welcome::WelcomeStep;
 
-const SIDEBAR_WIDTH_PX: f32 = 300.0;
-const SIDEBAR_MIN_WIDTH_PX: f32 = 280.0;
-const SIDEBAR_MAX_WIDTH_PX: f32 = 340.0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizePane {
+    Sidebar,
+    Inspector,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePaneResize {
+    pane: ResizePane,
+    start_x: f32,
+    start_width: f32,
+}
 
 pub struct WorkspaceView {
     sidebar: Entity<SidebarView>,
@@ -46,6 +63,7 @@ pub struct WorkspaceView {
     last_selected_conversation: Option<String>,
     last_unread_total: u32,
     last_highlighted_message_id: Option<String>,
+    active_resize: Option<ActivePaneResize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +145,7 @@ impl WorkspaceView {
             last_selected_conversation: initial_selected,
             last_unread_total: initial_unread,
             last_highlighted_message_id: initial_highlight,
+            active_resize: None,
             _subscriptions: vec![
                 ui_sub,
                 enrollment_sub,
@@ -194,6 +213,102 @@ impl WorkspaceView {
             let _ = list.scroll_to_message(&message_id, cx);
         });
         cx.notify();
+    }
+
+    fn begin_pane_resize(&mut self, pane: ResizePane, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let ui = AppStores::global(cx).ui.clone();
+        if ev.click_count >= 2 {
+            self.active_resize = None;
+            ui.update(cx, |u, cx| u.reset_pane_widths(cx));
+            cx.notify();
+            return;
+        }
+        let start_width = match pane {
+            ResizePane::Sidebar => ui.read(cx).sidebar_width,
+            ResizePane::Inspector => ui.read(cx).inspector_width,
+        };
+        self.active_resize = Some(ActivePaneResize {
+            pane,
+            start_x: f32::from(ev.position.x),
+            start_width,
+        });
+        cx.notify();
+    }
+
+    fn update_pane_resize(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_resize else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.active_resize = None;
+            cx.notify();
+            return;
+        }
+        let delta = f32::from(ev.position.x) - drag.start_x;
+        let ui = AppStores::global(cx).ui.clone();
+        match drag.pane {
+            ResizePane::Sidebar => {
+                ui.update(cx, |u, cx| {
+                    u.set_sidebar_width(drag.start_width + delta, cx)
+                });
+            }
+            ResizePane::Inspector => {
+                ui.update(cx, |u, cx| {
+                    u.set_inspector_width(drag.start_width - delta, cx);
+                });
+            }
+        }
+    }
+
+    fn finish_pane_resize(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.active_resize.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_resize_handle(
+        &self,
+        id: &'static str,
+        pane: ResizePane,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let accent = theme.colors.accent;
+        let is_dragging = self.active_resize.is_some_and(|d| d.pane == pane);
+        let group_name = SharedString::from(format!("{id}-grp"));
+        let hover_line = with_alpha(accent, 0.55);
+
+        // Zero-width flow anchor with an overlaid 6px centered grab target so the adjacent
+        // pane's 1px `hairline_subtle()` renders seamlessly with zero extra gutter.
+        div().relative().w(px(0.0)).h_full().flex_shrink_0().child(
+            div()
+                .id(id)
+                .group(group_name.clone())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-3.0))
+                .w(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev, _window, cx| {
+                        this.begin_pane_resize(pane, ev, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .when(is_dragging, |el| el.bg(accent))
+                        .when(!is_dragging, move |el| {
+                            el.group_hover(group_name, move |s| s.bg(hover_line))
+                        }),
+                ),
+        )
     }
 
     fn sync_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,6 +418,8 @@ impl WorkspaceView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         Some(
             div()
@@ -316,25 +433,31 @@ impl WorkspaceView {
                 .px(theme.space_4())
                 .py(theme.space_1())
                 .bg(if is_warning {
-                    c.bg_container_high
+                    with_alpha(c.warning, 0.14)
                 } else {
                     c.danger_bg
                 })
                 .border_b_1()
-                .border_color(if is_warning { c.warning } else { c.danger })
+                .border_color(if is_warning {
+                    with_alpha(c.warning, 0.35)
+                } else {
+                    with_alpha(c.danger, 0.35)
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(theme.space_2())
-                        .child(
-                            div()
-                                .w(theme.space_2())
-                                .h(theme.space_2())
-                                .rounded(theme.radius_pill())
-                                .bg(if is_warning { c.warning } else { c.danger }),
-                        )
+                        .child(catmos_icon(
+                            if is_warning {
+                                CatmosIcon::AlertTriangle
+                            } else {
+                                CatmosIcon::WifiOff
+                            },
+                            15.0,
+                            if is_warning { c.warning } else { c.danger },
+                        ))
                         .child(
                             div()
                                 .text_size(theme.font_size_caption())
@@ -347,21 +470,25 @@ impl WorkspaceView {
                     div()
                         .id("workspace-connection-retry")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(6.0))
                         .min_h(min_h)
                         .px(theme.space_3())
                         .rounded(theme.radius_sm())
-                        .bg(c.bg_elevated)
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(c.border_subtle)
+                        .border_color(hairline)
                         .text_size(theme.font_size_caption())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.text_primary)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.retry_realtime_connection(cx);
                         }))
+                        .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.text_primary))
                         .child("Retry"),
                 )
                 .into_any_element(),
@@ -372,6 +499,8 @@ impl WorkspaceView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
         let stores = AppStores::global(cx);
         let sidebar_open = stores.ui.read(cx).sidebar_open;
         let enrollment = stores.enrollment.read(cx).current.clone();
@@ -390,39 +519,24 @@ impl WorkspaceView {
             .w_full()
             .max_w(px(420.0))
             .p(theme.space_6())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(theme.tokens.control.avatar.xl))
-                    .h(px(theme.tokens.control.avatar.xl))
-                    .rounded(theme.radius_lg())
-                    .bg(c.accent)
-                    .text_color(c.on_accent)
-                    .text_size(theme.font_size_headline())
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .child("C"),
-            )
+            .child(catbird_brand_mark(56.0, true).shadow(theme.brand_glow_shadow()))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.space_2())
+                    .gap(px(6.0))
                     .px(theme.space_3())
-                    .py(theme.space_1())
+                    .py(px(5.0))
                     .rounded(theme.radius_pill())
-                    .bg(c.bg_surface)
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
-                    .child(
-                        div()
-                            .w(theme.space_2())
-                            .h(theme.space_2())
-                            .rounded(theme.radius_pill())
-                            .bg(c.encryption_shield),
-                    )
+                    .border_color(hairline)
+                    .child(catmos_icon(
+                        CatmosIcon::ShieldCheck,
+                        13.0,
+                        c.encryption_shield,
+                    ))
                     .child(
                         div()
                             .text_size(theme.font_size_caption())
@@ -436,24 +550,31 @@ impl WorkspaceView {
                     .text_size(theme.font_size_headline())
                     .font_weight(FontWeight::BOLD)
                     .text_color(c.text_primary)
+                    .text_center()
                     .child("Select a conversation"),
             )
             .child(
                 div()
                     .text_size(theme.font_size_body())
                     .text_color(c.text_secondary)
-                    .child("Pick a chat from the sidebar, or say hi to someone new."),
+                    .text_center()
+                    .child("Pick a chat from the sidebar, or start a new encrypted thread."),
             );
 
         if enrollment.state == ChatEnrollmentState::Enrolling {
             inner = inner.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .px(theme.space_3())
                     .py(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .rounded(theme.radius_pill())
                     .bg(c.accent_soft)
                     .text_color(c.accent_text)
                     .text_size(theme.font_size_caption())
+                    .child(catmos_icon(CatmosIcon::Lock, 13.0, c.accent_text))
                     .child("Setting up encryption…"),
             );
         } else if show_protect {
@@ -470,10 +591,12 @@ impl WorkspaceView {
                     .px(theme.space_3())
                     .py(theme.space_2())
                     .rounded(theme.radius_md())
-                    .bg(c.bg_surface)
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|_this, _ev, _window, cx| {
                         let ui = AppStores::global(cx).ui.clone();
                         ui.update(cx, |u, cx| {
@@ -482,16 +605,29 @@ impl WorkspaceView {
                     }))
                     .child(
                         div()
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.text_primary)
-                            .child("Protect your encrypted history with a recovery code"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .child(catmos_icon(CatmosIcon::Key, 15.0, c.accent_text))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .text_color(c.text_primary)
+                                    .child("Protect your encrypted history with a recovery code"),
+                            ),
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
                             .text_size(theme.font_size_caption())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.accent_text)
-                            .child("Back up →"),
+                            .child("Back up")
+                            .child(catmos_icon(CatmosIcon::ArrowRight, 13.0, c.accent_text)),
                     ),
             );
         }
@@ -506,43 +642,53 @@ impl WorkspaceView {
                     .id("empty-workspace-new-convo")
                     .flex_1()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(7.0))
                     .min_h(min_h)
                     .px(theme.space_4())
-                    .rounded(theme.radius_sm())
-                    .bg(c.accent)
+                    .rounded(theme.radius_md())
+                    .bg(theme.bubble_outgoing_gradient())
+                    .shadow(theme.floating_shadow())
                     .text_color(c.on_accent)
                     .text_size(theme.font_size_body())
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(c.accent_hover))
                     .on_click(cx.listener(|_this, _ev, _window, cx| {
                         let ui = AppStores::global(cx).ui.clone();
                         ui.update(cx, |u, cx| u.open_modal(ActiveModal::NewConversation, cx));
                     }))
-                    .child("New conversation"),
+                    .child(catmos_icon(CatmosIcon::SquarePen, 15.0, c.on_accent))
+                    .child("New chat"),
             )
             .child(
                 div()
                     .id("empty-workspace-command-palette")
                     .flex_1()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(7.0))
                     .min_h(min_h)
                     .px(theme.space_4())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_surface)
+                    .rounded(theme.radius_md())
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .text_color(c.text_primary)
                     .text_size(theme.font_size_body())
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|_this, _ev, _window, cx| {
                         let ui = AppStores::global(cx).ui.clone();
                         ui.update(cx, |u, cx| u.open_modal(ActiveModal::CommandPalette, cx));
                     }))
+                    .child(catmos_icon(CatmosIcon::Search, 15.0, c.text_secondary))
                     .child(format!("Search ({shortcut_label})")),
             );
 
@@ -551,37 +697,54 @@ impl WorkspaceView {
                 div()
                     .id("empty-workspace-show-sidebar")
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(6.0))
                     .min_h(min_h)
                     .px(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_container_high)
+                    .rounded(theme.radius_md())
+                    .bg(theme.floating_pill_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .text_color(c.text_primary)
                     .text_size(theme.font_size_caption())
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|_this, _ev, _window, cx| {
                         let ui = AppStores::global(cx).ui.clone();
                         ui.update(cx, |u, cx| u.toggle_sidebar(cx));
                     }))
+                    .child(catmos_icon(CatmosIcon::PanelLeft, 15.0, c.text_primary))
                     .child("Sidebar"),
             );
         }
 
         inner = inner.child(actions);
 
+        let top_drag_strip = cfg!(target_os = "macos").then(|| {
+            div()
+                .id("empty-workspace-mac-drag")
+                .window_control_area(WindowControlArea::Drag)
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(52.0))
+        });
+
         div()
             .id("empty-workspace")
+            .relative()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .flex_1()
             .size_full()
-            .bg(c.bg_app)
+            .bg(theme.chat_canvas_bg())
+            .when_some(top_drag_strip, |el, strip| el.child(strip))
             .child(inner)
             .into_any_element()
     }
@@ -597,6 +760,8 @@ impl WorkspaceView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
 
         Some(
             div()
@@ -609,30 +774,48 @@ impl WorkspaceView {
                 .gap(theme.space_2())
                 .max_w(px(380.0))
                 .children(toasts.iter().map(|toast| {
-                    let accent_color = match toast.kind {
-                        ToastKind::Info => c.accent,
-                        ToastKind::Success => c.success,
-                        ToastKind::Warning => c.warning,
-                        ToastKind::Error => c.danger,
+                    let (icon, accent_color) = match toast.kind {
+                        ToastKind::Info => (CatmosIcon::Info, c.accent),
+                        ToastKind::Success => (CatmosIcon::Check, c.success),
+                        ToastKind::Warning => (CatmosIcon::AlertTriangle, c.warning),
+                        ToastKind::Error => (CatmosIcon::AlertTriangle, c.danger),
                     };
                     let toast_id = toast.id;
+                    let dismiss_grp =
+                        SharedString::from(format!("workspace-toast-dismiss-grp-{toast_id}"));
                     div()
                         .id(SharedString::from(format!("workspace-toast-{toast_id}")))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(theme.space_3())
-                        .px(theme.space_3())
-                        .py(theme.space_2())
-                        .rounded(theme.radius_md())
-                        .bg(c.bg_elevated)
+                        .gap(theme.space_2())
+                        .pl(theme.space_3())
+                        .pr(px(4.0))
+                        .py(px(4.0))
+                        .rounded_xl()
+                        .bg(theme.floating_pill_bg())
                         .border_1()
-                        .border_color(accent_color)
+                        .border_color(hairline)
+                        .shadow(theme.floating_shadow())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(with_alpha(accent_color, 0.16))
+                                .child(catmos_icon(icon, 13.0, accent_color)),
+                        )
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text_primary)
                                 .child(toast.message.clone()),
                         )
@@ -641,21 +824,28 @@ impl WorkspaceView {
                                 .id(SharedString::from(format!(
                                     "workspace-toast-dismiss-{toast_id}"
                                 )))
+                                .group(dismiss_grp.clone())
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .min_w(min_h)
                                 .min_h(min_h)
-                                .rounded(theme.radius_sm())
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.text_secondary)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |_this, _ev, _window, cx| {
                                     let ui = AppStores::global(cx).ui.clone();
                                     ui.update(cx, |u, cx| u.dismiss_toast(toast_id, cx));
                                 }))
-                                .child("×"),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .group_hover(dismiss_grp, move |s| s.bg(hover_bg))
+                                        .child(catmos_icon(CatmosIcon::X, 13.0, c.text_secondary)),
+                                ),
                         )
                 }))
                 .into_any_element(),
@@ -670,9 +860,15 @@ impl Render for WorkspaceView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let stores = AppStores::global(cx);
-        let (sidebar_open, inspector_open, toasts) = {
+        let (sidebar_open, inspector_open, sidebar_width, inspector_width, toasts) = {
             let ui = stores.ui.read(cx);
-            (ui.sidebar_open, ui.inspector_open, ui.toasts.clone())
+            (
+                ui.sidebar_open,
+                ui.inspector_open,
+                ui.sidebar_width,
+                ui.inspector_width,
+                ui.toasts.clone(),
+            )
         };
         let has_selected_convo = stores.conversations.read(cx).selected_id.is_some();
 
@@ -683,7 +879,7 @@ impl Render for WorkspaceView {
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .bg(c.bg_app)
+                .bg(theme.chat_canvas_bg())
                 .child(self.chat_header.clone())
                 .child(
                     div()
@@ -703,32 +899,71 @@ impl Render for WorkspaceView {
         let mut main_row = div().flex().flex_row().flex_1().min_h_0().w_full();
 
         if sidebar_open {
-            main_row = main_row.child(
-                div()
-                    .w(px(SIDEBAR_WIDTH_PX))
-                    .min_w(px(SIDEBAR_MIN_WIDTH_PX))
-                    .max_w(px(SIDEBAR_MAX_WIDTH_PX))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(self.sidebar.clone()),
-            );
+            main_row = main_row
+                .child(
+                    div()
+                        .w(px(sidebar_width))
+                        .min_w(px(MIN_SIDEBAR_WIDTH))
+                        .max_w(px(MAX_SIDEBAR_WIDTH))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(self.sidebar.clone()),
+                )
+                .child(self.render_resize_handle(
+                    "workspace-sidebar-resize-handle",
+                    ResizePane::Sidebar,
+                    cx,
+                ));
         }
 
         main_row = main_row.child(center_pane);
 
         if inspector_open && has_selected_convo {
-            main_row = main_row.child(self.inspector.clone());
+            main_row = main_row
+                .child(self.render_resize_handle(
+                    "workspace-inspector-resize-handle",
+                    ResizePane::Inspector,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w(px(inspector_width))
+                        .min_w(px(MIN_INSPECTOR_WIDTH))
+                        .max_w(px(MAX_INSPECTOR_WIDTH))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(self.inspector.clone()),
+                );
         }
 
+        // No opaque `.bg(...)` on the outer shell so `sidebar_glass_bg()` vibrancy
+        // shines directly through the blurred macOS / Windows Mica window backdrop.
         let mut root = div()
             .id("catmos-workspace-shell")
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(c.bg_app)
             .text_color(c.text_primary)
-            .font_family(theme.primary_font_family());
+            .font_family(theme.primary_font_family())
+            .when(self.active_resize.is_some(), |el| {
+                el.cursor(CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(cx.listener(|this, ev, _window, cx| {
+                this.update_pane_resize(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, _window, cx| {
+                    this.finish_pane_resize(ev, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev, _window, cx| {
+                    this.finish_pane_resize(ev, cx);
+                }),
+            );
 
         if let Some(strip) = self.render_connection_strip(cx) {
             root = root.child(strip);

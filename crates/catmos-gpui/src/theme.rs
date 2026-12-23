@@ -1023,7 +1023,8 @@ impl CatbirdTheme {
         }
     }
 
-    /// Frosted card surface for Auth, Welcome, and floating modal sheets.
+    /// Frosted card surface for Auth and Welcome cards sitting directly over the
+    /// blurred OS window backdrop.
     pub fn frosted_card_bg(&self) -> Hsla {
         let base = match self.resolved_scheme {
             ResolvedScheme::Light => self.colors.bg_elevated,
@@ -1036,6 +1037,16 @@ impl CatbirdTheme {
             ResolvedScheme::Light => with_alpha(base, 0.84),
             ResolvedScheme::Dim => with_alpha(base, 0.82),
             ResolvedScheme::TrueBlack => with_alpha(base, 0.88),
+        }
+    }
+
+    /// Elevated opaque sheet surface for modal overlays (`Settings`, `CommandPalette`,
+    /// `Backup`, `NewConversation`) that float above in-app chat content where per-layer
+    /// backdrop blur is not applied, preventing unblurred text bleed-through.
+    pub fn modal_surface_bg(&self) -> Hsla {
+        match self.resolved_scheme {
+            ResolvedScheme::Light => self.colors.bg_elevated,
+            ResolvedScheme::Dim | ResolvedScheme::TrueBlack => self.colors.bg_surface,
         }
     }
 
@@ -1527,6 +1538,7 @@ mod tests {
                 assert!(vibrant.glass_header_bg().a > 0.0 && vibrant.glass_header_bg().a < 1.0);
                 assert!(vibrant.floating_pill_bg().a > 0.0 && vibrant.floating_pill_bg().a < 1.0);
                 assert!(vibrant.frosted_card_bg().a > 0.0 && vibrant.frosted_card_bg().a < 1.0);
+                assert_eq!(vibrant.modal_surface_bg().a, 1.0);
                 assert_eq!(vibrant.bubble_incoming_bg().a, 1.0);
                 assert!(vibrant.hairline_subtle().a > 0.0 && vibrant.hairline_subtle().a < 0.2);
                 assert!(vibrant.hover_surface().a > 0.0 && vibrant.hover_surface().a < 0.15);

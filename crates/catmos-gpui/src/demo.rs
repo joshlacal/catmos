@@ -12,7 +12,7 @@ use catmos_desktop_core::{
     AudioAttachment, AuthResponse, Conversation, GroupMember, Message, ProfileView,
     QuarantineStateView, TypingEvent, WsConnectionStatus,
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration, Local, NaiveTime, TimeZone, Utc};
 use gpui::App;
 
 use crate::state::{
@@ -328,6 +328,25 @@ impl DemoConfig {
             })
             .collect();
 
+        // Anchor demo timestamps against today's local date so the timeline reliably
+        // showcases both "Yesterday" and "Today" date separator pills regardless of time of day.
+        let today_local = Local::now().date_naive();
+        let yesterday_local = today_local - Duration::days(1);
+        let iso_at = |date: chrono::NaiveDate, h: u32, m: u32| -> String {
+            let naive = date.and_time(NaiveTime::from_hms_opt(h, m, 0).expect("valid demo time"));
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|| format!("{date}T{h:02}:{m:02}:00Z"))
+        };
+        let ts_yesterday_sys = iso_at(yesterday_local, 17, 40);
+        let ts_yesterday_bob = iso_at(yesterday_local, 17, 44);
+        let ts_today_alice_1 = iso_at(today_local, 10, 12);
+        let ts_today_alice_2 = iso_at(today_local, 10, 13);
+        let ts_today_own = iso_at(today_local, 10, 15);
+        let ts_today_voice = iso_at(today_local, 10, 18);
+
         stores.messages.update(cx, |msgs, cx| {
             msgs.set_messages(
                 "demo-lounge".to_string(),
@@ -339,7 +358,7 @@ impl DemoConfig {
                         sender_handle: String::new(),
                         content: "Encrypted with OpenMLS 0x0010 post-quantum cipher suite"
                             .to_string(),
-                        timestamp: "2026-12-23T14:58:00Z".to_string(),
+                        timestamp: ts_yesterday_sys,
                         sequence_number: 1,
                         status: "delivered".to_string(),
                         is_own: Some(false),
@@ -351,13 +370,31 @@ impl DemoConfig {
                         reactions: HashMap::new(),
                     },
                     Message {
+                        id: "demo-m0b".to_string(),
+                        conversation_id: "demo-lounge".to_string(),
+                        sender_did: bob_did.clone(),
+                        sender_handle: "bob.bsky.social".to_string(),
+                        content: "Ready for the Apple Messages vibrancy & SVG icon pass tomorrow?"
+                            .to_string(),
+                        timestamp: ts_yesterday_bob,
+                        sequence_number: 2,
+                        status: "delivered".to_string(),
+                        is_own: Some(false),
+                        message_type: "text".to_string(),
+                        image: None,
+                        audio: None,
+                        audio_attachment: None,
+                        embed: None,
+                        reactions: HashMap::new(),
+                    },
+                    Message {
                         id: "demo-m1".to_string(),
                         conversation_id: "demo-lounge".to_string(),
                         sender_did: alice_did.clone(),
                         sender_handle: "alice.bsky.social".to_string(),
-                        content: "Native GPUI 0.3 shell is running at 120 FPS with Catbird 0.2.1 tokens! https://catbird.blue".to_string(),
-                        timestamp: "2026-12-23T15:01:00Z".to_string(),
-                        sequence_number: 2,
+                        content: "Native GPUI 0.3 shell at 120 FPS with Catbird tokens! https://catbird.blue".to_string(),
+                        timestamp: ts_today_alice_1,
+                        sequence_number: 3,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "text".to_string(),
@@ -375,14 +412,31 @@ impl DemoConfig {
                         reactions,
                     },
                     Message {
+                        id: "demo-m1b".to_string(),
+                        conversation_id: "demo-lounge".to_string(),
+                        sender_did: alice_did.clone(),
+                        sender_handle: "alice.bsky.social".to_string(),
+                        content: "Look how crisp the frosted sidebar and clustered bubbles feel now.".to_string(),
+                        timestamp: ts_today_alice_2,
+                        sequence_number: 4,
+                        status: "delivered".to_string(),
+                        is_own: Some(false),
+                        message_type: "text".to_string(),
+                        image: None,
+                        audio: None,
+                        audio_attachment: None,
+                        embed: None,
+                        reactions: HashMap::new(),
+                    },
+                    Message {
                         id: "demo-m2".to_string(),
                         conversation_id: "demo-lounge".to_string(),
                         sender_did: own_did.clone(),
                         sender_handle: "josh.catbird.blue".to_string(),
-                        content: "Zero WebView, zero FFmpeg, day-1 voice notes and streaming H.264 MP4 GIFs.".to_string(),
-                        timestamp: "2026-12-23T15:05:00Z".to_string(),
-                        sequence_number: 3,
-                        status: "sent".to_string(),
+                        content: "Zero WebView, zero FFmpeg — full Metal vibrancy, 48 kHz Opus voice notes, and streaming H.264 MP4 GIFs.".to_string(),
+                        timestamp: ts_today_own,
+                        sequence_number: 5,
+                        status: "delivered".to_string(),
                         is_own: Some(true),
                         message_type: "text".to_string(),
                         image: None,
@@ -397,8 +451,8 @@ impl DemoConfig {
                         sender_did: bob_did.clone(),
                         sender_handle: "bob.bsky.social".to_string(),
                         content: String::new(),
-                        timestamp: "2026-12-23T15:10:00Z".to_string(),
-                        sequence_number: 4,
+                        timestamp: ts_today_voice,
+                        sequence_number: 6,
                         status: "delivered".to_string(),
                         is_own: Some(false),
                         message_type: "audio".to_string(),
@@ -415,8 +469,7 @@ impl DemoConfig {
                             duration_ms: 14_200,
                             waveform,
                             transcript: Some(
-                                "Testing broadcast-quality 48 kHz Ogg/Opus voice playback."
-                                    .to_string(),
+                                "Testing 48 kHz Ogg/Opus voice playback.".to_string(),
                             ),
                         }),
                         audio_attachment: None,
@@ -429,7 +482,7 @@ impl DemoConfig {
             );
         });
 
-        let future = (Utc::now() + Duration::seconds(60)).to_rfc3339();
+        let future = (Utc::now() + Duration::seconds(120)).to_rfc3339();
         stores.typing.update(cx, |typing, cx| {
             typing.record_event(
                 TypingEvent {

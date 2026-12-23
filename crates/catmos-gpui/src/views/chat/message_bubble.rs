@@ -554,6 +554,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         .id(SharedString::from(format!("msg-bubble-{}", message.id)))
         .flex()
         .flex_col()
+        .flex_shrink(1.0)
         .gap(px(6.0))
         .min_w_0()
         .max_w(px(520.0))
@@ -1009,6 +1010,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         if segments.iter().all(|s| matches!(s, TextSegment::Text(_))) {
             bubble = bubble.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(theme.font_size_body())
                     .text_color(bubble_fg)
                     .child(display_text.clone()),
@@ -1019,34 +1022,40 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                     .flex()
                     .flex_row()
                     .flex_wrap()
+                    .w_full()
+                    .min_w_0()
                     .gap(theme.space_fine())
                     .text_size(theme.font_size_body())
-                    .children(
-                        segments
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, seg)| match seg {
-                                TextSegment::Text(t) => {
-                                    div().text_color(bubble_fg).child(t).into_any_element()
-                                }
-                                TextSegment::Link { href, label } => {
-                                    let href_open = href.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "msg-link-{}-{idx}",
-                                            message.id
-                                        )))
-                                        .text_color(link_color)
-                                        .underline()
-                                        .cursor_pointer()
-                                        .on_click(move |_ev, _w, _cx| {
-                                            let _ = open_https_url(&href_open);
-                                        })
-                                        .child(label)
-                                        .into_any_element()
-                                }
-                            }),
-                    ),
+                    .children(segments.into_iter().enumerate().map(|(idx, seg)| {
+                        match seg {
+                            TextSegment::Text(t) => div()
+                                .max_w_full()
+                                .min_w_0()
+                                .text_color(bubble_fg)
+                                .child(t)
+                                .into_any_element(),
+                            TextSegment::Link { href, label } => {
+                                let href_open = href.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "msg-link-{}-{idx}",
+                                        message.id
+                                    )))
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(link_color)
+                                    .underline()
+                                    .cursor_pointer()
+                                    .on_click(move |_ev, _w, _cx| {
+                                        let _ = open_https_url(&href_open);
+                                    })
+                                    .child(label)
+                                    .into_any_element()
+                            }
+                        }
+                    })),
             );
         }
     }
