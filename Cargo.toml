@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/catmos-desktop-core",
+    "crates/catmos-gpui",
     "src-tauri",
 ]
 resolver = "2"

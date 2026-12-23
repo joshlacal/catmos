@@ -1,0 +1,391 @@
+//! GPUI `Entity<T>` application stores and the `DesktopEvent` background pump.
+
+pub mod auth;
+pub mod conversations;
+pub mod enrollment;
+pub mod messages;
+pub mod prefs;
+pub mod profiles;
+pub mod quarantine;
+pub mod typing;
+pub mod ui;
+
+use std::sync::Arc;
+
+use catbird_mls::client::PlatformChangeEvent;
+use catmos_desktop_core::{DesktopEngine, DesktopEvent, EventStreamItem, recv_event_or_resync};
+use gpui::{App, AppContext, Entity, Global, Task};
+
+pub use auth::AuthStore;
+pub use conversations::ConversationStore;
+pub use enrollment::{ChatEnrollment, ChatEnrollmentState, EnrollmentStore};
+pub use messages::MessageStore;
+pub use prefs::PrefsState;
+pub use profiles::ProfileStore;
+pub use quarantine::QuarantineStore;
+pub use typing::TypingStore;
+pub use ui::{ActiveModal, AppRoute, SettingsTab, ToastItem, ToastKind, UiState};
+
+use crate::runtime;
+
+/// Bundle of all GPUI state entities and the shared [`DesktopEngine`], stored as a GPUI [`Global`].
+#[derive(Clone)]
+pub struct AppStores {
+    pub engine: Arc<DesktopEngine>,
+    pub auth: Entity<AuthStore>,
+    pub enrollment: Entity<EnrollmentStore>,
+    pub conversations: Entity<ConversationStore>,
+    pub messages: Entity<MessageStore>,
+    pub profiles: Entity<ProfileStore>,
+    pub typing: Entity<TypingStore>,
+    pub quarantine: Entity<QuarantineStore>,
+    pub prefs: Entity<PrefsState>,
+    pub ui: Entity<UiState>,
+}
+
+impl Global for AppStores {}
+
+impl AppStores {
+    /// Creates and registers all GPUI stores as an [`App`] global.
+    pub fn install(cx: &mut App, engine: Arc<DesktopEngine>) -> Self {
+        let stores = Self {
+            auth: cx.new(|_| AuthStore::new()),
+            enrollment: cx.new(|_| EnrollmentStore::new()),
+            conversations: cx.new(|_| ConversationStore::new()),
+            messages: cx.new(|_| MessageStore::new()),
+            profiles: cx.new(|_| ProfileStore::new()),
+            typing: cx.new(|_| TypingStore::new()),
+            quarantine: cx.new(|_| QuarantineStore::new()),
+            prefs: cx.new(|_| PrefsState::new(Arc::clone(&engine))),
+            ui: cx.new(|_| UiState::new()),
+            engine,
+        };
+        cx.set_global(stores.clone());
+        stores
+    }
+
+    pub fn global(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+
+    pub fn try_global(cx: &App) -> Option<&Self> {
+        cx.try_global::<Self>()
+    }
+}
+
+/// Clears all account-scoped stores after sign-out or account data deletion.
+pub fn reset_account_stores(cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    stores.auth.update(cx, |s, cx| s.reset(cx));
+    stores.enrollment.update(cx, |s, cx| s.reset(cx));
+    stores.conversations.update(cx, |s, cx| s.reset(cx));
+    stores.messages.update(cx, |s, cx| s.reset(cx));
+    stores.profiles.update(cx, |s, cx| s.reset(cx));
+    stores.typing.update(cx, |s, cx| s.reset(cx));
+    stores.quarantine.update(cx, |s, cx| s.reset(cx));
+    stores.prefs.update(cx, |s, cx| s.set_active_did(None, cx));
+    stores.ui.update(cx, |s, cx| s.reset_for_sign_out(cx));
+}
+
+/// Routes a single [`DesktopEvent`] to the affected GPUI entity stores.
+pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    match event {
+        ev @ (DesktopEvent::OAuthSignedIn(_) | DesktopEvent::OAuthError(_)) => {
+            auth::handle_oauth_event(ev, cx);
+        }
+        DesktopEvent::IncomingMessage(message) => {
+            let own_did = stores.auth.read(cx).current_did().map(ToOwned::to_owned);
+            let is_own = message.is_own.unwrap_or_else(|| {
+                own_did
+                    .as_deref()
+                    .is_some_and(|did| did == message.sender_did)
+            });
+            stores.conversations.update(cx, |convos, cx| {
+                convos.apply_incoming_message(&message, is_own, cx);
+            });
+            stores.messages.update(cx, |msgs, cx| {
+                msgs.upsert_message(message, cx);
+            });
+        }
+        DesktopEvent::RefreshGroup { conversation_id } => {
+            conversations::refresh_conversations(cx);
+            if stores.conversations.read(cx).selected_id.as_deref()
+                == Some(conversation_id.as_str())
+            {
+                messages::load_conversation_messages(conversation_id, cx);
+            }
+        }
+        DesktopEvent::PlatformChange(change) => match change {
+            PlatformChangeEvent::ConversationsUpdated
+            | PlatformChangeEvent::RequestsUpdated
+            | PlatformChangeEvent::GroupMetadataUpdated { .. }
+            | PlatformChangeEvent::InviteLinksUpdated { .. }
+            | PlatformChangeEvent::JoinRequestsUpdated { .. } => {
+                conversations::refresh_conversations(cx);
+            }
+            PlatformChangeEvent::MessagesUpdated { conversation_id } => {
+                conversations::refresh_conversations(cx);
+                if stores.conversations.read(cx).selected_id.as_deref()
+                    == Some(conversation_id.as_str())
+                {
+                    messages::load_conversation_messages(conversation_id, cx);
+                }
+            }
+            PlatformChangeEvent::LabyrinthStatusChanged { .. }
+            | PlatformChangeEvent::SpacesEligibilityChanged { .. } => {
+                if let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) {
+                    enrollment::refresh_chat_enrollment(did, cx);
+                }
+            }
+            PlatformChangeEvent::UnrecognizedOwnDeviceDetected { .. }
+            | PlatformChangeEvent::UnexpectedOwnLeafAdded { .. }
+            | PlatformChangeEvent::PeerDeviceAdded { .. }
+            | PlatformChangeEvent::PeerIdentityKeyChanged { .. }
+            | PlatformChangeEvent::OwnDeviceAddedWithRecoveryCode { .. }
+            | PlatformChangeEvent::Backgrounded
+            | PlatformChangeEvent::Resumed => {}
+        },
+        DesktopEvent::ConnectionStatus(status) => {
+            stores.conversations.update(cx, |convos, cx| {
+                convos.set_connection_status(status, cx);
+            });
+        }
+        DesktopEvent::Reaction(reaction) => {
+            stores.messages.update(cx, |msgs, cx| {
+                msgs.apply_reaction_event(&reaction, cx);
+            });
+        }
+        DesktopEvent::Typing(typing_event) => {
+            stores.typing.update(cx, |typing, cx| {
+                typing.record_event(typing_event, cx);
+            });
+        }
+        DesktopEvent::GroupReset(reset) => {
+            stores.quarantine.update(cx, |q, cx| {
+                q.clear_quarantine(&reset.conversation_id, cx);
+            });
+            conversations::refresh_conversations(cx);
+            if stores.conversations.read(cx).selected_id.as_deref()
+                == Some(reset.conversation_id.as_str())
+            {
+                messages::load_conversation_messages(reset.conversation_id, cx);
+            }
+        }
+        DesktopEvent::QuarantineEntered(entered) => {
+            stores.quarantine.update(cx, |q, cx| {
+                q.set_quarantine(entered.conversation_id, entered.state, cx);
+            });
+        }
+        DesktopEvent::QuarantineCleared(cleared) => {
+            stores.quarantine.update(cx, |q, cx| {
+                q.clear_quarantine(&cleared.conversation_id, cx);
+            });
+        }
+    }
+}
+
+/// Spawns the app-lifetime foreground task that drains `DesktopEngine::subscribe_events()`
+/// into GPUI entity stores, resyncing conversations and the active timeline on channel lag.
+pub fn spawn_event_pump(cx: &mut App) -> Task<()> {
+    let mut rx = AppStores::global(cx).engine.subscribe_events();
+    let tokio_handle = runtime::handle(cx).clone();
+
+    cx.spawn(async move |cx| {
+        loop {
+            let (next_rx, item) = {
+                let mut rx_moved = rx;
+                let jh = tokio_handle.spawn(async move {
+                    let item = recv_event_or_resync(&mut rx_moved).await;
+                    (rx_moved, item)
+                });
+                match jh.await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                }
+            };
+            rx = next_rx;
+
+            match item {
+                Some(EventStreamItem::Event(event)) => {
+                    cx.update(|cx| dispatch_desktop_event(event, cx));
+                }
+                Some(EventStreamItem::ResyncRequired { lagged_count }) => {
+                    tracing::warn!("DesktopEvent pump lagged by {lagged_count} events; resyncing");
+                    cx.update(|cx| {
+                        conversations::refresh_conversations(cx);
+                        if let Some(cid) = AppStores::global(cx)
+                            .conversations
+                            .read(cx)
+                            .selected_id
+                            .clone()
+                        {
+                            messages::load_conversation_messages(cid, cx);
+                        }
+                    });
+                }
+                None => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_desktop_core::{
+        BrowserOpener, Conversation, DesktopPreferences, Message, QuarantineClearedEvent,
+        QuarantineEnteredEvent, QuarantineStateView, ReactionEvent, TypingEvent,
+        WsConnectionStatus,
+    };
+    use chrono::{Duration, Utc};
+    use gpui::{TestAppContext, WindowAppearance};
+    use std::collections::HashMap;
+
+    struct NoopBrowser;
+    impl BrowserOpener for NoopBrowser {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    async fn dispatch_desktop_event_updates_conversations_messages_reactions_typing_and_quarantine(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            crate::theme::CatbirdTheme::init(
+                cx,
+                &DesktopPreferences::default(),
+                WindowAppearance::Light,
+            );
+            let stores = AppStores::install(cx, engine);
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "c1".to_string(),
+                        group_id: "g1".to_string(),
+                        display_name: "General".to_string(),
+                        description: None,
+                        members: vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                    }],
+                    cx,
+                );
+            });
+
+            dispatch_desktop_event(
+                DesktopEvent::ConnectionStatus(WsConnectionStatus::Connected),
+                cx,
+            );
+            assert_eq!(
+                stores.conversations.read(cx).connection_status,
+                WsConnectionStatus::Connected
+            );
+
+            dispatch_desktop_event(
+                DesktopEvent::IncomingMessage(Message {
+                    id: "m1".to_string(),
+                    conversation_id: "c1".to_string(),
+                    sender_did: "did:plc:bob".to_string(),
+                    sender_handle: "bob.bsky.social".to_string(),
+                    content: "Hello GPUI".to_string(),
+                    timestamp: "2026-12-23T12:00:00Z".to_string(),
+                    sequence_number: 1,
+                    status: "sent".to_string(),
+                    is_own: Some(false),
+                    message_type: "text".to_string(),
+                    image: None,
+                    audio: None,
+                    audio_attachment: None,
+                    embed: None,
+                    reactions: HashMap::new(),
+                }),
+                cx,
+            );
+            assert_eq!(stores.messages.read(cx).messages_for("c1").len(), 1);
+            assert_eq!(stores.conversations.read(cx).items[0].unread_count, 1);
+
+            dispatch_desktop_event(
+                DesktopEvent::Reaction(ReactionEvent {
+                    conversation_id: "c1".to_string(),
+                    message_id: "m1".to_string(),
+                    sender_did: "did:plc:alice".to_string(),
+                    emoji: "🔥".to_string(),
+                    action: "add".to_string(),
+                }),
+                cx,
+            );
+            assert_eq!(
+                stores.messages.read(cx).messages_for("c1")[0]
+                    .reactions
+                    .get("🔥")
+                    .map(Vec::len),
+                Some(1)
+            );
+
+            dispatch_desktop_event(
+                DesktopEvent::Reaction(ReactionEvent {
+                    conversation_id: "c1".to_string(),
+                    message_id: "m1".to_string(),
+                    sender_did: "did:plc:alice".to_string(),
+                    emoji: "🔥".to_string(),
+                    action: "remove".to_string(),
+                }),
+                cx,
+            );
+            assert!(
+                stores.messages.read(cx).messages_for("c1")[0]
+                    .reactions
+                    .is_empty()
+            );
+
+            let future_expiry = (Utc::now() + Duration::seconds(8)).to_rfc3339();
+            dispatch_desktop_event(
+                DesktopEvent::Typing(TypingEvent {
+                    typing_id: "t1".to_string(),
+                    conversation_id: "c1".to_string(),
+                    actor_did: "did:plc:bob".to_string(),
+                    actor_device_id: "dev-bob".to_string(),
+                    is_typing: true,
+                    expires_at: future_expiry,
+                }),
+                cx,
+            );
+            assert_eq!(
+                stores.typing.read(cx).active_typers("c1"),
+                vec!["did:plc:bob".to_string()]
+            );
+
+            dispatch_desktop_event(
+                DesktopEvent::QuarantineEntered(QuarantineEnteredEvent {
+                    conversation_id: "c1".to_string(),
+                    state: QuarantineStateView {
+                        reason_tag: "fork_detected".to_string(),
+                        since_ms: 1_700_000_000_000,
+                        suspected_dids: vec!["did:plc:bob".to_string()],
+                    },
+                }),
+                cx,
+            );
+            assert!(stores.quarantine.read(cx).get("c1").is_some());
+
+            dispatch_desktop_event(
+                DesktopEvent::QuarantineCleared(QuarantineClearedEvent {
+                    conversation_id: "c1".to_string(),
+                }),
+                cx,
+            );
+            assert!(stores.quarantine.read(cx).get("c1").is_none());
+        });
+    }
+}

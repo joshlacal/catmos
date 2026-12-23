@@ -1,0 +1,45 @@
+[package]
+name = "catmos-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GPUI desktop client for Catmos (Catbird Chat)"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+catbird_mls.workspace = true
+catmos-desktop-core = { path = "../catmos-desktop-core" }
+chrono.workspace = true
+cpal = "0.18.2"
+dirs.workspace = true
+futures = "0.3"
+futures-util.workspace = true
+gpui = "=0.3.0"
+gpui-kit = "1.1.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+hex.workspace = true
+image.workspace = true
+interprocess = { version = "2.4.11", features = ["tokio"] }
+muda = { version = "0.22.3", default-features = false, features = ["snapshot"] }
+open.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smallvec = "1"
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
