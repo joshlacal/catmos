@@ -1270,13 +1270,20 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
     let on_copy = Arc::clone(&props.actions.on_copy);
     let on_report = Arc::clone(&props.actions.on_report);
 
+    let row_group = SharedString::from(format!("msg-row-group-{}", message.id));
+    let keep_actions_visible = props.reaction_picker_open || props.context_menu_open;
+
     let action_bar = div()
         .id(SharedString::from(format!("msg-actions-{}", message.id)))
         .flex()
         .flex_row()
         .items_center()
+        .flex_shrink_0()
         .gap(theme.space_1())
-        .pt(theme.space_fine())
+        .when(!keep_actions_visible, |el| {
+            el.opacity(0.0)
+                .group_hover(row_group.clone(), |style| style.opacity(1.0))
+        })
         .child(
             div()
                 .id(SharedString::from(format!(
@@ -1378,45 +1385,14 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             )
         });
 
-    let column = div()
-        .flex()
-        .flex_col()
-        .gap(theme.space_fine())
-        .when(is_own, |el| el.items_end())
-        .when(!is_own, |el| el.items_start())
-        .when(show_sender_name, |el| {
-            el.child(
-                div()
-                    .px(theme.space_1())
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_secondary)
-                    .child(sender_name.clone()),
-            )
-        })
-        .child(bubble)
-        .when_some(reactions_row, |el, r| el.child(r))
-        .child(action_bar);
-
     let avatar_size = theme.tokens.control.avatar.sm;
-    let row_bg = if props.highlighted {
-        with_alpha(c.warning, 0.14)
-    } else {
-        with_alpha(c.bg_app, 0.0)
-    };
+    let avatar_indent = px(avatar_size + theme.tokens.space.s2);
 
-    div()
-        .id(SharedString::from(format!("msg-row-{}", message.id)))
+    let mut bubble_line = div()
         .flex()
         .flex_row()
         .items_end()
         .gap(theme.space_2())
-        .w_full()
-        .px(theme.space_4())
-        .py(theme.space_1())
-        .bg(row_bg)
-        .when(is_own, |el| el.justify_end())
-        .when(!is_own, |el| el.justify_start())
         .when(!is_own, |el| {
             if show_avatar {
                 el.child(render_avatar_badge(
@@ -1429,7 +1405,52 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             } else {
                 el.child(div().flex_shrink_0().w(px(avatar_size)).h(px(1.0)))
             }
+        });
+    if is_own {
+        bubble_line = bubble_line.child(action_bar).child(bubble);
+    } else {
+        bubble_line = bubble_line.child(bubble).child(action_bar);
+    }
+
+    let column = div()
+        .flex()
+        .flex_col()
+        .gap(theme.space_fine())
+        .when(is_own, |el| el.items_end())
+        .when(!is_own, |el| el.items_start())
+        .when(show_sender_name, |el| {
+            el.child(
+                div()
+                    .pl(avatar_indent)
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_secondary)
+                    .child(sender_name.clone()),
+            )
         })
+        .child(bubble_line)
+        .when_some(reactions_row, |el, r| {
+            el.child(div().when(!is_own, |d| d.pl(avatar_indent)).child(r))
+        });
+
+    let row_bg = if props.highlighted {
+        with_alpha(c.warning, 0.14)
+    } else {
+        with_alpha(c.bg_app, 0.0)
+    };
+
+    div()
+        .id(SharedString::from(format!("msg-row-{}", message.id)))
+        .group(row_group)
+        .flex()
+        .flex_row()
+        .items_end()
+        .w_full()
+        .px(theme.space_4())
+        .py(theme.space_1())
+        .bg(row_bg)
+        .when(is_own, |el| el.justify_end())
+        .when(!is_own, |el| el.justify_start())
         .child(column)
         .into_any_element()
 }

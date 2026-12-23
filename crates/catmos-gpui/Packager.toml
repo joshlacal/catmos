@@ -1,0 +1,69 @@
+# cargo-packager 0.11.8 configuration for Catmos (native GPUI desktop client).
+# Format tables ([dmg], [deb], [appimage], [nsis], [wix]) MUST remain top-level
+# alongside [macos], [linux], and [windows] (cargo-packager enforces deny_unknown_fields).
+
+name = "catmos-gpui"
+product-name = "Catmos"
+identifier = "blue.catbird.catmos"
+version = "0.1.0"
+description = "End-to-end encrypted MLS messaging for AT Protocol (Catbird Chat)"
+long-description = "Catmos is the native desktop Catbird Chat client built with GPUI and OpenMLS 0x0010 post-quantum group encryption."
+homepage = "https://catbird.blue"
+publisher = "Catbird"
+category = "SocialNetworking"
+out-dir = "../../target/packager"
+binaries-dir = "."
+binaries = [{ path = "../../target/release/catmos-gpui", main = true }]
+icons = [
+  "assets/icons/32x32.png",
+  "assets/icons/128x128.png",
+  "assets/icons/128x128@2x.png",
+  "assets/icons/icon.icns",
+  "assets/icons/icon.ico",
+]
+deep-link-protocols = [
+  { schemes = ["catmos"], name = "Catmos Deep Link", role = "viewer" },
+]
+
+[macos]
+minimum-system-version = "13.0"
+info-plist-path = "macos/Info.plist"
+entitlements = "macos/Entitlements.plist"
+
+[dmg]
+window-size = { width = 660, height = 400 }
+app-position = { x = 180, y = 170 }
+application-folder-position = { x = 480, y = 170 }
+
+[linux]
+generate-desktop-entry = true
+
+[deb]
+section = "net"
+priority = "optional"
+package-name = "catmos"
+depends = [
+  "libssl3t64 | libssl3",
+  "libasound2t64 | libasound2",
+  "libvulkan1",
+  "libfontconfig1",
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+  "libwayland-client0",
+  "libx11-xcb1",
+  "libxcb-randr0",
+  "libxcb-xfixes0",
+]
+
+[appimage]
+
+[windows]
+allow-downgrades = true
+
+[nsis]
+installer-mode = "currentUser"
+compression = "lzma"
+installer-icon = "assets/icons/icon.ico"
+appdata-paths = ["$LOCALAPPDATA/$IDENTIFIER", "$APPDATA/$IDENTIFIER"]
+
+[wix]

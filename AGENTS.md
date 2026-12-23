@@ -2,7 +2,7 @@
 
 ## Overview
 
-Catmos is an E2EE group messaging app on AT Protocol, available as both a Tauri desktop app and a browser web app. Both targets share the same SvelteKit frontend and the same `catbird-mls` MLS orchestrator crate. The desktop version uses Tauri IPC; the web version compiles the orchestrator to WASM.
+Catmos is an E2EE group messaging app on AT Protocol, available as a native Rust GPUI desktop app (`crates/catmos-gpui`), a co-resident legacy Tauri desktop app (`src-tauri/`, held until production sign-in and cross-client interop sign-off), and a browser web app (SvelteKit + `catbird-mls-web` WASM). Desktop targets share the pure-Rust `crates/catmos-desktop-core` engine over `catbird-mls`; the web version compiles the orchestrator to WASM.
 
 ## Build & Development
 
@@ -10,7 +10,34 @@ Use Node 24.22.1 LTS and npm 12.2.1 (see `.node-version` and `packageManager`). 
 
 For an isolated sibling workspace whose brand docs live elsewhere, set `CATBIRD_BRAND_TOKENS` to the absolute `Catbird.pkl` path before running build/dev commands.
 
-### Desktop (Tauri)
+### Desktop (GPUI — `crates/catmos-gpui`)
+
+Requires Rust `1.100.0` (see `rust-toolchain.toml`) and `CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_NO_PKG=1` for `audiopus_sys` under CMake 4.x. All heavy builds run through `ctl run --slot cargo -- ...`.
+
+```bash
+# Build native GPUI desktop binary
+CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_NO_PKG=1 cargo build --locked -p catmos-gpui
+
+# Lint and run desktop-core + headless GPUI unit/integration tests
+CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_NO_PKG=1 cargo clippy --locked -p catmos-desktop-core -p catmos-gpui --all-targets -- -D warnings
+CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_NO_PKG=1 cargo test --locked -p catmos-desktop-core -p catmos-gpui
+
+# Verify pinned sibling Rust sources + Cargo.lock
+python3 scripts/verify-qualified-inputs.py --target desktop
+
+# Launch strictly opt-in offline visual QA demo mode (isolated TempDir; never touches live data_dir)
+CATMOS_GPUI_DEMO=1 CATMOS_GPUI_DEMO_SCREEN=workspace CATMOS_GPUI_DEMO_THEME=dim \
+  ./target/debug/catmos-gpui --demo
+# Screens: auth | welcome | workspace | inspector | command_palette | settings | backup
+# Themes:  light | dim | true_black    Accents: catbird | twilight | lavender | sunrise | aurora | dusk | midnight
+
+# Package 3-OS installers via cargo-packager 0.11.8 (automated in .github/workflows/desktop-gpui.yml)
+cargo packager --config crates/catmos-gpui/Packager.toml --formats app,dmg --release      # macOS
+cargo packager --config crates/catmos-gpui/Packager.toml --formats deb,appimage --release # Linux (zero WebKitGTK/GTK3)
+cargo packager --config crates/catmos-gpui/Packager.toml --formats nsis,wix --release     # Windows
+```
+
+### Desktop (Legacy Tauri — `src-tauri/`, held for retirement)
 
 ```bash
 # Install dependencies

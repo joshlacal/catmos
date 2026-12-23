@@ -1,0 +1,201 @@
+name: Desktop GPUI (3-OS Build, Test & Package)
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-gpui-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  # Pinned desktop sibling checkouts (keep aligned with desktop-auth.yml & scripts/qualified-inputs.json).
+  PETREL_REF: 2087fcbac06b77adaadf316750ae376260d2aed0
+  PETREL_CATBIRD_REF: 36e08ff2270b1d47f177c00d418f394f32af70b1
+  CATBIRD_MLS_REF: 8afb4a2f980d34e611ee224a6c44a0a95500c396
+  CATBIRD_ATPROTO_REF: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+  LABYRINTH_REF: 7ad95a9377639fdf16d98b5523077114d1b0b8d3
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  LIBOPUS_NO_PKG: '1'
+  RUST_TOOLCHAIN: '1.100.0'
+  CARGO_PACKAGER_VERSION: '0.11.8'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-package:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos
+            label: macOS (Metal, .app + .dmg)
+            os: macos-15
+            formats: app,dmg
+          - id: linux
+            label: Linux (wgpu/Vulkan, .deb + .AppImage)
+            os: ubuntu-24.04
+            formats: deb,appimage
+          - id: windows
+            label: Windows (DX11, .exe NSIS + .msi WiX)
+            os: windows-2022
+            formats: nsis,wix
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - name: Install Linux system dependencies (zero WebKitGTK / GTK3)
+        if: matrix.id == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            mesa-vulkan-drivers
+
+      - name: Verify macOS Metal toolchain & CMake
+        if: matrix.id == 'macos'
+        run: |
+          if ! xcrun --find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --find metal
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          plutil -lint catmos/crates/catmos-gpui/macos/Info.plist
+          plutil -lint catmos/crates/catmos-gpui/macos/Entitlements.plist
+
+      - name: Provision Windows OpenSSL for SQLCipher via vcpkg
+        if: matrix.id == 'windows'
+        shell: pwsh
+        run: |
+          vcpkg install openssl:x64-windows-static-md
+          $opensslDir = "C:\vcpkg\installed\x64-windows-static-md"
+          "OPENSSL_DIR=$opensslDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OPENSSL_LIB_DIR=$opensslDir\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OPENSSL_INCLUDE_DIR=$opensslDir\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OPENSSL_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install pinned Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt,clippy
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/cargo-packager*
+            catmos/target
+          key: desktop-gpui-${{ matrix.id }}-${{ hashFiles('catmos/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.CARGO_PACKAGER_VERSION }}
+          restore-keys: |
+            desktop-gpui-${{ matrix.id }}-${{ hashFiles('catmos/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
+            desktop-gpui-${{ matrix.id }}-
+
+      - name: Verify qualified desktop inputs
+        working-directory: catmos
+        run: python3 scripts/verify-qualified-inputs.py --target desktop
+
+      - name: Check Rust formatting
+        working-directory: catmos
+        run: cargo fmt --all -- --check
+
+      - name: Lint catmos-desktop-core and catmos-gpui
+        # Scoped to the GPUI desktop packages while src-tauri remains co-resident
+        # in Cargo.toml so Linux CI builds with zero WebKitGTK / GTK3 headers.
+        working-directory: catmos
+        run: cargo clippy --locked -p catmos-desktop-core -p catmos-gpui --all-targets -- -D warnings
+
+      - name: Run unit & headless GPUI integration tests
+        working-directory: catmos
+        run: cargo test --locked -p catmos-desktop-core -p catmos-gpui
+
+      - name: Build release catmos-gpui binary
+        working-directory: catmos
+        run: cargo build --release --locked -p catmos-gpui
+
+      - name: Install cargo-packager ${{ env.CARGO_PACKAGER_VERSION }}
+        run: |
+          if ! command -v cargo-packager >/dev/null 2>&1; then
+            cargo install cargo-packager --version "${CARGO_PACKAGER_VERSION}" --locked
+          fi
+          cargo packager --version
+
+      - name: Package desktop installers (${{ matrix.formats }})
+        working-directory: catmos
+        run: |
+          cargo packager \
+            --config crates/catmos-gpui/Packager.toml \
+            --formats "${{ matrix.formats }}" \
+            --release
+
+      - name: Audit macOS hardened entitlements
+        if: matrix.id == 'macos'
+        working-directory: catmos
+        run: |
+          ! grep -E 'allow-jit|allow-unsigned-executable-memory|disable-library-validation' \
+            crates/catmos-gpui/macos/Entitlements.plist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catmos-gpui-${{ matrix.id }}
+          path: catmos/target/packager/**
+          if-no-files-found: error

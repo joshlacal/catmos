@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use catmos_desktop_core::DesktopEngine;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, div, point,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::audio::AudioPlayerController;
@@ -211,7 +212,8 @@ pub fn open_main_window(
         window_min_size: Some(size(px(720.0), px(520.0))),
         titlebar: Some(TitlebarOptions {
             title: Some(APP_NAME.into()),
-            ..Default::default()
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(14.0), px(11.0))),
         }),
         ..Default::default()
     };
@@ -379,15 +381,46 @@ impl CatmosApp {
 
 impl Render for CatmosApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.resolved_route(cx) {
+        let route = self.resolved_route(cx);
+        let content = match route {
             AppRoute::Restoring | AppRoute::Auth => self.auth_screen.clone().into_any_element(),
             AppRoute::Welcome => self.welcome_view.clone().into_any_element(),
             AppRoute::Workspace => self.workspace_view.clone().into_any_element(),
         };
 
+        let mac_titlebar = cfg!(target_os = "macos").then(|| {
+            let theme = CatbirdTheme::global(cx);
+            let c = theme.colors;
+            let is_workspace = route == AppRoute::Workspace;
+            div()
+                .id("catmos-mac-titlebar")
+                .window_control_area(WindowControlArea::Drag)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(34.0))
+                .px(px(80.0))
+                .bg(if is_workspace { c.bg_surface } else { c.bg_app })
+                .when(is_workspace, |el| {
+                    el.border_b_1().border_color(c.border_subtle)
+                })
+                .child(
+                    div()
+                        .text_size(theme.font_size_caption())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.text_secondary)
+                        .child("Catbird Chat"),
+                )
+        });
+
         div()
             .id("catmos-app-root")
             .track_focus(&self.focus_handle)
+            .flex()
+            .flex_col()
             .size_full()
             .on_action(cx.listener(|_this, _: &OpenCommandPalette, _w, cx| {
                 toggle_workspace_modal(ActiveModal::CommandPalette, cx);
@@ -423,7 +456,8 @@ impl Render for CatmosApp {
                     );
                 });
             }))
-            .child(content)
+            .when_some(mac_titlebar, |el, bar| el.child(bar))
+            .child(div().flex_1().min_h_0().w_full().child(content))
     }
 }
 

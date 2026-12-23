@@ -2316,11 +2316,14 @@ impl Render for ConversationInspectorView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(theme.space_fine())
                             .child(
                                 div()
+                                    .w_full()
                                     .text_size(theme.font_size_title())
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(c.text_primary)
@@ -2329,6 +2332,7 @@ impl Render for ConversationInspectorView {
                             .when_some(convo.description.clone(), |el, desc| {
                                 el.child(
                                     div()
+                                        .w_full()
                                         .text_size(theme.font_size_caption())
                                         .text_color(c.text_secondary)
                                         .child(desc),

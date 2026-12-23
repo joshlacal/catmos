@@ -568,12 +568,36 @@ impl SidebarView {
             self._follows_task = None;
             return;
         }
+        if crate::demo::DemoMode::is_active(cx) {
+            self.follows_loaded_for_did = current_did;
+            self.follows_loading = false;
+            self.follows_error = None;
+            self._follows_task = None;
+            self.follows_on_chat = vec![
+                FollowProfile {
+                    did: "did:plc:demo00000000000000000004".to_string(),
+                    handle: "carol.bsky.social".to_string(),
+                    display_name: Some("Carol".to_string()),
+                    avatar: None,
+                },
+                FollowProfile {
+                    did: "did:plc:demo00000000000000000005".to_string(),
+                    handle: "dave.catbird.blue".to_string(),
+                    display_name: Some("Dave".to_string()),
+                    avatar: None,
+                },
+            ];
+            return;
+        }
         if current_did != self.follows_loaded_for_did {
             self.trigger_load_follows(cx);
         }
     }
 
     fn queue_member_profiles(&mut self, cx: &mut Context<Self>) {
+        if crate::demo::DemoMode::is_active(cx) {
+            return;
+        }
         let stores = AppStores::global(cx);
         if !stores.auth.read(cx).is_authenticated() {
             return;
@@ -788,6 +812,7 @@ impl SidebarView {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_size(theme.font_size_caption())
                                             .text_color(c.text_secondary)
                                             .child(preview),
