@@ -1,0 +1,3185 @@
+//! Conversation Inspector drawer (`ConversationInspectorView`) and verified-role [`MemberList`].
+//!
+//! Displays conversation identity, admin-gated group metadata editing (`update_group_metadata`),
+//! mute & pin switches, Copy Group ID, quarantine diagnostics + admin `reset_group` +
+//! `republish_group_metadata`, real member roles from `DesktopEngine::get_group_members`,
+//! admin-gated add members picker, promote/demote admin with last-admin guard, remove member,
+//! block user (`create_block`), report spam (`report_spam`), and leave conversation confirmation.
+
+use std::collections::{HashMap, HashSet};
+
+use catmos_desktop_core::{Conversation, GroupMember, QuarantineStateView, SearchResult};
+use gpui::{
+    App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, px,
+};
+use gpui_kit::base::input::InputEvent;
+use gpui_kit::component::input::{Input, InputState};
+
+use crate::runtime;
+use crate::state::AppStores;
+use crate::state::conversations::refresh_conversations;
+use crate::state::messages::load_conversation_messages;
+use crate::state::profiles::fetch_profiles_if_missing;
+use crate::state::ui::ToastKind;
+use crate::theme::CatbirdTheme;
+use crate::views::panels::{
+    ConditionalStyleExt, is_same_account_did, normalize_did, render_avatar_badge,
+    render_switch_control, short_did,
+};
+
+/// Last-admin protection feedback surfaced when trying to demote the sole active admin.
+pub const LAST_ADMIN_GUARD_MESSAGE: &str =
+    "Cannot demote the last admin in this group. Promote another member to admin first.";
+
+/// Non-admin permission feedback surfaced when a non-admin attempts an admin-only operation.
+pub const ADMIN_REQUIRED_MESSAGE: &str = "Only group admins can perform this action.";
+
+/// Pure helper & role-policy logic for the group [`MemberList`].
+pub struct MemberList;
+
+impl MemberList {
+    /// Returns `true` when `role` represents a verified admin role.
+    pub fn is_admin_role(role: &str) -> bool {
+        role.trim().eq_ignore_ascii_case("admin")
+    }
+
+    /// Folds multi-device DID entries (e.g., `did:plc:abc#dev1`) into one row per account DID,
+    /// retaining `"admin"` if any leaf for that account holds the admin role.
+    pub fn fold_members_by_account(members: Vec<GroupMember>) -> Vec<GroupMember> {
+        let mut by_did: HashMap<String, GroupMember> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+
+        for mut member in members {
+            let key = normalize_did(&member.did);
+            if key.is_empty() {
+                continue;
+            }
+            member.did = key.clone();
+            if let Some(existing) = by_did.get_mut(&key) {
+                if Self::is_admin_role(&member.role) {
+                    existing.role = "admin".to_string();
+                }
+                if existing.handle.trim().is_empty() && !member.handle.trim().is_empty() {
+                    existing.handle = member.handle;
+                }
+                if existing.display_name.is_none() && member.display_name.is_some() {
+                    existing.display_name = member.display_name;
+                }
+            } else {
+                order.push(key.clone());
+                by_did.insert(key, member);
+            }
+        }
+
+        let mut folded: Vec<GroupMember> = order
+            .into_iter()
+            .filter_map(|k| by_did.remove(&k))
+            .collect();
+        folded.sort_by(|a, b| {
+            let a_admin = Self::is_admin_role(&a.role);
+            let b_admin = Self::is_admin_role(&b.role);
+            b_admin.cmp(&a_admin).then_with(|| a.did.cmp(&b.did))
+        });
+        folded
+    }
+
+    /// Counts verified admins currently in `members`.
+    pub fn active_admin_count(members: &[GroupMember]) -> usize {
+        members
+            .iter()
+            .filter(|m| Self::is_admin_role(&m.role))
+            .count()
+    }
+
+    /// Returns `true` if `caller_did` appears in `members` with a verified admin role.
+    pub fn is_user_admin(members: &[GroupMember], caller_did: Option<&str>) -> bool {
+        let Some(caller) = caller_did else {
+            return false;
+        };
+        members
+            .iter()
+            .any(|m| is_same_account_did(&m.did, caller) && Self::is_admin_role(&m.role))
+    }
+
+    /// Validates whether `caller_did` may promote `target_did` to admin.
+    pub fn can_promote(
+        members: &[GroupMember],
+        caller_did: Option<&str>,
+        target_did: &str,
+    ) -> Result<(), &'static str> {
+        if !Self::is_user_admin(members, caller_did) {
+            return Err(ADMIN_REQUIRED_MESSAGE);
+        }
+        let Some(target) = members
+            .iter()
+            .find(|m| is_same_account_did(&m.did, target_did))
+        else {
+            return Err("Member is not in this group.");
+        };
+        if Self::is_admin_role(&target.role) {
+            return Err("Member is already an admin.");
+        }
+        Ok(())
+    }
+
+    /// Validates whether `caller_did` may demote `target_did` to regular member, enforcing the
+    /// last-admin guard (including self-demote when the caller is the sole admin).
+    pub fn can_demote(
+        members: &[GroupMember],
+        caller_did: Option<&str>,
+        target_did: &str,
+    ) -> Result<(), &'static str> {
+        if !Self::is_user_admin(members, caller_did) {
+            return Err(ADMIN_REQUIRED_MESSAGE);
+        }
+        let Some(target) = members
+            .iter()
+            .find(|m| is_same_account_did(&m.did, target_did))
+        else {
+            return Err("Member is not in this group.");
+        };
+        if !Self::is_admin_role(&target.role) {
+            return Err("Member is already a regular member.");
+        }
+        if Self::active_admin_count(members) <= 1 {
+            return Err(LAST_ADMIN_GUARD_MESSAGE);
+        }
+        Ok(())
+    }
+
+    /// Validates whether `caller_did` may remove `target_did` from the group.
+    pub fn can_remove(
+        members: &[GroupMember],
+        caller_did: Option<&str>,
+        target_did: &str,
+    ) -> Result<(), &'static str> {
+        if !Self::is_user_admin(members, caller_did) {
+            return Err(ADMIN_REQUIRED_MESSAGE);
+        }
+        if caller_did.is_some_and(|caller| is_same_account_did(caller, target_did)) {
+            return Err("Use Leave group to remove yourself from the group.");
+        }
+        if !members
+            .iter()
+            .any(|m| is_same_account_did(&m.did, target_did))
+        {
+            return Err("Member is not in this group.");
+        }
+        Ok(())
+    }
+}
+
+fn quarantine_reason_copy(reason_tag: &str) -> &'static str {
+    match reason_tag {
+        "fork_detected" => {
+            "A group encryption fork was detected. An admin can reset the session to restore messaging."
+        }
+        "needs_rejoin" => {
+            "This device fell out of sync with the group epoch. Sync history or have an admin reset the session."
+        }
+        "epoch_divergence" => {
+            "Devices disagreed on the latest encrypted epoch. Resetting creates a clean epoch for current members."
+        }
+        _ => "Messaging is temporarily paused while group encryption recovers.",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InspectorConfirm {
+    Promote {
+        did: String,
+        name: String,
+    },
+    Demote {
+        did: String,
+        name: String,
+    },
+    Remove {
+        did: String,
+        name: String,
+    },
+    Block {
+        did: String,
+        name: String,
+        affected_conversations: usize,
+    },
+    Leave {
+        is_group: bool,
+    },
+    ResetGroup {
+        title: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportTarget {
+    did: String,
+    name: String,
+}
+
+/// Right-hand Conversation Inspector panel for DM and Group conversations.
+pub struct ConversationInspectorView {
+    active_conversation_id: Option<String>,
+    members: Vec<GroupMember>,
+    members_loading: bool,
+    members_error: Option<String>,
+    load_members_seq: u64,
+    processing_did: Option<String>,
+    action_error: Option<String>,
+    status_notice: Option<String>,
+
+    // Admin-gated group metadata edit state
+    editing_metadata: bool,
+    edit_name_input: Entity<InputState>,
+    edit_description_input: Entity<InputState>,
+    saving_metadata: bool,
+    metadata_error: Option<String>,
+
+    // Admin-gated add members picker state
+    add_members_open: bool,
+    add_search_input: Entity<InputState>,
+    add_search_results: Vec<SearchResult>,
+    add_search_opt_in: HashMap<String, bool>,
+    add_selected: Vec<SearchResult>,
+    add_searching: bool,
+    add_submitting: bool,
+    add_error: Option<String>,
+    add_search_seq: u64,
+    _add_debounce_task: Option<Task<()>>,
+
+    // Confirmation & report spam inline overlays
+    pending_confirm: Option<InspectorConfirm>,
+    confirm_busy: bool,
+    report_target: Option<ReportTarget>,
+    report_reason_input: Entity<InputState>,
+    report_busy: bool,
+    report_error: Option<String>,
+
+    // Security details disclosure
+    security_expanded: bool,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConversationInspectorView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_auto_load(window, cx, true)
+    }
+
+    pub fn new_with_auto_load(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        auto_load: bool,
+    ) -> Self {
+        let edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Group name"));
+        let edit_description_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)"));
+        let add_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search Bluesky handle or name…"));
+        let report_reason_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
+
+        let stores = AppStores::global(cx).clone();
+        let initial_convo_id = stores.conversations.read(cx).selected_id.clone();
+
+        let convo_sub = cx.observe(&stores.conversations, |this, convos, cx| {
+            let next_id = convos.read(cx).selected_id.clone();
+            if this.active_conversation_id != next_id {
+                this.on_conversation_changed(next_id, cx);
+            }
+            cx.notify();
+        });
+        let auth_sub = cx.observe(&stores.auth, |_, _, cx| cx.notify());
+        let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let quarantine_sub = cx.observe(&stores.quarantine, |_, _, cx| cx.notify());
+        let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
+        let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
+
+        let add_input_sub = cx.subscribe_in(
+            &add_search_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_add_member_search(cx);
+                }
+            },
+        );
+        let name_input_sub = cx.subscribe_in(
+            &edit_name_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    if this.metadata_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.save_metadata(cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        let report_input_sub = cx.subscribe_in(
+            &report_reason_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_report_spam(cx);
+                }
+            },
+        );
+
+        let mut view = Self {
+            active_conversation_id: initial_convo_id.clone(),
+            members: Vec::new(),
+            members_loading: false,
+            members_error: None,
+            load_members_seq: 0,
+            processing_did: None,
+            action_error: None,
+            status_notice: None,
+            editing_metadata: false,
+            edit_name_input,
+            edit_description_input,
+            saving_metadata: false,
+            metadata_error: None,
+            add_members_open: false,
+            add_search_input,
+            add_search_results: Vec::new(),
+            add_search_opt_in: HashMap::new(),
+            add_selected: Vec::new(),
+            add_searching: false,
+            add_submitting: false,
+            add_error: None,
+            add_search_seq: 0,
+            _add_debounce_task: None,
+            pending_confirm: None,
+            confirm_busy: false,
+            report_target: None,
+            report_reason_input,
+            report_busy: false,
+            report_error: None,
+            security_expanded: true,
+            _subscriptions: vec![
+                convo_sub,
+                auth_sub,
+                profiles_sub,
+                quarantine_sub,
+                prefs_sub,
+                ui_sub,
+                add_input_sub,
+                name_input_sub,
+                report_input_sub,
+            ],
+        };
+
+        if auto_load && let Some(cid) = initial_convo_id {
+            view.on_conversation_changed(Some(cid), cx);
+        }
+        view
+    }
+
+    fn on_conversation_changed(&mut self, next_id: Option<String>, cx: &mut Context<Self>) {
+        self.active_conversation_id = next_id.clone();
+        self.editing_metadata = false;
+        self.metadata_error = None;
+        self.action_error = None;
+        self.status_notice = None;
+        self.add_members_open = false;
+        self.add_selected.clear();
+        self.add_search_results.clear();
+        self.add_error = None;
+        self._add_debounce_task = None;
+        self.pending_confirm = None;
+        self.report_target = None;
+        self.report_error = None;
+
+        let Some(cid) = next_id else {
+            self.load_members_seq = self.load_members_seq.wrapping_add(1);
+            self.members.clear();
+            self.members_loading = false;
+            self.members_error = None;
+            return;
+        };
+
+        let convo = AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned();
+        if let Some(convo) = convo {
+            if !convo.members.is_empty() {
+                fetch_profiles_if_missing(convo.members.clone(), cx);
+            }
+            if let Some(q) = AppStores::global(cx).quarantine.read(cx).get(&cid).cloned()
+                && !q.suspected_dids.is_empty()
+            {
+                fetch_profiles_if_missing(q.suspected_dids, cx);
+            }
+            if convo.is_group {
+                self.reload_members(cid, cx);
+            } else {
+                self.load_members_seq = self.load_members_seq.wrapping_add(1);
+                self.members.clear();
+                self.members_loading = false;
+                self.members_error = None;
+            }
+        }
+    }
+
+    /// Fetches verified member roles from `DesktopEngine::get_group_members`.
+    pub fn reload_members(&mut self, conversation_id: String, cx: &mut Context<Self>) {
+        self.load_members_seq = self.load_members_seq.wrapping_add(1);
+        let seq = self.load_members_seq;
+        self.members_loading = true;
+        self.members_error = None;
+        cx.notify();
+
+        let engine = AppStores::global(cx).engine.clone();
+        let cid_for_task = conversation_id.clone();
+        let task = runtime::spawn(
+            cx,
+            async move { engine.get_group_members(cid_for_task).await },
+        );
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_members_seq != seq
+                    || view.active_conversation_id.as_deref() != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                view.members_loading = false;
+                match outcome {
+                    Ok(Ok(raw)) => {
+                        let folded = MemberList::fold_members_by_account(raw);
+                        let dids: Vec<String> = folded.iter().map(|m| m.did.clone()).collect();
+                        view.members = folded;
+                        view.members_error = None;
+                        if !dids.is_empty() {
+                            fetch_profiles_if_missing(dids, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        view.members_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        view.members_error = Some(format!("Failed to load members: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Populates verified group members directly in headless tests.
+    pub fn set_members_for_test(&mut self, members: Vec<GroupMember>, cx: &mut Context<Self>) {
+        self.load_members_seq = self.load_members_seq.wrapping_add(1);
+        self.members = MemberList::fold_members_by_account(members);
+        self.members_loading = false;
+        self.members_error = None;
+        cx.notify();
+    }
+
+    pub fn members(&self) -> &[GroupMember] {
+        &self.members
+    }
+
+    pub fn action_error(&self) -> Option<&str> {
+        self.action_error.as_deref()
+    }
+
+    pub fn status_notice(&self) -> Option<&str> {
+        self.status_notice.as_deref()
+    }
+
+    pub fn is_editing_metadata(&self) -> bool {
+        self.editing_metadata
+    }
+
+    /// Returns `true` when the active conversation is a group and the signed-in user holds a
+    /// verified `"admin"` role in `self.members`.
+    pub fn is_current_user_admin(&self, cx: &App) -> bool {
+        let stores = AppStores::global(cx);
+        let Some(convo) = self.current_conversation(cx) else {
+            return false;
+        };
+        if !convo.is_group {
+            return false;
+        }
+        MemberList::is_user_admin(&self.members, stores.auth.read(cx).current_did())
+    }
+
+    /// Whether the signed-in user is permitted to edit group title/description.
+    pub fn can_edit_metadata(&self, cx: &App) -> bool {
+        self.is_current_user_admin(cx)
+    }
+
+    /// Whether the signed-in user is permitted to reset the group's encryption session.
+    pub fn can_reset_group(&self, cx: &App) -> bool {
+        self.is_current_user_admin(cx)
+    }
+
+    /// Whether the signed-in user is permitted to add new group members.
+    pub fn can_add_members(&self, cx: &App) -> bool {
+        self.is_current_user_admin(cx)
+    }
+
+    /// Validates promoting `target_did` against the verified roster.
+    pub fn can_promote_member(&self, target_did: &str, cx: &App) -> Result<(), &'static str> {
+        let caller = AppStores::global(cx).auth.read(cx).current_did();
+        MemberList::can_promote(&self.members, caller, target_did)
+    }
+
+    /// Validates demoting `target_did` against the verified roster (including the last-admin guard).
+    pub fn can_demote_member(&self, target_did: &str, cx: &App) -> Result<(), &'static str> {
+        let caller = AppStores::global(cx).auth.read(cx).current_did();
+        MemberList::can_demote(&self.members, caller, target_did)
+    }
+
+    /// Validates removing `target_did` against the verified roster.
+    pub fn can_remove_member(&self, target_did: &str, cx: &App) -> Result<(), &'static str> {
+        let caller = AppStores::global(cx).auth.read(cx).current_did();
+        MemberList::can_remove(&self.members, caller, target_did)
+    }
+
+    fn current_conversation(&self, cx: &App) -> Option<Conversation> {
+        let stores = AppStores::global(cx);
+        let selected_id = self.active_conversation_id.as_deref().or(stores
+            .conversations
+            .read(cx)
+            .selected_id
+            .as_deref())?;
+        stores
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .find(|c| c.id == selected_id)
+            .cloned()
+    }
+
+    fn resolved_title(&self, convo: &Conversation, cx: &App) -> String {
+        let stores = AppStores::global(cx);
+        if convo.is_group {
+            let trimmed = convo.display_name.trim();
+            return if trimmed.is_empty() {
+                "Untitled group".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(peer) = self.other_dm_did(convo, cx) {
+            return stores.profiles.read(cx).display_label(&peer);
+        }
+        let trimmed = convo.display_name.trim();
+        if trimmed.is_empty() {
+            "Direct message".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn other_dm_did(&self, convo: &Conversation, cx: &App) -> Option<String> {
+        if convo.is_group {
+            return None;
+        }
+        let my_did = AppStores::global(cx).auth.read(cx).current_did();
+        let raw = convo
+            .members
+            .iter()
+            .find(|did| my_did.is_none_or(|me| !is_same_account_did(did, me)))
+            .or_else(|| convo.members.first())?;
+        let norm = normalize_did(raw);
+        if norm.is_empty() { None } else { Some(norm) }
+    }
+
+    fn member_display_name(&self, member: &GroupMember, cx: &App) -> String {
+        let profiles = AppStores::global(cx).profiles.read(cx);
+        if let Some(profile) = profiles.get(&member.did) {
+            if let Some(name) = profile
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return name.to_string();
+            }
+            if !profile.handle.trim().is_empty() {
+                return format!("@{}", profile.handle.trim());
+            }
+        }
+        if let Some(name) = member
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        let handle = member.handle.trim();
+        if !handle.is_empty() && !handle.starts_with("did:") {
+            return format!("@{handle}");
+        }
+        short_did(&member.did)
+    }
+
+    fn member_handle_label(&self, member: &GroupMember, cx: &App) -> String {
+        let profiles = AppStores::global(cx).profiles.read(cx);
+        if let Some(profile) = profiles.get(&member.did) {
+            let h = profile.handle.trim();
+            if !h.is_empty() && !h.starts_with("did:") {
+                return format!("@{h}");
+            }
+        }
+        let h = member.handle.trim();
+        if !h.is_empty() && !h.starts_with("did:") {
+            return format!("@{h}");
+        }
+        short_did(&member.did)
+    }
+
+    pub fn begin_edit_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_metadata(cx) {
+            self.action_error = Some(ADMIN_REQUIRED_MESSAGE.to_string());
+            cx.notify();
+            return;
+        }
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let title = convo.display_name.clone();
+        let desc = convo.description.clone().unwrap_or_default();
+        self.edit_name_input
+            .update(cx, |s, cx| s.set_value(&title, window, cx));
+        self.edit_description_input
+            .update(cx, |s, cx| s.set_value(&desc, window, cx));
+        self.metadata_error = None;
+        self.action_error = None;
+        self.editing_metadata = true;
+        cx.notify();
+    }
+
+    pub fn cancel_edit_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.saving_metadata {
+            return;
+        }
+        self.editing_metadata = false;
+        self.metadata_error = None;
+        cx.notify();
+    }
+
+    pub fn save_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.saving_metadata {
+            return;
+        }
+        if !self.can_edit_metadata(cx) {
+            self.metadata_error = Some(ADMIN_REQUIRED_MESSAGE.to_string());
+            cx.notify();
+            return;
+        }
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let next_name = self.edit_name_input.read(cx).value().trim().to_string();
+        let next_desc = self
+            .edit_description_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if next_name.is_empty() {
+            self.metadata_error = Some("Enter a group name.".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.saving_metadata = true;
+        self.metadata_error = None;
+        cx.notify();
+
+        let engine = AppStores::global(cx).engine.clone();
+        let convo_id = convo.id.clone();
+        let desc_arg = Some(next_desc);
+        let task = runtime::spawn(cx, async move {
+            engine
+                .update_group_metadata(convo_id, Some(next_name), desc_arg, None, None)
+                .await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.saving_metadata = false;
+                match outcome {
+                    Ok(Ok(())) => {
+                        view.editing_metadata = false;
+                        view.metadata_error = None;
+                        view.status_notice = Some("Group details updated.".to_string());
+                        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                            ui.push_toast("Group details updated.", ToastKind::Success, cx);
+                        });
+                        refresh_conversations(cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.metadata_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        view.metadata_error = Some(format!("Update failed: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let prefs = AppStores::global(cx).prefs.clone();
+        let pinned_now = prefs.update(cx, |p, cx| p.toggle_pin(&convo.id, cx));
+        let msg = if pinned_now {
+            "Conversation pinned."
+        } else {
+            "Conversation unpinned."
+        };
+        self.status_notice = Some(msg.to_string());
+        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+            ui.push_toast(msg, ToastKind::Info, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let prefs = AppStores::global(cx).prefs.clone();
+        let muted_now = prefs.update(cx, |p, cx| p.toggle_mute(&convo.id, cx));
+        let msg = if muted_now {
+            "Notifications muted."
+        } else {
+            "Notifications unmuted."
+        };
+        self.status_notice = Some(msg.to_string());
+        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+            ui.push_toast(msg, ToastKind::Info, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn copy_group_id(&mut self, cx: &mut Context<Self>) {
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let group_id = if convo.group_id.trim().is_empty() {
+            convo.id.clone()
+        } else {
+            convo.group_id.clone()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(group_id));
+        self.status_notice = Some("Group ID copied to clipboard.".to_string());
+        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+            ui.push_toast("Group ID copied.", ToastKind::Success, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn request_promote(&mut self, target_did: &str, name: String, cx: &mut Context<Self>) {
+        match self.can_promote_member(target_did, cx) {
+            Ok(()) => {
+                self.action_error = None;
+                self.pending_confirm = Some(InspectorConfirm::Promote {
+                    did: normalize_did(target_did),
+                    name,
+                });
+            }
+            Err(reason) => {
+                self.action_error = Some(reason.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_demote(&mut self, target_did: &str, name: String, cx: &mut Context<Self>) {
+        match self.can_demote_member(target_did, cx) {
+            Ok(()) => {
+                self.action_error = None;
+                self.pending_confirm = Some(InspectorConfirm::Demote {
+                    did: normalize_did(target_did),
+                    name,
+                });
+            }
+            Err(reason) => {
+                self.action_error = Some(reason.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_remove(&mut self, target_did: &str, name: String, cx: &mut Context<Self>) {
+        match self.can_remove_member(target_did, cx) {
+            Ok(()) => {
+                self.action_error = None;
+                self.pending_confirm = Some(InspectorConfirm::Remove {
+                    did: normalize_did(target_did),
+                    name,
+                });
+            }
+            Err(reason) => {
+                self.action_error = Some(reason.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_block(&mut self, target_did: &str, name: String, cx: &mut Context<Self>) {
+        let target = normalize_did(target_did);
+        if AppStores::global(cx)
+            .auth
+            .read(cx)
+            .current_did()
+            .is_some_and(|me| is_same_account_did(me, &target))
+        {
+            self.action_error = Some("You cannot block your own account.".to_string());
+            cx.notify();
+            return;
+        }
+        let affected = AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .filter(|c| c.members.iter().any(|m| is_same_account_did(m, &target)))
+            .count();
+        self.action_error = None;
+        self.pending_confirm = Some(InspectorConfirm::Block {
+            did: target,
+            name,
+            affected_conversations: affected,
+        });
+        cx.notify();
+    }
+
+    pub fn request_reset_group(&mut self, cx: &mut Context<Self>) {
+        if !self.can_reset_group(cx) {
+            self.action_error = Some(ADMIN_REQUIRED_MESSAGE.to_string());
+            cx.notify();
+            return;
+        }
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let title = self.resolved_title(&convo, cx);
+        self.action_error = None;
+        self.pending_confirm = Some(InspectorConfirm::ResetGroup { title });
+        cx.notify();
+    }
+
+    pub fn request_leave(&mut self, cx: &mut Context<Self>) {
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        self.action_error = None;
+        self.pending_confirm = Some(InspectorConfirm::Leave {
+            is_group: convo.is_group,
+        });
+        cx.notify();
+    }
+
+    pub fn open_report_spam(
+        &mut self,
+        did: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.report_reason_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.report_error = None;
+        self.report_target = Some(ReportTarget {
+            did: normalize_did(&did),
+            name,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_busy {
+            return;
+        }
+        self.pending_confirm = None;
+        cx.notify();
+    }
+
+    pub fn execute_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_busy {
+            return;
+        }
+        let Some(confirm) = self.pending_confirm.clone() else {
+            return;
+        };
+        let Some(convo) = self.current_conversation(cx) else {
+            self.pending_confirm = None;
+            cx.notify();
+            return;
+        };
+
+        let convo_id = convo.id.clone();
+        let engine = AppStores::global(cx).engine.clone();
+        self.confirm_busy = true;
+        self.action_error = None;
+        cx.notify();
+
+        match confirm {
+            InspectorConfirm::Promote { did, name } => {
+                self.processing_did = Some(did.clone());
+                let cid_for_task = convo_id.clone();
+                let task =
+                    runtime::spawn(
+                        cx,
+                        async move { engine.promote_member(cid_for_task, did).await },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        view.processing_did = None;
+                        match outcome {
+                            Ok(Ok(())) => {
+                                view.pending_confirm = None;
+                                let msg = format!("{name} is now an admin.");
+                                view.status_notice = Some(msg.clone());
+                                AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                    ui.push_toast(msg, ToastKind::Success, cx);
+                                });
+                                view.reload_members(convo_id, cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Promote failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorConfirm::Demote { did, name } => {
+                self.processing_did = Some(did.clone());
+                let cid_for_task = convo_id.clone();
+                let task =
+                    runtime::spawn(
+                        cx,
+                        async move { engine.demote_member(cid_for_task, did).await },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        view.processing_did = None;
+                        match outcome {
+                            Ok(Ok(())) => {
+                                view.pending_confirm = None;
+                                let msg = format!("{name} is now a regular member.");
+                                view.status_notice = Some(msg.clone());
+                                AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                    ui.push_toast(msg, ToastKind::Success, cx);
+                                });
+                                view.reload_members(convo_id, cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Demote failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorConfirm::Remove { did, name } => {
+                self.processing_did = Some(did.clone());
+                let cid_for_task = convo_id.clone();
+                let task = runtime::spawn(cx, async move {
+                    engine.remove_group_member(cid_for_task, did).await
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        view.processing_did = None;
+                        match outcome {
+                            Ok(Ok(())) => {
+                                view.pending_confirm = None;
+                                let msg = format!("Removed {name} from the group.");
+                                view.status_notice = Some(msg.clone());
+                                AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                    ui.push_toast(msg, ToastKind::Info, cx);
+                                });
+                                view.reload_members(convo_id, cx);
+                                refresh_conversations(cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Remove failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorConfirm::Block { did, name, .. } => {
+                self.processing_did = Some(did.clone());
+                let task = runtime::spawn(cx, async move { engine.create_block(did).await });
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        view.processing_did = None;
+                        match outcome {
+                            Ok(Ok(_uri)) => {
+                                view.pending_confirm = None;
+                                let msg = format!("Blocked {name}.");
+                                view.status_notice = Some(msg.clone());
+                                AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                    ui.push_toast(msg, ToastKind::Info, cx);
+                                });
+                                refresh_conversations(cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Block failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorConfirm::Leave { is_group } => {
+                let cid_for_task = convo_id.clone();
+                let task =
+                    runtime::spawn(
+                        cx,
+                        async move { engine.leave_conversation(cid_for_task).await },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        match outcome {
+                            Ok(Ok(())) => {
+                                view.pending_confirm = None;
+                                let stores = AppStores::global(cx).clone();
+                                stores
+                                    .conversations
+                                    .update(cx, |convos, cx| convos.select(None, cx));
+                                stores.ui.update(cx, |ui, cx| {
+                                    ui.inspector_open = false;
+                                    ui.push_toast(
+                                        if is_group {
+                                            "Left group."
+                                        } else {
+                                            "Left conversation."
+                                        },
+                                        ToastKind::Info,
+                                        cx,
+                                    );
+                                });
+                                refresh_conversations(cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Leave failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorConfirm::ResetGroup { .. } => {
+                let cid_for_task = convo_id.clone();
+                let task = runtime::spawn(cx, async move {
+                    let result = engine
+                        .reset_group(
+                            cid_for_task.clone(),
+                            Some("Manual encryption session reset".to_string()),
+                        )
+                        .await?;
+                    if let (Some(new_group_id), Some(new_gen)) = (
+                        result
+                            .get("newGroupId")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned),
+                        result.get("newResetGeneration").and_then(|v| v.as_i64()),
+                    ) {
+                        let _ = engine
+                            .republish_group_metadata(cid_for_task, new_group_id, new_gen)
+                            .await;
+                    }
+                    Ok::<_, String>(result)
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_busy = false;
+                        match outcome {
+                            Ok(Ok(_)) => {
+                                view.pending_confirm = None;
+                                view.status_notice = Some(
+                                    "Encryption session reset and metadata republished."
+                                        .to_string(),
+                                );
+                                let stores = AppStores::global(cx).clone();
+                                stores
+                                    .quarantine
+                                    .update(cx, |q, cx| q.clear_quarantine(&convo_id, cx));
+                                stores.ui.update(cx, |ui, cx| {
+                                    ui.push_toast(
+                                        "Encryption session reset.",
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                                refresh_conversations(cx);
+                                load_conversation_messages(convo_id, cx);
+                            }
+                            Ok(Err(err)) => {
+                                view.action_error = Some(err);
+                            }
+                            Err(e) => {
+                                view.action_error = Some(format!("Reset failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn submit_report_spam(&mut self, cx: &mut Context<Self>) {
+        if self.report_busy {
+            return;
+        }
+        let Some(target) = self.report_target.clone() else {
+            return;
+        };
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let reason = {
+            let trimmed = self.report_reason_input.read(cx).value().trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+
+        self.report_busy = true;
+        self.report_error = None;
+        cx.notify();
+
+        let engine = AppStores::global(cx).engine.clone();
+        let convo_id = convo.id;
+        let reported_did = target.did.clone();
+        let target_name = target.name.clone();
+        let task = runtime::spawn(cx, async move {
+            engine.report_spam(convo_id, reported_did, reason).await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.report_busy = false;
+                match outcome {
+                    Ok(Ok(())) => {
+                        view.report_target = None;
+                        view.report_error = None;
+                        let msg = format!("Reported {target_name} as spam.");
+                        view.status_notice = Some(msg.clone());
+                        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                            ui.push_toast(msg, ToastKind::Success, cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        view.report_error = Some(err);
+                    }
+                    Err(e) => {
+                        view.report_error = Some(format!("Report failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_add_members_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_add_members(cx) {
+            self.action_error = Some(ADMIN_REQUIRED_MESSAGE.to_string());
+            cx.notify();
+            return;
+        }
+        self.add_members_open = !self.add_members_open;
+        self.add_error = None;
+        self.add_selected.clear();
+        self.add_search_results.clear();
+        self.add_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn schedule_add_member_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.add_search_input.read(cx).value().trim().to_string();
+        self.add_search_seq = self.add_search_seq.wrapping_add(1);
+        let seq = self.add_search_seq;
+
+        if query.is_empty() {
+            self.add_search_results.clear();
+            self.add_searching = false;
+            self._add_debounce_task = None;
+            cx.notify();
+            return;
+        }
+
+        self.add_searching = true;
+        self.add_error = None;
+        cx.notify();
+
+        let engine = AppStores::global(cx).engine.clone();
+        let search_engine = engine.clone();
+        let search_task = runtime::spawn(cx, async move {
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+            search_engine.search_users(query).await
+        });
+        self._add_debounce_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = search_task.await;
+
+            let dids_to_check: Vec<String> = match &outcome {
+                Ok(Ok(users)) => users.iter().map(|u| normalize_did(&u.did)).collect(),
+                _ => Vec::new(),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if view.add_search_seq != seq {
+                    return;
+                }
+                view.add_searching = false;
+                match outcome {
+                    Ok(Ok(users)) => {
+                        let existing: HashSet<String> =
+                            view.members.iter().map(|m| normalize_did(&m.did)).collect();
+                        view.add_search_results = users
+                            .into_iter()
+                            .filter(|u| !existing.contains(&normalize_did(&u.did)))
+                            .collect();
+                    }
+                    Ok(Err(err)) => {
+                        view.add_error = Some(err);
+                    }
+                    Err(e) => {
+                        view.add_error = Some(format!("Search failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+
+            if !dids_to_check.is_empty() {
+                let opt_task = cx.update(|cx| {
+                    runtime::spawn(cx, async move {
+                        engine.check_opt_in_status(dids_to_check).await
+                    })
+                });
+                if let Ok(Ok(statuses)) = opt_task.await {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.add_search_seq != seq {
+                            return;
+                        }
+                        for st in statuses {
+                            view.add_search_opt_in
+                                .insert(normalize_did(&st.did), st.opted_in);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        }));
+    }
+
+    fn toggle_add_candidate(&mut self, candidate: SearchResult, cx: &mut Context<Self>) {
+        let key = normalize_did(&candidate.did);
+        if self.add_search_opt_in.get(&key) == Some(&false) {
+            self.add_error = Some("This account hasn't enabled Catbird Chat yet.".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(pos) = self
+            .add_selected
+            .iter()
+            .position(|u| is_same_account_did(&u.did, &candidate.did))
+        {
+            self.add_selected.remove(pos);
+        } else {
+            self.add_selected.push(candidate);
+        }
+        self.add_error = None;
+        cx.notify();
+    }
+
+    pub fn submit_add_members(&mut self, cx: &mut Context<Self>) {
+        if self.add_submitting {
+            return;
+        }
+        if !self.can_add_members(cx) {
+            self.add_error = Some(ADMIN_REQUIRED_MESSAGE.to_string());
+            cx.notify();
+            return;
+        }
+        let Some(convo) = self.current_conversation(cx) else {
+            return;
+        };
+        let existing: HashSet<String> =
+            self.members.iter().map(|m| normalize_did(&m.did)).collect();
+        let new_dids: Vec<String> = self
+            .add_selected
+            .iter()
+            .map(|u| normalize_did(&u.did))
+            .filter(|d| !d.is_empty() && !existing.contains(d))
+            .collect();
+        if new_dids.is_empty() {
+            self.add_error = Some("Select at least one person to add.".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.add_submitting = true;
+        self.add_error = None;
+        cx.notify();
+
+        let count = new_dids.len();
+        let engine = AppStores::global(cx).engine.clone();
+        let convo_id = convo.id.clone();
+        let cid_for_task = convo_id.clone();
+        let task = runtime::spawn(cx, async move {
+            engine.add_group_members(cid_for_task, new_dids).await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.add_submitting = false;
+                match outcome {
+                    Ok(Ok(())) => {
+                        view.add_members_open = false;
+                        view.add_selected.clear();
+                        view.add_search_results.clear();
+                        let msg =
+                            format!("Added {count} member{}.", if count == 1 { "" } else { "s" });
+                        view.status_notice = Some(msg.clone());
+                        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                            ui.push_toast(msg, ToastKind::Success, cx);
+                        });
+                        view.reload_members(convo_id, cx);
+                        refresh_conversations(cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.add_error = Some(err);
+                    }
+                    Err(e) => {
+                        view.add_error = Some(format!("Add members failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_confirm_card(
+        &self,
+        confirm: &InspectorConfirm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+
+        let (title, body, action_label, is_danger) = match confirm {
+            InspectorConfirm::Promote { name, .. } => (
+                format!("Promote {name} to admin?"),
+                format!(
+                    "{name} will be able to edit group details, add or remove members, and manage admin roles."
+                ),
+                "Promote to admin",
+                false,
+            ),
+            InspectorConfirm::Demote { name, .. } => (
+                format!("Demote {name} to member?"),
+                format!("{name} will stay in this group without admin permissions."),
+                "Demote to member",
+                false,
+            ),
+            InspectorConfirm::Remove { name, .. } => (
+                format!("Remove {name}?"),
+                format!("{name} will be removed from this group and stop receiving new messages."),
+                "Remove member",
+                true,
+            ),
+            InspectorConfirm::Block {
+                name,
+                affected_conversations,
+                ..
+            } => (
+                format!("Block {name}?"),
+                if *affected_conversations > 0 {
+                    format!(
+                        "You share {affected_conversations} conversation{}. Blocking prevents future posts and messages.",
+                        if *affected_conversations == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("You will no longer see posts or receive messages from {name}.")
+                },
+                "Block user",
+                true,
+            ),
+            InspectorConfirm::Leave { is_group } => (
+                if *is_group {
+                    "Leave this group?".to_string()
+                } else {
+                    "Leave this conversation?".to_string()
+                },
+                if *is_group {
+                    "You will stop receiving messages here. An admin will need to re-add you to rejoin."
+                        .to_string()
+                } else {
+                    "You will leave this conversation and stop receiving new messages from it."
+                        .to_string()
+                },
+                if *is_group {
+                    "Leave group"
+                } else {
+                    "Leave conversation"
+                },
+                true,
+            ),
+            InspectorConfirm::ResetGroup { title } => (
+                format!("Reset encryption for {title}?"),
+                "Creates a fresh encrypted epoch for current members and republishes group metadata. Local message history is preserved."
+                    .to_string(),
+                "Reset session",
+                false,
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_3())
+            .p(theme.space_3())
+            .rounded(theme.radius_md())
+            .bg(if is_danger {
+                c.danger_bg
+            } else {
+                c.bg_elevated
+            })
+            .border_1()
+            .border_color(if is_danger {
+                c.danger
+            } else {
+                c.border_prominent
+            })
+            .child(
+                div()
+                    .text_size(theme.font_size_body())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.text_primary)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(theme.space_2())
+                    .child(
+                        div()
+                            .id("inspector-confirm-cancel")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .rounded(theme.radius_sm())
+                            .bg(c.bg_surface)
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.cancel_confirm(cx);
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-confirm-execute")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .rounded(theme.radius_sm())
+                            .bg(if is_danger { c.danger } else { c.accent })
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.on_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.execute_confirm(cx);
+                            }))
+                            .child(if self.confirm_busy {
+                                "Working…"
+                            } else {
+                                action_label
+                            }),
+                    ),
+            )
+    }
+
+    fn render_report_card(
+        &self,
+        target: &ReportTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_3())
+            .p(theme.space_3())
+            .rounded(theme.radius_md())
+            .bg(c.bg_elevated)
+            .border_1()
+            .border_color(c.border_prominent)
+            .child(
+                div()
+                    .text_size(theme.font_size_body())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.text_primary)
+                    .child(format!("Report {} as spam", target.name)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_h(min_h)
+                    .child(Input::new(&self.report_reason_input).h(min_h)),
+            )
+            .when_some(self.report_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.danger)
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(theme.space_2())
+                    .child(
+                        div()
+                            .id("inspector-report-cancel")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(min_h)
+                            .rounded(theme.radius_sm())
+                            .bg(c.bg_surface)
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                if !this.report_busy {
+                                    this.report_target = None;
+                                    this.report_error = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-report-submit")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(min_h)
+                            .rounded(theme.radius_sm())
+                            .bg(c.danger)
+                            .text_color(c.on_accent)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.submit_report_spam(cx);
+                            }))
+                            .child(if self.report_busy {
+                                "Submitting…"
+                            } else {
+                                "Submit report"
+                            }),
+                    ),
+            )
+    }
+
+    fn render_quarantine_block(
+        &self,
+        quarantine: &QuarantineStateView,
+        theme: &CatbirdTheme,
+    ) -> impl IntoElement {
+        let c = theme.colors;
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_2())
+            .p(theme.space_3())
+            .rounded(theme.radius_md())
+            .bg(c.bg_elevated)
+            .border_1()
+            .border_color(c.warning)
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.warning)
+                    .child(format!("Quarantine active ({})", quarantine.reason_tag)),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child(quarantine_reason_copy(&quarantine.reason_tag)),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child(format!("Paused since (ms): {}", quarantine.since_ms)),
+            )
+            .when(!quarantine.suspected_dids.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_fine())
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_primary)
+                                .child("Suspected accounts:"),
+                        )
+                        .children(quarantine.suspected_dids.iter().map(|did| {
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .child(short_did(did))
+                        })),
+                )
+            })
+    }
+
+    fn render_add_members_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_2())
+            .p(theme.space_3())
+            .rounded(theme.radius_md())
+            .bg(c.bg_elevated)
+            .border_1()
+            .border_color(c.border_subtle)
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_primary)
+                    .child("Add group members"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_h(min_h)
+                    .child(Input::new(&self.add_search_input).h(min_h)),
+            );
+
+        if !self.add_selected.is_empty() {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(theme.space_1())
+                    .children(self.add_selected.iter().enumerate().map(|(idx, user)| {
+                        let did = user.did.clone();
+                        let label = user
+                            .display_name
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("@{}", user.handle));
+                        div()
+                            .id(SharedString::from(format!("inspector-add-chip-{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_1())
+                            .px(theme.space_2())
+                            .py(theme.space_1())
+                            .rounded(theme.radius_pill())
+                            .bg(c.accent_soft)
+                            .text_color(c.accent_text)
+                            .text_size(theme.font_size_caption())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.add_selected
+                                    .retain(|u| !is_same_account_did(&u.did, &did));
+                                cx.notify();
+                            }))
+                            .child(format!("{label} ×"))
+                    })),
+            );
+        }
+
+        if self.add_searching {
+            card = card.child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child("Searching Bluesky accounts…"),
+            );
+        } else if !self.add_search_results.is_empty() {
+            card = card.child(
+                div().flex().flex_col().gap(theme.space_1()).children(
+                    self.add_search_results
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, user)| {
+                            let key = normalize_did(&user.did);
+                            let opted = self.add_search_opt_in.get(&key).copied();
+                            let selected = self
+                                .add_selected
+                                .iter()
+                                .any(|u| is_same_account_did(&u.did, &user.did));
+                            let badge = match opted {
+                                Some(true) => "On Catbird Chat",
+                                Some(false) => "Not on Catbird Chat",
+                                None => "Checking…",
+                            };
+                            let name = user
+                                .display_name
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| user.handle.clone());
+                            let candidate = user.clone();
+                            div()
+                                .id(SharedString::from(format!("inspector-add-res-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .py(theme.space_1())
+                                .rounded(theme.radius_sm())
+                                .bg(if selected {
+                                    c.accent_soft
+                                } else {
+                                    c.bg_surface
+                                })
+                                .border_1()
+                                .border_color(if selected { c.accent } else { c.border_subtle })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.toggle_add_candidate(candidate.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_size_caption())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c.text_primary)
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_size_caption())
+                                                .text_color(c.text_secondary)
+                                                .child(format!("@{} · {badge}", user.handle)),
+                                        ),
+                                )
+                                .when(selected, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.accent_text)
+                                            .child("✓"),
+                                    )
+                                })
+                        }),
+                ),
+            );
+        }
+
+        if let Some(err) = self.add_error.clone() {
+            card = card.child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.danger)
+                    .child(err),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(theme.space_2())
+                .child(
+                    div()
+                        .id("inspector-add-cancel")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_h(min_h)
+                        .rounded(theme.radius_sm())
+                        .bg(c.bg_surface)
+                        .border_1()
+                        .border_color(c.border_subtle)
+                        .text_size(theme.font_size_caption())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.add_members_open = false;
+                            this.add_error = None;
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("inspector-add-submit")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_h(min_h)
+                        .rounded(theme.radius_sm())
+                        .bg(c.accent)
+                        .text_color(c.on_accent)
+                        .text_size(theme.font_size_caption())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.submit_add_members(cx);
+                        }))
+                        .child(if self.add_submitting {
+                            "Adding…"
+                        } else {
+                            "Add selected"
+                        }),
+                ),
+        )
+    }
+
+    fn render_member_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+        let is_caller_admin = self.is_current_user_admin(cx);
+        let my_did = AppStores::global(cx)
+            .auth
+            .read(cx)
+            .current_did()
+            .map(ToOwned::to_owned);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_2())
+            .children(self.members.iter().enumerate().map(|(idx, member)| {
+                let is_admin = MemberList::is_admin_role(&member.role);
+                let is_self = my_did
+                    .as_deref()
+                    .is_some_and(|me| is_same_account_did(me, &member.did));
+                let display_name = self.member_display_name(member, cx);
+                let handle = self.member_handle_label(member, cx);
+                let did = member.did.clone();
+                let is_busy = self
+                    .processing_did
+                    .as_deref()
+                    .is_some_and(|p| is_same_account_did(p, &did));
+
+                let mut action_bar = div().flex().flex_row().flex_wrap().gap(theme.space_1());
+
+                if is_caller_admin {
+                    if is_admin {
+                        let demote_check =
+                            MemberList::can_demote(&self.members, my_did.as_deref(), &did);
+                        let demote_did = did.clone();
+                        let demote_name = display_name.clone();
+                        let allowed = demote_check.is_ok();
+                        action_bar = action_bar.child(
+                            div()
+                                .id(SharedString::from(format!("member-demote-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .rounded(theme.radius_xs())
+                                .bg(if allowed {
+                                    c.bg_container_high
+                                } else {
+                                    c.bg_surface
+                                })
+                                .border_1()
+                                .border_color(c.border_subtle)
+                                .text_size(theme.font_size_caption())
+                                .text_color(if allowed {
+                                    c.text_primary
+                                } else {
+                                    c.text_secondary
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.request_demote(&demote_did, demote_name.clone(), cx);
+                                }))
+                                .child("Demote"),
+                        );
+                    } else {
+                        let promote_did = did.clone();
+                        let promote_name = display_name.clone();
+                        action_bar = action_bar.child(
+                            div()
+                                .id(SharedString::from(format!("member-promote-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .rounded(theme.radius_xs())
+                                .bg(c.accent_soft)
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.accent_text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.request_promote(&promote_did, promote_name.clone(), cx);
+                                }))
+                                .child("Promote"),
+                        );
+                    }
+
+                    if !is_self {
+                        let remove_did = did.clone();
+                        let remove_name = display_name.clone();
+                        action_bar = action_bar.child(
+                            div()
+                                .id(SharedString::from(format!("member-remove-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .rounded(theme.radius_xs())
+                                .bg(c.danger_bg)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.danger)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.request_remove(&remove_did, remove_name.clone(), cx);
+                                }))
+                                .child("Remove"),
+                        );
+                    }
+                }
+
+                if !is_self {
+                    let block_did = did.clone();
+                    let block_name = display_name.clone();
+                    let report_did = did.clone();
+                    let report_name = display_name.clone();
+                    action_bar = action_bar
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("member-block-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .rounded(theme.radius_xs())
+                                .bg(c.bg_container_high)
+                                .border_1()
+                                .border_color(c.border_subtle)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.request_block(&block_did, block_name.clone(), cx);
+                                }))
+                                .child("Block"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("member-report-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .rounded(theme.radius_xs())
+                                .bg(c.bg_container_high)
+                                .border_1()
+                                .border_color(c.border_subtle)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.open_report_spam(
+                                        report_did.clone(),
+                                        report_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Report"),
+                        );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2())
+                    .p(theme.space_3())
+                    .rounded(theme.radius_md())
+                    .bg(c.bg_elevated)
+                    .border_1()
+                    .border_color(c.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .child(render_avatar_badge(
+                                &display_name,
+                                &did,
+                                theme.tokens.control.avatar.sm,
+                                false,
+                                &theme,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(theme.space_1())
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child(display_name),
+                                            )
+                                            .when(is_admin, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(theme.space_1())
+                                                        .py(theme.space_fine())
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(c.accent_soft)
+                                                        .text_color(c.accent_text)
+                                                        .text_size(theme.font_size_caption())
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("Admin"),
+                                                )
+                                            })
+                                            .when(is_self, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(theme.space_1())
+                                                        .py(theme.space_fine())
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(c.bg_container_high)
+                                                        .text_color(c.text_secondary)
+                                                        .text_size(theme.font_size_caption())
+                                                        .child("You"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(if is_busy {
+                                                "Updating…".to_string()
+                                            } else {
+                                                handle
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(!is_self || is_caller_admin, |el| el.child(action_bar))
+            }))
+    }
+}
+
+impl Render for ConversationInspectorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+
+        let Some(convo) = self.current_conversation(cx) else {
+            return div()
+                .id("inspector-empty")
+                .flex()
+                .flex_col()
+                .w(px(320.0))
+                .h_full()
+                .bg(c.bg_surface)
+                .border_l_1()
+                .border_color(c.border_subtle)
+                .p(theme.space_4())
+                .text_color(c.text_secondary)
+                .font_family(theme.primary_font_family())
+                .child("Select a conversation to view details.")
+                .into_any_element();
+        };
+
+        let title = self.resolved_title(&convo, cx);
+        let is_admin = self.is_current_user_admin(cx);
+        let stores = AppStores::global(cx).clone();
+        let is_pinned = stores.prefs.read(cx).is_pinned(&convo.id);
+        let is_muted = stores.prefs.read(cx).is_muted(&convo.id);
+        let quarantine = stores.quarantine.read(cx).get(&convo.id).cloned();
+        let group_id_display = if convo.group_id.trim().is_empty() {
+            convo.id.clone()
+        } else {
+            convo.group_id.clone()
+        };
+        let member_count = if convo.is_group && !self.members.is_empty() {
+            self.members.len()
+        } else {
+            convo.members.len()
+        };
+        let dm_peer = self.other_dm_did(&convo, cx);
+
+        let mut scroll_body = div()
+            .id("inspector-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .p(theme.space_4())
+            .gap(theme.space_4());
+
+        if let Some(notice) = self.status_notice.clone() {
+            scroll_body = scroll_body.child(
+                div()
+                    .p(theme.space_3())
+                    .rounded(theme.radius_sm())
+                    .bg(c.accent_soft)
+                    .text_color(c.accent_text)
+                    .text_size(theme.font_size_caption())
+                    .child(notice),
+            );
+        }
+
+        if let Some(err) = self.action_error.clone() {
+            scroll_body = scroll_body.child(
+                div()
+                    .p(theme.space_3())
+                    .rounded(theme.radius_sm())
+                    .bg(c.danger_bg)
+                    .border_1()
+                    .border_color(c.danger)
+                    .text_color(c.danger)
+                    .text_size(theme.font_size_caption())
+                    .child(err),
+            );
+        }
+
+        if let Some(confirm) = self.pending_confirm.clone() {
+            scroll_body = scroll_body.child(self.render_confirm_card(&confirm, cx));
+        }
+
+        if let Some(target) = self.report_target.clone() {
+            scroll_body = scroll_body.child(self.render_report_card(&target, cx));
+        }
+
+        // Identity & Admin-gated metadata editor
+        let mut identity_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_3())
+            .pb(theme.space_4())
+            .border_b_1()
+            .border_color(c.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_3())
+                    .child(render_avatar_badge(
+                        &title,
+                        dm_peer.as_deref().unwrap_or(&convo.id),
+                        theme.tokens.control.avatar.lg,
+                        convo.is_group,
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_fine())
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_title())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.text_primary)
+                                    .child(title.clone()),
+                            )
+                            .when_some(convo.description.clone(), |el, desc| {
+                                el.child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.text_secondary)
+                                        .child(desc),
+                                )
+                            }),
+                    ),
+            );
+
+        if convo.is_group && !self.editing_metadata {
+            identity_section = identity_section.child(
+                div()
+                    .id("inspector-edit-metadata-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .min_h(min_h)
+                    .px(theme.space_3())
+                    .rounded(theme.radius_sm())
+                    .bg(if is_admin {
+                        c.bg_container_high
+                    } else {
+                        c.bg_elevated
+                    })
+                    .border_1()
+                    .border_color(c.border_subtle)
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_admin {
+                        c.text_primary
+                    } else {
+                        c.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.begin_edit_metadata(window, cx);
+                    }))
+                    .child(if is_admin {
+                        "Edit group details"
+                    } else {
+                        "Edit group details (Admin only)"
+                    }),
+            );
+        } else if convo.is_group && self.editing_metadata {
+            identity_section = identity_section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2())
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child("Group name"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(min_h)
+                            .child(Input::new(&self.edit_name_input).h(min_h)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child("Description"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(min_h)
+                            .child(Input::new(&self.edit_description_input).h(min_h)),
+                    )
+                    .when_some(self.metadata_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.danger)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(theme.space_2())
+                            .child(
+                                div()
+                                    .id("inspector-edit-cancel")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_h(min_h)
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.bg_elevated)
+                                    .border_1()
+                                    .border_color(c.border_subtle)
+                                    .text_size(theme.font_size_caption())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.cancel_edit_metadata(cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("inspector-edit-save")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_h(min_h)
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.save_metadata(cx);
+                                    }))
+                                    .child(if self.saving_metadata {
+                                        "Saving…"
+                                    } else {
+                                        "Save"
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        scroll_body = scroll_body.child(identity_section);
+
+        // Preferences switches (Pin & Mute)
+        let prefs_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_2())
+            .pb(theme.space_4())
+            .border_b_1()
+            .border_color(c.border_subtle)
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.text_secondary)
+                    .child("Preferences"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .min_h(min_h)
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .text_color(c.text_primary)
+                            .child("Pin conversation"),
+                    )
+                    .child(
+                        render_switch_control("inspector-pin-toggle", is_pinned, false, &theme)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.toggle_pin(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .min_h(min_h)
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .text_color(c.text_primary)
+                            .child("Mute notifications"),
+                    )
+                    .child(
+                        render_switch_control("inspector-mute-toggle", is_muted, false, &theme)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.toggle_mute(cx);
+                            })),
+                    ),
+            );
+        scroll_body = scroll_body.child(prefs_section);
+
+        // Encryption, Group ID & Quarantine diagnostics
+        let mut security_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_2())
+            .pb(theme.space_4())
+            .border_b_1()
+            .border_color(c.border_subtle)
+            .child(
+                div()
+                    .id("inspector-security-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .min_h(min_h)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.security_expanded = !this.security_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_secondary)
+                            .child("Encryption & security"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.encryption_shield)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("MLS E2EE"),
+                    ),
+            );
+
+        if let Some(q) = quarantine.as_ref() {
+            security_section = security_section.child(self.render_quarantine_block(q, &theme));
+        }
+
+        if self.security_expanded {
+            security_section = security_section
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_1())
+                        .p(theme.space_3())
+                        .rounded(theme.radius_sm())
+                        .bg(c.bg_elevated)
+                        .border_1()
+                        .border_color(c.border_subtle)
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .child("Group ID"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_primary)
+                                .child(group_id_display),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-copy-group-id")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .mt(theme.space_1())
+                                .rounded(theme.radius_xs())
+                                .bg(c.bg_container_high)
+                                .border_1()
+                                .border_color(c.border_subtle)
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.copy_group_id(cx);
+                                }))
+                                .child("Copy Group ID"),
+                        ),
+                )
+                .when(convo.is_group, |el| {
+                    el.child(
+                        div()
+                            .id("inspector-reset-group")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .rounded(theme.radius_sm())
+                            .bg(if is_admin {
+                                c.bg_container_high
+                            } else {
+                                c.bg_elevated
+                            })
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_admin {
+                                c.text_primary
+                            } else {
+                                c.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.request_reset_group(cx);
+                            }))
+                            .child(if is_admin {
+                                "Reset encryption session"
+                            } else {
+                                "Reset encryption session (Admin only)"
+                            }),
+                    )
+                });
+        }
+        scroll_body = scroll_body.child(security_section);
+
+        // Members section (Groups) or Peer Moderation (1:1 DM)
+        if convo.is_group {
+            let mut members_section = div()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .pb(theme.space_4())
+                .border_b_1()
+                .border_color(c.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c.text_secondary)
+                                .child(format!("Members ({member_count})")),
+                        )
+                        .when(is_admin, |el| {
+                            el.child(
+                                div()
+                                    .id("inspector-add-members-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_h(min_h)
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.accent_soft)
+                                    .text_color(c.accent_text)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.toggle_add_members_picker(window, cx);
+                                    }))
+                                    .child("+ Add"),
+                            )
+                        }),
+                );
+
+            if self.add_members_open {
+                members_section = members_section.child(self.render_add_members_picker(cx));
+            }
+
+            if self.members_loading && self.members.is_empty() {
+                members_section = members_section.child(
+                    div()
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child("Loading members…"),
+                );
+            } else if let Some(err) = self.members_error.clone() {
+                let retry_cid = convo.id.clone();
+                members_section = members_section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_2())
+                        .p(theme.space_3())
+                        .rounded(theme.radius_sm())
+                        .bg(c.danger_bg)
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.danger)
+                                .child(err),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-members-retry")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .rounded(theme.radius_sm())
+                                .bg(c.bg_surface)
+                                .text_size(theme.font_size_caption())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.reload_members(retry_cid.clone(), cx);
+                                }))
+                                .child("Retry"),
+                        ),
+                );
+            } else {
+                members_section = members_section.child(self.render_member_rows(cx));
+            }
+
+            scroll_body = scroll_body.child(members_section);
+        } else if let Some(peer_did) = dm_peer {
+            let block_did = peer_did.clone();
+            let block_name = title.clone();
+            let report_did = peer_did;
+            let report_name = title;
+            scroll_body = scroll_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2())
+                    .pb(theme.space_4())
+                    .border_b_1()
+                    .border_color(c.border_subtle)
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_secondary)
+                            .child("Safety & moderation"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-dm-block")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .min_h(min_h)
+                            .rounded(theme.radius_sm())
+                            .bg(c.bg_elevated)
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.danger)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.request_block(&block_did, block_name.clone(), cx);
+                            }))
+                            .child("Block user"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-dm-report")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .min_h(min_h)
+                            .rounded(theme.radius_sm())
+                            .bg(c.bg_elevated)
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.open_report_spam(
+                                    report_did.clone(),
+                                    report_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Report spam"),
+                    ),
+            );
+        }
+
+        // Leave conversation button
+        scroll_body = scroll_body.child(
+            div()
+                .id("inspector-leave-convo")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .min_h(min_h)
+                .px(theme.space_3())
+                .rounded(theme.radius_sm())
+                .bg(c.danger_bg)
+                .border_1()
+                .border_color(c.danger)
+                .text_size(theme.font_size_body())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.danger)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.request_leave(cx);
+                }))
+                .child(if convo.is_group {
+                    "Leave group"
+                } else {
+                    "Leave conversation"
+                }),
+        );
+
+        div()
+            .id("conversation-inspector")
+            .flex()
+            .flex_col()
+            .w(px(320.0))
+            .h_full()
+            .bg(c.bg_surface)
+            .border_l_1()
+            .border_color(c.border_subtle)
+            .text_color(c.text_primary)
+            .font_family(theme.primary_font_family())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(theme.space_4())
+                    .py(theme.space_3())
+                    .border_b_1()
+                    .border_color(c.border_subtle)
+                    .child(
+                        div()
+                            .text_size(theme.font_size_body())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_primary)
+                            .child("Conversation details"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-close-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_w(min_h)
+                            .min_h(min_h)
+                            .rounded(theme.radius_sm())
+                            .text_color(c.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                AppStores::global(cx)
+                                    .ui
+                                    .clone()
+                                    .update(cx, |ui, cx| ui.toggle_inspector(cx));
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(scroll_body)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use gpui::{TestAppContext, WindowAppearance};
+    use std::sync::Arc;
+
+    struct NoopBrowser;
+    impl BrowserOpener for NoopBrowser {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn seed_inspector_stores(cx: &mut TestAppContext) -> Arc<DesktopEngine> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine_clone = Arc::clone(&engine);
+        cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.auth.update(cx, |auth, cx| {
+                auth.set_user(
+                    AuthResponse {
+                        did: "did:plc:alice0000000000000000001".to_string(),
+                        handle: "alice.bsky.social".to_string(),
+                        display_name: Some("Alice".to_string()),
+                        avatar: None,
+                        granted_scopes: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+            stores.conversations.update(cx, |convos, cx| {
+                convos.set_conversations(
+                    vec![Conversation {
+                        id: "convo-group-1".to_string(),
+                        group_id: "aabbccddeeff0011".to_string(),
+                        display_name: "Core Team".to_string(),
+                        description: Some("Encrypted planning".to_string()),
+                        members: vec![
+                            "did:plc:alice0000000000000000001".to_string(),
+                            "did:plc:bob000000000000000000002".to_string(),
+                        ],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                    }],
+                    cx,
+                );
+                convos.select(Some("convo-group-1".to_string()), cx);
+            });
+        });
+        engine_clone
+    }
+
+    #[gpui::test]
+    async fn inspector_gates_admin_controls_from_verified_roster(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let _engine = seed_inspector_stores(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ConversationInspectorView::new_with_auto_load(window, cx, false)
+        });
+
+        let alice = "did:plc:alice0000000000000000001";
+        let bob = "did:plc:bob000000000000000000002";
+
+        // Seed roster with Alice as non-admin "member" and Bob as "admin".
+        view.update_in(cx, |inspector, window, cx| {
+            inspector.set_members_for_test(
+                vec![
+                    GroupMember {
+                        did: format!("{alice}#dev1"),
+                        handle: "alice.bsky.social".to_string(),
+                        display_name: Some("Alice".to_string()),
+                        role: "member".to_string(),
+                    },
+                    GroupMember {
+                        did: bob.to_string(),
+                        handle: "bob.bsky.social".to_string(),
+                        display_name: Some("Bob".to_string()),
+                        role: "admin".to_string(),
+                    },
+                ],
+                cx,
+            );
+
+            assert!(!inspector.is_current_user_admin(cx));
+            assert!(!inspector.can_edit_metadata(cx));
+            assert!(!inspector.can_reset_group(cx));
+            assert!(!inspector.can_add_members(cx));
+            assert!(inspector.can_promote_member(bob, cx).is_err());
+            assert!(inspector.can_demote_member(bob, cx).is_err());
+            assert!(inspector.can_remove_member(bob, cx).is_err());
+
+            // Non-admin attempts fail closed with explicit feedback.
+            inspector.begin_edit_metadata(window, cx);
+            assert!(!inspector.is_editing_metadata());
+            assert_eq!(inspector.action_error(), Some(ADMIN_REQUIRED_MESSAGE));
+
+            inspector.request_reset_group(cx);
+            assert!(inspector.pending_confirm.is_none());
+            assert_eq!(inspector.action_error(), Some(ADMIN_REQUIRED_MESSAGE));
+        });
+        cx.refresh().unwrap();
+
+        // Switch Alice to sole verified admin => admin controls unlock and last-admin demote is guarded.
+        view.update_in(cx, |inspector, window, cx| {
+            inspector.set_members_for_test(
+                vec![
+                    GroupMember {
+                        did: alice.to_string(),
+                        handle: "alice.bsky.social".to_string(),
+                        display_name: Some("Alice".to_string()),
+                        role: "admin".to_string(),
+                    },
+                    GroupMember {
+                        did: bob.to_string(),
+                        handle: "bob.bsky.social".to_string(),
+                        display_name: Some("Bob".to_string()),
+                        role: "member".to_string(),
+                    },
+                ],
+                cx,
+            );
+
+            assert!(inspector.is_current_user_admin(cx));
+            assert!(inspector.can_edit_metadata(cx));
+            assert!(inspector.can_reset_group(cx));
+            assert!(inspector.can_add_members(cx));
+            assert!(inspector.can_promote_member(bob, cx).is_ok());
+            assert!(inspector.can_remove_member(bob, cx).is_ok());
+
+            // Sole admin self-demote MUST be blocked by last-admin guard.
+            assert_eq!(
+                inspector.can_demote_member(alice, cx),
+                Err(LAST_ADMIN_GUARD_MESSAGE)
+            );
+            inspector.request_demote(alice, "Alice".to_string(), cx);
+            assert!(inspector.pending_confirm.is_none());
+            assert_eq!(inspector.action_error(), Some(LAST_ADMIN_GUARD_MESSAGE));
+
+            // Admin can enter metadata editing and request group reset confirmation.
+            inspector.begin_edit_metadata(window, cx);
+            assert!(inspector.is_editing_metadata());
+            inspector.cancel_edit_metadata(cx);
+            assert!(!inspector.is_editing_metadata());
+
+            inspector.request_reset_group(cx);
+            assert!(matches!(
+                inspector.pending_confirm,
+                Some(InspectorConfirm::ResetGroup { .. })
+            ));
+            inspector.cancel_confirm(cx);
+
+            // Pin, mute, and copy Group ID work cleanly.
+            inspector.toggle_pin(cx);
+            assert!(
+                AppStores::global(cx)
+                    .prefs
+                    .read(cx)
+                    .is_pinned("convo-group-1")
+            );
+            inspector.toggle_mute(cx);
+            assert!(
+                AppStores::global(cx)
+                    .prefs
+                    .read(cx)
+                    .is_muted("convo-group-1")
+            );
+            inspector.copy_group_id(cx);
+            assert!(
+                inspector
+                    .status_notice()
+                    .is_some_and(|n| n.contains("Group ID copied"))
+            );
+        });
+        cx.refresh().unwrap();
+
+        // With two active admins, demoting one is allowed and quarantine diagnostics render cleanly.
+        cx.update(|_window, cx| {
+            AppStores::global(cx)
+                .quarantine
+                .clone()
+                .update(cx, |q, cx| {
+                    q.set_quarantine(
+                        "convo-group-1".to_string(),
+                        QuarantineStateView {
+                            reason_tag: "fork_detected".to_string(),
+                            since_ms: 1_766_500_000_000,
+                            suspected_dids: vec![bob.to_string()],
+                        },
+                        cx,
+                    );
+                });
+        });
+
+        view.update_in(cx, |inspector, _window, cx| {
+            inspector.set_members_for_test(
+                vec![
+                    GroupMember {
+                        did: alice.to_string(),
+                        handle: "alice.bsky.social".to_string(),
+                        display_name: Some("Alice".to_string()),
+                        role: "admin".to_string(),
+                    },
+                    GroupMember {
+                        did: bob.to_string(),
+                        handle: "bob.bsky.social".to_string(),
+                        display_name: Some("Bob".to_string()),
+                        role: "admin".to_string(),
+                    },
+                ],
+                cx,
+            );
+            assert!(inspector.can_demote_member(bob, cx).is_ok());
+            assert!(inspector.can_demote_member(alice, cx).is_ok());
+            inspector.request_demote(bob, "Bob".to_string(), cx);
+            assert!(matches!(
+                inspector.pending_confirm,
+                Some(InspectorConfirm::Demote { .. })
+            ));
+        });
+        cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    async fn inspector_folds_multi_device_members_and_supports_dm_moderation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let folded = MemberList::fold_members_by_account(vec![
+            GroupMember {
+                did: "did:plc:alice0000000000000000001#dev-a".to_string(),
+                handle: String::new(),
+                display_name: None,
+                role: "member".to_string(),
+            },
+            GroupMember {
+                did: "did:plc:alice0000000000000000001#dev-b".to_string(),
+                handle: "alice.bsky.social".to_string(),
+                display_name: Some("Alice".to_string()),
+                role: "admin".to_string(),
+            },
+        ]);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].did, "did:plc:alice0000000000000000001");
+        assert!(MemberList::is_admin_role(&folded[0].role));
+        assert_eq!(folded[0].handle, "alice.bsky.social");
+
+        let _engine = seed_inspector_stores(cx);
+        let bob = "did:plc:bob000000000000000000002";
+        cx.update(|cx| {
+            AppStores::global(cx)
+                .conversations
+                .clone()
+                .update(cx, |convos, cx| {
+                    convos.set_conversations(
+                        vec![Conversation {
+                            id: "convo-dm-1".to_string(),
+                            group_id: "dm-group-1".to_string(),
+                            display_name: "Bob".to_string(),
+                            description: None,
+                            members: vec![
+                                "did:plc:alice0000000000000000001".to_string(),
+                                bob.to_string(),
+                            ],
+                            last_message: None,
+                            last_message_at: None,
+                            unread_count: 0,
+                            is_group: false,
+                            avatar_data_url: None,
+                        }],
+                        cx,
+                    );
+                    convos.select(Some("convo-dm-1".to_string()), cx);
+                });
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ConversationInspectorView::new_with_auto_load(window, cx, false)
+        });
+        view.update_in(cx, |inspector, window, cx| {
+            assert!(!inspector.is_current_user_admin(cx));
+            assert!(!inspector.can_edit_metadata(cx));
+            inspector.request_block(bob, "Bob".to_string(), cx);
+            assert!(matches!(
+                inspector.pending_confirm,
+                Some(InspectorConfirm::Block {
+                    affected_conversations: 1,
+                    ..
+                })
+            ));
+            inspector.cancel_confirm(cx);
+
+            inspector.open_report_spam(bob.to_string(), "Bob".to_string(), window, cx);
+            assert!(inspector.report_target.is_some());
+
+            inspector.request_leave(cx);
+            assert!(matches!(
+                inspector.pending_confirm,
+                Some(InspectorConfirm::Leave { is_group: false })
+            ));
+        });
+        cx.refresh().unwrap();
+    }
+}
