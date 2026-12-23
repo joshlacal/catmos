@@ -3,10 +3,22 @@
 	import type { Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import { auth } from '#lib/stores/auth.ts';
+	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { drafts } from '#lib/stores/drafts.ts';
-	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { profiles } from '#lib/stores/profiles.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import {
+		applyMentionSelection,
+		buildLocalMentionCandidates,
+		extractActiveMentionQuery,
+		filterAndRankMentionCandidates,
+		nextMentionIndex,
+		type ActiveMentionQuery,
+		type MentionCandidate
+	} from '#lib/utils/mentions.ts';
+	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import ReplyPreview from './ReplyPreview.svelte';
 	import VoiceRecorder, { type RecordedVoicePayload } from './VoiceRecorder.svelte';
@@ -46,14 +58,80 @@
 	let formEl: HTMLFormElement | undefined = $state();
 	let inputEl: HTMLTextAreaElement | undefined = $state();
 	let fileInputEl: HTMLInputElement | undefined = $state();
+	let mentionListEl: HTMLDivElement | undefined = $state();
+
+	let cursorPos = $state(0);
+	let hasRangeSelection = $state(false);
+	let isInputFocused = $state(false);
+	let dismissedMentionStart = $state<number | null>(null);
+	let mentionActiveIndex = $state(0);
 
 	let isTyping = false;
 	let idleTimer: ReturnType<typeof setTimeout> | null = null;
 	let prevConvoId: string | null = null;
 	let prevReplyId: string | null = null;
+	let lastMentionQueryKey = '';
 	const ownedObjectUrls = new Set<string>();
 
+	const MENTION_LISTBOX_ID = 'composer-mention-listbox';
+
+	function mentionOptionId(index: number): string {
+		return `composer-mention-option-${index}`;
+	}
+
 	let canSend = $derived(!disabled && !sending && (text.trim().length > 0 || pendingImage !== null));
+
+	// Strictly local mention candidates from the active encrypted group roster (zero network calls)
+	let activeConversation = $derived(
+		$conversations.items.find((item) => item.id === conversationId) ?? null
+	);
+
+	let fallbackHandlesByDid = $derived.by(() => {
+		const map = new Map<string, string>();
+		const convoMessages = $messages.byConversation.get(conversationId);
+		if (!convoMessages) return map;
+		for (const msg of convoMessages) {
+			const bareDid = stripDidFragment(msg.senderDid);
+			if (bareDid && msg.senderHandle && !map.has(bareDid)) {
+				map.set(bareDid, msg.senderHandle);
+			}
+		}
+		return map;
+	});
+
+	let localMentionCandidates = $derived(
+		activeConversation
+			? buildLocalMentionCandidates({
+					memberDids: activeConversation.members,
+					currentUserDid: $auth.user?.did,
+					profilesCache: $profiles.cache,
+					fallbackHandlesByDid
+				})
+			: []
+	);
+
+	let activeMention = $derived.by<ActiveMentionQuery | null>(() => {
+		if (!isInputFocused || disabled || sending || isRecordingVoice || hasRangeSelection) {
+			return null;
+		}
+		return extractActiveMentionQuery(text, cursorPos);
+	});
+
+	let mentionSuggestions = $derived.by<MentionCandidate[]>(() => {
+		if (!activeMention) return [];
+		if (dismissedMentionStart !== null && dismissedMentionStart === activeMention.startIndex) {
+			return [];
+		}
+		return filterAndRankMentionCandidates(localMentionCandidates, activeMention.query);
+	});
+
+	let mentionOpen = $derived(mentionSuggestions.length > 0);
+
+	let activeMentionOptionId = $derived(
+		mentionOpen && mentionSuggestions[mentionActiveIndex]
+			? mentionOptionId(mentionActiveIndex)
+			: undefined
+	);
 
 	function createTrackedObjectUrl(source: Blob | File): string {
 		const url = URL.createObjectURL(source);
@@ -132,8 +210,33 @@
 			isRecordingVoice = false;
 			uploadError = null;
 			text = nextConvoId ? drafts.getDraft(nextConvoId) : '';
+			cursorPos = text.length;
+			hasRangeSelection = false;
+			dismissedMentionStart = null;
+			mentionActiveIndex = 0;
+			lastMentionQueryKey = '';
 			prevConvoId = nextConvoId;
 			void tick().then(() => syncTextareaHeight());
+		}
+	});
+
+	// Keep mention selection index in bounds and reset dismissal when token changes
+	$effect(() => {
+		if (!activeMention) {
+			dismissedMentionStart = null;
+			mentionActiveIndex = 0;
+			lastMentionQueryKey = '';
+			return;
+		}
+		if (dismissedMentionStart !== null && dismissedMentionStart !== activeMention.startIndex) {
+			dismissedMentionStart = null;
+		}
+		const queryKey = `${activeMention.startIndex}:${activeMention.query}`;
+		if (queryKey !== lastMentionQueryKey) {
+			mentionActiveIndex = 0;
+			lastMentionQueryKey = queryKey;
+		} else if (mentionActiveIndex >= mentionSuggestions.length) {
+			mentionActiveIndex = 0;
 		}
 	});
 
@@ -142,6 +245,8 @@
 		if (disabled) {
 			isDragOver = false;
 			dragCounter = 0;
+			dismissedMentionStart = null;
+			mentionActiveIndex = 0;
 			if (isRecordingVoice) {
 				isRecordingVoice = false;
 			}
@@ -159,13 +264,69 @@
 		prevReplyId = nextReplyId;
 	});
 
+	function syncCursorState() {
+		if (!inputEl) return;
+		const start = inputEl.selectionStart ?? text.length;
+		const end = inputEl.selectionEnd ?? start;
+		cursorPos = start;
+		hasRangeSelection = start !== end;
+	}
+
+	function scrollMentionOptionIntoView(index: number) {
+		if (!mentionListEl) return;
+		const el = mentionListEl.querySelector<HTMLElement>(`#${mentionOptionId(index)}`);
+		el?.scrollIntoView({ block: 'nearest' });
+	}
+
+	function selectMention(candidate: MentionCandidate) {
+		const currentMention = activeMention;
+		if (!currentMention) return;
+		const { text: nextText, cursor: nextCursor } = applyMentionSelection(
+			text,
+			currentMention,
+			candidate.handle
+		);
+		text = nextText;
+		cursorPos = nextCursor;
+		hasRangeSelection = false;
+		dismissedMentionStart = null;
+		mentionActiveIndex = 0;
+		lastMentionQueryKey = '';
+		if (conversationId) {
+			drafts.setDraft(conversationId, nextText);
+		}
+		void tick().then(() => {
+			syncTextareaHeight();
+			if (inputEl) {
+				inputEl.focus();
+				inputEl.setSelectionRange(nextCursor, nextCursor);
+			}
+		});
+	}
+
 	function handleFocus() {
+		isInputFocused = true;
+		dismissedMentionStart = null;
+		syncCursorState();
 		if (!disabled && conversationId) {
 			void api.warmSendServiceAuth(conversationId);
 		}
 	}
 
+	function handleBlur(event: FocusEvent) {
+		if (
+			mentionListEl &&
+			event.relatedTarget instanceof Node &&
+			mentionListEl.contains(event.relatedTarget)
+		) {
+			return;
+		}
+		isInputFocused = false;
+	}
+
 	function handleInput() {
+		isInputFocused = true;
+		syncCursorState();
 		syncTextareaHeight();
 		if (disabled) return;
 		if (conversationId) {
@@ -181,11 +342,44 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
+		if (mentionOpen) {
+			if (event.key === 'ArrowDown') {
+				event.preventDefault();
+				mentionActiveIndex = nextMentionIndex(mentionActiveIndex, 1, mentionSuggestions.length);
+				scrollMentionOptionIntoView(mentionActiveIndex);
+				return;
+			}
+			if (event.key === 'ArrowUp') {
+				event.preventDefault();
+				mentionActiveIndex = nextMentionIndex(mentionActiveIndex, -1, mentionSuggestions.length);
+				scrollMentionOptionIntoView(mentionActiveIndex);
+				return;
+			}
+			if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+				event.preventDefault();
+				if (event.isComposing || event.keyCode === 229) return;
+				const selected = mentionSuggestions[mentionActiveIndex];
+				if (selected) {
+					selectMention(selected);
+				}
+				return;
+			}
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				if (activeMention) {
+					dismissedMentionStart = activeMention.startIndex;
+				}
+				return;
+			}
+		}
+
 		if (event.key === 'Escape' && replyTo && !event.isComposing) {
 			event.preventDefault();
 			onCancelReply();
 			return;
 		}
+
 		if (event.key === 'Enter' && !event.shiftKey) {
 			event.preventDefault();
 			if (event.isComposing || event.keyCode === 229) return;
@@ -434,6 +628,9 @@
 				revokeTrackedObjectUrl(staged.previewUrl);
 				pendingImage = null;
 				text = '';
+				cursorPos = 0;
+				hasRangeSelection = false;
+				dismissedMentionStart = null;
 				drafts.clearDraft(conversationId);
 				if (replyTo) {
 					onCancelReply();
@@ -488,6 +685,9 @@
 			onCancelReply();
 		}
 		text = '';
+		cursorPos = 0;
+		hasRangeSelection = false;
+		dismissedMentionStart = null;
 		drafts.clearDraft(conversationId);
 		void tick().then(() => {
 			syncTextareaHeight();
@@ -567,6 +767,52 @@
 	{/if}
 
 	<div class="composer-inner">
+		{#if mentionOpen}
+			<div
+				bind:this={mentionListEl}
+				id={MENTION_LISTBOX_ID}
+				class="mention-popup"
+				role="listbox"
+				aria-label="Mention a conversation member"
+			>
+				{#each mentionSuggestions as candidate, idx (candidate.did)}
+					{@const isSelected = idx === mentionActiveIndex}
+					<button
+						id={mentionOptionId(idx)}
+						type="button"
+						role="option"
+						class="mention-option"
+						class:is-active={isSelected}
+						aria-selected={isSelected}
+						tabindex="-1"
+						onmouseenter={() => {
+							mentionActiveIndex = idx;
+						}}
+						onmousedown={(event) => {
+							event.preventDefault();
+						}}
+						onclick={() => selectMention(candidate)}
+					>
+						<Avatar
+							src={candidate.avatar}
+							name={candidate.displayName || candidate.handle}
+							id={candidate.did}
+							size={28}
+							shape="circle"
+						/>
+						<span class="mention-option-text">
+							{#if candidate.displayName}
+								<span class="mention-display-name">{candidate.displayName}</span>
+								<span class="mention-handle">@{candidate.handle}</span>
+							{:else}
+								<span class="mention-display-name">@{candidate.handle}</span>
+							{/if}
+						</span>
+					</button>
+				{/each}
+			</div>
+		{/if}
+
 		{#if isRecordingVoice && !disabled}
 			<VoiceRecorder
 				autoStart={true}
@@ -653,8 +899,12 @@
 						bind:this={inputEl}
 						bind:value={text}
 						onfocus={handleFocus}
+						onblur={handleBlur}
 						oninput={handleInput}
 						onkeydown={handleKeydown}
+						onkeyup={syncCursorState}
+						onclick={syncCursorState}
+						onselect={syncCursorState}
 						onpaste={handlePaste}
 						placeholder={disabled
 							? (disabledReason ?? 'Sending is disabled in this conversation.')
@@ -664,6 +914,12 @@
 						rows="1"
 						disabled={disabled}
 						aria-disabled={disabled}
+						role="combobox"
+						aria-autocomplete="list"
+						aria-haspopup="listbox"
+						aria-expanded={mentionOpen}
+						aria-controls={mentionOpen ? MENTION_LISTBOX_ID : undefined}
+						aria-activedescendant={activeMentionOptionId}
 					></textarea>
 
 					<button
@@ -696,6 +952,7 @@
 	}
 
 	.composer-inner {
+		position: relative;
 		inline-size: 100%;
 		max-inline-size: var(--thread-max-width);
 		margin-inline: auto;
@@ -882,6 +1139,80 @@
 		font-size: var(--text-sm);
 	}
 
+	/* Local @mention type-ahead suggestion popup */
+	.mention-popup {
+		position: absolute;
+		inset-block-end: calc(100% + var(--space-2));
+		inset-inline: 0;
+		max-inline-size: 24rem;
+		max-block-size: 15.25rem;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		z-index: 20;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		padding: var(--space-1);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border-strong);
+		border-radius: var(--radius-md);
+		box-shadow: var(--shadow-md);
+	}
+
+	@supports (backdrop-filter: blur(1px)) {
+		.mention-popup {
+			background: var(--glass-bg-strong);
+			backdrop-filter: var(--glass-filter);
+			-webkit-backdrop-filter: var(--glass-filter);
+		}
+	}
+
+	.mention-option {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		inline-size: 100%;
+		min-block-size: max(2.75rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		padding-block: var(--space-1);
+		border-radius: var(--radius-sm);
+		text-align: start;
+		color: var(--text-primary);
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.mention-option:hover,
+	.mention-option.is-active {
+		background: var(--bg-selected);
+	}
+
+	.mention-option-text {
+		flex: 1;
+		min-inline-size: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+	}
+
+	.mention-display-name {
+		font-size: var(--text-body);
+		font-weight: 600;
+		line-height: 1.25;
+		color: var(--text-primary);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.mention-handle {
+		font-size: var(--text-sm);
+		line-height: 1.25;
+		color: var(--text-secondary);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
 	/* Drag-and-drop overlay */
 	.drop-zone-overlay {
 		position: absolute;
@@ -905,6 +1236,10 @@
 		.composer {
 			padding-inline: var(--space-3);
 			padding-block-end: var(--space-3);
+		}
+
+		.mention-popup {
+			max-inline-size: none;
 		}
 
 		.drop-zone-overlay {
