@@ -13,13 +13,15 @@ use catmos_desktop_core::media::{
     IMAGE_PLAINTEXT_MAX_BYTES, PreparedImage, decode_image_to_bgra, prepare_outbound_image,
 };
 use gpui::{
-    App, AppContext, Context, Entity, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, PathPromptOptions, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, px,
+    App, AppContext, BoxShadow, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, PathPromptOptions, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::audio::{RMS_WINDOW_MS, VOICE_MAX_DURATION_MS, VoiceRecorder};
 use crate::platform::clipboard;
 use crate::runtime;
@@ -71,7 +73,7 @@ impl ComposerView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Write an encrypted message…")
+                .placeholder("Message…")
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
         });
@@ -792,6 +794,9 @@ impl Render for ComposerView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let pill_bg = theme.floating_pill_bg();
 
         let stores = AppStores::global(cx);
         let disabled = self.is_disabled(cx);
@@ -813,15 +818,9 @@ impl Render for ComposerView {
             .flex_col()
             .gap(theme.space_2())
             .w_full()
-            .px(theme.space_4())
-            .py(theme.space_3())
-            .bg(c.bg_surface)
-            .border_t_1()
-            .border_color(c.border_subtle)
+            .bg(theme.chat_canvas_bg())
             .font_family(theme.primary_font_family())
-            .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| {
-                style.border_color(c.accent).bg(c.accent_soft)
-            })
+            .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| style.bg(c.accent_soft))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_drop(paths, window, cx);
             }));
@@ -831,6 +830,7 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-error-banner")
+                    .mx_4()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -838,10 +838,9 @@ impl Render for ComposerView {
                     .gap(theme.space_2())
                     .px(theme.space_3())
                     .py(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .rounded_xl()
                     .bg(c.danger_bg)
-                    .border_1()
-                    .border_color(c.danger)
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                     .child(
                         div()
                             .flex_1()
@@ -852,22 +851,24 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-error-dismiss")
-                            .px(theme.space_2())
-                            .py(theme.space_1())
-                            .rounded(theme.radius_xs())
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.danger)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.error = None;
                                 cx.notify();
                             }))
-                            .child("Dismiss"),
+                            .child(catmos_icon(CatmosIcon::X, 13.0, c.danger)),
                     ),
             );
         }
 
-        // ReplyPreview strip
+        // ReplyPreview strip cleanly attached above the floating pill
         if let Some(reply) = reply_target {
             let reply_sender =
                 if own_norm.as_deref() == Some(normalize_did(&reply.sender_did).as_str()) {
@@ -891,81 +892,105 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-reply-preview")
+                    .mx_4()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.space_3())
-                    .px(theme.space_3())
-                    .py(theme.space_2())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_container_high)
-                    .border_l_4()
-                    .border_color(c.accent)
+                    .overflow_hidden()
+                    .rounded_xl()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(hairline)
+                    .child(div().w(px(3.0)).flex_shrink_0().bg(c.accent))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space_2())
+                            .px(theme.space_3())
+                            .py(px(8.0))
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.accent_text)
-                                    .child(format!("Replying to {reply_sender}")),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(catmos_icon(
+                                                CatmosIcon::Reply,
+                                                12.0,
+                                                c.accent_text,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_caption())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.accent_text)
+                                                    .child(format!("Replying to {reply_sender}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(reply_snippet),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child(reply_snippet),
+                                    .id("composer-reply-cancel")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.clear_reply_target(cx);
+                                    }))
+                                    .child(catmos_icon(CatmosIcon::X, 14.0, c.text_secondary)),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("composer-reply-cancel")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .min_w(min_h)
-                            .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .text_size(theme.font_size_body())
-                            .text_color(c.text_secondary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.clear_reply_target(cx);
-                            }))
-                            .child("×"),
                     ),
             );
         }
 
-        // Staged image preview + alt text input
+        // Staged image preview + alt text input cleanly above the floating pill
         if let Some(staged) = self.staged_image.clone() {
             let size_kb = (staged.prepared.data.len() as f32 / 1024.0).max(1.0);
             root = root.child(
                 div()
                     .id("composer-staged-image")
+                    .mx_4()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(theme.space_3())
                     .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .rounded_xl()
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .child(
                         div()
                             .flex_shrink_0()
                             .w(px(theme.tokens.space.s16))
                             .h(px(theme.tokens.space.s16))
-                            .rounded(theme.radius_sm())
+                            .rounded(theme.radius_md())
                             .overflow_hidden()
                             .bg(c.bg_container_high)
                             .child(
@@ -1000,67 +1025,130 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-staged-image-remove")
+                            .group("composer-staged-image-remove-grp")
                             .flex()
                             .items_center()
                             .justify_center()
                             .min_w(min_h)
                             .min_h(min_h)
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_container_high)
-                            .text_size(theme.font_size_caption())
-                            .text_color(c.text_secondary)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.clear_staged_image(window, cx);
                             }))
-                            .child("Remove"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded_full()
+                                    .group_hover("composer-staged-image-remove-grp", move |s| {
+                                        s.bg(hover_bg)
+                                    })
+                                    .child(catmos_icon(CatmosIcon::X, 15.0, c.text_secondary)),
+                            ),
                     ),
             );
         }
 
-        // Inline VoiceRecorder bar OR standard composer bar
+        let accent_glow = vec![BoxShadow {
+            color: with_alpha(c.accent, 0.36),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }];
+
+        // Detached floating pill bar: VoiceRecorder mode, Quarantined pill, or Standard Composer
         if self.voice_recorder.is_some() || self.voice_encoding {
             let elapsed_label = format_duration_ms(self.voice_elapsed_ms);
             let max_label = format_duration_ms(VOICE_MAX_DURATION_MS);
             let bars: Vec<f32> = if self.voice_rms_bars.is_empty() {
-                vec![0.1; 12]
+                vec![0.12; 16]
             } else {
                 self.voice_rms_bars.clone()
             };
+            let rec_dot_glow = vec![BoxShadow {
+                color: with_alpha(c.danger, 0.45),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(1.0),
+                inset: false,
+            }];
 
             root = root.child(
                 div()
                     .id("composer-voice-recorder-bar")
+                    .mx_4()
+                    .mb_4()
+                    .mt_2()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.space_3())
-                    .w_full()
-                    .p(theme.space_2())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .gap(px(10.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded_2xl()
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(c.danger)
+                    .border_color(with_alpha(c.danger, 0.42))
+                    .shadow(theme.floating_shadow())
+                    .child(
+                        div()
+                            .id("composer-voice-cancel")
+                            .group("composer-voice-cancel-grp")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .min_w(min_h)
+                            .min_h(min_h)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.cancel_voice_recording(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .group_hover("composer-voice-cancel-grp", move |s| {
+                                        s.bg(hover_bg)
+                                    })
+                                    .child(catmos_icon(CatmosIcon::X, 16.0, c.text_secondary)),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_2())
+                            .gap(px(7.0))
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .w(theme.space_2())
-                                    .h(theme.space_2())
-                                    .rounded(theme.radius_pill())
-                                    .bg(c.danger),
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(c.danger)
+                                    .shadow(rec_dot_glow),
                             )
                             .child(
                                 div()
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
-                                    .child(format!("{elapsed_label} / {max_label}")),
+                                    .child(elapsed_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!("/ {max_label}")),
                             ),
                     )
                     .child(
@@ -1069,36 +1157,13 @@ impl Render for ComposerView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_fine())
-                            .h(px(theme.tokens.space.s8))
+                            .gap(px(2.5))
+                            .h(px(30.0))
                             .overflow_hidden()
                             .children(bars.into_iter().map(|amp| {
-                                let h = (amp.sqrt() * 28.0).clamp(4.0, 28.0);
-                                div()
-                                    .w(theme.space_fine())
-                                    .h(px(h))
-                                    .rounded(theme.radius_pill())
-                                    .bg(c.accent)
+                                let h = (amp.sqrt() * 26.0).clamp(4.0, 26.0);
+                                div().w(px(3.0)).h(px(h)).rounded_full().bg(c.accent)
                             })),
-                    )
-                    .child(
-                        div()
-                            .id("composer-voice-cancel")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .min_h(min_h)
-                            .px(theme.space_3())
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_container_high)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.cancel_voice_recording(cx);
-                            }))
-                            .child("Cancel"),
                     )
                     .child(
                         div()
@@ -1106,110 +1171,146 @@ impl Render for ComposerView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .flex_shrink_0()
+                            .min_w(min_h)
                             .min_h(min_h)
-                            .px(theme.space_3())
-                            .rounded(theme.radius_sm())
-                            .bg(c.accent)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.on_accent)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.stop_and_send_voice_recording(cx);
                             }))
-                            .child(if self.voice_encoding {
-                                "Encoding…"
-                            } else {
-                                "Send Voice"
-                            }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .bg(theme.bubble_outgoing_gradient())
+                                    .shadow(accent_glow)
+                                    .child(catmos_icon(
+                                        if self.voice_encoding {
+                                            CatmosIcon::RefreshCw
+                                        } else {
+                                            CatmosIcon::ArrowUp
+                                        },
+                                        17.0,
+                                        c.on_accent,
+                                    )),
+                            ),
                     ),
             );
         } else if quarantined {
             root = root.child(
                 div()
                     .id("composer-quarantined-notice")
+                    .mx_4()
+                    .mb_4()
+                    .mt_2()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
-                    .w_full()
+                    .gap(theme.space_2())
                     .min_h(min_h)
-                    .px(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(with_alpha(c.warning, 0.14))
+                    .px(theme.space_4())
+                    .rounded_2xl()
+                    .bg(with_alpha(c.warning, 0.12))
                     .border_1()
-                    .border_color(c.warning)
+                    .border_color(with_alpha(c.warning, 0.30))
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_primary)
+                    .child(catmos_icon(CatmosIcon::ShieldAlert, 15.0, c.warning))
                     .child(
                         "Conversation paused — reset encryption above before sending new messages.",
                     ),
             );
         } else {
             let weak_paste = cx.weak_entity();
+            let icon_fg = if disabled {
+                with_alpha(c.text_secondary, 0.45)
+            } else {
+                c.text_secondary
+            };
+
             root = root.child(
                 div()
+                    .id("composer-floating-pill")
+                    .mx_4()
+                    .mb_4()
+                    .mt_2()
                     .flex()
                     .flex_row()
                     .items_end()
-                    .gap(theme.space_2())
-                    .w_full()
+                    .gap(px(2.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded_2xl()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .child(
                         div()
                             .id("composer-attach-image")
+                            .group("composer-attach-image-grp")
                             .flex()
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
                             .min_w(min_h)
                             .min_h(min_h)
-                            .px(theme.space_2())
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_container_high)
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if disabled {
-                                c.text_secondary
-                            } else {
-                                c.text_primary
-                            })
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.open_image_picker(window, cx);
                             }))
-                            .child("Photo"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .group_hover("composer-attach-image-grp", move |s| {
+                                        s.bg(hover_bg)
+                                    })
+                                    .child(catmos_icon(CatmosIcon::Image, 18.0, icon_fg)),
+                            ),
                     )
                     .child(
                         div()
                             .id("composer-start-voice")
+                            .group("composer-start-voice-grp")
                             .flex()
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
                             .min_w(min_h)
                             .min_h(min_h)
-                            .px(theme.space_2())
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_container_high)
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if disabled {
-                                c.text_secondary
-                            } else {
-                                c.text_primary
-                            })
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.start_voice_recording(window, cx);
                             }))
-                            .child("Voice"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .group_hover("composer-start-voice-grp", move |s| {
+                                        s.bg(hover_bg)
+                                    })
+                                    .child(catmos_icon(CatmosIcon::Mic, 18.0, icon_fg)),
+                            ),
                     )
                     .child(
-                        div().flex_1().min_w_0().child(
+                        div().flex_1().min_w_0().py(px(4.0)).child(
                             Textarea::new(&self.input_state)
+                                .appearance(false)
+                                .bordered(false)
                                 .disabled(disabled)
                                 .on_paste(move |_item, window, cx| {
                                     weak_paste
@@ -1229,25 +1330,36 @@ impl Render for ComposerView {
                             .flex_shrink_0()
                             .min_w(min_h)
                             .min_h(min_h)
-                            .px(theme.space_4())
-                            .rounded(theme.radius_sm())
-                            .bg(if can_send {
-                                c.accent
-                            } else {
-                                c.bg_container_high
-                            })
-                            .text_color(if can_send {
-                                c.on_accent
-                            } else {
-                                c.text_secondary
-                            })
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.send_current(window, cx);
                             }))
-                            .child(if self.sending { "Sending…" } else { "Send" }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .when(can_send || self.sending, |el| {
+                                        el.bg(theme.bubble_outgoing_gradient()).shadow(accent_glow)
+                                    })
+                                    .when(!can_send && !self.sending, |el| el.bg(hover_bg))
+                                    .child(catmos_icon(
+                                        if self.sending {
+                                            CatmosIcon::RefreshCw
+                                        } else {
+                                            CatmosIcon::ArrowUp
+                                        },
+                                        17.0,
+                                        if can_send || self.sending {
+                                            c.on_accent
+                                        } else {
+                                            with_alpha(c.text_secondary, 0.55)
+                                        },
+                                    )),
+                            ),
                     ),
             );
         }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use catmos_desktop_core::media::{BgraFrame, decode_image_to_bgra};
 use catmos_desktop_core::media_gif::{build_gif_http_client, validate_gif_url};
-use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use gpui::{
     AnyElement, App, FontWeight, Global, Hsla, IntoElement, ObjectFit, ParentElement, RenderImage,
     Styled, StyledImage, Window, div, img, px,
@@ -818,6 +818,37 @@ pub fn format_clock_time(iso: &str) -> String {
     parsed.with_timezone(&Local).format("%H:%M").to_string()
 }
 
+/// Extracts the local calendar date (`YYYY-MM-DD`) for an RFC 3339 timestamp.
+pub fn local_calendar_date(iso: &str) -> Option<NaiveDate> {
+    DateTime::parse_from_rfc3339(iso.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Local).date_naive())
+}
+
+/// Formats a calendar date relative to `today` for timeline date separator pills
+/// (`"Today"`, `"Yesterday"`, `"Dec 23"`, or `"Dec 23, 2025"`).
+pub fn format_date_separator(date: NaiveDate, today: NaiveDate) -> String {
+    if date == today {
+        "Today".to_string()
+    } else if date.succ_opt() == Some(today) {
+        "Yesterday".to_string()
+    } else if date.year() == today.year() {
+        date.format("%b %-d").to_string()
+    } else {
+        date.format("%b %-d, %Y").to_string()
+    }
+}
+
+/// Returns `(date_key, human_label)` for an RFC 3339 timestamp relative to the current local day.
+pub fn format_date_separator_iso(iso: &str) -> Option<(String, String)> {
+    let date = local_calendar_date(iso)?;
+    let today = Local::now().date_naive();
+    Some((
+        date.format("%Y-%m-%d").to_string(),
+        format_date_separator(date, today),
+    ))
+}
+
 /// Formats epoch milliseconds as a readable local timestamp string.
 pub fn format_timestamp_ms(ms: i64) -> String {
     match Utc.timestamp_millis_opt(ms).single() {
@@ -942,5 +973,25 @@ mod tests {
         assert_eq!(avatar_initials(""), "?");
         assert_eq!(format_duration_ms(0), "0:00");
         assert_eq!(format_duration_ms(65_400), "1:05");
+    }
+
+    #[test]
+    fn format_date_separator_handles_today_yesterday_same_year_and_prior_year() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(format_date_separator(today, today), "Today");
+        assert_eq!(
+            format_date_separator(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(), today),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_date_separator(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), today),
+            "Dec 10"
+        );
+        assert_eq!(
+            format_date_separator(NaiveDate::from_ymd_opt(2025, 11, 5).unwrap(), today),
+            "Nov 5, 2025"
+        );
+        assert!(format_date_separator_iso("2026-12-23T15:00:00Z").is_some());
+        assert!(format_date_separator_iso("not-a-timestamp").is_none());
     }
 }

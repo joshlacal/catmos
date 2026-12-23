@@ -22,6 +22,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::audio::{AudioPlayerController, PlaybackSnapshot};
 use crate::gif::{GifEmbedView, GifPlayerManager};
 use crate::platform::clipboard;
@@ -31,8 +32,8 @@ use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
-    CachedChatImage, ChatImageCache, bgra_frame_to_render_image, transcode_to_png,
-    validate_avatar_url, with_alpha,
+    CachedChatImage, ChatImageCache, bgra_frame_to_render_image, format_date_separator_iso,
+    local_calendar_date, transcode_to_png, validate_avatar_url, with_alpha,
 };
 use crate::views::chat::message_bubble::{
     ClusterPosition, LightboxImage, MessageBubbleActions, MessageBubbleRenderProps,
@@ -43,7 +44,8 @@ use crate::views::chat::message_bubble::{
 const CLUSTER_GAP_SECS: i64 = 300;
 const PAGINATION_TRIGGER_INDEX: usize = 2;
 const HIGHLIGHT_CLEAR_DURATION: Duration = Duration::from_secs(3);
-const TYPING_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+const TYPING_ANIM_TICK: Duration = Duration::from_millis(320);
+const TYPING_PRUNE_EVERY_TICKS: u8 = 3;
 
 fn normalize_did(did: &str) -> String {
     let bare = did.split('#').next().unwrap_or(did).trim();
@@ -56,6 +58,10 @@ pub enum MessageRowItem {
     LoadOlderButton {
         loading: bool,
     },
+    DateSeparator {
+        date_key: String,
+        label: String,
+    },
     UnreadDivider,
     Message {
         message: Box<Message>,
@@ -67,6 +73,7 @@ impl MessageRowItem {
     fn row_key(&self) -> String {
         match self {
             Self::LoadOlderButton { .. } => "__load_older__".to_string(),
+            Self::DateSeparator { date_key, .. } => format!("__date__:{date_key}"),
             Self::UnreadDivider => "__unread_divider__".to_string(),
             Self::Message { message, .. } => format!("msg:{}", message.id),
         }
@@ -75,6 +82,16 @@ impl MessageRowItem {
     fn layout_fingerprint_changed(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::LoadOlderButton { loading: a }, Self::LoadOlderButton { loading: b }) => a != b,
+            (
+                Self::DateSeparator {
+                    date_key: ka,
+                    label: la,
+                },
+                Self::DateSeparator {
+                    date_key: kb,
+                    label: lb,
+                },
+            ) => ka != kb || la != lb,
             (Self::UnreadDivider, Self::UnreadDivider) => false,
             (
                 Self::Message {
@@ -141,6 +158,10 @@ fn within_cluster_window(prev: &Message, next: &Message) -> bool {
     if normalize_did(&prev.sender_did) != normalize_did(&next.sender_did) {
         return false;
     }
+    // Never cluster across calendar-day date separators.
+    if local_calendar_date(&prev.timestamp) != local_calendar_date(&next.timestamp) {
+        return false;
+    }
     let (Ok(t1), Ok(t2)) = (
         DateTime::parse_from_rfc3339(&prev.timestamp),
         DateTime::parse_from_rfc3339(&next.timestamp),
@@ -184,6 +205,8 @@ pub struct MessageListView {
     gif_views: HashMap<String, Entity<GifEmbedView>>,
     voice_loading_blobs: HashSet<String>,
     voice_errors: HashMap<String, String>,
+    typing_anim_phase: u8,
+    typing_tick_count: u8,
     _highlight_clear_task: Option<Task<()>>,
     _typing_prune_task: Option<Task<()>>,
     _audio_progress_task: Option<Task<()>>,
@@ -247,6 +270,8 @@ impl MessageListView {
             gif_views: HashMap::new(),
             voice_loading_blobs: HashSet::new(),
             voice_errors: HashMap::new(),
+            typing_anim_phase: 0,
+            typing_tick_count: 0,
             _highlight_clear_task: None,
             _typing_prune_task: None,
             _audio_progress_task: audio_progress_task,
@@ -260,6 +285,7 @@ impl MessageListView {
             ],
         };
         view.sync_conversation_and_rows(window, cx);
+        view.ensure_typing_prune_task(cx);
         view
     }
 
@@ -819,13 +845,20 @@ impl MessageListView {
 
         let clusters = compute_cluster_positions(&msgs);
         let divider_target = self.unread_divider_before_id.get(&cid).cloned();
-        let mut next_rows = Vec::with_capacity(msgs.len() + 2);
+        let mut next_rows = Vec::with_capacity(msgs.len() + 4);
         if has_more {
             next_rows.push(MessageRowItem::LoadOlderButton {
                 loading: self.loading_older,
             });
         }
+        let mut last_date_key: Option<String> = None;
         for (message, cluster) in msgs.iter().cloned().zip(clusters) {
+            if let Some((date_key, label)) = format_date_separator_iso(&message.timestamp)
+                && last_date_key.as_deref() != Some(date_key.as_str())
+            {
+                last_date_key = Some(date_key.clone());
+                next_rows.push(MessageRowItem::DateSeparator { date_key, label });
+            }
             if divider_target.as_deref() == Some(message.id.as_str()) {
                 next_rows.push(MessageRowItem::UnreadDivider);
             }
@@ -894,6 +927,9 @@ impl MessageListView {
                 self.list_state.remeasure_items(idx..idx + 1);
             }
         }
+        if conversation_switched {
+            self.ensure_typing_prune_task(cx);
+        }
         cx.notify();
     }
 
@@ -915,6 +951,8 @@ impl MessageListView {
     fn ensure_typing_prune_task(&mut self, cx: &mut Context<Self>) {
         if self.typing_indicator_text(cx).is_none() {
             self._typing_prune_task = None;
+            self.typing_anim_phase = 0;
+            self.typing_tick_count = 0;
             return;
         }
         if self._typing_prune_task.is_some() {
@@ -922,17 +960,24 @@ impl MessageListView {
         }
         self._typing_prune_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(TYPING_PRUNE_INTERVAL).await;
+                cx.background_executor().timer(TYPING_ANIM_TICK).await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        let typing = AppStores::global(cx).typing.clone();
-                        typing.update(cx, |t, cx| {
-                            t.prune_expired(cx);
-                        });
+                        view.typing_anim_phase = view.typing_anim_phase.wrapping_add(1);
+                        view.typing_tick_count = view.typing_tick_count.wrapping_add(1);
+                        if view.typing_tick_count % TYPING_PRUNE_EVERY_TICKS == 0 {
+                            let typing = AppStores::global(cx).typing.clone();
+                            typing.update(cx, |t, cx| {
+                                t.prune_expired(cx);
+                            });
+                        }
                         let active = view.typing_indicator_text(cx).is_some();
                         if !active {
                             view._typing_prune_task = None;
+                            view.typing_anim_phase = 0;
+                            view.typing_tick_count = 0;
                         }
+                        cx.notify();
                         active
                     })
                     .unwrap_or(false);
@@ -1046,6 +1091,9 @@ impl MessageListView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let pill_bg = theme.floating_pill_bg();
 
         match row {
             MessageRowItem::LoadOlderButton { loading } => div()
@@ -1059,26 +1107,58 @@ impl MessageListView {
                     div()
                         .id("message-list-load-older-btn")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(6.0))
                         .min_h(min_h)
                         .px(theme.space_4())
-                        .rounded(theme.radius_pill())
-                        .bg(c.bg_surface)
+                        .rounded_full()
+                        .bg(pill_bg)
                         .border_1()
-                        .border_color(c.border_subtle)
+                        .border_color(hairline)
                         .text_size(theme.font_size_caption())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.accent_text)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.load_older_messages(cx);
                         }))
+                        .when(loading, |el| {
+                            el.child(catmos_icon(CatmosIcon::RefreshCw, 12.0, c.accent_text))
+                        })
                         .child(if loading {
                             "Loading older messages…"
                         } else {
                             "Load older messages"
                         }),
+                )
+                .into_any_element(),
+
+            MessageRowItem::DateSeparator { date_key, label } => div()
+                .id(gpui::SharedString::from(format!(
+                    "msg-date-{date_key}-{ix}"
+                )))
+                .flex()
+                .flex_row()
+                .justify_center()
+                .w_full()
+                .px(theme.space_4())
+                .pt(px(14.0))
+                .pb(px(6.0))
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(hairline)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.text_secondary)
+                        .child(label),
                 )
                 .into_any_element(),
 
@@ -1090,20 +1170,20 @@ impl MessageListView {
                 .gap(theme.space_3())
                 .w_full()
                 .px(theme.space_4())
-                .py(theme.space_2())
-                .child(div().flex_1().h(px(1.0)).bg(c.accent))
+                .py(px(8.0))
+                .child(div().flex_1().h(px(1.0)).bg(with_alpha(c.accent, 0.32)))
                 .child(
                     div()
-                        .px(theme.space_2())
-                        .py(theme.space_fine())
-                        .rounded(theme.radius_pill())
-                        .bg(c.accent_soft)
-                        .text_size(theme.font_size_caption())
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(theme.active_row_glass())
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.accent_text)
                         .child("New messages"),
                 )
-                .child(div().flex_1().h(px(1.0)).bg(c.accent))
+                .child(div().flex_1().h(px(1.0)).bg(with_alpha(c.accent, 0.32)))
                 .into_any_element(),
 
             MessageRowItem::Message { message, cluster } => {
@@ -1287,7 +1367,9 @@ impl MessageListView {
     fn render_lightbox_overlay(&self, lb: &LightboxImage, cx: &mut Context<Self>) -> AnyElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
-        let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let pill_bg = theme.floating_pill_bg();
 
         div()
             .id("message-lightbox-backdrop")
@@ -1299,7 +1381,7 @@ impl MessageListView {
             .justify_center()
             .gap(theme.space_4())
             .p(theme.space_6())
-            .bg(with_alpha(c.bg_app, 0.88))
+            .bg(with_alpha(c.bg_app, 0.84))
             .child(
                 div()
                     .flex()
@@ -1308,10 +1390,11 @@ impl MessageListView {
                     .max_w(px(760.0))
                     .max_h(px(640.0))
                     .p(theme.space_4())
-                    .rounded(theme.radius_lg())
-                    .bg(c.bg_elevated)
+                    .rounded_2xl()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.modal_shadow())
                     .child(
                         div()
                             .flex()
@@ -1321,9 +1404,9 @@ impl MessageListView {
                             .gap(theme.space_2())
                             .child(
                                 div()
-                                    .text_size(theme.font_size_body())
+                                    .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
+                                    .text_color(c.text_secondary)
                                     .child(format!("{} × {}", lb.width, lb.height)),
                             )
                             .child(
@@ -1336,32 +1419,42 @@ impl MessageListView {
                                         div()
                                             .id("lightbox-copy-image")
                                             .flex()
+                                            .flex_row()
                                             .items_center()
                                             .justify_center()
-                                            .min_h(min_h)
-                                            .px(theme.space_3())
-                                            .rounded(theme.radius_sm())
-                                            .bg(c.bg_container_high)
+                                            .gap(px(6.0))
+                                            .h(px(36.0))
+                                            .px(px(12.0))
+                                            .rounded_full()
+                                            .bg(pill_bg)
                                             .border_1()
-                                            .border_color(c.border_subtle)
+                                            .border_color(hairline)
                                             .text_size(theme.font_size_caption())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c.text_primary)
                                             .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                                 this.copy_lightbox_image(cx);
                                             }))
-                                            .child("Copy Image"),
+                                            .child(catmos_icon(
+                                                CatmosIcon::Copy,
+                                                14.0,
+                                                c.text_primary,
+                                            ))
+                                            .child("Copy"),
                                     )
                                     .child(
                                         div()
                                             .id("lightbox-save-as")
                                             .flex()
+                                            .flex_row()
                                             .items_center()
                                             .justify_center()
-                                            .min_h(min_h)
-                                            .px(theme.space_3())
-                                            .rounded(theme.radius_sm())
+                                            .gap(px(6.0))
+                                            .h(px(36.0))
+                                            .px(px(14.0))
+                                            .rounded_full()
                                             .bg(c.accent)
                                             .text_size(theme.font_size_caption())
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1370,7 +1463,12 @@ impl MessageListView {
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                                 this.save_lightbox_image_as(cx);
                                             }))
-                                            .child("Save As…"),
+                                            .child(catmos_icon(
+                                                CatmosIcon::Download,
+                                                14.0,
+                                                c.on_accent,
+                                            ))
+                                            .child("Save"),
                                     )
                                     .child(
                                         div()
@@ -1378,19 +1476,22 @@ impl MessageListView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .min_w(min_h)
-                                            .min_h(min_h)
-                                            .px(theme.space_3())
-                                            .rounded(theme.radius_sm())
-                                            .bg(c.bg_container_high)
-                                            .text_size(theme.font_size_caption())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text_primary)
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded_full()
+                                            .bg(pill_bg)
+                                            .border_1()
+                                            .border_color(hairline)
                                             .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                                 this.close_lightbox(cx);
                                             }))
-                                            .child("Close"),
+                                            .child(catmos_icon(
+                                                CatmosIcon::X,
+                                                15.0,
+                                                c.text_secondary,
+                                            )),
                                     ),
                             ),
                     )
@@ -1400,7 +1501,7 @@ impl MessageListView {
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
-                            .rounded(theme.radius_md())
+                            .rounded_xl()
                             .bg(c.bg_surface)
                             .child(
                                 img(Arc::clone(&lb.render_image))
@@ -1442,6 +1543,9 @@ impl Render for MessageListView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let pill_bg = theme.floating_pill_bg();
 
         let stores = AppStores::global(cx);
         let active_cid = self.active_conversation_id.clone();
@@ -1457,6 +1561,7 @@ impl Render for MessageListView {
                 .cloned()
         });
         let typing_text = self.typing_indicator_text(cx);
+        let anim_phase = self.typing_anim_phase as usize;
 
         let body: AnyElement = if active_cid.is_none() {
             div()
@@ -1502,11 +1607,7 @@ impl Render for MessageListView {
             .into_any_element()
         };
 
-        let jump_label = if self.new_messages_while_scrolled > 0 {
-            format!("{} new ↓", self.new_messages_while_scrolled)
-        } else {
-            "Jump to latest ↓".to_string()
-        };
+        let unread_while_scrolled = self.new_messages_while_scrolled;
 
         div()
             .id("message-list-root")
@@ -1517,7 +1618,7 @@ impl Render for MessageListView {
             .min_h_0()
             .w_full()
             .h_full()
-            .bg(c.bg_app)
+            .bg(theme.chat_canvas_bg())
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
             .when_some(error, |el, err| {
@@ -1525,68 +1626,129 @@ impl Render for MessageListView {
                     div()
                         .mx(theme.space_4())
                         .mt(theme.space_2())
-                        .p(theme.space_2())
-                        .rounded(theme.radius_sm())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(theme.space_2())
+                        .px(theme.space_3())
+                        .py(theme.space_2())
+                        .rounded_xl()
                         .bg(c.danger_bg)
-                        .border_1()
-                        .border_color(c.danger)
                         .text_size(theme.font_size_caption())
                         .text_color(c.danger)
-                        .child(err),
+                        .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
+                        .child(div().flex_1().child(err)),
                 )
             })
             .child(body)
-            // Live typing indicator strip reading TypingStore
+            // Animated typing indicator pill with 3 smooth staggered pulsing dots
             .when_some(typing_text, |el, text| {
+                let display_typing = text.trim_end_matches('…').to_string();
+                let active_dot = anim_phase % 3;
                 el.child(
                     div()
                         .id("message-list-typing-strip")
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(theme.space_2())
                         .w_full()
                         .px(theme.space_4())
-                        .py(theme.space_1())
-                        .bg(c.bg_app)
+                        .py(px(4.0))
                         .child(
                             div()
-                                .w(theme.space_2())
-                                .h(theme.space_2())
-                                .rounded(theme.radius_pill())
-                                .bg(c.accent),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_secondary)
-                                .child(text),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .h(px(10.0))
+                                        .children((0..3usize).map(|idx| {
+                                            let dist = (idx + 3 - active_dot) % 3;
+                                            let (alpha, size) = match dist {
+                                                0 => (0.95, 6.0),
+                                                1 => (0.55, 5.5),
+                                                _ => (0.28, 5.0),
+                                            };
+                                            div()
+                                                .w(px(size))
+                                                .h(px(size))
+                                                .rounded_full()
+                                                .bg(with_alpha(c.accent, alpha))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_secondary)
+                                        .child(display_typing),
+                                ),
                         ),
                 )
             })
-            // Jump-to-bottom floating pill
+            // Jump-to-latest floating glass pill with ArrowDown SVG icon
             .when(!self.is_near_bottom && !self.rows.is_empty(), |el| {
                 el.child(
                     div()
                         .id("message-list-jump-bottom")
                         .absolute()
-                        .bottom(theme.space_6())
+                        .bottom(theme.space_4())
                         .right(theme.space_4())
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(6.0))
+                        .min_w(min_h)
                         .min_h(min_h)
-                        .px(theme.space_3())
-                        .rounded(theme.radius_pill())
-                        .bg(c.accent)
-                        .text_color(c.on_accent)
-                        .text_size(theme.font_size_caption())
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .px(if unread_while_scrolled > 0 {
+                            px(12.0)
+                        } else {
+                            px(0.0)
+                        })
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(hairline)
+                        .shadow(theme.floating_shadow())
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.jump_to_bottom(cx);
                         }))
-                        .child(jump_label),
+                        .when(unread_while_scrolled > 0, |d| {
+                            d.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{unread_while_scrolled}")),
+                            )
+                        })
+                        .child(catmos_icon(
+                            CatmosIcon::ArrowDown,
+                            16.0,
+                            if unread_while_scrolled > 0 {
+                                c.accent_text
+                            } else {
+                                c.text_primary
+                            },
+                        )),
                 )
             })
             // Lightbox modal overlay
@@ -1785,17 +1947,21 @@ mod tests {
         let (list_view, visual_cx) = cx.add_window_view(MessageListView::new);
 
         visual_cx.update(|window, cx| {
-            // Set unread divider before m2 -> rows = [LoadOlder, m1, UnreadDivider, m2]
+            // Set unread divider before m2 -> rows = [LoadOlder, DateSeparator, m1, UnreadDivider, m2]
             list_view.update(cx, |v, cx| {
                 v.set_unread_divider_before("c1".to_string(), "m2".to_string(), window, cx);
             });
-            assert_eq!(list_view.read(cx).rows().len(), 4);
+            assert_eq!(list_view.read(cx).rows().len(), 5);
             assert!(matches!(
                 list_view.read(cx).rows()[0],
                 MessageRowItem::LoadOlderButton { .. }
             ));
             assert!(matches!(
-                list_view.read(cx).rows()[2],
+                list_view.read(cx).rows()[1],
+                MessageRowItem::DateSeparator { .. }
+            ));
+            assert!(matches!(
+                list_view.read(cx).rows()[3],
                 MessageRowItem::UnreadDivider
             ));
 
@@ -1861,10 +2027,14 @@ mod tests {
         visual_cx.refresh().unwrap();
 
         visual_cx.update(|_window, cx| {
-            // has_more is now false => rows = [m0, m1, UnreadDivider, m2]
-            assert_eq!(list_view.read(cx).rows().len(), 4);
+            // has_more is now false => rows = [DateSeparator, m0, m1, UnreadDivider, m2]
+            assert_eq!(list_view.read(cx).rows().len(), 5);
             assert!(matches!(
                 &list_view.read(cx).rows()[0],
+                MessageRowItem::DateSeparator { .. }
+            ));
+            assert!(matches!(
+                &list_view.read(cx).rows()[1],
                 MessageRowItem::Message { message, .. } if message.id == "m0"
             ));
 
@@ -2099,6 +2269,131 @@ mod tests {
                 list_view.read(cx).logical_scroll_top().item_ix,
                 anchor_after_jump.item_ix + 5
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn message_list_inserts_date_separators_across_days_and_breaks_clusters(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let mut day1_a = make_message("d1-a", 1, "did:plc:alice0000000000000000000", "Day 1 a");
+        day1_a.timestamp = "2026-12-21T12:00:00Z".to_string();
+        let mut day1_b = make_message("d1-b", 2, "did:plc:alice0000000000000000000", "Day 1 b");
+        day1_b.timestamp = "2026-12-21T12:02:00Z".to_string();
+        let mut day1_late = make_message("d1-late", 3, "did:plc:alice0000000000000000000", "Late");
+        day1_late.timestamp = "2026-12-21T12:15:00Z".to_string();
+        let mut day2_a = make_message("d2-a", 4, "did:plc:alice0000000000000000000", "Day 2 a");
+        day2_a.timestamp = "2026-12-22T12:00:00Z".to_string();
+
+        // Pure clustering helper: d1-a & d1-b cluster (2m apart); d1-late (>5m) & d2-a (next day) are Single.
+        let clusters = compute_cluster_positions(&[
+            day1_a.clone(),
+            day1_b.clone(),
+            day1_late.clone(),
+            day2_a.clone(),
+        ]);
+        assert_eq!(
+            clusters,
+            vec![
+                ClusterPosition::First,
+                ClusterPosition::Last,
+                ClusterPosition::Single,
+                ClusterPosition::Single,
+            ]
+        );
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            cx.set_global(AudioPlayerController::new_headless());
+            let stores = AppStores::install(cx, engine);
+            stores.auth.update(cx, |a, cx| {
+                a.set_user(
+                    AuthResponse {
+                        did: "did:plc:self00000000000000000000".to_string(),
+                        handle: "self.bsky.social".to_string(),
+                        display_name: Some("Self".to_string()),
+                        avatar: None,
+                        granted_scopes: vec![],
+                    },
+                    cx,
+                );
+            });
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "c1".to_string(),
+                        group_id: "g1".to_string(),
+                        display_name: "Alice".to_string(),
+                        description: None,
+                        members: vec![
+                            "did:plc:self00000000000000000000".to_string(),
+                            "did:plc:alice0000000000000000000".to_string(),
+                        ],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: false,
+                        avatar_data_url: None,
+                    }],
+                    cx,
+                );
+                c.select(Some("c1".to_string()), cx);
+            });
+            stores.messages.update(cx, |m, cx| {
+                m.set_messages(
+                    "c1".to_string(),
+                    vec![day1_a, day1_b, day1_late, day2_a],
+                    false,
+                    cx,
+                );
+            });
+            stores
+        });
+
+        let (list_view, visual_cx) = cx.add_window_view(MessageListView::new);
+        visual_cx.refresh().unwrap();
+
+        visual_cx.update(|_window, cx| {
+            let rows = list_view.read(cx).rows();
+            // [DateSeparator(day1), d1-a, d1-b, d1-late, DateSeparator(day2), d2-a]
+            assert_eq!(rows.len(), 6);
+            assert!(matches!(rows[0], MessageRowItem::DateSeparator { .. }));
+            assert!(matches!(
+                rows[1],
+                MessageRowItem::Message {
+                    cluster: ClusterPosition::First,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                rows[2],
+                MessageRowItem::Message {
+                    cluster: ClusterPosition::Last,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                rows[3],
+                MessageRowItem::Message {
+                    cluster: ClusterPosition::Single,
+                    ..
+                }
+            ));
+            assert!(matches!(rows[4], MessageRowItem::DateSeparator { .. }));
+            assert!(matches!(
+                rows[5],
+                MessageRowItem::Message {
+                    cluster: ClusterPosition::Single,
+                    ..
+                }
+            ));
+            let _ = stores;
         });
     }
 }

@@ -9,13 +9,14 @@ use std::sync::Arc;
 use catbird_mls::client::normalize_account_did;
 use catmos_desktop_core::{Conversation, WsConnectionStatus};
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext, BoxShadow, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, WindowControlArea, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::audio::AudioPlayerController;
 use crate::runtime;
 use crate::state::conversations::{extract_message_preview, refresh_conversations};
@@ -109,8 +110,7 @@ pub struct SidebarView {
 
 impl SidebarView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter conversations…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let media_cache = ChatImageCache::global_or_init(cx);
         let stores = AppStores::global(cx).clone();
 
@@ -367,6 +367,11 @@ impl SidebarView {
         ui.update(cx, |u, cx| {
             u.open_modal(ActiveModal::Settings(SettingsTab::Appearance), cx)
         });
+    }
+
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| u.open_modal(ActiveModal::CommandPalette, cx));
     }
 
     pub fn start_dm_with_follow(
@@ -692,16 +697,10 @@ impl SidebarView {
                 }
             });
 
-        let row_bg = if is_selected {
-            c.accent_soft
-        } else {
-            c.bg_surface
-        };
-        let row_border = if is_selected {
-            c.accent
-        } else {
-            with_alpha(c.border_subtle, 0.0)
-        };
+        let hover_bg = theme.hover_surface();
+        let active_bg = theme.active_row_glass();
+        let hairline = theme.hairline_subtle();
+        let pill_bg = theme.floating_pill_bg();
         let seed = peer.unwrap_or(&convo.id);
         let convo_id_select = convo.id.clone();
         let convo_id_ctx = convo.id.clone();
@@ -725,11 +724,10 @@ impl SidebarView {
             .w_full()
             .min_h(theme.min_hit_target())
             .px(theme.space_3())
-            .py(theme.space_2())
-            .rounded(theme.radius_md())
-            .bg(row_bg)
-            .border_1()
-            .border_color(row_border)
+            .py(px(8.0))
+            .rounded_xl()
+            .when(is_selected, |el| el.bg(active_bg))
+            .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _ev, window, cx| {
                 this.context_menu_convo_id = None;
@@ -766,7 +764,7 @@ impl SidebarView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(theme.space_fine())
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .flex()
@@ -780,6 +778,7 @@ impl SidebarView {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_size(theme.font_size_body())
                                             .font_weight(if unread_count > 0 || is_selected {
                                                 FontWeight::SEMIBOLD
@@ -793,8 +792,12 @@ impl SidebarView {
                                         el.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(theme.font_size_caption())
-                                                .text_color(c.text_secondary)
+                                                .text_size(px(11.0))
+                                                .text_color(if unread_count > 0 && !is_muted {
+                                                    c.accent_text
+                                                } else {
+                                                    c.text_secondary
+                                                })
                                                 .child(time_label),
                                         )
                                     }),
@@ -823,7 +826,7 @@ impl SidebarView {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(theme.space_1())
+                                            .gap(px(4.0))
                                             .when(is_pinned, |el| {
                                                 el.child(
                                                     div()
@@ -831,20 +834,25 @@ impl SidebarView {
                                                             "sidebar-unpin-{}",
                                                             convo.id
                                                         )))
-                                                        .px(theme.space_1())
-                                                        .py(theme.space_fine())
-                                                        .rounded(theme.radius_xs())
-                                                        .bg(c.bg_container_high)
-                                                        .text_size(theme.font_size_caption())
-                                                        .text_color(c.accent_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded_full()
                                                         .cursor_pointer()
+                                                        .hover(move |s| s.bg(hover_bg))
                                                         .on_click(cx.listener(
                                                             move |this, _ev, _w, cx| {
                                                                 cx.stop_propagation();
                                                                 this.toggle_pin(&convo_id_pin, cx);
                                                             },
                                                         ))
-                                                        .child("Pin"),
+                                                        .child(catmos_icon(
+                                                            CatmosIcon::Pin,
+                                                            12.0,
+                                                            c.accent_text,
+                                                        )),
                                                 )
                                             })
                                             .when(is_muted, |el| {
@@ -854,13 +862,14 @@ impl SidebarView {
                                                             "sidebar-unmute-{}",
                                                             convo.id
                                                         )))
-                                                        .px(theme.space_1())
-                                                        .py(theme.space_fine())
-                                                        .rounded(theme.radius_xs())
-                                                        .bg(c.bg_container_high)
-                                                        .text_size(theme.font_size_caption())
-                                                        .text_color(c.text_secondary)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded_full()
                                                         .cursor_pointer()
+                                                        .hover(move |s| s.bg(hover_bg))
                                                         .on_click(cx.listener(
                                                             move |this, _ev, _w, cx| {
                                                                 cx.stop_propagation();
@@ -870,17 +879,25 @@ impl SidebarView {
                                                                 );
                                                             },
                                                         ))
-                                                        .child("Muted"),
+                                                        .child(catmos_icon(
+                                                            CatmosIcon::BellOff,
+                                                            12.0,
+                                                            c.text_secondary,
+                                                        )),
                                                 )
                                             })
                                             .when(unread_count > 0, |el| {
                                                 el.child(
                                                     div()
-                                                        .px(theme.space_2())
-                                                        .py(theme.space_fine())
-                                                        .rounded(theme.radius_pill())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .min_w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .px(px(6.0))
+                                                        .rounded_full()
                                                         .bg(if is_muted {
-                                                            c.bg_container_high
+                                                            hover_bg
                                                         } else {
                                                             c.accent
                                                         })
@@ -889,7 +906,7 @@ impl SidebarView {
                                                         } else {
                                                             c.on_accent
                                                         })
-                                                        .text_size(theme.font_size_caption())
+                                                        .text_size(px(11.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .child(unread_text),
                                                 )
@@ -906,38 +923,63 @@ impl SidebarView {
                         .items_center()
                         .gap(theme.space_2())
                         .pt(theme.space_1())
+                        .pl(px(theme.tokens.control.avatar.md + theme.tokens.space.s3))
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-ctx-pin-{}", convo.id)))
-                                .px(theme.space_2())
-                                .py(theme.space_1())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_container_high)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
                                 .text_color(c.text_primary)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     cx.stop_propagation();
                                     this.toggle_pin(&convo_id_ctx_pin, cx);
                                     this.context_menu_convo_id = None;
                                 }))
+                                .child(catmos_icon(CatmosIcon::Pin, 12.0, c.accent_text))
                                 .child(if is_pinned { "Unpin" } else { "Pin" }),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-ctx-mute-{}", convo.id)))
-                                .px(theme.space_2())
-                                .py(theme.space_1())
-                                .rounded(theme.radius_xs())
-                                .bg(c.bg_container_high)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(hairline)
                                 .text_size(theme.font_size_caption())
                                 .text_color(c.text_primary)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     cx.stop_propagation();
                                     this.toggle_mute(&convo_id_ctx_mute, cx);
                                     this.context_menu_convo_id = None;
                                 }))
+                                .child(catmos_icon(
+                                    if is_muted {
+                                        CatmosIcon::Bell
+                                    } else {
+                                        CatmosIcon::BellOff
+                                    },
+                                    12.0,
+                                    c.text_secondary,
+                                ))
                                 .child(if is_muted { "Unmute" } else { "Mute" }),
                         ),
                 )
@@ -953,20 +995,55 @@ impl SidebarView {
             .connection_status
             .clone();
 
-        let (dot_color, label) = match status {
-            WsConnectionStatus::Connected => (c.success, "Live encrypted stream".to_string()),
-            WsConnectionStatus::Connecting => (c.warning, "Connecting…".to_string()),
+        let (indicator, label): (gpui::AnyElement, String) = match status {
+            WsConnectionStatus::Connected => {
+                let glow = vec![BoxShadow {
+                    color: with_alpha(c.success, 0.45),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(1.0),
+                    inset: false,
+                }];
+                (
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(c.success)
+                        .shadow(glow)
+                        .into_any_element(),
+                    "Live encrypted stream".to_string(),
+                )
+            }
+            WsConnectionStatus::Connecting => (
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .bg(c.warning)
+                    .into_any_element(),
+                "Connecting…".to_string(),
+            ),
             WsConnectionStatus::Reconnecting {
                 attempt,
                 retry_in_secs,
             } => (
-                c.warning,
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .bg(c.warning)
+                    .into_any_element(),
                 format!("Reconnecting (#{attempt}, {retry_in_secs}s)…"),
             ),
-            WsConnectionStatus::RateLimited { retry_in_secs } => {
-                (c.danger, format!("Rate limited ({retry_in_secs}s)"))
-            }
-            WsConnectionStatus::Disconnected => (c.text_secondary, "Offline".to_string()),
+            WsConnectionStatus::RateLimited { retry_in_secs } => (
+                catmos_icon(CatmosIcon::AlertTriangle, 13.0, c.danger).into_any_element(),
+                format!("Rate limited ({retry_in_secs}s)"),
+            ),
+            WsConnectionStatus::Disconnected => (
+                catmos_icon(CatmosIcon::WifiOff, 13.0, c.text_secondary).into_any_element(),
+                "Offline".to_string(),
+            ),
         };
 
         div()
@@ -977,20 +1054,13 @@ impl SidebarView {
             .gap(theme.space_2())
             .w_full()
             .px(theme.space_4())
-            .py(theme.space_2())
+            .py(px(10.0))
             .border_t_1()
-            .border_color(c.border_subtle)
-            .bg(c.bg_surface)
+            .border_color(theme.hairline_subtle())
+            .child(indicator)
             .child(
                 div()
-                    .w(theme.space_2())
-                    .h(theme.space_2())
-                    .rounded(theme.radius_pill())
-                    .bg(dot_color),
-            )
-            .child(
-                div()
-                    .text_size(theme.font_size_caption())
+                    .text_size(px(11.5))
                     .text_color(c.text_secondary)
                     .child(label),
             )
@@ -1002,6 +1072,10 @@ impl Render for SidebarView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let pill_bg = theme.floating_pill_bg();
+        let active_glass = theme.active_row_glass();
 
         let stores = AppStores::global(cx).clone();
         let selected_id = stores.conversations.read(cx).selected_id.clone();
@@ -1010,6 +1084,11 @@ impl Render for SidebarView {
         let filter_active = !stores.conversations.read(cx).filter_query.trim().is_empty();
         let (pinned, unpinned) = self.visible_conversations(cx);
         let quick_follows = self.quick_start_follows(cx);
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl K"
+        };
 
         let mut list_content = div()
             .id("sidebar-scroll-region")
@@ -1018,21 +1097,24 @@ impl Render for SidebarView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(theme.space_1())
-            .px(theme.space_2())
+            .gap(px(2.0))
+            .px(px(10.0))
             .py(theme.space_2());
 
         if let Some(err) = error {
             list_content = list_content.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
+                    .rounded_xl()
                     .bg(c.danger_bg)
-                    .border_1()
-                    .border_color(c.danger)
                     .text_size(theme.font_size_caption())
                     .text_color(c.danger)
-                    .child(err),
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
+                    .child(div().flex_1().child(err)),
             );
         }
 
@@ -1041,10 +1123,10 @@ impl Render for SidebarView {
                 div()
                     .px(theme.space_2())
                     .pt(theme.space_1())
-                    .pb(theme.space_fine())
-                    .text_size(theme.font_size_caption())
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_secondary)
+                    .text_color(with_alpha(c.text_secondary, 0.85))
                     .child("PINNED"),
             );
             for convo in &pinned {
@@ -1067,10 +1149,10 @@ impl Render for SidebarView {
                     div()
                         .px(theme.space_2())
                         .pt(theme.space_3())
-                        .pb(theme.space_fine())
-                        .text_size(theme.font_size_caption())
+                        .pb(px(4.0))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c.text_secondary)
+                        .text_color(with_alpha(c.text_secondary, 0.85))
                         .child("MESSAGES"),
                 );
             }
@@ -1094,9 +1176,9 @@ impl Render for SidebarView {
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_secondary)
                     .child(if filter_active {
-                        "No conversations match your filter."
+                        "No conversations match your search."
                     } else {
-                        "No encrypted conversations yet. Start a new chat below."
+                        "No encrypted conversations yet. Start a new chat above."
                     }),
             );
         }
@@ -1107,11 +1189,11 @@ impl Render for SidebarView {
                 div()
                     .px(theme.space_2())
                     .pt(theme.space_4())
-                    .pb(theme.space_1())
-                    .text_size(theme.font_size_caption())
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_secondary)
-                    .child("PEOPLE YOU FOLLOW ON CATBIRD CHAT"),
+                    .text_color(with_alpha(c.text_secondary, 0.85))
+                    .child("PEOPLE YOU FOLLOW"),
             );
 
             if let Some(err) = self.follows_error.clone() {
@@ -1155,9 +1237,9 @@ impl Render for SidebarView {
                             .w_full()
                             .min_h(min_h)
                             .px(theme.space_2())
-                            .py(theme.space_1())
-                            .rounded(theme.radius_sm())
-                            .bg(c.bg_surface)
+                            .py(px(6.0))
+                            .rounded_xl()
+                            .hover(move |s| s.bg(hover_bg))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.start_dm_with_follow(follow_for_click.clone(), window, cx);
@@ -1179,6 +1261,7 @@ impl Render for SidebarView {
                                         div()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_size(theme.font_size_caption())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c.text_primary)
@@ -1188,20 +1271,34 @@ impl Render for SidebarView {
                                         div()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(theme.font_size_caption())
+                                            .text_ellipsis()
+                                            .text_size(px(11.5))
                                             .text_color(c.text_secondary)
                                             .child(handle),
                                     ),
                             )
                             .child(
                                 div()
-                                    .px(theme.space_2())
-                                    .py(theme.space_1())
-                                    .rounded(theme.radius_pill())
-                                    .bg(c.accent_soft)
-                                    .text_size(theme.font_size_caption())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .bg(active_glass)
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.accent_text)
+                                    .child(catmos_icon(
+                                        if is_starting {
+                                            CatmosIcon::RefreshCw
+                                        } else {
+                                            CatmosIcon::SquarePen
+                                        },
+                                        11.5,
+                                        c.accent_text,
+                                    ))
                                     .child(if is_starting { "…" } else { "Chat" }),
                             ),
                     );
@@ -1209,128 +1306,200 @@ impl Render for SidebarView {
             }
         }
 
+        let top_left_padding = if cfg!(target_os = "macos") {
+            px(80.0)
+        } else {
+            theme.space_3()
+        };
+
         div()
             .id("sidebar-root")
             .flex()
             .flex_col()
             .w_full()
             .h_full()
-            .bg(c.bg_surface)
+            .bg(theme.sidebar_glass_bg())
             .border_r_1()
-            .border_color(c.border_subtle)
+            .border_color(hairline)
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
-            // Top bar: Brand/Title + New Conversation + Settings
+            // Unified 52px macOS titlebar-aligned top chrome row
             .child(
                 div()
+                    .id("sidebar-top-chrome")
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(theme.space_2())
-                    .px(theme.space_3())
-                    .py(theme.space_2())
-                    .border_b_1()
-                    .border_color(c.border_subtle)
+                    .h(px(52.0))
+                    .flex_shrink_0()
+                    .pl(top_left_padding)
+                    .pr(px(6.0))
                     .child(
                         div()
-                            .text_size(theme.font_size_title())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text_primary)
-                            .child("Catmos"),
+                            .id("sidebar-titlebar-drag")
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(catbird_brand_mark(22.0, false))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Catmos"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_1())
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .id("sidebar-new-convo")
+                                    .group("sidebar-new-convo-grp")
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .px(theme.space_2())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.accent)
-                                    .text_color(c.on_accent)
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .w(min_h)
+                                    .h(min_h)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.open_new_conversation(cx);
                                     }))
-                                    .child("+ New"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .rounded_full()
+                                            .group_hover("sidebar-new-convo-grp", move |s| {
+                                                s.bg(hover_bg)
+                                            })
+                                            .child(catmos_icon(
+                                                CatmosIcon::SquarePen,
+                                                16.0,
+                                                c.text_primary,
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("sidebar-settings")
+                                    .group("sidebar-settings-grp")
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .px(theme.space_2())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.bg_container_high)
-                                    .border_1()
-                                    .border_color(c.border_subtle)
-                                    .text_color(c.text_primary)
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .w(min_h)
+                                    .h(min_h)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.open_settings(cx);
                                     }))
-                                    .child("Settings"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .rounded_full()
+                                            .group_hover("sidebar-settings-grp", move |s| {
+                                                s.bg(hover_bg)
+                                            })
+                                            .child(catmos_icon(
+                                                CatmosIcon::Settings,
+                                                16.0,
+                                                c.text_secondary,
+                                            )),
+                                    ),
                             ),
                     ),
             )
-            // Search filter row
+            // Sleek pill search bar
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space_2())
-                    .px(theme.space_3())
-                    .py(theme.space_2())
-                    .border_b_1()
-                    .border_color(c.border_subtle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h(px(theme.tokens.control.height.md))
-                            .child(Input::new(&self.search_input)),
-                    )
-                    .when(filter_active, |el| {
-                        el.child(
-                            div()
-                                .id("sidebar-clear-filter")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .min_w(min_h)
-                                .min_h(min_h)
-                                .rounded(theme.radius_sm())
-                                .bg(c.bg_container_high)
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_secondary)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.clear_filter(window, cx);
-                                }))
-                                .child("Clear"),
+                div().px(px(12.0)).pb(px(8.0)).child(
+                    div()
+                        .id("sidebar-search-pill")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(hairline)
+                        .child(catmos_icon(CatmosIcon::Search, 14.0, c.text_secondary))
+                        .child(
+                            div().flex_1().min_w_0().h_full().child(
+                                Input::new(&self.search_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .px_0()
+                                    .h_full(),
+                            ),
                         )
-                    }),
+                        .when(filter_active, |el| {
+                            el.child(
+                                div()
+                                    .id("sidebar-clear-filter")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.clear_filter(window, cx);
+                                    }))
+                                    .child(catmos_icon(CatmosIcon::X, 12.0, c.text_secondary)),
+                            )
+                        })
+                        .when(!filter_active, |el| {
+                            el.child(
+                                div()
+                                    .id("sidebar-open-palette")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(theme.radius_xs())
+                                    .bg(hover_bg)
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_secondary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_command_palette(cx);
+                                    }))
+                                    .child(shortcut_hint),
+                            )
+                        }),
+                ),
             )
             // Conversation list + FollowsOnChat
             .child(list_content)
-            // Live connection indicator footer
+            // Minimal translucent live connection status footer
             .child(self.render_connection_footer(cx))
     }
 }
@@ -1530,6 +1699,8 @@ mod tests {
                 stores.ui.read(cx).active_modal,
                 ActiveModal::Settings(SettingsTab::Appearance)
             );
+            sidebar.update(cx, |view, cx| view.open_command_palette(cx));
+            assert_eq!(stores.ui.read(cx).active_modal, ActiveModal::CommandPalette);
         });
     }
 }

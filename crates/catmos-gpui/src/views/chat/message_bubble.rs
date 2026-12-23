@@ -15,11 +15,12 @@ use gpui::{
     Styled, StyledImage, Window, div, img, prelude::FluentBuilder as _, px,
 };
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::audio::{AudioPlayerController, PlaybackSnapshot};
 use crate::gif::GifEmbedView;
 use crate::state::AppStores;
 use crate::state::conversations::extract_message_preview;
-use crate::theme::CatbirdTheme;
+use crate::theme::{CatbirdTheme, ContrastMode};
 use crate::views::chat::media_cache::{
     BlueskyPostPreview, CachedChatImage, format_clock_time, format_duration_ms, open_https_url,
     parse_bluesky_post_ref, render_avatar_badge, validate_https_url, with_alpha,
@@ -31,7 +32,9 @@ pub const QUICK_REACTION_EMOJIS: [&str; 6] = ["👍", "❤️", "😂", "😮", 
 const MAX_INLINE_IMAGE_WIDTH_PX: f32 = 340.0;
 const MAX_INLINE_IMAGE_HEIGHT_PX: f32 = 300.0;
 const MIN_INLINE_IMAGE_DIM_PX: f32 = 96.0;
-const VOICE_WAVEFORM_BAR_COUNT: usize = 48;
+const VOICE_WAVEFORM_BAR_COUNT: usize = 40;
+const BUBBLE_OUTER_RADIUS_PX: f32 = 18.0;
+const BUBBLE_INNER_RADIUS_PX: f32 = 5.0;
 
 /// Position of a bubble within a contiguous cluster of messages from the same sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +44,42 @@ pub enum ClusterPosition {
     First,
     Middle,
     Last,
+}
+
+/// Computes asymmetric Catbird squircle corner radii `(top_left, top_right, bottom_right, bottom_left)`
+/// in logical pixels: `18px` outer corners and `5px` on clustered inner edges and the sender tail corner.
+pub const fn bubble_corner_radii(is_own: bool, cluster: ClusterPosition) -> (f32, f32, f32, f32) {
+    let top_inner = match cluster {
+        ClusterPosition::Single | ClusterPosition::First => BUBBLE_OUTER_RADIUS_PX,
+        ClusterPosition::Middle | ClusterPosition::Last => BUBBLE_INNER_RADIUS_PX,
+    };
+    let bottom_inner = BUBBLE_INNER_RADIUS_PX;
+    if is_own {
+        (
+            BUBBLE_OUTER_RADIUS_PX,
+            top_inner,
+            bottom_inner,
+            BUBBLE_OUTER_RADIUS_PX,
+        )
+    } else {
+        (
+            top_inner,
+            BUBBLE_OUTER_RADIUS_PX,
+            BUBBLE_OUTER_RADIUS_PX,
+            bottom_inner,
+        )
+    }
+}
+
+/// Computes `(top_padding_px, bottom_padding_px)` for a message row so consecutive
+/// bubbles in the same cluster have a tight `3px` gap and different senders have a `14px` gap.
+pub const fn cluster_vertical_padding(cluster: ClusterPosition) -> (f32, f32) {
+    match cluster {
+        ClusterPosition::Single => (12.0, 2.0),
+        ClusterPosition::First => (12.0, 1.5),
+        ClusterPosition::Middle => (1.5, 1.5),
+        ClusterPosition::Last => (1.5, 2.0),
+    }
 }
 
 /// Wire-compatible reply reference parsed from a JSON message envelope.
@@ -410,6 +449,10 @@ pub struct MessageBubbleRenderProps<'a> {
 pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) -> AnyElement {
     let theme = CatbirdTheme::global(cx);
     let c = theme.colors;
+    let hairline = theme.hairline_subtle();
+    let hover_bg = theme.hover_surface();
+    let pill_bg = theme.floating_pill_bg();
+    let active_glass = theme.active_row_glass();
     let message = props.message;
 
     // 1. System / history-boundary pill
@@ -419,6 +462,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         } else {
             message.content.clone()
         };
+        let is_security_event = label.to_ascii_lowercase().contains("encrypt")
+            || label.to_ascii_lowercase().contains("mls");
         return div()
             .id(SharedString::from(format!("msg-system-{}", message.id)))
             .flex()
@@ -426,17 +471,24 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             .justify_center()
             .w_full()
             .px(theme.space_4())
-            .py(theme.space_2())
+            .py(px(8.0))
             .child(
                 div()
-                    .px(theme.space_3())
-                    .py(theme.space_1())
-                    .rounded(theme.radius_pill())
-                    .bg(c.bg_surface)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(c.border_subtle)
-                    .text_size(theme.font_size_caption())
+                    .border_color(hairline)
+                    .text_size(px(11.5))
                     .text_color(c.text_secondary)
+                    .when(is_security_event, |el| {
+                        el.child(catmos_icon(CatmosIcon::Lock, 11.5, c.encryption_shield))
+                    })
                     .child(label),
             )
             .into_any_element();
@@ -489,34 +541,42 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         parsed.text.clone()
     };
 
-    let bubble_bg = if is_own { c.accent } else { c.bg_surface };
     let bubble_fg = if is_own { c.on_accent } else { c.text_primary };
     let bubble_muted = if is_own {
         with_alpha(c.on_accent, 0.78)
     } else {
         c.text_secondary
     };
-    let bubble_border = if props.highlighted {
-        c.warning
-    } else if is_own {
-        c.accent
-    } else {
-        c.border_subtle
-    };
+    let (r_tl, r_tr, r_br, r_bl) = bubble_corner_radii(is_own, props.cluster);
+    let (pad_top, pad_bottom) = cluster_vertical_padding(props.cluster);
 
     let mut bubble = div()
         .id(SharedString::from(format!("msg-bubble-{}", message.id)))
         .flex()
         .flex_col()
-        .gap(theme.space_2())
+        .gap(px(6.0))
+        .min_w_0()
         .max_w(px(520.0))
-        .px(theme.space_3())
-        .py(theme.space_2())
-        .rounded(theme.radius_lg())
-        .bg(bubble_bg)
-        .border_1()
-        .border_color(bubble_border)
+        .px(px(14.0))
+        .py(px(9.0))
+        .rounded_tl(px(r_tl))
+        .rounded_tr(px(r_tr))
+        .rounded_br(px(r_br))
+        .rounded_bl(px(r_bl))
         .text_color(bubble_fg)
+        .when(is_own, |el| {
+            el.bg(theme.bubble_outgoing_gradient())
+                .shadow(theme.floating_shadow())
+        })
+        .when(!is_own, |el| {
+            el.bg(theme.bubble_incoming_bg())
+                .when(theme.contrast == ContrastMode::More, |d| {
+                    d.border_1().border_color(hairline)
+                })
+        })
+        .when(props.highlighted, |el| {
+            el.border_1().border_color(c.warning)
+        })
         .on_mouse_down(MouseButton::Right, {
             let msg_id = message.id.clone();
             let on_ctx = Arc::clone(&props.actions.on_toggle_context_menu);
@@ -525,7 +585,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             }
         });
 
-    // Clickable reply quote
+    // Clickable reply quote (recessed translucent card with delicate 3px accent strip)
     if let Some(reply) = parsed.reply.as_ref() {
         let reply_sender =
             if own_norm.as_deref() == Some(normalize_did_key(&reply.sender_did).as_str()) {
@@ -544,9 +604,13 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         let quote_bg = if is_own {
             with_alpha(c.on_accent, 0.14)
         } else {
-            c.bg_container_high
+            hover_bg
         };
-        let quote_bar = if is_own { c.on_accent } else { c.accent };
+        let quote_bar = if is_own {
+            with_alpha(c.on_accent, 0.78)
+        } else {
+            c.accent
+        };
         let target_id = reply.message_id.clone();
         let on_jump = Arc::clone(&props.actions.on_jump_to_message);
 
@@ -557,32 +621,48 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                     message.id
                 )))
                 .flex()
-                .flex_col()
-                .gap(theme.space_fine())
-                .px(theme.space_2())
-                .py(theme.space_1())
-                .rounded(theme.radius_sm())
+                .flex_row()
+                .overflow_hidden()
+                .rounded(theme.radius_md())
                 .bg(quote_bg)
-                .border_l_4()
-                .border_color(quote_bar)
                 .cursor_pointer()
                 .on_click(move |_ev, window, cx| {
                     on_jump(target_id.clone(), window, cx);
                 })
+                .child(div().w(px(3.0)).flex_shrink_0().bg(quote_bar))
                 .child(
                     div()
-                        .text_size(theme.font_size_caption())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(bubble_fg)
-                        .child(reply_sender),
-                )
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(theme.font_size_caption())
-                        .text_color(bubble_muted)
-                        .child(reply_preview),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(catmos_icon(CatmosIcon::Reply, 11.0, bubble_muted))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(bubble_fg)
+                                        .child(reply_sender),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .text_color(bubble_muted)
+                                .child(reply_preview),
+                        ),
                 ),
         );
     }
@@ -717,7 +797,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         }
     }
 
-    // Seekable VoicePlayer backed by AudioPlayerController
+    // Seekable tactile Voice Note player backed by AudioPlayerController
     let voice_att = message.audio.as_ref().or(message.audio_attachment.as_ref());
     if let Some(audio) = voice_att {
         let is_active =
@@ -744,27 +824,52 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         let play_fg = if is_own { c.accent } else { c.on_accent };
         let bar_active_color = if is_own { c.on_accent } else { c.accent };
         let bar_idle_color = if is_own {
-            with_alpha(c.on_accent, 0.36)
+            with_alpha(c.on_accent, 0.34)
         } else {
-            c.border_prominent
+            with_alpha(c.text_secondary, 0.30)
+        };
+        let speed_badge_bg = if is_own {
+            with_alpha(c.on_accent, 0.18)
+        } else {
+            hover_bg
+        };
+        let duration_text = if is_active && pos_ms > 0 {
+            format!(
+                "{} / {}",
+                format_duration_ms(pos_ms),
+                format_duration_ms(duration_ms)
+            )
+        } else {
+            format_duration_ms(duration_ms)
         };
         let audio_for_toggle = audio.clone();
         let on_voice_toggle = Arc::clone(&props.actions.on_voice_toggle);
         let min_h = theme.min_hit_target();
+
+        let play_icon: AnyElement = if props.voice_loading {
+            catmos_icon(CatmosIcon::RefreshCw, 16.0, play_fg).into_any_element()
+        } else if is_playing {
+            catmos_icon(CatmosIcon::Pause, 16.0, play_fg).into_any_element()
+        } else {
+            div()
+                .pl(px(2.0))
+                .child(catmos_icon(CatmosIcon::Play, 16.0, play_fg))
+                .into_any_element()
+        };
 
         bubble = bubble.child(
             div()
                 .id(SharedString::from(format!("msg-voice-{}", audio.blob_id)))
                 .flex()
                 .flex_col()
-                .gap(theme.space_2())
-                .w(px(300.0))
+                .gap(px(8.0))
+                .w(px(304.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(theme.space_2())
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .id(SharedString::from(format!(
@@ -777,38 +882,30 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                                 .flex_shrink_0()
                                 .w(min_h)
                                 .h(min_h)
-                                .rounded(theme.radius_pill())
+                                .rounded_full()
                                 .bg(play_bg)
-                                .text_color(play_fg)
-                                .text_size(theme.font_size_caption())
-                                .font_weight(FontWeight::BOLD)
+                                .shadow(theme.floating_shadow())
                                 .cursor_pointer()
                                 .on_click(move |_ev, window, cx| {
                                     on_voice_toggle(audio_for_toggle.clone(), window, cx);
                                 })
-                                .child(if props.voice_loading {
-                                    "…"
-                                } else if is_playing {
-                                    "❚❚"
-                                } else {
-                                    "▶"
-                                }),
+                                .child(play_icon),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(theme.space_1())
+                                .gap(px(5.0))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(theme.space_fine())
-                                        .h(px(theme.tokens.space.s8))
+                                        .gap(px(2.5))
+                                        .h(px(30.0))
                                         .children(bars.into_iter().enumerate().map(|(i, amp)| {
-                                            let bar_h = (amp * 28.0).clamp(4.0, 28.0);
+                                            let bar_h = (amp * 26.0).clamp(4.0, 26.0);
                                             let ratio =
                                                 (i as f32 + 0.5) / VOICE_WAVEFORM_BAR_COUNT as f32;
                                             let blob_id = audio.blob_id.clone();
@@ -825,7 +922,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                                                 )))
                                                 .flex_1()
                                                 .h(px(bar_h))
-                                                .rounded(theme.radius_pill())
+                                                .rounded_full()
                                                 .bg(bar_color)
                                                 .cursor_pointer()
                                                 .on_click(move |_ev, window, cx| {
@@ -837,11 +934,26 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .items_center()
                                         .justify_between()
-                                        .text_size(theme.font_size_caption())
-                                        .text_color(bubble_muted)
-                                        .child(format_duration_ms(pos_ms))
-                                        .child(format_duration_ms(duration_ms)),
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(bubble_muted)
+                                                .child(duration_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(speed_badge_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(bubble_muted)
+                                                .child("1x"),
+                                        ),
                                 ),
                         ),
                 )
@@ -855,9 +967,13 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                     |el, transcript| {
                         el.child(
                             div()
-                                .pt(theme.space_1())
+                                .pt(px(6.0))
                                 .border_t_1()
-                                .border_color(with_alpha(bubble_muted, 0.28))
+                                .border_color(if is_own {
+                                    with_alpha(c.on_accent, 0.22)
+                                } else {
+                                    hairline
+                                })
                                 .text_size(theme.font_size_caption())
                                 .text_color(bubble_muted)
                                 .child(transcript),
@@ -867,8 +983,13 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                 .when_some(props.voice_error.clone(), |el, err| {
                     el.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
                             .text_size(theme.font_size_caption())
                             .text_color(c.danger)
+                            .child(catmos_icon(CatmosIcon::AlertTriangle, 12.0, c.danger))
                             .child(err),
                     )
                 }),
@@ -930,12 +1051,22 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         }
     }
 
-    // Bluesky Post Card (hydrated via app.bsky.feed.getPosts, strictly https://)
+    // Bluesky Post Card (recessed translucent card with delicate 3px accent strip)
     if let Some(bsky_raw) = bsky_ref {
         let card_bg = if is_own {
-            with_alpha(c.on_accent, 0.12)
+            with_alpha(c.on_accent, 0.14)
         } else {
-            c.bg_elevated
+            hover_bg
+        };
+        let strip_color = if is_own {
+            with_alpha(c.on_accent, 0.72)
+        } else {
+            c.accent
+        };
+        let ext_color = if is_own {
+            with_alpha(c.on_accent, 0.85)
+        } else {
+            c.accent_text
         };
         if let Some(post) = props.bsky_post {
             let web_url = post.web_url.clone();
@@ -963,81 +1094,103 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                 div()
                     .id(SharedString::from(format!("msg-bsky-card-{}", message.id)))
                     .flex()
-                    .flex_col()
-                    .gap(theme.space_2())
-                    .p(theme.space_3())
+                    .flex_row()
+                    .overflow_hidden()
                     .rounded(theme.radius_md())
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(if is_own {
-                        with_alpha(c.on_accent, 0.25)
-                    } else {
-                        c.border_subtle
-                    })
                     .cursor_pointer()
                     .on_click(move |_ev, _w, _cx| {
                         let _ = open_https_url(&web_url);
                     })
+                    .child(div().w(px(3.0)).flex_shrink_0().bg(strip_color))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(theme.space_2())
+                            .flex_col()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .min_w_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme.space_2())
                                     .child(
                                         div()
-                                            .text_size(theme.font_size_caption())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(bubble_fg)
-                                            .child(author_title),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_caption())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(bubble_fg)
+                                                    .child(author_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(bubble_muted)
+                                                    .child(format!("@{}", post.author_handle)),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(theme.font_size_caption())
-                                            .text_color(bubble_muted)
-                                            .child(format!("@{}", post.author_handle)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ext_color)
+                                            .child("Bluesky")
+                                            .child(catmos_icon(
+                                                CatmosIcon::ExternalLink,
+                                                11.5,
+                                                ext_color,
+                                            )),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_own { c.on_accent } else { c.accent_text })
-                                    .child("Bluesky"),
-                            ),
-                    )
-                    .when(!post.text.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(bubble_fg)
-                                .child(post.text),
-                        )
-                    })
-                    .when(!stats.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(theme.font_size_caption())
-                                .text_color(bubble_muted)
-                                .child(stats),
-                        )
-                    }),
+                            .when(!post.text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(bubble_fg)
+                                        .child(post.text),
+                                )
+                            })
+                            .when(!stats.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(bubble_muted)
+                                        .child(stats),
+                                )
+                            }),
+                    ),
             );
         } else if !props.bsky_failed {
             bubble = bubble.child(
                 div()
-                    .p(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .rounded(theme.radius_md())
                     .bg(card_bg)
-                    .text_size(theme.font_size_caption())
-                    .text_color(bubble_muted)
-                    .child("Loading Bluesky post…"),
+                    .child(div().w(px(3.0)).flex_shrink_0().bg(strip_color))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_size(theme.font_size_caption())
+                            .text_color(bubble_muted)
+                            .child("Loading Bluesky post…"),
+                    ),
             );
         } else if let Some(fallback_url) = parse_bluesky_post_ref(&bsky_raw)
             .and_then(|r| r.canonical_web_url(None))
@@ -1050,110 +1203,174 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                         "msg-bsky-fallback-{}",
                         message.id
                     )))
-                    .p(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .rounded(theme.radius_md())
                     .bg(card_bg)
-                    .text_size(theme.font_size_caption())
-                    .text_color(if is_own { c.on_accent } else { c.accent_text })
-                    .underline()
                     .cursor_pointer()
                     .on_click(move |_ev, _w, _cx| {
                         let _ = open_https_url(&url_open);
                     })
-                    .child(fallback_url),
+                    .child(div().w(px(3.0)).flex_shrink_0().bg(strip_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_size(theme.font_size_caption())
+                            .text_color(ext_color)
+                            .child(catmos_icon(CatmosIcon::ExternalLink, 12.0, ext_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .underline()
+                                    .child(fallback_url),
+                            ),
+                    ),
             );
         }
     }
 
-    // Link Preview Card (strictly https://)
+    // Link Preview Card (borderless soft recessed translucent card with 3px accent strip)
     if let Some(link) = link_embed {
         let card_bg = if is_own {
-            with_alpha(c.on_accent, 0.12)
+            with_alpha(c.on_accent, 0.14)
         } else {
-            c.bg_elevated
+            hover_bg
+        };
+        let strip_color = if is_own {
+            with_alpha(c.on_accent, 0.72)
+        } else {
+            c.accent
         };
         let url_open = link.url.clone();
         bubble = bubble.child(
             div()
                 .id(SharedString::from(format!("msg-link-card-{}", message.id)))
                 .flex()
-                .flex_col()
-                .gap(theme.space_fine())
-                .p(theme.space_3())
+                .flex_row()
+                .overflow_hidden()
                 .rounded(theme.radius_md())
                 .bg(card_bg)
-                .border_1()
-                .border_color(if is_own {
-                    with_alpha(c.on_accent, 0.25)
-                } else {
-                    c.border_subtle
-                })
                 .cursor_pointer()
                 .on_click(move |_ev, _w, _cx| {
                     let _ = open_https_url(&url_open);
                 })
-                .when(!link.domain.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .text_color(bubble_muted)
-                            .child(link.domain),
-                    )
-                })
-                .when_some(link.title, |el, title| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(bubble_fg)
-                            .child(title),
-                    )
-                })
-                .when_some(link.description, |el, desc| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_size_caption())
-                            .text_color(bubble_muted)
-                            .child(desc),
-                    )
-                }),
+                .child(div().w(px(3.0)).flex_shrink_0().bg(strip_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(theme.space_2())
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(bubble_muted)
+                                        .child(if link.domain.is_empty() {
+                                            "Link".to_string()
+                                        } else {
+                                            link.domain
+                                        }),
+                                )
+                                .child(catmos_icon(CatmosIcon::ExternalLink, 11.5, bubble_muted)),
+                        )
+                        .when_some(link.title, |el, title| {
+                            el.child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(bubble_fg)
+                                    .child(title),
+                            )
+                        })
+                        .when_some(link.description, |el, desc| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(bubble_muted)
+                                    .child(desc),
+                            )
+                        }),
+                ),
         );
     }
 
-    // Timestamp & delivery status line inside bubble footer
+    // Timestamp & crisp SVG delivery status icon inside bubble footer
     let time_str = format_clock_time(&message.timestamp);
-    let status_label = if is_own && !message.status.is_empty() {
-        Some(message.status.clone())
+    let delivery_indicator: Option<AnyElement> = if is_own && !message.status.is_empty() {
+        match message.status.as_str() {
+            "delivered" | "read" => {
+                Some(catmos_icon(CatmosIcon::CheckCheck, 13.0, bubble_muted).into_any_element())
+            }
+            "sent" => Some(catmos_icon(CatmosIcon::Check, 13.0, bubble_muted).into_any_element()),
+            "failed" => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.danger)
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 12.0, c.danger))
+                    .child("Failed")
+                    .into_any_element(),
+            ),
+            "sending" | "pending" => Some(
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(bubble_muted)
+                    .into_any_element(),
+            ),
+            _ => Some(catmos_icon(CatmosIcon::Check, 13.0, bubble_muted).into_any_element()),
+        }
     } else {
         None
     };
+
     bubble = bubble.child(
         div()
             .flex()
             .flex_row()
             .items_center()
             .justify_end()
-            .gap(theme.space_2())
+            .gap(px(4.0))
             .when(!time_str.is_empty(), |el| {
                 el.child(
                     div()
-                        .text_size(theme.font_size_caption())
+                        .text_size(px(10.5))
                         .text_color(bubble_muted)
                         .child(time_str),
                 )
             })
-            .when_some(status_label, |el, st| {
-                el.child(
-                    div()
-                        .text_size(theme.font_size_caption())
-                        .text_color(if st == "failed" {
-                            c.danger
-                        } else {
-                            bubble_muted
-                        })
-                        .child(st),
-                )
-            }),
+            .when_some(delivery_indicator, |el, icon| el.child(icon)),
     );
 
     // Folded reaction pills + quick reaction picker
@@ -1166,8 +1383,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(theme.space_1())
-            .pt(theme.space_fine());
+            .gap(px(4.0))
+            .pt(px(3.0));
 
         for pill in pills {
             let msg_id = message.id.clone();
@@ -1182,22 +1399,23 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.space_1())
-                    .px(theme.space_2())
-                    .py(theme.space_fine())
-                    .rounded(theme.radius_pill())
+                    .gap(px(4.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
                     .bg(if pill.own_reacted {
-                        c.accent_soft
+                        active_glass
                     } else {
-                        c.bg_surface
+                        pill_bg
                     })
                     .border_1()
                     .border_color(if pill.own_reacted {
-                        c.accent
+                        with_alpha(c.accent, 0.45)
                     } else {
-                        c.border_subtle
+                        hairline
                     })
-                    .text_size(theme.font_size_caption())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if pill.own_reacted {
                         c.accent_text
                     } else {
@@ -1222,13 +1440,14 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.space_1())
-                    .px(theme.space_2())
-                    .py(theme.space_fine())
-                    .rounded(theme.radius_pill())
-                    .bg(c.bg_elevated)
+                    .gap(px(2.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .children(QUICK_REACTION_EMOJIS.into_iter().map(|emoji| {
                         let msg_id = message.id.clone();
                         let emoji_str = emoji.to_string();
@@ -1238,11 +1457,15 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                                 "msg-quick-react-{}-{emoji}",
                                 message.id
                             )))
-                            .px(theme.space_1())
-                            .py(theme.space_fine())
-                            .rounded(theme.radius_sm())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
                             .text_size(theme.font_size_body())
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_ev, window, cx| {
                                 on_toggle(msg_id.clone(), emoji_str.clone(), window, cx);
                             })
@@ -1254,7 +1477,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         row
     });
 
-    // Hover / Context actions bar: Reply, React, Copy, Report
+    // Floating glass icon-only hover toolbar (ZERO text buttons, zero layout shift)
     let copy_text_payload = if !display_text.is_empty() {
         display_text
     } else if !parsed.text.is_empty() {
@@ -1275,11 +1498,18 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
 
     let action_bar = div()
         .id(SharedString::from(format!("msg-actions-{}", message.id)))
+        .self_center()
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .gap(theme.space_1())
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded_full()
+        .bg(pill_bg)
+        .border_1()
+        .border_color(hairline)
+        .shadow(theme.floating_shadow())
         .when(!keep_actions_visible, |el| {
             el.opacity(0.0)
                 .group_hover(row_group.clone(), |style| style.opacity(1.0))
@@ -1287,38 +1517,40 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         .child(
             div()
                 .id(SharedString::from(format!(
-                    "msg-action-reply-{}",
+                    "msg-action-react-{}",
                     message.id
                 )))
-                .px(theme.space_2())
-                .py(theme.space_fine())
-                .rounded(theme.radius_xs())
-                .bg(c.bg_container_high)
-                .text_size(theme.font_size_caption())
-                .text_color(c.text_secondary)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded_full()
                 .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_ev, window, cx| {
-                    on_reply(msg_for_reply.clone(), window, cx);
+                    on_react_open(msg_id_for_react.clone(), window, cx);
                 })
-                .child("Reply"),
+                .child(catmos_icon(CatmosIcon::Smile, 14.0, c.text_secondary)),
         )
         .child(
             div()
                 .id(SharedString::from(format!(
-                    "msg-action-react-{}",
+                    "msg-action-reply-{}",
                     message.id
                 )))
-                .px(theme.space_2())
-                .py(theme.space_fine())
-                .rounded(theme.radius_xs())
-                .bg(c.bg_container_high)
-                .text_size(theme.font_size_caption())
-                .text_color(c.text_secondary)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded_full()
                 .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_ev, window, cx| {
-                    on_react_open(msg_id_for_react.clone(), window, cx);
+                    on_reply(msg_for_reply.clone(), window, cx);
                 })
-                .child("React"),
+                .child(catmos_icon(CatmosIcon::Reply, 14.0, c.text_secondary)),
         )
         .when(!copy_text_payload.trim().is_empty(), |el| {
             el.child(
@@ -1327,17 +1559,18 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                         "msg-action-copy-{}",
                         message.id
                     )))
-                    .px(theme.space_2())
-                    .py(theme.space_fine())
-                    .rounded(theme.radius_xs())
-                    .bg(c.bg_container_high)
-                    .text_size(theme.font_size_caption())
-                    .text_color(c.text_secondary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_ev, window, cx| {
                         on_copy(copy_text_payload.clone(), window, cx);
                     })
-                    .child("Copy"),
+                    .child(catmos_icon(CatmosIcon::Copy, 14.0, c.text_secondary)),
             )
         })
         .when(!is_own && props.context_menu_open, |el| {
@@ -1347,19 +1580,18 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                         "msg-action-report-{}",
                         message.id
                     )))
-                    .px(theme.space_2())
-                    .py(theme.space_fine())
-                    .rounded(theme.radius_xs())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
                     .bg(c.danger_bg)
-                    .border_1()
-                    .border_color(c.danger)
-                    .text_size(theme.font_size_caption())
-                    .text_color(c.danger)
                     .cursor_pointer()
                     .on_click(move |_ev, window, cx| {
                         on_report(sender_for_report.clone(), window, cx);
                     })
-                    .child("Report"),
+                    .child(catmos_icon(CatmosIcon::Flag, 14.0, c.danger)),
             )
         })
         .when(!is_own && !props.context_menu_open, |el| {
@@ -1371,17 +1603,22 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                         "msg-action-more-{}",
                         message.id
                     )))
-                    .px(theme.space_2())
-                    .py(theme.space_fine())
-                    .rounded(theme.radius_xs())
-                    .bg(c.bg_container_high)
-                    .text_size(theme.font_size_caption())
-                    .text_color(c.text_secondary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_ev, window, cx| {
                         on_ctx(msg_id_ctx.clone(), window, cx);
                     })
-                    .child("More"),
+                    .child(catmos_icon(
+                        CatmosIcon::MoreHorizontal,
+                        14.0,
+                        c.text_secondary,
+                    )),
             )
         });
 
@@ -1392,6 +1629,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         .flex()
         .flex_row()
         .items_end()
+        .max_w_full()
+        .min_w_0()
         .gap(theme.space_2())
         .when(!is_own, |el| {
             if show_avatar {
@@ -1415,14 +1654,17 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
     let column = div()
         .flex()
         .flex_col()
-        .gap(theme.space_fine())
+        .max_w_full()
+        .min_w_0()
+        .gap(px(2.0))
         .when(is_own, |el| el.items_end())
         .when(!is_own, |el| el.items_start())
         .when(show_sender_name, |el| {
             el.child(
                 div()
                     .pl(avatar_indent)
-                    .text_size(theme.font_size_caption())
+                    .pb(px(2.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text_secondary)
                     .child(sender_name.clone()),
@@ -1447,7 +1689,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
         .items_end()
         .w_full()
         .px(theme.space_4())
-        .py(theme.space_1())
+        .pt(px(pad_top))
+        .pb(px(pad_bottom))
         .bg(row_bg)
         .when(is_own, |el| el.justify_end())
         .when(!is_own, |el| el.justify_start())
@@ -1665,5 +1908,54 @@ mod tests {
         assert_eq!(pills[1].emoji, "🔥");
         assert_eq!(pills[1].count, 1);
         assert!(!pills[1].own_reacted);
+    }
+
+    #[test]
+    fn bubble_corners_and_cluster_spacing_match_catbird_squircle_rules() {
+        // Outgoing: outer left corners stay 18px; clustered top-right & tail bottom-right are 5px.
+        assert_eq!(
+            bubble_corner_radii(true, ClusterPosition::Single),
+            (18.0, 18.0, 5.0, 18.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(true, ClusterPosition::First),
+            (18.0, 18.0, 5.0, 18.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(true, ClusterPosition::Middle),
+            (18.0, 5.0, 5.0, 18.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(true, ClusterPosition::Last),
+            (18.0, 5.0, 5.0, 18.0)
+        );
+
+        // Incoming: outer right corners stay 18px; clustered top-left & tail bottom-left are 5px.
+        assert_eq!(
+            bubble_corner_radii(false, ClusterPosition::Single),
+            (18.0, 18.0, 18.0, 5.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(false, ClusterPosition::First),
+            (18.0, 18.0, 18.0, 5.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(false, ClusterPosition::Middle),
+            (5.0, 18.0, 18.0, 5.0)
+        );
+        assert_eq!(
+            bubble_corner_radii(false, ClusterPosition::Last),
+            (5.0, 18.0, 18.0, 5.0)
+        );
+
+        // Intra-cluster vertical gap is 3px; inter-sender gap is 14px.
+        let (_, first_pb) = cluster_vertical_padding(ClusterPosition::First);
+        let (mid_pt, mid_pb) = cluster_vertical_padding(ClusterPosition::Middle);
+        let (last_pt, last_pb) = cluster_vertical_padding(ClusterPosition::Last);
+        let (single_pt, single_pb) = cluster_vertical_padding(ClusterPosition::Single);
+        assert_eq!(first_pb + mid_pt, 3.0);
+        assert_eq!(mid_pb + last_pt, 3.0);
+        assert_eq!(last_pb + single_pt, 14.0);
+        assert_eq!(single_pb + single_pt, 14.0);
     }
 }

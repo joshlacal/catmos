@@ -13,13 +13,14 @@ pub use chat_header::{ChatHeaderView, QuarantineBanner, quarantine_reason_copy};
 pub use composer::{ComposerView, StagedImage};
 pub use media_cache::{
     BlueskyPostPreview, CachedChatImage, ChatImageCache, avatar_initials, format_clock_time,
-    format_duration_ms, format_sidebar_time, open_https_url, parse_bluesky_post_ref,
-    render_avatar_badge, validate_avatar_url, validate_https_url,
+    format_date_separator, format_date_separator_iso, format_duration_ms, format_sidebar_time,
+    open_https_url, parse_bluesky_post_ref, render_avatar_badge, validate_avatar_url,
+    validate_https_url,
 };
 pub use message_bubble::{
     ClusterPosition, LightboxImage, LinkEmbedData, MessageBubble, MessageBubbleView,
-    ParsedMessageContent, QUICK_REACTION_EMOJIS, ReplyReference, TextSegment, format_reply_payload,
-    parse_message_envelope, tokenize_urls,
+    ParsedMessageContent, QUICK_REACTION_EMOJIS, ReplyReference, TextSegment, bubble_corner_radii,
+    cluster_vertical_padding, format_reply_payload, parse_message_envelope, tokenize_urls,
 };
 pub use message_list::{MessageListView, MessageRowItem};
 pub use sidebar::{FollowProfile, SidebarView};
@@ -30,9 +31,10 @@ mod tests {
     use std::sync::Arc;
 
     use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, Message,
-        QuarantineStateView, WsConnectionStatus,
+        AudioAttachment, AuthResponse, BrowserOpener, Conversation, DesktopEngine,
+        DesktopPreferences, Message, QuarantineStateView, TypingEvent, WsConnectionStatus,
     };
+    use chrono::{Duration as ChronoDuration, Utc};
     use gpui::{
         AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
         Window, WindowAppearance, div,
@@ -150,7 +152,7 @@ mod tests {
                             sender_did: "did:plc:alice0000000000000000000".to_string(),
                             sender_handle: String::new(),
                             content: "You joined this conversation".to_string(),
-                            timestamp: "2026-12-23T11:59:00Z".to_string(),
+                            timestamp: "2026-12-22T11:59:00Z".to_string(),
                             sequence_number: 1,
                             status: "delivered".to_string(),
                             is_own: Some(false),
@@ -167,7 +169,7 @@ mod tests {
                             sender_did: "did:plc:alice0000000000000000000".to_string(),
                             sender_handle: "alice.bsky.social".to_string(),
                             content: "Welcome! https://catbird.blue".to_string(),
-                            timestamp: "2026-12-23T12:00:00Z".to_string(),
+                            timestamp: "2026-12-22T12:00:00Z".to_string(),
                             sequence_number: 2,
                             status: "delivered".to_string(),
                             is_own: Some(false),
@@ -185,8 +187,84 @@ mod tests {
                             })),
                             reactions,
                         },
+                        Message {
+                            id: "m-2".to_string(),
+                            conversation_id: "c1".to_string(),
+                            sender_did: "did:plc:self00000000000000000000".to_string(),
+                            sender_handle: "self.bsky.social".to_string(),
+                            content: "First outgoing bubble in cluster".to_string(),
+                            timestamp: "2026-12-23T12:01:00Z".to_string(),
+                            sequence_number: 3,
+                            status: "delivered".to_string(),
+                            is_own: Some(true),
+                            message_type: "text".to_string(),
+                            image: None,
+                            audio: None,
+                            audio_attachment: None,
+                            embed: None,
+                            reactions: HashMap::new(),
+                        },
+                        Message {
+                            id: "m-3".to_string(),
+                            conversation_id: "c1".to_string(),
+                            sender_did: "did:plc:self00000000000000000000".to_string(),
+                            sender_handle: "self.bsky.social".to_string(),
+                            content: "Second outgoing bubble with gradient".to_string(),
+                            timestamp: "2026-12-23T12:02:00Z".to_string(),
+                            sequence_number: 4,
+                            status: "sent".to_string(),
+                            is_own: Some(true),
+                            message_type: "text".to_string(),
+                            image: None,
+                            audio: None,
+                            audio_attachment: None,
+                            embed: None,
+                            reactions: HashMap::new(),
+                        },
+                        Message {
+                            id: "m-voice".to_string(),
+                            conversation_id: "c1".to_string(),
+                            sender_did: "did:plc:alice0000000000000000000".to_string(),
+                            sender_handle: "alice.bsky.social".to_string(),
+                            content: String::new(),
+                            timestamp: "2026-12-23T12:05:00Z".to_string(),
+                            sequence_number: 5,
+                            status: "delivered".to_string(),
+                            is_own: Some(false),
+                            message_type: "audio".to_string(),
+                            image: None,
+                            audio: Some(AudioAttachment {
+                                blob_id: "v-1".to_string(),
+                                key: vec![0; 32],
+                                iv: vec![0; 12],
+                                key_b64: String::new(),
+                                iv_b64: String::new(),
+                                sha256: "abc".to_string(),
+                                content_type: "audio/ogg; codecs=opus".to_string(),
+                                size: 2048,
+                                duration_ms: 9_000,
+                                waveform: vec![0.2, 0.7, 0.4, 0.9, 0.5],
+                                transcript: Some("Voice transcript".to_string()),
+                            }),
+                            audio_attachment: None,
+                            embed: None,
+                            reactions: HashMap::new(),
+                        },
                     ],
                     false,
+                    cx,
+                );
+            });
+            stores.typing.update(cx, |t, cx| {
+                t.record_event(
+                    TypingEvent {
+                        typing_id: "t-comp-1".to_string(),
+                        conversation_id: "c1".to_string(),
+                        actor_did: "did:plc:alice0000000000000000000".to_string(),
+                        actor_device_id: "dev-1".to_string(),
+                        is_typing: true,
+                        expires_at: (Utc::now() + ChronoDuration::seconds(30)).to_rfc3339(),
+                    },
                     cx,
                 );
             });

@@ -5,10 +5,11 @@
 use catbird_mls::client::normalize_account_did;
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    WindowControlArea, div, prelude::FluentBuilder as _, px,
 };
 
+use crate::assets::{CatmosIcon, catmos_icon};
 use crate::runtime;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
@@ -264,12 +265,22 @@ impl Render for QuarantineBanner {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
         let warn_bg = with_alpha(
             c.warning,
             if theme.resolved_scheme.is_dark() {
-                0.15
-            } else {
                 0.12
+            } else {
+                0.09
+            },
+        );
+        let warn_badge_bg = with_alpha(
+            c.warning,
+            if theme.resolved_scheme.is_dark() {
+                0.22
+            } else {
+                0.16
             },
         );
         let paused_since = format_timestamp_ms(q_state.since_ms);
@@ -279,11 +290,13 @@ impl Render for QuarantineBanner {
             div()
                 .id("quarantine-open-reset")
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
-                .min_h(min_h)
-                .px(theme.space_3())
-                .rounded(theme.radius_sm())
+                .gap(px(6.0))
+                .min_h(px(36.0))
+                .px(px(14.0))
+                .rounded_full()
                 .bg(c.warning)
                 .text_color(c.bg_app)
                 .text_size(theme.font_size_caption())
@@ -292,6 +305,7 @@ impl Render for QuarantineBanner {
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.open_confirm_reset(cx);
                 }))
+                .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.bg_app))
                 .child(if self.resetting {
                     "Resetting…"
                 } else {
@@ -302,25 +316,29 @@ impl Render for QuarantineBanner {
             div()
                 .id("quarantine-sync-reindex")
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
-                .min_h(min_h)
-                .px(theme.space_3())
-                .rounded(theme.radius_sm())
-                .bg(c.bg_elevated)
+                .gap(px(6.0))
+                .min_h(px(36.0))
+                .px(px(14.0))
+                .rounded_full()
+                .bg(theme.floating_pill_bg())
                 .border_1()
-                .border_color(c.border_prominent)
+                .border_color(hairline)
                 .text_color(c.text_primary)
                 .text_size(theme.font_size_caption())
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.sync_and_reindex(cx);
                 }))
+                .child(catmos_icon(CatmosIcon::RefreshCw, 13.0, c.text_primary))
                 .child(if self.reindexing {
                     "Syncing…"
                 } else {
-                    "Sync & reindex history"
+                    "Sync & reindex"
                 })
                 .into_any_element()
         };
@@ -332,11 +350,10 @@ impl Render for QuarantineBanner {
             .gap(theme.space_2())
             .w_full()
             .px(theme.space_4())
-            .py(theme.space_3())
+            .py(px(10.0))
             .bg(warn_bg)
-            .border_l_4()
             .border_b_1()
-            .border_color(c.warning)
+            .border_color(hairline)
             .child(
                 div()
                     .flex()
@@ -349,46 +366,84 @@ impl Render for QuarantineBanner {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_fine())
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
                             .child(
                                 div()
-                                    .text_size(theme.font_size_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text_primary)
-                                    .child("Conversation paused"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded_full()
+                                    .bg(warn_badge_bg)
+                                    .child(catmos_icon(CatmosIcon::ShieldAlert, 16.0, c.warning)),
                             )
                             .child(
                                 div()
-                                    .text_size(theme.font_size_caption())
-                                    .text_color(c.text_secondary)
-                                    .child(if self.caller_is_admin {
-                                        reason_copy
-                                    } else {
-                                        "Ask a group admin to reset encryption, or re-sync your local history."
-                                    }),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(theme.space_2())
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child("Conversation paused"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("quarantine-toggle-details")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c.accent_text)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                        this.toggle_details(cx);
+                                                    }))
+                                                    .child(catmos_icon(
+                                                        CatmosIcon::Info,
+                                                        12.0,
+                                                        c.accent_text,
+                                                    ))
+                                                    .child(if self.details_expanded {
+                                                        "Hide details"
+                                                    } else {
+                                                        "Details"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(if self.caller_is_admin {
+                                                reason_copy
+                                            } else {
+                                                "Ask a group admin to reset encryption, or re-sync your local history."
+                                            }),
+                                    ),
                             ),
                     )
                     .child(action_control),
-            )
-            .child(
-                div()
-                    .id("quarantine-toggle-details")
-                    .flex()
-                    .items_center()
-                    .min_h(min_h)
-                    .text_size(theme.font_size_caption())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.accent_text)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_details(cx);
-                    }))
-                    .child(if self.details_expanded {
-                        "Hide technical details"
-                    } else {
-                        "Technical details"
-                    }),
             );
 
         if self.details_expanded {
@@ -410,10 +465,10 @@ impl Render for QuarantineBanner {
                     .flex_col()
                     .gap(theme.space_1())
                     .p(theme.space_3())
-                    .rounded(theme.radius_sm())
-                    .bg(c.bg_surface)
+                    .rounded_xl()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
                     .text_size(theme.font_size_caption())
                     .child(
                         div()
@@ -438,14 +493,18 @@ impl Render for QuarantineBanner {
         if let Some(err) = self.error.clone() {
             banner = banner.child(
                 div()
-                    .p(theme.space_2())
-                    .rounded(theme.radius_sm())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .px(theme.space_3())
+                    .py(theme.space_2())
+                    .rounded_xl()
                     .bg(c.danger_bg)
-                    .border_1()
-                    .border_color(c.danger)
                     .text_size(theme.font_size_caption())
                     .text_color(c.danger)
-                    .child(err),
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
+                    .child(div().flex_1().child(err)),
             );
         }
 
@@ -456,17 +515,26 @@ impl Render for QuarantineBanner {
                     .flex()
                     .flex_col()
                     .gap(theme.space_3())
-                    .p(theme.space_3())
-                    .rounded(theme.radius_md())
-                    .bg(c.bg_elevated)
+                    .p(theme.space_4())
+                    .rounded_xl()
+                    .bg(theme.frosted_card_bg())
                     .border_1()
-                    .border_color(c.border_prominent)
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
                     .child(
                         div()
-                            .text_size(theme.font_size_body())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text_primary)
-                            .child("Reset this conversation?"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .child(catmos_icon(CatmosIcon::AlertTriangle, 16.0, c.warning))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_body())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Reset this conversation?"),
+                            ),
                     )
                     .child(
                         div()
@@ -488,15 +556,16 @@ impl Render for QuarantineBanner {
                                     .items_center()
                                     .justify_center()
                                     .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
-                                    .bg(c.bg_container_high)
+                                    .px(theme.space_4())
+                                    .rounded_full()
+                                    .bg(theme.floating_pill_bg())
                                     .border_1()
-                                    .border_color(c.border_subtle)
+                                    .border_color(hairline)
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_primary)
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.cancel_confirm_reset(cx);
                                     }))
@@ -509,8 +578,8 @@ impl Render for QuarantineBanner {
                                     .items_center()
                                     .justify_center()
                                     .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
+                                    .px(theme.space_4())
+                                    .rounded_full()
                                     .bg(c.accent)
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -597,6 +666,11 @@ impl ChatHeaderView {
         ui.update(cx, |u, cx| u.toggle_inspector(cx));
     }
 
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| u.toggle_sidebar(cx));
+    }
+
     fn sync_selected_conversation(&mut self, cx: &mut Context<Self>) {
         let stores = AppStores::global(cx).clone();
         let selected = stores.conversations.read(cx).selected().cloned();
@@ -655,9 +729,20 @@ impl Render for ChatHeaderView {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
         let stores = AppStores::global(cx);
         let selected = stores.conversations.read(cx).selected().cloned();
-        let inspector_open = stores.ui.read(cx).inspector_open;
+        let (sidebar_open, inspector_open) = {
+            let ui = stores.ui.read(cx);
+            (ui.sidebar_open, ui.inspector_open)
+        };
+        let left_padding = if !sidebar_open && cfg!(target_os = "macos") {
+            px(80.0)
+        } else {
+            theme.space_4()
+        };
 
         let Some(convo) = selected else {
             return div()
@@ -665,16 +750,60 @@ impl Render for ChatHeaderView {
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(theme.space_2())
                 .w_full()
-                .min_h(min_h)
-                .px(theme.space_4())
-                .py(theme.space_3())
-                .bg(c.bg_surface)
+                .h(px(52.0))
+                .flex_shrink_0()
+                .pl(left_padding)
+                .pr(theme.space_4())
+                .bg(theme.glass_header_bg())
                 .border_b_1()
-                .border_color(c.border_subtle)
-                .text_size(theme.font_size_body())
-                .text_color(c.text_secondary)
-                .child("Select a conversation to begin")
+                .border_color(hairline)
+                .when(!sidebar_open, |el| {
+                    el.child(
+                        div()
+                            .id("chat-header-sidebar-toggle")
+                            .group("chat-header-sidebar-toggle-empty-grp")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(min_h)
+                            .h(min_h)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.toggle_sidebar(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .group_hover("chat-header-sidebar-toggle-empty-grp", move |s| {
+                                        s.bg(hover_bg)
+                                    })
+                                    .child(catmos_icon(
+                                        CatmosIcon::PanelLeft,
+                                        17.0,
+                                        c.text_secondary,
+                                    )),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("chat-header-empty-drag")
+                        .window_control_area(WindowControlArea::Drag)
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .h_full()
+                        .text_size(theme.font_size_body())
+                        .text_color(c.text_secondary)
+                        .child("Select a conversation to begin"),
+                )
                 .into_any_element();
         };
 
@@ -708,9 +837,9 @@ impl Render for ChatHeaderView {
         let shield_bg = with_alpha(
             c.encryption_shield,
             if theme.resolved_scheme.is_dark() {
-                0.18
+                0.15
             } else {
-                0.12
+                0.10
             },
         );
         let seed = peer.unwrap_or(&convo.id);
@@ -721,33 +850,67 @@ impl Render for ChatHeaderView {
             .flex()
             .flex_col()
             .w_full()
-            .bg(c.bg_surface)
+            .flex_shrink_0()
             .font_family(theme.primary_font_family())
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .gap(theme.space_3())
                     .w_full()
-                    .px(theme.space_4())
-                    .py(theme.space_3())
+                    .h(px(52.0))
+                    .pl(left_padding)
+                    .pr(theme.space_3())
+                    .bg(theme.glass_header_bg())
                     .border_b_1()
-                    .border_color(c.border_subtle)
+                    .border_color(hairline)
+                    .when(!sidebar_open, |el| {
+                        el.child(
+                            div()
+                                .id("chat-header-sidebar-toggle")
+                                .group("chat-header-sidebar-toggle-grp")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .w(min_h)
+                                .h(min_h)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.toggle_sidebar(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .group_hover("chat-header-sidebar-toggle-grp", move |s| {
+                                            s.bg(hover_bg)
+                                        })
+                                        .child(catmos_icon(
+                                            CatmosIcon::PanelLeft,
+                                            17.0,
+                                            c.text_secondary,
+                                        )),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_3())
+                            .gap(px(10.0))
                             .min_w_0()
-                            .flex_1()
                             .child(render_avatar_badge(
                                 avatar_img,
                                 &title,
                                 seed,
-                                theme.tokens.control.avatar.md,
+                                theme.tokens.control.avatar.sm,
                                 &theme,
                             ))
                             .child(
@@ -755,12 +918,13 @@ impl Render for ChatHeaderView {
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
-                                    .gap(theme.space_fine())
+                                    .gap(px(1.0))
                                     .child(
                                         div()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(theme.font_size_title())
+                                            .text_ellipsis()
+                                            .text_size(px(15.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(title),
@@ -769,11 +933,21 @@ impl Render for ChatHeaderView {
                                         div()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(theme.font_size_caption())
+                                            .text_ellipsis()
+                                            .text_size(px(11.5))
                                             .text_color(c.text_secondary)
                                             .child(subtitle),
                                     ),
                             ),
+                    )
+                    // Window drag spacer in the open header region
+                    .child(
+                        div()
+                            .id("chat-header-drag-spacer")
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex_1()
+                            .min_w(px(16.0))
+                            .h_full(),
                     )
                     .child(
                         div()
@@ -788,51 +962,59 @@ impl Render for ChatHeaderView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(theme.space_1())
-                                    .px(theme.space_2())
-                                    .py(theme.space_1())
-                                    .rounded(theme.radius_pill())
+                                    .gap(px(5.0))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
                                     .bg(shield_bg)
-                                    .border_1()
-                                    .border_color(c.encryption_shield)
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.encryption_shield)
-                                    .child("E2EE"),
+                                    .child(catmos_icon(
+                                        CatmosIcon::ShieldCheck,
+                                        13.0,
+                                        c.encryption_shield,
+                                    ))
+                                    .child("Encrypted"),
                             )
                             .child(
                                 div()
                                     .id("chat-header-inspector-toggle")
+                                    .group("chat-header-inspector-toggle-grp")
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .min_w(min_h)
-                                    .min_h(min_h)
-                                    .px(theme.space_3())
-                                    .rounded(theme.radius_sm())
-                                    .bg(if inspector_open {
-                                        c.accent_soft
-                                    } else {
-                                        c.bg_container_high
-                                    })
-                                    .border_1()
-                                    .border_color(if inspector_open {
-                                        c.accent
-                                    } else {
-                                        c.border_subtle
-                                    })
-                                    .text_size(theme.font_size_caption())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if inspector_open {
-                                        c.accent_text
-                                    } else {
-                                        c.text_primary
-                                    })
+                                    .w(min_h)
+                                    .h(min_h)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.toggle_inspector(cx);
                                     }))
-                                    .child("Inspector"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .rounded_full()
+                                            .when(inspector_open, |el| el.bg(active_glass))
+                                            .when(!inspector_open, |el| {
+                                                el.group_hover(
+                                                    "chat-header-inspector-toggle-grp",
+                                                    move |s| s.bg(hover_bg),
+                                                )
+                                            })
+                                            .child(catmos_icon(
+                                                CatmosIcon::PanelRight,
+                                                17.0,
+                                                if inspector_open {
+                                                    c.accent_text
+                                                } else {
+                                                    c.text_secondary
+                                                },
+                                            )),
+                                    ),
                             ),
                     ),
             )
@@ -929,10 +1111,15 @@ mod tests {
             banner.update(cx, |b, cx| b.cancel_confirm_reset(cx));
             assert!(!banner.read(cx).is_confirm_open());
 
-            // Inspector toggle updates UiState.
+            // Inspector & Sidebar toggles update UiState.
             assert!(!stores.ui.read(cx).inspector_open);
             header.update(cx, |h, cx| h.toggle_inspector(cx));
             assert!(stores.ui.read(cx).inspector_open);
+
+            assert!(stores.ui.read(cx).sidebar_open);
+            header.update(cx, |h, cx| h.toggle_sidebar(cx));
+            assert!(!stores.ui.read(cx).sidebar_open);
         });
+        visual_cx.refresh().unwrap();
     }
 }
