@@ -1,0 +1,1510 @@
+//! Conversation sidebar (`SidebarView`): search/filter, pinned section, unread
+//! badges, mute indicators, avatars with Catbird-palette initials fallback,
+//! `FollowsOnChat` quick-start list, New Conversation / Settings triggers, and
+//! live WebSocket connection status indicator.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use catbird_mls::client::normalize_account_did;
+use catmos_desktop_core::{Conversation, WsConnectionStatus};
+use gpui::{
+    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_kit::base::input::InputEvent;
+use gpui_kit::component::input::{Input, InputState};
+
+use crate::audio::AudioPlayerController;
+use crate::runtime;
+use crate::state::conversations::{extract_message_preview, refresh_conversations};
+use crate::state::messages::load_conversation_messages;
+use crate::state::profiles::fetch_profiles_if_missing;
+use crate::state::{ActiveModal, AppStores, SettingsTab, ToastKind};
+use crate::theme::CatbirdTheme;
+use crate::views::chat::media_cache::{
+    ChatImageCache, PUBLIC_APPVIEW_URL, format_sidebar_time, render_avatar_badge,
+    validate_avatar_url, with_alpha,
+};
+
+type SelectConversationCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Bluesky follow who is already opted into Catbird Chat (`FollowsOnChat`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowProfile {
+    pub did: String,
+    pub handle: String,
+    pub display_name: Option<String>,
+    pub avatar: Option<String>,
+}
+
+impl FollowProfile {
+    pub fn display_label(&self) -> String {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("@{}", self.handle.trim_start_matches('@')))
+    }
+}
+
+fn normalize_did_key(did: &str) -> String {
+    let bare = did.split('#').next().unwrap_or(did).trim();
+    normalize_account_did(bare).unwrap_or_else(|_| bare.to_string())
+}
+
+/// Resolves the peer DID for a 1:1 DM conversation (excluding the signed-in user).
+pub fn dm_peer_did<'a>(convo: &'a Conversation, own_did: Option<&str>) -> Option<&'a str> {
+    if convo.is_group {
+        return None;
+    }
+    let own_norm = own_did.map(normalize_did_key);
+    convo
+        .members
+        .iter()
+        .find(|m| {
+            let norm = normalize_did_key(m);
+            own_norm.as_deref() != Some(norm.as_str())
+        })
+        .map(String::as_str)
+        .or_else(|| convo.members.first().map(String::as_str))
+}
+
+/// Resolves the human-readable title of a conversation using [`ProfileStore`] for 1:1 DMs.
+pub fn resolve_conversation_title(convo: &Conversation, cx: &App) -> String {
+    let stores = AppStores::global(cx);
+    let own_did = stores.auth.read(cx).current_did();
+    if let Some(peer) = dm_peer_did(convo, own_did) {
+        let label = stores.profiles.read(cx).display_label(peer);
+        if label != peer {
+            return label;
+        }
+    }
+    let trimmed = convo.display_name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some(peer) = dm_peer_did(convo, own_did) {
+        return peer.to_string();
+    }
+    convo.id.clone()
+}
+
+/// Conversation sidebar view hosted in the left pane of the Catmos workspace.
+pub struct SidebarView {
+    search_input: Entity<InputState>,
+    media_cache: ChatImageCache,
+    follows_on_chat: Vec<FollowProfile>,
+    follows_loading: bool,
+    follows_error: Option<String>,
+    follows_loaded_for_did: Option<String>,
+    starting_dm_did: Option<String>,
+    context_menu_convo_id: Option<String>,
+    on_select_conversation: Option<SelectConversationCallback>,
+    _follows_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SidebarView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter conversations…"));
+        let media_cache = ChatImageCache::global_or_init(cx);
+        let stores = AppStores::global(cx).clone();
+
+        let convos_sub = cx.observe(&stores.conversations, |this, _, cx| {
+            this.queue_member_profiles(cx);
+            cx.notify();
+        });
+        let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
+        let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let auth_sub = cx.observe(&stores.auth, |this, _, cx| {
+            this.maybe_load_follows(cx);
+            cx.notify();
+        });
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |_this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    let conversations = AppStores::global(cx).conversations.clone();
+                    conversations.update(cx, |store, cx| store.set_filter_query(query, cx));
+                }
+            },
+        );
+
+        let mut view = Self {
+            search_input,
+            media_cache,
+            follows_on_chat: Vec::new(),
+            follows_loading: false,
+            follows_error: None,
+            follows_loaded_for_did: None,
+            starting_dm_did: None,
+            context_menu_convo_id: None,
+            on_select_conversation: None,
+            _follows_task: None,
+            _subscriptions: vec![convos_sub, prefs_sub, profiles_sub, auth_sub, search_sub],
+        };
+        view.queue_member_profiles(cx);
+        view.maybe_load_follows(cx);
+        view
+    }
+
+    pub fn on_select_conversation(
+        mut self,
+        callback: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_select_conversation = Some(Arc::new(callback));
+        self
+    }
+
+    pub fn set_filter_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(query, window, cx);
+        });
+        let conversations = AppStores::global(cx).conversations.clone();
+        conversations.update(cx, |store, cx| {
+            store.set_filter_query(query.to_string(), cx)
+        });
+        cx.notify();
+    }
+
+    pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_filter_query("", window, cx);
+    }
+
+    pub fn set_follows_on_chat_for_test(
+        &mut self,
+        follows: Vec<FollowProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        self._follows_task = None;
+        self.follows_loaded_for_did = AppStores::global(cx)
+            .auth
+            .read(cx)
+            .current_did()
+            .map(ToOwned::to_owned);
+        self.follows_on_chat = follows;
+        self.follows_loading = false;
+        self.follows_error = None;
+        cx.notify();
+    }
+
+    pub fn follows_loaded_for_did(&self) -> Option<&str> {
+        self.follows_loaded_for_did.as_deref()
+    }
+
+    pub fn follows_on_chat(&self) -> &[FollowProfile] {
+        &self.follows_on_chat
+    }
+
+    /// Returns `(pinned, unpinned)` conversations after applying the active search filter.
+    pub fn visible_conversations(&self, cx: &App) -> (Vec<Conversation>, Vec<Conversation>) {
+        let stores = AppStores::global(cx);
+        let convos = stores.conversations.read(cx);
+        let prefs = stores.prefs.read(cx);
+        let profiles = stores.profiles.read(cx);
+        let query = convos.filter_query.trim().to_ascii_lowercase();
+
+        let mut pinned = Vec::new();
+        let mut unpinned = Vec::new();
+
+        for convo in &convos.items {
+            if !query.is_empty() {
+                let title = resolve_conversation_title(convo, cx).to_ascii_lowercase();
+                let preview = convo
+                    .last_message
+                    .as_deref()
+                    .map(|s| extract_message_preview(Some(s)).to_ascii_lowercase())
+                    .unwrap_or_default();
+                let member_match = convo.members.iter().any(|did| {
+                    let norm = normalize_did_key(did);
+                    if norm.to_ascii_lowercase().contains(&query) {
+                        return true;
+                    }
+                    if let Some(p) = profiles.get(&norm) {
+                        if p.handle.to_ascii_lowercase().contains(&query) {
+                            return true;
+                        }
+                        if p.display_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if !title.contains(&query) && !preview.contains(&query) && !member_match {
+                    continue;
+                }
+            }
+
+            if prefs.is_pinned(&convo.id) {
+                pinned.push(convo.clone());
+            } else {
+                unpinned.push(convo.clone());
+            }
+        }
+
+        (pinned, unpinned)
+    }
+
+    /// Quick-start follows filtered by the current query and excluding users who already
+    /// have an active 1:1 DM with the current account.
+    pub fn quick_start_follows(&self, cx: &App) -> Vec<FollowProfile> {
+        let stores = AppStores::global(cx);
+        let convos = stores.conversations.read(cx);
+        let own_did = stores.auth.read(cx).current_did();
+        let query = convos.filter_query.trim().to_ascii_lowercase();
+
+        let existing_dm_peers: HashSet<String> = convos
+            .items
+            .iter()
+            .filter_map(|c| dm_peer_did(c, own_did))
+            .map(normalize_did_key)
+            .collect();
+
+        self.follows_on_chat
+            .iter()
+            .filter(|f| {
+                let norm = normalize_did_key(&f.did);
+                if existing_dm_peers.contains(&norm) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                f.handle.to_ascii_lowercase().contains(&query)
+                    || f.display_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn select_conversation(
+        &mut self,
+        conversation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stores = AppStores::global(cx).clone();
+        let previous = stores.conversations.read(cx).selected_id.clone();
+        if previous.as_deref() != Some(conversation_id.as_str())
+            && let Some(audio) = cx.try_global::<AudioPlayerController>()
+        {
+            audio.evict_on_conversation_switch();
+        }
+
+        stores.conversations.update(cx, |store, cx| {
+            store.select(Some(conversation_id.clone()), cx);
+        });
+        load_conversation_messages(conversation_id.clone(), cx);
+
+        // Pull quarantine state for the newly selected conversation (handles pre-existing state).
+        let engine = stores.engine.clone();
+        let quarantine_entity = stores.quarantine.clone();
+        let cid_for_q = conversation_id.clone();
+        let q_task = runtime::spawn(
+            cx,
+            async move { engine.get_quarantine_state(cid_for_q).await },
+        );
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(state)) = q_task.await {
+                cx.update(|cx| {
+                    quarantine_entity.update(cx, |q, cx| match state {
+                        Some(view) => q.set_quarantine(conversation_id.clone(), view, cx),
+                        None => q.clear_quarantine(&conversation_id, cx),
+                    });
+                });
+            }
+        })
+        .detach();
+
+        if let Some(cb) = self.on_select_conversation.clone() {
+            let cid = stores
+                .conversations
+                .read(cx)
+                .selected_id
+                .clone()
+                .unwrap_or_default();
+            if !cid.is_empty() {
+                cb(cid, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pin(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        let prefs = AppStores::global(cx).prefs.clone();
+        prefs.update(cx, |p, cx| {
+            p.toggle_pin(conversation_id, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        let prefs = AppStores::global(cx).prefs.clone();
+        prefs.update(cx, |p, cx| {
+            p.toggle_mute(conversation_id, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn open_new_conversation(&mut self, cx: &mut Context<Self>) {
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| u.open_modal(ActiveModal::NewConversation, cx));
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let ui = AppStores::global(cx).ui.clone();
+        ui.update(cx, |u, cx| {
+            u.open_modal(ActiveModal::Settings(SettingsTab::Appearance), cx)
+        });
+    }
+
+    pub fn start_dm_with_follow(
+        &mut self,
+        follow: FollowProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stores = AppStores::global(cx).clone();
+        let own_did = stores.auth.read(cx).current_did();
+        let target_norm = normalize_did_key(&follow.did);
+
+        // Reuse existing 1:1 DM if present.
+        if let Some(existing) = stores
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .find(|c| dm_peer_did(c, own_did).is_some_and(|p| normalize_did_key(p) == target_norm))
+            .map(|c| c.id.clone())
+        {
+            self.select_conversation(existing, window, cx);
+            return;
+        }
+
+        if self.starting_dm_did.is_some() {
+            return;
+        }
+        self.starting_dm_did = Some(follow.did.clone());
+        cx.notify();
+
+        let engine = stores.engine.clone();
+        let label = follow.display_label();
+        let target_did = follow.did.clone();
+        let task = runtime::spawn(cx, async move {
+            engine.create_group(label, vec![target_did], None).await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.starting_dm_did = None;
+                    match result {
+                        Ok(Ok(convo)) => {
+                            let new_id = convo.id.clone();
+                            let conversations = AppStores::global(cx).conversations.clone();
+                            conversations.update(cx, |store, cx| {
+                                let mut items = store.items.clone();
+                                items.push(convo);
+                                store.set_conversations(items, cx);
+                            });
+                            view.select_conversation(new_id, window, cx);
+                            refresh_conversations(cx);
+                        }
+                        Ok(Err(err)) => {
+                            let ui = AppStores::global(cx).ui.clone();
+                            ui.update(cx, |u, cx| {
+                                u.push_toast(
+                                    format!("Could not start conversation: {err}"),
+                                    ToastKind::Error,
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(join_err) => {
+                            let ui = AppStores::global(cx).ui.clone();
+                            ui.update(cx, |u, cx| {
+                                u.push_toast(
+                                    format!("Start conversation cancelled: {join_err}"),
+                                    ToastKind::Error,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_load_follows(&mut self, cx: &mut Context<Self>) {
+        let stores = AppStores::global(cx).clone();
+        let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+            return;
+        };
+        self.follows_loaded_for_did = Some(did.clone());
+        self.follows_loading = true;
+        self.follows_error = None;
+        cx.notify();
+
+        let engine = stores.engine.clone();
+        let task = runtime::spawn(cx, async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let encoded_actor: String =
+                url::form_urlencoded::byte_serialize(did.as_bytes()).collect();
+            let url = format!(
+                "{PUBLIC_APPVIEW_URL}/xrpc/app.bsky.graph.getFollows?actor={encoded_actor}&limit=50"
+            );
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("Could not load follows: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("Follows lookup failed (HTTP {})", resp.status()));
+            }
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid follows payload: {e}"))?;
+            let mut follows: Vec<FollowProfile> = json
+                .get("follows")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let did = item.get("did")?.as_str()?.trim();
+                    if did.is_empty() {
+                        return None;
+                    }
+                    let handle = item
+                        .get("handle")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(did);
+                    let display_name = item
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let avatar = item
+                        .get("avatar")
+                        .and_then(|v| v.as_str())
+                        .and_then(validate_avatar_url);
+                    Some(FollowProfile {
+                        did: did.to_string(),
+                        handle: handle.to_string(),
+                        display_name,
+                        avatar,
+                    })
+                })
+                .collect();
+
+            if follows.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let all_dids: Vec<String> = follows.iter().map(|f| f.did.clone()).collect();
+            let statuses = engine.check_opt_in_status(all_dids).await?;
+            let opted_in: HashSet<String> = statuses
+                .into_iter()
+                .filter(|s| s.opted_in)
+                .map(|s| normalize_did_key(&s.did))
+                .collect();
+
+            follows.retain(|f| opted_in.contains(&normalize_did_key(&f.did)));
+            Ok::<_, String>(follows)
+        });
+
+        self._follows_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.follows_loading = false;
+                match outcome {
+                    Ok(Ok(list)) => {
+                        view.follows_on_chat = list;
+                        view.follows_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        view.follows_error = Some(err);
+                    }
+                    Err(_) => {
+                        view.follows_error = None;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn maybe_load_follows(&mut self, cx: &mut Context<Self>) {
+        let current_did = AppStores::global(cx)
+            .auth
+            .read(cx)
+            .current_did()
+            .map(ToOwned::to_owned);
+        if current_did.is_none() {
+            self.follows_loaded_for_did = None;
+            self.follows_on_chat.clear();
+            self.follows_error = None;
+            self.follows_loading = false;
+            self._follows_task = None;
+            return;
+        }
+        if current_did != self.follows_loaded_for_did {
+            self.trigger_load_follows(cx);
+        }
+    }
+
+    fn queue_member_profiles(&mut self, cx: &mut Context<Self>) {
+        let stores = AppStores::global(cx);
+        if !stores.auth.read(cx).is_authenticated() {
+            return;
+        }
+        let dids: Vec<String> = stores
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .flat_map(|c| c.members.iter().cloned())
+            .collect();
+        if !dids.is_empty() {
+            fetch_profiles_if_missing(dids, cx);
+        }
+    }
+
+    fn ensure_avatar_loaded(&self, url: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw) = url else {
+            return;
+        };
+        let Some(safe_url) = validate_avatar_url(raw) else {
+            return;
+        };
+        if !self.media_cache.claim_avatar_fetch(&safe_url) {
+            return;
+        }
+        let cache = self.media_cache.clone();
+        let url_for_fetch = safe_url.clone();
+        let task = runtime::spawn(cx, async move {
+            cache.fetch_and_decode_avatar(&url_for_fetch).await
+        });
+        let cache_store = self.media_cache.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = cx.update(|window, cx| {
+                match outcome {
+                    Ok(Ok((img, bytes))) => {
+                        let evicted = cache_store.insert_avatar(safe_url, img, bytes);
+                        for prev in evicted {
+                            let _ = window.drop_image(prev);
+                        }
+                    }
+                    _ => {
+                        cache_store.mark_avatar_failed(safe_url);
+                    }
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+        })
+        .detach();
+    }
+
+    fn render_conversation_row(
+        &self,
+        convo: &Conversation,
+        is_selected: bool,
+        is_pinned: bool,
+        is_muted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let stores = AppStores::global(cx);
+        let own_did = stores.auth.read(cx).current_did();
+        let title = resolve_conversation_title(convo, cx);
+        let peer = dm_peer_did(convo, own_did);
+        let avatar_url = peer
+            .and_then(|did| stores.profiles.read(cx).get(did))
+            .and_then(|p| p.avatar.clone());
+        self.ensure_avatar_loaded(avatar_url.as_deref(), window, cx);
+        let avatar_img = avatar_url
+            .as_deref()
+            .and_then(validate_avatar_url)
+            .and_then(|u| self.media_cache.get_avatar(&u));
+
+        let time_label = convo
+            .last_message_at
+            .as_deref()
+            .map(format_sidebar_time)
+            .unwrap_or_default();
+        let preview = convo
+            .last_message
+            .as_deref()
+            .map(|s| extract_message_preview(Some(s)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if convo.is_group {
+                    format!("{} members", convo.members.len())
+                } else {
+                    "Encrypted conversation".to_string()
+                }
+            });
+
+        let row_bg = if is_selected {
+            c.accent_soft
+        } else {
+            c.bg_surface
+        };
+        let row_border = if is_selected {
+            c.accent
+        } else {
+            with_alpha(c.border_subtle, 0.0)
+        };
+        let seed = peer.unwrap_or(&convo.id);
+        let convo_id_select = convo.id.clone();
+        let convo_id_ctx = convo.id.clone();
+        let convo_id_pin = convo.id.clone();
+        let convo_id_mute = convo.id.clone();
+        let convo_id_ctx_pin = convo.id.clone();
+        let convo_id_ctx_mute = convo.id.clone();
+        let show_ctx_actions = self.context_menu_convo_id.as_deref() == Some(convo.id.as_str());
+        let unread_count = convo.unread_count;
+        let unread_text = if unread_count > 99 {
+            "99+".to_string()
+        } else {
+            unread_count.to_string()
+        };
+
+        div()
+            .id(SharedString::from(format!("sidebar-convo-{}", convo.id)))
+            .flex()
+            .flex_col()
+            .gap(theme.space_1())
+            .w_full()
+            .min_h(theme.min_hit_target())
+            .px(theme.space_3())
+            .py(theme.space_2())
+            .rounded(theme.radius_md())
+            .bg(row_bg)
+            .border_1()
+            .border_color(row_border)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.context_menu_convo_id = None;
+                this.select_conversation(convo_id_select.clone(), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _ev, _w, cx| {
+                    if this.context_menu_convo_id.as_deref() == Some(convo_id_ctx.as_str()) {
+                        this.context_menu_convo_id = None;
+                    } else {
+                        this.context_menu_convo_id = Some(convo_id_ctx.clone());
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_3())
+                    .w_full()
+                    .child(render_avatar_badge(
+                        avatar_img,
+                        &title,
+                        seed,
+                        theme.tokens.control.avatar.md,
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_fine())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme.space_2())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(if unread_count > 0 || is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(c.text_primary)
+                                            .child(title),
+                                    )
+                                    .when(!time_label.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(theme.font_size_caption())
+                                                .text_color(c.text_secondary)
+                                                .child(time_label),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme.space_2())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(preview),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(theme.space_1())
+                                            .when(is_pinned, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sidebar-unpin-{}",
+                                                            convo.id
+                                                        )))
+                                                        .px(theme.space_1())
+                                                        .py(theme.space_fine())
+                                                        .rounded(theme.radius_xs())
+                                                        .bg(c.bg_container_high)
+                                                        .text_size(theme.font_size_caption())
+                                                        .text_color(c.accent_text)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_pin(&convo_id_pin, cx);
+                                                            },
+                                                        ))
+                                                        .child("Pin"),
+                                                )
+                                            })
+                                            .when(is_muted, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sidebar-unmute-{}",
+                                                            convo.id
+                                                        )))
+                                                        .px(theme.space_1())
+                                                        .py(theme.space_fine())
+                                                        .rounded(theme.radius_xs())
+                                                        .bg(c.bg_container_high)
+                                                        .text_size(theme.font_size_caption())
+                                                        .text_color(c.text_secondary)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_mute(
+                                                                    &convo_id_mute,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Muted"),
+                                                )
+                                            })
+                                            .when(unread_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(theme.space_2())
+                                                        .py(theme.space_fine())
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(if is_muted {
+                                                            c.bg_container_high
+                                                        } else {
+                                                            c.accent
+                                                        })
+                                                        .text_color(if is_muted {
+                                                            c.text_secondary
+                                                        } else {
+                                                            c.on_accent
+                                                        })
+                                                        .text_size(theme.font_size_caption())
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(unread_text),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .when(show_ctx_actions, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(theme.space_2())
+                        .pt(theme.space_1())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sidebar-ctx-pin-{}", convo.id)))
+                                .px(theme.space_2())
+                                .py(theme.space_1())
+                                .rounded(theme.radius_xs())
+                                .bg(c.bg_container_high)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_pin(&convo_id_ctx_pin, cx);
+                                    this.context_menu_convo_id = None;
+                                }))
+                                .child(if is_pinned { "Unpin" } else { "Pin" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sidebar-ctx-mute-{}", convo.id)))
+                                .px(theme.space_2())
+                                .py(theme.space_1())
+                                .rounded(theme.radius_xs())
+                                .bg(c.bg_container_high)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_mute(&convo_id_ctx_mute, cx);
+                                    this.context_menu_convo_id = None;
+                                }))
+                                .child(if is_muted { "Unmute" } else { "Mute" }),
+                        ),
+                )
+            })
+    }
+
+    fn render_connection_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx);
+        let c = theme.colors;
+        let status = AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .connection_status
+            .clone();
+
+        let (dot_color, label) = match status {
+            WsConnectionStatus::Connected => (c.success, "Live encrypted stream".to_string()),
+            WsConnectionStatus::Connecting => (c.warning, "Connecting…".to_string()),
+            WsConnectionStatus::Reconnecting {
+                attempt,
+                retry_in_secs,
+            } => (
+                c.warning,
+                format!("Reconnecting (#{attempt}, {retry_in_secs}s)…"),
+            ),
+            WsConnectionStatus::RateLimited { retry_in_secs } => {
+                (c.danger, format!("Rate limited ({retry_in_secs}s)"))
+            }
+            WsConnectionStatus::Disconnected => (c.text_secondary, "Offline".to_string()),
+        };
+
+        div()
+            .id("sidebar-connection-status")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(theme.space_2())
+            .w_full()
+            .px(theme.space_4())
+            .py(theme.space_2())
+            .border_t_1()
+            .border_color(c.border_subtle)
+            .bg(c.bg_surface)
+            .child(
+                div()
+                    .w(theme.space_2())
+                    .h(theme.space_2())
+                    .rounded(theme.radius_pill())
+                    .bg(dot_color),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child(label),
+            )
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+
+        let stores = AppStores::global(cx).clone();
+        let selected_id = stores.conversations.read(cx).selected_id.clone();
+        let loading = stores.conversations.read(cx).loading;
+        let error = stores.conversations.read(cx).error.clone();
+        let filter_active = !stores.conversations.read(cx).filter_query.trim().is_empty();
+        let (pinned, unpinned) = self.visible_conversations(cx);
+        let quick_follows = self.quick_start_follows(cx);
+
+        let mut list_content = div()
+            .id("sidebar-scroll-region")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(theme.space_1())
+            .px(theme.space_2())
+            .py(theme.space_2());
+
+        if let Some(err) = error {
+            list_content = list_content.child(
+                div()
+                    .p(theme.space_3())
+                    .rounded(theme.radius_sm())
+                    .bg(c.danger_bg)
+                    .border_1()
+                    .border_color(c.danger)
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.danger)
+                    .child(err),
+            );
+        }
+
+        if !pinned.is_empty() {
+            list_content = list_content.child(
+                div()
+                    .px(theme.space_2())
+                    .pt(theme.space_1())
+                    .pb(theme.space_fine())
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_secondary)
+                    .child("PINNED"),
+            );
+            for convo in &pinned {
+                let is_selected = selected_id.as_deref() == Some(convo.id.as_str());
+                let is_muted = stores.prefs.read(cx).is_muted(&convo.id);
+                list_content = list_content.child(self.render_conversation_row(
+                    convo,
+                    is_selected,
+                    true,
+                    is_muted,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        if !unpinned.is_empty() {
+            if !pinned.is_empty() {
+                list_content = list_content.child(
+                    div()
+                        .px(theme.space_2())
+                        .pt(theme.space_3())
+                        .pb(theme.space_fine())
+                        .text_size(theme.font_size_caption())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_secondary)
+                        .child("MESSAGES"),
+                );
+            }
+            for convo in &unpinned {
+                let is_selected = selected_id.as_deref() == Some(convo.id.as_str());
+                let is_muted = stores.prefs.read(cx).is_muted(&convo.id);
+                list_content = list_content.child(self.render_conversation_row(
+                    convo,
+                    is_selected,
+                    false,
+                    is_muted,
+                    window,
+                    cx,
+                ));
+            }
+        } else if pinned.is_empty() && !loading {
+            list_content = list_content.child(
+                div()
+                    .px(theme.space_3())
+                    .py(theme.space_6())
+                    .text_size(theme.font_size_caption())
+                    .text_color(c.text_secondary)
+                    .child(if filter_active {
+                        "No conversations match your filter."
+                    } else {
+                        "No encrypted conversations yet. Start a new chat below."
+                    }),
+            );
+        }
+
+        // FollowsOnChat quick-start section
+        if !quick_follows.is_empty() || self.follows_loading || self.follows_error.is_some() {
+            list_content = list_content.child(
+                div()
+                    .px(theme.space_2())
+                    .pt(theme.space_4())
+                    .pb(theme.space_1())
+                    .text_size(theme.font_size_caption())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_secondary)
+                    .child("PEOPLE YOU FOLLOW ON CATBIRD CHAT"),
+            );
+
+            if let Some(err) = self.follows_error.clone() {
+                list_content = list_content.child(
+                    div()
+                        .px(theme.space_2())
+                        .py(theme.space_2())
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child(err),
+                );
+            } else if self.follows_loading && quick_follows.is_empty() {
+                list_content = list_content.child(
+                    div()
+                        .px(theme.space_2())
+                        .py(theme.space_2())
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child("Checking who is on Catbird Chat…"),
+                );
+            } else {
+                for follow in quick_follows.into_iter().take(8) {
+                    self.ensure_avatar_loaded(follow.avatar.as_deref(), window, cx);
+                    let avatar_img = follow
+                        .avatar
+                        .as_deref()
+                        .and_then(validate_avatar_url)
+                        .and_then(|u| self.media_cache.get_avatar(&u));
+                    let label = follow.display_label();
+                    let handle = format!("@{}", follow.handle.trim_start_matches('@'));
+                    let is_starting = self.starting_dm_did.as_deref() == Some(follow.did.as_str());
+                    let follow_for_click = follow.clone();
+
+                    list_content = list_content.child(
+                        div()
+                            .id(SharedString::from(format!("sidebar-follow-{}", follow.did)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_2())
+                            .w_full()
+                            .min_h(min_h)
+                            .px(theme.space_2())
+                            .py(theme.space_1())
+                            .rounded(theme.radius_sm())
+                            .bg(c.bg_surface)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.start_dm_with_follow(follow_for_click.clone(), window, cx);
+                            }))
+                            .child(render_avatar_badge(
+                                avatar_img,
+                                &label,
+                                &follow.did,
+                                theme.tokens.control.avatar.sm,
+                                &theme,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_primary)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(handle),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(theme.space_2())
+                                    .py(theme.space_1())
+                                    .rounded(theme.radius_pill())
+                                    .bg(c.accent_soft)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.accent_text)
+                                    .child(if is_starting { "…" } else { "Chat" }),
+                            ),
+                    );
+                }
+            }
+        }
+
+        div()
+            .id("sidebar-root")
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .bg(c.bg_surface)
+            .border_r_1()
+            .border_color(c.border_subtle)
+            .text_color(c.text_primary)
+            .font_family(theme.primary_font_family())
+            // Top bar: Brand/Title + New Conversation + Settings
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space_2())
+                    .px(theme.space_3())
+                    .py(theme.space_2())
+                    .border_b_1()
+                    .border_color(c.border_subtle)
+                    .child(
+                        div()
+                            .text_size(theme.font_size_title())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text_primary)
+                            .child("Catmos"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_1())
+                            .child(
+                                div()
+                                    .id("sidebar-new-convo")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_w(min_h)
+                                    .min_h(min_h)
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_new_conversation(cx);
+                                    }))
+                                    .child("+ New"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-settings")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_w(min_h)
+                                    .min_h(min_h)
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.bg_container_high)
+                                    .border_1()
+                                    .border_color(c.border_subtle)
+                                    .text_color(c.text_primary)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_settings(cx);
+                                    }))
+                                    .child("Settings"),
+                            ),
+                    ),
+            )
+            // Search filter row
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .px(theme.space_3())
+                    .py(theme.space_2())
+                    .border_b_1()
+                    .border_color(c.border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(theme.tokens.control.height.md))
+                            .child(Input::new(&self.search_input)),
+                    )
+                    .when(filter_active, |el| {
+                        el.child(
+                            div()
+                                .id("sidebar-clear-filter")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_w(min_h)
+                                .min_h(min_h)
+                                .rounded(theme.radius_sm())
+                                .bg(c.bg_container_high)
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.clear_filter(window, cx);
+                                }))
+                                .child("Clear"),
+                        )
+                    }),
+            )
+            // Conversation list + FollowsOnChat
+            .child(list_content)
+            // Live connection indicator footer
+            .child(self.render_connection_footer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_desktop_core::{
+        AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences, ProfileView,
+    };
+    use gpui::{TestAppContext, WindowAppearance};
+
+    struct NoopBrowser;
+    impl BrowserOpener for NoopBrowser {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn sample_convo(
+        id: &str,
+        name: &str,
+        ts: &str,
+        unread: u32,
+        members: Vec<&str>,
+    ) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            group_id: format!("g-{id}"),
+            display_name: name.to_string(),
+            description: None,
+            members: members.into_iter().map(ToOwned::to_owned).collect(),
+            last_message: Some(format!("Hello from {name}")),
+            last_message_at: Some(ts.to_string()),
+            unread_count: unread,
+            is_group: false,
+            avatar_data_url: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn sidebar_filters_pins_mutes_follows_and_connection_status(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.auth.update(cx, |a, cx| {
+                a.set_user(
+                    AuthResponse {
+                        did: "did:plc:self00000000000000000000".to_string(),
+                        handle: "self.bsky.social".to_string(),
+                        display_name: Some("Self".to_string()),
+                        avatar: None,
+                        granted_scopes: vec![],
+                    },
+                    cx,
+                );
+            });
+            stores.prefs.update(cx, |p, cx| {
+                p.set_active_did(Some("did:plc:self00000000000000000000".to_string()), cx);
+            });
+            stores.profiles.update(cx, |p, cx| {
+                p.upsert(
+                    ProfileView {
+                        did: "did:plc:alice0000000000000000000".to_string(),
+                        handle: "alice.bsky.social".to_string(),
+                        display_name: Some("Alice Rivers".to_string()),
+                        avatar: None,
+                    },
+                    cx,
+                );
+            });
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![
+                        sample_convo(
+                            "c1",
+                            "Fallback Alice",
+                            "2026-12-23T10:00:00Z",
+                            0,
+                            vec![
+                                "did:plc:self00000000000000000000",
+                                "did:plc:alice0000000000000000000",
+                            ],
+                        ),
+                        sample_convo(
+                            "c2",
+                            "Design Crew",
+                            "2026-12-23T12:00:00Z",
+                            3,
+                            vec![
+                                "did:plc:self00000000000000000000",
+                                "did:plc:bob000000000000000000000",
+                                "did:plc:carol0000000000000000000",
+                            ],
+                        ),
+                        sample_convo(
+                            "c3",
+                            "Ops Alerts",
+                            "2026-12-23T11:00:00Z",
+                            1,
+                            vec![
+                                "did:plc:self00000000000000000000",
+                                "did:plc:ops000000000000000000000",
+                            ],
+                        ),
+                    ],
+                    cx,
+                );
+                c.set_connection_status(WsConnectionStatus::Connected, cx);
+            });
+            stores
+        });
+
+        let (sidebar, visual_cx) = cx.add_window_view(SidebarView::new);
+
+        visual_cx.update(|window, cx| {
+            // Mounting SidebarView after authentication must trigger FollowsOnChat load immediately.
+            assert_eq!(
+                sidebar.read(cx).follows_loaded_for_did(),
+                Some("did:plc:self00000000000000000000")
+            );
+
+            // Pin c1 and mute c2
+            sidebar.update(cx, |view, cx| {
+                view.toggle_pin("c1", cx);
+                view.toggle_mute("c2", cx);
+                view.set_follows_on_chat_for_test(
+                    vec![
+                        FollowProfile {
+                            did: "did:plc:alice0000000000000000000".to_string(),
+                            handle: "alice.bsky.social".to_string(),
+                            display_name: Some("Alice Rivers".to_string()),
+                            avatar: None,
+                        },
+                        FollowProfile {
+                            did: "did:plc:dave00000000000000000000".to_string(),
+                            handle: "dave.bsky.social".to_string(),
+                            display_name: Some("Dave".to_string()),
+                            avatar: None,
+                        },
+                    ],
+                    cx,
+                );
+            });
+
+            let (pinned, unpinned) = sidebar.read(cx).visible_conversations(cx);
+            assert_eq!(pinned.len(), 1);
+            assert_eq!(pinned[0].id, "c1");
+            assert_eq!(unpinned.len(), 2);
+            assert_eq!(unpinned[0].id, "c2");
+            assert!(stores.prefs.read(cx).is_muted("c2"));
+
+            // Existing DM peer Alice is excluded from quick-start FollowsOnChat; Dave remains.
+            let quick = sidebar.read(cx).quick_start_follows(cx);
+            assert_eq!(quick.len(), 1);
+            assert_eq!(quick[0].handle, "dave.bsky.social");
+
+            // Search filter matches resolved profile display name ("Alice Rivers").
+            sidebar.update(cx, |view, cx| view.set_filter_query("rivers", window, cx));
+            let (pinned_filtered, unpinned_filtered) = sidebar.read(cx).visible_conversations(cx);
+            assert_eq!(pinned_filtered.len(), 1);
+            assert_eq!(pinned_filtered[0].id, "c1");
+            assert!(unpinned_filtered.is_empty());
+
+            // Connection status updates cleanly.
+            stores.conversations.update(cx, |c, cx| {
+                c.set_connection_status(
+                    WsConnectionStatus::Reconnecting {
+                        attempt: 2,
+                        retry_in_secs: 4,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(
+                stores.conversations.read(cx).connection_status,
+                WsConnectionStatus::Reconnecting {
+                    attempt: 2,
+                    retry_in_secs: 4,
+                }
+            );
+
+            // Opening modals via sidebar triggers updates UiState.
+            sidebar.update(cx, |view, cx| view.open_new_conversation(cx));
+            assert_eq!(
+                stores.ui.read(cx).active_modal,
+                ActiveModal::NewConversation
+            );
+            sidebar.update(cx, |view, cx| view.open_settings(cx));
+            assert_eq!(
+                stores.ui.read(cx).active_modal,
+                ActiveModal::Settings(SettingsTab::Appearance)
+            );
+        });
+    }
+}
