@@ -1047,7 +1047,7 @@ impl MessageListView {
         let key_b64 = attachment.key_b64.clone();
         let iv_b64 = attachment.iv_b64.clone();
         let sha256 = attachment.sha256.clone();
-        let declared_size = Some(attachment.size);
+        let declared_size = Some(attachment.size as u64);
 
         let blob_id_task = blob_id.clone();
         let task = runtime::spawn(cx, async move {
