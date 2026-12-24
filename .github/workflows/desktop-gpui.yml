@@ -14,12 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pinned desktop sibling checkouts (keep aligned with desktop-auth.yml & scripts/qualified-inputs.json).
-  PETREL_REF: 2087fcbac06b77adaadf316750ae376260d2aed0
-  PETREL_CATBIRD_REF: 36e08ff2270b1d47f177c00d418f394f32af70b1
-  CATBIRD_MLS_REF: 8afb4a2f980d34e611ee224a6c44a0a95500c396
-  CATBIRD_ATPROTO_REF: 7d447c5e792f75066d8cc602fbc031d3709d6be0
-  LABYRINTH_REF: 7ad95a9377639fdf16d98b5523077114d1b0b8d3
+  # The sibling commits (PETREL_REF and the rest) are not written here. The
+  # `Load pinned sibling commits` step reads them from scripts/qualified-inputs.json.
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
   LIBOPUS_NO_PKG: '1'
   RUST_TOOLCHAIN: '1.100.0'
@@ -58,6 +54,10 @@ jobs:
         with:
           path: catmos
           persist-credentials: false
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned desktop >> "$GITHUB_ENV"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
