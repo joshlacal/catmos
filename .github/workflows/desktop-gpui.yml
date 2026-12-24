@@ -182,10 +182,26 @@ jobs:
       - name: Package desktop installers (${{ matrix.formats }})
         working-directory: catmos
         run: |
-          cargo packager \
-            --config crates/catmos-gpui/Packager.toml \
-            --formats "${{ matrix.formats }}" \
-            --release
+          package() {
+            cargo packager \
+              --config crates/catmos-gpui/Packager.toml \
+              --formats "${{ matrix.formats }}" \
+              --release
+          }
+          if [ "${{ matrix.id }}" != linux ]; then
+            package
+            exit
+          fi
+          # cargo-packager 0.11.8 caches AppImage's AppRun without execute
+          # permission for other users, and appimagetool now refuses to package
+          # that. The first run fills the cache; fix the mode and run it again.
+          apprun="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/AppRun-x86_64"
+          if ! package; then
+            [ -f "$apprun" ]
+            chmod a+rx "$apprun"
+            rm -rf target/packager/.cargo-packager/appimage
+            package
+          fi
 
       - name: Audit macOS hardened entitlements
         if: matrix.id == 'macos'
