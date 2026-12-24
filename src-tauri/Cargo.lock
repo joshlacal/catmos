@@ -849,6 +849,7 @@ dependencies = [
  "linux-keyutils-keyring-store",
  "multibase",
  "p256 0.13.2",
+ "p256 0.14.0",
  "petrel",
  "petrel-api",
  "petrel-catbird",

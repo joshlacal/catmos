@@ -61,6 +61,9 @@ multibase = "0.9"
 # Spawns Petrel's Swift OAuth server and client assertion backend for the opt-in sign-in test.
 petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 p256 = { version = "0.13", features = ["ecdsa"] }
+# catbird-mls/tests/support/native_archive_auth.rs (compiled into this crate by
+# src/lib.rs) signs Spaces credentials with the 0.14 curve types under this name.
+p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
 serde_ipld_dagcbor = "0.6"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
