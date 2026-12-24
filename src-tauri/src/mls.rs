@@ -18,9 +18,9 @@ use base64::Engine as _;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
     account_did_hash_hex, invite_link, normalize_account_did, parse_invite_link_url,
-    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, CreateInviteLinkInput,
-    DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo,
-    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    CatbirdMlsClient, CatbirdMlsClientConfig, CreateInviteLinkInput, DeviceRevocationReport,
+    InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo, JoinRequestInfo,
+    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
     MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
     OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
     PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
@@ -2479,57 +2479,6 @@ impl TauriMlsManager {
         Ok(records)
     }
 
-    pub fn get_circle_owner_state(
-        &self,
-        did: &str,
-        circle_id: &str,
-    ) -> Result<Option<CircleOwnerStateDto>, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .get_circle_owner_state(circle_id)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn put_circle_owner_state(
-        &self,
-        did: &str,
-        state_dto: CircleOwnerStateDto,
-        swap_record_cid: Option<String>,
-    ) -> Result<String, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .put_circle_owner_state(state_dto, swap_record_cid)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn merge_circle_owner_state(
-        &self,
-        did: &str,
-        update: CircleOwnerStateDto,
-    ) -> Result<CircleOwnerStateDto, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .merge_circle_owner_state(update)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn clear_circle_acl_tombstone(
-        &self,
-        did: &str,
-        circle_id: &str,
-        member_did: &str,
-    ) -> Result<Option<CircleOwnerStateDto>, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .clear_circle_acl_tombstone(circle_id, member_did)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn list_circle_owner_states(&self, did: &str) -> Result<Vec<CircleOwnerStateDto>, String> {
-        let client = self.open_or_get_client(did)?;
-        client.list_circle_owner_states().map_err(|e| e.to_string())
-    }
-
     pub fn replenish_key_packages(&self, did: &str, count: u32) -> Result<u32, String> {
         let client = self.open_or_get_client(did)?;
         client
@@ -3848,9 +3797,9 @@ mod tests {
     }
 
     #[test]
-    fn read_state_and_circle_owner_state_roundtrip_via_space() {
+    fn read_state_roundtrip_via_space() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let did = "did:plc:catmosreadcircleaaaaaaaa";
+        let did = "did:plc:catmosreadstateaaaaaaaaa";
         let live_tx = FaultableLiveTransport::new(did);
         let mgr = TauriMlsManager::new_with_live_transport_for_testing(
             tmp.path().to_path_buf(),
@@ -3883,58 +3832,6 @@ mod tests {
         assert_eq!(listed_reads.len(), 1);
         assert_eq!(listed_reads[0].conversation_id, convo_id);
         assert_eq!(listed_reads[0].read_through_seq, 5);
-
-        let circle_id = "01982b6e-a100-7000-8000-000000000001";
-        let removed_did = "did:plc:removedaaaaaaaaaaaaaaaaa";
-        let initial_circle = CircleOwnerStateDto {
-            circle_id: circle_id.to_string(),
-            space_uri: format!("at:space://{did}/{circle_id}"),
-            current_key_version: 1,
-            joined_at_version_json: serde_json::json!({
-                "did:plc:aliceaaaaaaaaaaaaaaaaaaa": 1
-            })
-            .to_string(),
-            pending_ops_json: serde_json::json!({
-                format!("__acl__:{removed_did}"): "aclRemovePending:rotated"
-            })
-            .to_string(),
-            updated_at: "2026-11-14T12:00:00Z".to_string(),
-            record_cid: None,
-        };
-        let cid1 = mgr
-            .put_circle_owner_state(did, initial_circle.clone(), None)
-            .expect("put circle owner state");
-        assert!(!cid1.is_empty());
-
-        let fetched = mgr
-            .get_circle_owner_state(did, circle_id)
-            .expect("get circle owner state")
-            .expect("circle owner state present");
-        assert_eq!(fetched.current_key_version, 1);
-
-        let merged = mgr
-            .merge_circle_owner_state(
-                did,
-                CircleOwnerStateDto {
-                    current_key_version: 2,
-                    ..fetched
-                },
-            )
-            .expect("merge circle owner state");
-        assert_eq!(merged.current_key_version, 2);
-        assert!(merged.pending_ops_json.contains("__acl__:"));
-
-        let cleared = mgr
-            .clear_circle_acl_tombstone(did, circle_id, removed_did)
-            .expect("clear ACL tombstone")
-            .expect("circle state after clear");
-        assert!(!cleared.pending_ops_json.contains("__acl__:"));
-
-        let listed_circles = mgr
-            .list_circle_owner_states(did)
-            .expect("list circle owner states");
-        assert_eq!(listed_circles.len(), 1);
-        assert_eq!(listed_circles[0].circle_id, circle_id);
     }
 
     #[test]
