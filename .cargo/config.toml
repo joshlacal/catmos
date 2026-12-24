@@ -1,0 +1,4 @@
+# SQLCipher links vcpkg's static OpenSSL on Windows, which calls user32 functions
+# without naming the library.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=user32.lib"]
