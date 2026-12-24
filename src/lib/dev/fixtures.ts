@@ -1126,23 +1126,6 @@ export function createDemoWorkerFactory(
 			return next;
 		},
 		listReadStates: async () => Array.from(readStates.values()),
-		getCircleOwnerState: async () => null,
-		putCircleOwnerState: async () => 'bafyreidemocircle',
-		mergeCircleOwnerState: async (update: { circle_id: string; name?: string | null }) => ({
-			circle_id: update.circle_id,
-			name: update.name ?? 'Circle',
-			member_dids: [],
-			acl_tombstone_dids: [],
-			updated_at: new Date().toISOString()
-		}),
-		clearCircleAclTombstone: async (circleId: string) => ({
-			circle_id: circleId,
-			name: 'Circle',
-			member_dids: [],
-			acl_tombstone_dids: [],
-			updated_at: new Date().toISOString()
-		}),
-		listCircleOwnerStates: async () => [],
 		listDirectRequests: async () => [],
 		acceptDirectRequest: async () => {},
 		declineDirectRequest: async () => {},

@@ -6,6 +6,7 @@
 //! their target message (`foldReactionRows`), hides control rows and previews them in plain
 //! language. Raw JSON never reaches the screen.
 
+use catbird_mls::client::chat_wire;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -29,6 +30,32 @@ pub struct ControlDisplay {
 }
 
 pub const GROUP_SETTINGS_PREVIEW: &str = "Group settings updated";
+
+/// Fixed wording for the few system rows that are a status rather than something a person wrote:
+/// a history backup change and the engine's stand-ins for a missing message. The conditions match
+/// the ones the engine applies before it acts on a backup change. Everything else typed as a
+/// system message is its sender's own text.
+fn system_status_line(payload: &Map<String, Value>) -> Option<&'static str> {
+    let flag = |key: &str| payload.get(key).and_then(Value::as_bool);
+    if payload.get("backupPolicy").and_then(Value::as_i64) == Some(1)
+        && flag("noBackup") == Some(true)
+    {
+        if let Some(enabled) = flag("historyBackupChange") {
+            return Some(if enabled {
+                "History backup turned on"
+            } else {
+                "History backup turned off"
+            });
+        }
+    }
+    match payload.get("text").and_then(Value::as_str)? {
+        chat_wire::UNDECRYPTABLE_MESSAGE_NOTICE => {
+            Some("This message couldn't be decrypted on this device")
+        }
+        chat_wire::UNAVAILABLE_MESSAGE_NOTICE => Some("This message is no longer available"),
+        _ => None,
+    }
+}
 
 pub fn reacted_preview(emoji: &str) -> String {
     format!("Reacted {emoji} to a message")
@@ -66,9 +93,9 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
     })
 }
 
-/// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed, system
-/// line): the caller keeps its normal projection. Mirrors `classifyPayload` in TS: a payload with
-/// its own `text`/`content`/`embed` is content whatever its `messageType`.
+/// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed): the
+/// caller keeps its normal projection. Mirrors `classifyPayload` in TS: apart from the fixed event
+/// lines, a payload with its own `text`/`content`/`embed` is content whatever its `messageType`.
 pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> {
     let trimmed = plaintext_json.trim();
     if !trimmed.starts_with('{') {
@@ -100,6 +127,15 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
             content: GROUP_SETTINGS_PREVIEW.to_string(),
             reaction: None,
         });
+    }
+    if message_type == "system" {
+        if let Some(line) = system_status_line(payload) {
+            return Some(ControlDisplay {
+                message_type: "event",
+                content: line.to_string(),
+                reaction: None,
+            });
+        }
     }
     let has_body = non_empty_str(payload.get("text")).is_some()
         || non_empty_str(payload.get("content")).is_some()

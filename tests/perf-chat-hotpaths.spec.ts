@@ -85,7 +85,7 @@ function legacyComputeRenderedRows(list: Message[]) {
 	if (total === 0) return [];
 
 	const canCluster = (a: Message, b: Message) => {
-		if (a.messageType === 'system' || b.messageType === 'system') return false;
+		if (a.messageType === 'event' || b.messageType === 'event') return false;
 		if (!a.senderDid || !b.senderDid || !isSameAccountDid(a.senderDid, b.senderDid)) return false;
 		if (!isSameCalendarDay(a.timestamp, b.timestamp)) return false;
 		const timeA = Date.parse(a.timestamp);

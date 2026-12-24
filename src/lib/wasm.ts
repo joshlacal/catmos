@@ -3833,25 +3833,6 @@ export interface ReadStateView {
 	updated_at?: string;
 }
 
-export interface CircleOwnerStateView {
-	circle_id: string;
-	name: string;
-	description?: string | null;
-	member_dids: string[];
-	acl_tombstone_dids?: string[];
-	updated_at: string;
-	record_cid?: string | null;
-}
-
-export interface CircleOwnerStateMergeUpdate {
-	circle_id: string;
-	name?: string | null;
-	description?: string | null;
-	add_member_dids?: string[];
-	remove_member_dids?: string[];
-	updated_at?: string | null;
-}
-
 export async function isLabyrinthDevicePendingApproval(did: string): Promise<boolean> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_is_device_pending_approval', { did });
@@ -3985,64 +3966,6 @@ export async function listReadStates(did: string): Promise<ReadStateView[]> {
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.listReadStates()) as ReadStateView[];
-}
-
-export async function getCircleOwnerState(
-	did: string,
-	circleId: string
-): Promise<CircleOwnerStateView | null> {
-	if (isTauri) {
-		return tauriInvoke('get_circle_owner_state', { did, circleId });
-	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.getCircleOwnerState(circleId)) as CircleOwnerStateView | null;
-}
-
-export async function putCircleOwnerState(
-	did: string,
-	state: CircleOwnerStateView,
-	swapRecordCid?: string | null
-): Promise<string> {
-	if (isTauri) {
-		return tauriInvoke('put_circle_owner_state', {
-			did,
-			state,
-			swapRecordCid: swapRecordCid ?? null
-		});
-	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return w.putCircleOwnerState(state, swapRecordCid ?? null);
-}
-
-export async function mergeCircleOwnerState(
-	did: string,
-	update: CircleOwnerStateMergeUpdate
-): Promise<CircleOwnerStateView> {
-	if (isTauri) {
-		return tauriInvoke('merge_circle_owner_state', { did, update });
-	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.mergeCircleOwnerState(update)) as CircleOwnerStateView;
-}
-
-export async function clearCircleAclTombstone(
-	did: string,
-	circleId: string,
-	memberDid: string
-): Promise<CircleOwnerStateView> {
-	if (isTauri) {
-		return tauriInvoke('clear_circle_acl_tombstone', { did, circleId, memberDid });
-	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.clearCircleAclTombstone(circleId, memberDid)) as CircleOwnerStateView;
-}
-
-export async function listCircleOwnerStates(did: string): Promise<CircleOwnerStateView[]> {
-	if (isTauri) {
-		return tauriInvoke('list_circle_owner_states', { did });
-	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.listCircleOwnerStates()) as CircleOwnerStateView[];
 }
 
 // ---------------------------------------------------------------------------

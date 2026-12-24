@@ -11,7 +11,6 @@
 import {
 	classifyPayload,
 	controlPayloadPreview,
-	GROUP_SETTINGS_PREVIEW,
 	type ReactionPayload
 } from './chat-payload.ts';
 
@@ -215,12 +214,14 @@ function num(d: Record<string, unknown>, ...names: string[]): number {
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
 	try {
 		const parsed = JSON.parse(plaintextJson) as Record<string, unknown>;
-		const messageType =
+		const rawType =
 			typeof parsed.messageType === 'string'
 				? parsed.messageType
 				: typeof parsed.type === 'string'
 					? parsed.type
 					: 'text';
+		// Only the fixed lines below are events; any other text belongs to the person who sent it.
+		const messageType = rawType === 'system' || rawType === 'event' ? 'text' : rawType;
 		const kind = classifyPayload(parsed);
 		if (kind.kind === 'reaction') {
 			const preview = controlPayloadPreview(plaintextJson);
@@ -231,9 +232,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			};
 		}
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
-		if (kind.kind === 'groupSettings') {
-			return { messageType: 'event', content: GROUP_SETTINGS_PREVIEW };
-		}
+		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
 		const content =
 			typeof parsed.text === 'string'
