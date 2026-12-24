@@ -34,8 +34,21 @@ export type {
 	QuarantineExitTag,
 	QuarantineEnteredEvent,
 	QuarantineClearedEvent,
-	QuarantineState
+	QuarantineState,
+	InviteLinkMode,
+	ParsedInviteLink,
+	CreateInviteLinkInput,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	RedeemInviteLinkOutcome,
+	JoinRequestInfo,
+	OwnJoinRequestInfo,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
+	InviteLinksUpdatedEvent,
+	JoinRequestsUpdatedEvent
 } from './tauri.ts';
+import { createReplenishGate } from './key-package-replenish.ts';
 
 import type {
 	Conversation,
@@ -49,7 +62,17 @@ import type {
 	SearchResult,
 	SearchHit,
 	OptInStatus,
-	GroupMetadataView
+	GroupMetadataView,
+	ParsedInviteLink,
+	CreateInviteLinkInput,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	JoinRequestInfo,
+	OwnJoinRequestInfo,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
+	InviteLinksUpdatedEvent,
+	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 
 import { wrap, proxy, type Remote } from 'comlink';
@@ -59,13 +82,26 @@ import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
 	loadOrCreateDbKeyHex,
-	loadOrCreateWrappedSecretBytes
+	loadOrCreateWrappedSecretBytes,
+	purgeBrowserOAuthIdb
 } from './webcrypto-keystore.ts';
 import {
+	decodeBase64Bytes,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_WAVEFORM_SEND_SAMPLES,
+	normalizeWaveform,
+	sanitizeRasterImageMime
+} from './message-embed.ts';
+import {
 	assertCanRevokeLabyrinthDevice,
+	CHAT_DATA_GENERATION,
+	clearChatDataGenerationForDid,
 	evaluateSpacesGateForUi,
+	getChatDataGenerationForDid,
+	isUnsupportedDataGenerationError,
 	REQUIRED_LABYRINTH_OAUTH_SCOPES,
 	isMlsOptedInForDid,
+	setChatDataGenerationForDid,
 	setMlsOptedInForDid
 } from './labyrinth-ui.ts';
 import {
@@ -77,6 +113,9 @@ import {
 	type ChatEnrollment
 } from './stores/enrollment.ts';
 import { setWelcomeDone } from './onboarding.ts';
+import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
+import { requestStoragePersistence } from './storage-persistence.ts';
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -138,6 +177,10 @@ export function __getWorkerStateForTests(): {
 
 function terminateWorkerInstance(): void {
 	_lastWarmSendAuthMs = 0;
+	_restoreAuthOnNextOpen = false;
+	_lastClientOpenResetLocalState = false;
+	_openUnifiedClientDid = null;
+	_openUnifiedClientWorker = null;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -150,6 +193,54 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	cancelDeviceRecordRetry();
+}
+
+/**
+ * Set after a wasm trap or generation-mismatch teardown replaced the worker: the replacement
+ * worker has no OAuth session loaded, so the next worker auth/open call restores it first
+ * (a page reload does the same via `tryRestoreSession`).
+ */
+let _restoreAuthOnNextOpen = false;
+
+/** Set when the most recent `openUnifiedClient` automatically wiped a pre-cutover OPFS DB. */
+let _lastClientOpenResetLocalState = false;
+
+/** Set when an auto-reset opened a blank DB under the old device ID and cleanup has not finished yet. */
+let _pendingGenerationResetDid: string | null = null;
+
+/** Fast-path cache for the currently open unified browser client on `_worker`. */
+let _openUnifiedClientDid: string | null = null;
+let _openUnifiedClientWorker: Remote<WorkerApi> | null = null;
+
+async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
+	if (!_restoreAuthOnNextOpen) return;
+	if (typeof w.oauthRestoreSession === 'function') {
+		await w.oauthRestoreSession(getBrowserOAuthConfig());
+	}
+	_restoreAuthOnNextOpen = false;
+}
+
+/**
+ * A Rust panic leaves the wasm instance poisoned (`unreachable` on every later call), so
+ * retrying on it can never succeed. Drop the worker; the next call gets a fresh instance.
+ * Returns true when `err` was a trap and the worker was reset.
+ */
+export function resetWorkerAfterWasmTrap(err: unknown): boolean {
+	if (isTauri || !isWasmTrap(err)) return false;
+	console.warn('[catmos] wasm trap; restarting the encryption worker:', err);
+	if (_replenishInterval) {
+		clearInterval(_replenishInterval);
+		_replenishInterval = null;
+	}
+	_replenishGate.reset();
+	terminateWorkerInstance();
+	_restoreAuthOnNextOpen = true;
+	return true;
+}
+
+/** Test-only: whether the next client open will restore OAuth on a fresh worker first. */
+export function __restoreAuthOnNextOpenForTests(): boolean {
+	return _restoreAuthOnNextOpen;
 }
 
 function getWorker(): Remote<WorkerApi> {
@@ -398,6 +489,16 @@ async function listDirectoryEntries(
 	return out;
 }
 
+function isNotFoundOpfsError(err: unknown): boolean {
+	if (!err) return false;
+	if (typeof err === 'object') {
+		const name = (err as { name?: unknown }).name;
+		if (name === 'NotFoundError') return true;
+	}
+	const msg = err instanceof Error ? err.message : String(err);
+	return /notfounderror|not found|does not exist|no such file/i.test(msg);
+}
+
 /**
  * Purge an account's SQLite database files from OPFS (both direct files and
  * `sqlite-wasm-vfs` `.opfs-sahpool/.opaque` pool slots matching `<didHash>.db`),
@@ -405,6 +506,9 @@ async function listDirectoryEntries(
  *
  * Must be called AFTER `terminateWorkerInstance()` so all `SyncAccessHandle`
  * file locks held by the dedicated Worker have been released.
+ *
+ * Surfaces non-`NotFoundError` erasure failures (`LocalErasureIncomplete`) after
+ * attempting every candidate path (`acf_f2dac9ee`).
  */
 export async function purgeAccountOpfsDatabase(
 	didHash: string,
@@ -425,22 +529,30 @@ export async function purgeAccountOpfsDatabase(
 		) {
 			root = (await navigator.storage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
 		}
-	} catch {
-		return 0;
+	} catch (err) {
+		if (isNotFoundOpfsError(err)) return 0;
+		throw new Error(
+			`LocalErasureIncomplete: failed to open OPFS root during account cleanup: ${
+				err instanceof Error ? err.message : String(err)
+			}`
+		);
 	}
 	if (!root) return 0;
 
 	const legacyBase = did && stripDidFragment(did) ? mlsDbFileNameForDid(did) : null;
 	const suffixes = ['', '-journal', '-wal', '-shm'];
 	let removedCount = 0;
+	const erasureErrors: unknown[] = [];
 
 	const tryRemoveDirect = async (dir: OpfsDirectoryHandleLike, baseName: string) => {
 		for (const suffix of suffixes) {
 			try {
 				await dir.removeEntry(`${baseName}${suffix}`);
 				removedCount += 1;
-			} catch {
-				// Entry not present
+			} catch (err) {
+				if (!isNotFoundOpfsError(err)) {
+					erasureErrors.push(err);
+				}
 			}
 		}
 	};
@@ -456,8 +568,10 @@ export async function purgeAccountOpfsDatabase(
 		if (legacyBase) {
 			await tryRemoveDirect(subDir, legacyBase);
 		}
-	} catch {
-		// No direct `catbird-mls/` directory in OPFS root
+	} catch (err) {
+		if (!isNotFoundOpfsError(err)) {
+			erasureErrors.push(err);
+		}
 	}
 
 	// Inspect `sqlite-wasm-vfs` OpfsSAHPool `.opfs-sahpool/.opaque` slot headers (first 512 bytes)
@@ -471,6 +585,7 @@ export async function purgeAccountOpfsDatabase(
 				if (!handle || handle.kind === 'directory') continue;
 				const fileHandle = handle as OpfsFileHandleLike;
 				if (typeof fileHandle.getFile !== 'function') continue;
+				let matchesAccount = false;
 				try {
 					const file = await fileHandle.getFile();
 					const headerBuf = await file.slice(0, 516).arrayBuffer();
@@ -479,17 +594,38 @@ export async function purgeAccountOpfsDatabase(
 					const nulIdx = headerBytes.indexOf(0);
 					const pathSlice = nulIdx >= 0 ? headerBytes.subarray(0, nulIdx) : headerBytes;
 					const associatedPath = decoder.decode(pathSlice);
-					if (sahPoolHeaderMatchesAccount(associatedPath, normalizedHash, legacyBase)) {
+					matchesAccount = sahPoolHeaderMatchesAccount(associatedPath, normalizedHash, legacyBase);
+				} catch (err) {
+					if (!isNotFoundOpfsError(err)) {
+						erasureErrors.push(err);
+					}
+					continue;
+				}
+				if (matchesAccount) {
+					try {
 						await opaqueDir.removeEntry(slotName);
 						removedCount += 1;
+					} catch (err) {
+						if (!isNotFoundOpfsError(err)) {
+							erasureErrors.push(err);
+						}
 					}
-				} catch {
-					// Slot busy or concurrently removed
 				}
 			}
-		} catch {
-			// Pool directory not initialized yet
+		} catch (err) {
+			if (!isNotFoundOpfsError(err)) {
+				erasureErrors.push(err);
+			}
 		}
+	}
+
+	if (erasureErrors.length > 0) {
+		const first = erasureErrors[0];
+		throw new Error(
+			`LocalErasureIncomplete: failed to erase ${erasureErrors.length} OPFS storage entry(s): ${
+				first instanceof Error ? first.message : String(first)
+			}`
+		);
 	}
 
 	return removedCount;
@@ -549,6 +685,10 @@ export async function initWasm(did?: string): Promise<void> {
 			_workerDid = resolvedDid;
 		} catch (err) {
 			terminateWorkerInstance();
+			if (isUnsupportedDataGenerationError(err)) {
+				// The replacement worker starts without an OAuth session; restore it before probing/enrolling.
+				_restoreAuthOnNextOpen = true;
+			}
 			throw err;
 		}
 	})();
@@ -715,6 +855,7 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 	if (!saved) return 'unknown';
 	try {
 		const w = getWorker();
+		await ensureWorkerAuthRestored(w);
 		const resp = await w.oauthPdsExchange(
 			saved.did,
 			'GET',
@@ -779,6 +920,7 @@ export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthSt
 	}
 	const w = getWorker();
 	const signedIn = await w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig());
+	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
@@ -949,7 +1091,7 @@ export async function submitPreparedRequest(
 	const nsid = pathWithoutQuery.startsWith('/xrpc/')
 		? pathWithoutQuery.slice('/xrpc/'.length)
 		: '';
-	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.labyrinth.');
+	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
 
 	if (!isDirectChatDs) {
 		const w = getWorker();
@@ -1042,6 +1184,7 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 	try {
 		const w = getWorker();
 		const signedIn = await w.oauthRestoreSession(getBrowserOAuthConfig());
+		_restoreAuthOnNextOpen = false;
 		if (!signedIn) {
 			clearBrowserAuth();
 			return null;
@@ -1075,7 +1218,8 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 		} finally {
 			terminateWorkerInstance();
 		}
-		throw error;
+		// The worker is already gone; just keep raw wasm trap text away from the UI.
+		throw isWasmTrap(error) ? new Error(humanizeWasmError(error)) : error;
 	}
 }
 
@@ -1136,68 +1280,88 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	}
 
 	const activeDid = stripDidFragment(readBrowserAuth()?.did ?? _workerDid ?? '');
+	const sanitizedDid = activeDid ? sanitizeDid(activeDid) : undefined;
 
 	// Clear key package replenishment interval before tearing down Worker
 	if (_replenishInterval) {
 		clearInterval(_replenishInterval);
 		_replenishInterval = null;
 	}
+	_replenishGate.reset();
 
-	// Best-effort bounded device retirement + upstream OAuth token revocation BEFORE wiping local keys & OPFS DB
+	// Best-effort bounded device retirement + independent OAuth revocation BEFORE wiping local keys & OPFS DB.
+	// Unconditionally purge `catmos-oauth-v1` (+ legacy credentials) in `finally` after worker termination
+	// so neither a timed-out `retireCurrentDevice` (`acf_385072e2`) nor a queued worker task (`acf_6f82c856`)
+	// can ever leave a restorable browser OAuth session.
 	try {
-		const w = _worker ?? (activeDid ? getWorker() : null);
-		if (w) {
-			await withBoundedTimeout(
-				(async () => {
-					try {
-						await w.stopBackgroundTasks();
-					} catch {
-						// Ignore timer stop warning
-					}
-					try {
-						await w.retireCurrentDevice();
-					} catch (e) {
-						console.warn('[catmos] retireCurrentDevice skipped or failed during logout:', e);
-					}
-					if (activeDid && typeof w.oauthLogout === 'function') {
+		try {
+			const w = _worker ?? (activeDid ? getWorker() : null);
+			if (w) {
+				await withBoundedTimeout(
+					(async () => {
 						try {
-							await w.oauthLogout(activeDid, getBrowserOAuthConfig());
-						} catch (e) {
-							console.warn('[catmos] oauthLogout warning during logout:', e);
+							await w.stopBackgroundTasks();
+						} catch {
+							// Ignore timer stop warning
 						}
-					}
-					try {
-						await w.clearContentRootKey();
-					} catch {
-						// Ignore root key clear warning
-					}
-					try {
-						await w.clearAuth();
-					} catch {
-						// Ignore auth clear warning
-					}
-					try {
-						await w.closeUnifiedClient();
-					} catch {
-						// Ignore close warning
-					}
-				})(),
-				retireTimeoutMs
-			);
+						try {
+							await w.retireCurrentDevice();
+						} catch (e) {
+							console.warn('[catmos] retireCurrentDevice skipped or failed during logout:', e);
+						}
+					})(),
+					retireTimeoutMs
+				);
+
+				if (activeDid && typeof w.oauthLogout === 'function') {
+					await withBoundedTimeout(
+						(async () => {
+							try {
+								await w.oauthLogout(activeDid, getBrowserOAuthConfig());
+							} catch (e) {
+								console.warn('[catmos] oauthLogout warning during logout:', e);
+							}
+						})(),
+						retireTimeoutMs
+					);
+				}
+
+				await withBoundedTimeout(
+					(async () => {
+						try {
+							await w.clearContentRootKey();
+						} catch {
+							// Ignore root key clear warning
+						}
+						try {
+							await w.clearAuth();
+						} catch {
+							// Ignore auth clear warning
+						}
+						try {
+							await w.closeUnifiedClient();
+						} catch {
+							// Ignore close warning
+						}
+					})(),
+					Math.min(retireTimeoutMs, 1_000)
+				);
+			}
+		} finally {
+			terminateWorkerInstance();
+			clearBrowserAuth();
+			if (typeof sessionStorage !== 'undefined') {
+				clearPendingOAuthLogin();
+			}
 		}
 	} finally {
-		terminateWorkerInstance();
-	}
-
-	clearBrowserAuth();
-	if (typeof sessionStorage !== 'undefined') {
-		clearPendingOAuthLogin();
+		await purgeBrowserOAuthIdb(sanitizedDid);
 	}
 
 	if (activeDid) {
 		const didHash = await accountDidHashHex(activeDid);
 		wipeBrowserDeviceId(didHash);
-		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(activeDid));
+		await deleteAccountKeyStoreEntries(didHash, sanitizedDid);
 		await purgeAccountOpfsDatabase(didHash, activeDid, options?.opfsRootProvider);
 	}
 }
@@ -1207,6 +1371,7 @@ export async function deleteAccountData(
 	options?: AccountCleanupOptions
 ): Promise<void> {
 	const targetDid = stripDidFragment(did ?? readBrowserAuth()?.did ?? _workerDid ?? '');
+	const sanitizedTargetDid = targetDid ? sanitizeDid(targetDid) : undefined;
 	const timeoutMs = options?.retireTimeoutMs ?? 5_000;
 
 	if (isTauri) {
@@ -1214,6 +1379,7 @@ export async function deleteAccountData(
 		await tauriInvoke('delete_account_data', targetDid ? { did: targetDid } : undefined);
 		if (targetDid) {
 			setMlsOptedInForDid(targetDid, false);
+			clearChatDataGenerationForDid(targetDid);
 		}
 		return;
 	}
@@ -1265,22 +1431,28 @@ export async function deleteAccountData(
 		}
 	}
 
-	if (_replenishInterval) {
-		clearInterval(_replenishInterval);
-		_replenishInterval = null;
-	}
-	terminateWorkerInstance();
+	try {
+		if (_replenishInterval) {
+			clearInterval(_replenishInterval);
+			_replenishInterval = null;
+		}
+		_replenishGate.reset();
+		terminateWorkerInstance();
 
-	forgetChatEnrollment(targetDid);
-	clearBrowserAuth();
-	if (typeof sessionStorage !== 'undefined') {
-		clearPendingOAuthLogin();
+		forgetChatEnrollment(targetDid);
+		clearBrowserAuth();
+		if (typeof sessionStorage !== 'undefined') {
+			clearPendingOAuthLogin();
+		}
+	} finally {
+		await purgeBrowserOAuthIdb(sanitizedTargetDid);
 	}
 
 	if (targetDid) {
+		clearChatDataGenerationForDid(targetDid);
 		const didHash = await accountDidHashHex(targetDid);
 		wipeBrowserDeviceId(didHash);
-		await deleteAccountKeyStoreEntries(didHash, sanitizeDid(targetDid));
+		await deleteAccountKeyStoreEntries(didHash, sanitizedTargetDid);
 		await purgeAccountOpfsDatabase(didHash, targetDid, options?.opfsRootProvider);
 	}
 }
@@ -1291,15 +1463,18 @@ export async function deleteAccountData(
 
 let _replenishInterval: ReturnType<typeof setInterval> | null = null;
 
-/** Replenish MLS key packages if running low. No-op in Tauri (desktop has its own monitor). */
+const _replenishGate = createReplenishGate({
+	run: async () => (await getWorker().replenishKeyPackages()) as number | void
+});
+
+/**
+ * Replenish MLS key packages. No-op in Tauri (desktop has its own monitor). Activation, the
+ * timer and group creation all ask; the gate coalesces them, rests after success, stays quiet
+ * for hours once the service reports a full inventory, and backs off other failures.
+ */
 export async function replenishKeyPackages(): Promise<void> {
 	if (isTauri) return;
-	const w = getWorker();
-	try {
-		await w.replenishKeyPackages();
-	} catch (e) {
-		console.warn('[catmos] key package replenishment failed:', e);
-	}
+	await _replenishGate.request();
 }
 
 /** Start periodic key package replenishment (every 5 minutes). */
@@ -1314,12 +1489,79 @@ function startKeyPackageReplenishment(): void {
 // Conversations
 // ---------------------------------------------------------------------------
 
-export async function getConversations(): Promise<Conversation[]> {
-	if (isTauri) {
-		return tauriInvoke('get_conversations');
+interface DirectRequestRow {
+	request_id: string;
+	conversation_id: string;
+	sender_did: string;
+	recipient_did: string;
+	consent: string;
+	payload_json: string;
+}
+
+export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+	return isTauri
+		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
+		: await getWorker().listDirectRequests() as DirectRequestRow[];
+}
+
+export function projectDirectRequests(items: Conversation[], rows: DirectRequestRow[]): Conversation[] {
+	// The SDK orders request snapshots newest first. A completed older request
+	// must not override the current request for the same conversation.
+	const seen = new Set<string>();
+	const conversations = new Map<string, Conversation>(items.map(item => {
+		if (!item.directRequest) return [item.id, item] as const;
+		const { directRequest: _previous, ...conversation } = item;
+		return [item.id, conversation] as const;
+	}));
+	for (const row of rows) {
+		if (seen.has(row.conversation_id)) continue;
+		seen.add(row.conversation_id);
+		const consent = row.consent === 'incoming_pending' ? 'incomingPending'
+			: row.consent === 'outgoing_pending' ? 'outgoingPending' : row.consent;
+		if (['declined', 'closed', 'expired'].includes(consent)) {
+			conversations.delete(row.conversation_id);
+			continue;
+		}
+		if (consent !== 'incomingPending' && consent !== 'outgoingPending' && consent !== 'openingUnavailable') continue;
+		const outgoing = consent === 'outgoingPending';
+		const conversation = conversations.get(row.conversation_id) ?? {
+			id: row.conversation_id,
+			displayName: outgoing ? row.recipient_did : row.sender_did,
+			members: [row.sender_did, row.recipient_did],
+			unreadCount: outgoing ? 0 : 1,
+			isGroup: false
+		};
+		let preview = '';
+		try {
+			const opening = JSON.parse(row.payload_json);
+			if (typeof opening?.text === 'string') preview = opening.text;
+		} catch {
+			// The opening may be unavailable on this device.
+		}
+		conversations.set(conversation.id, { ...conversation, directRequest: {
+			id: row.request_id, consent, senderDid: row.sender_did, preview
+		} });
 	}
-	const w = getWorker();
-	return w.listConversations() as Promise<Conversation[]>;
+	return [...conversations.values()];
+}
+
+export async function resolveDirectRequest(requestId: string, accept: boolean): Promise<void> {
+	if (isTauri) {
+		return tauriInvoke(accept ? 'accept_direct_request' : 'decline_direct_request', { requestId });
+	}
+	const worker = getWorker();
+	if (accept) await worker.acceptDirectRequest(requestId);
+	else await worker.declineDirectRequest(requestId);
+}
+
+export async function getConversations(sync = true): Promise<Conversation[]> {
+	const [items, requests] = await Promise.all([
+		isTauri
+			? tauriInvoke<Conversation[]>('get_conversations')
+			: (getWorker().listConversations(sync) as Promise<Conversation[]>),
+		listDirectRequests()
+	]);
+	return projectDirectRequests(items, requests);
 }
 
 export async function createGroup(
@@ -1327,13 +1569,16 @@ export async function createGroup(
 	memberDids: string[],
 	description?: string
 ): Promise<Conversation> {
+	let item: Conversation;
 	if (isTauri) {
-		return tauriInvoke('create_group', { name, memberDids, description });
+		item = await tauriInvoke<Conversation>('create_group', { name, memberDids, description });
+	} else {
+		await replenishKeyPackages();
+		item = await getWorker().createConversation(name, memberDids, description) as Conversation;
 	}
-	// Ensure fresh key packages before group creation
-	await replenishKeyPackages();
-	const w = getWorker();
-	return w.createConversation(name, memberDids, description) as Promise<Conversation>;
+	if (name.trim() || memberDids.length !== 1) return item;
+	const items = projectDirectRequests([item], await listDirectRequests());
+	return items.find(conversation => conversation.id === item.id) ?? item;
 }
 
 export async function subscribeConversation(
@@ -1459,26 +1704,101 @@ export async function getMessages(conversationId: string, before?: string, markR
 	return w.getMessages(conversationId, before, markRead) as Promise<Message[]>;
 }
 
-export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment
-): Promise<string> {
-	if (isTauri) {
-		return tauriInvoke('get_image_attachment', {
-			blobId: image.blobId,
-			keyB64: image.keyB64,
-			ivB64: image.ivB64,
-			sha256: image.sha256,
-			contentType: image.contentType
-		});
+export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
+let _activeAttachmentFetches = 0;
+const _attachmentWaiters: Array<{
+	grant: () => void;
+	reject: (reason: unknown) => void;
+	cleanupAbort?: () => void;
+}> = [];
+
+function releaseAttachmentSlot(): void {
+	_activeAttachmentFetches = Math.max(0, _activeAttachmentFetches - 1);
+	while (_attachmentWaiters.length > 0 && _activeAttachmentFetches < MAX_CONCURRENT_ATTACHMENT_FETCHES) {
+		const next = _attachmentWaiters.shift()!;
+		next.cleanupAbort?.();
+		_activeAttachmentFetches += 1;
+		next.grant();
 	}
-	const w = getWorker();
-	return w.getImageAttachment(
-		image.blobId,
-		image.keyB64,
-		image.ivB64,
-		image.sha256,
-		image.contentType
-	) as Promise<string>;
+}
+
+export async function withAttachmentFetchSlot<T>(
+	fn: () => Promise<T>,
+	signal?: AbortSignal
+): Promise<T> {
+	if (signal?.aborted) {
+		throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+	}
+	if (_activeAttachmentFetches >= MAX_CONCURRENT_ATTACHMENT_FETCHES) {
+		await new Promise<void>((resolve, reject) => {
+			const entry: {
+				grant: () => void;
+				reject: (reason: unknown) => void;
+				cleanupAbort?: () => void;
+			} = { grant: resolve, reject };
+			if (signal) {
+				const onAbort = () => {
+					const idx = _attachmentWaiters.indexOf(entry);
+					if (idx >= 0) {
+						_attachmentWaiters.splice(idx, 1);
+					}
+					reject(signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError'));
+				};
+				signal.addEventListener('abort', onAbort, { once: true });
+				entry.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+			}
+			_attachmentWaiters.push(entry);
+		});
+	} else {
+		_activeAttachmentFetches += 1;
+	}
+	try {
+		if (signal?.aborted) {
+			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+		}
+		return await fn();
+	} finally {
+		releaseAttachmentSlot();
+	}
+}
+
+export async function getImageAttachment(
+	image: import('./tauri').ImageAttachment,
+	signal?: AbortSignal
+): Promise<string> {
+	const declaredSize = Number(image.size ?? 0);
+	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Image attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	return withAttachmentFetchSlot(async () => {
+		if (!isTauri && image.blobId.startsWith('demo:')) {
+			const w = getWorker();
+			return w.getImageAttachment(
+				image.blobId,
+				image.keyB64,
+				image.ivB64,
+				image.sha256,
+				sanitizeRasterImageMime(image.contentType)
+			) as Promise<string>;
+		}
+		const keyBytes = decodeBase64Bytes(image.keyB64);
+		const ivBytes = decodeBase64Bytes(image.ivB64);
+		const bytes = await fetchAndDecryptBlob(
+			image.blobId,
+			keyBytes,
+			ivBytes,
+			image.sha256,
+			declaredSize > 0 ? declaredSize : undefined
+		);
+		if (signal?.aborted) {
+			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+		}
+		const safeMime = sanitizeRasterImageMime(image.contentType);
+		const blob = new Blob([bytes as BlobPart], { type: safeMime });
+		return URL.createObjectURL(blob);
+	}, signal);
 }
 
 export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
@@ -1829,6 +2149,10 @@ export async function reportSpam(
 // against the user's PDS with DPoP-bound OAuth credentials via Petrel.
 // ---------------------------------------------------------------------------
 
+import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+
+export { extractBlockRecordKey };
+
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
@@ -1916,6 +2240,28 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 	return blocked;
 }
 
+/**
+ * Remove all `app.bsky.graph.block` records authored by the authenticated user
+ * whose `subject` matches `targetDid`. Returns the count of deleted records.
+ */
+export async function deleteBlock(targetDid: string): Promise<number> {
+	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
+	if (!cleanTarget) throw new Error('Invalid target DID');
+	if (isTauri) {
+		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+	}
+	const saved = readBrowserAuth();
+	if (!saved) throw new Error('Not authenticated');
+	const w = getWorker();
+	const cfg = getBrowserOAuthConfig();
+	return deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg)
+	);
+}
+
 // ---------------------------------------------------------------------------
 // Voice Messages
 // ---------------------------------------------------------------------------
@@ -1945,13 +2291,14 @@ export async function sendVoice(
 	transcript?: string
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
+	const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 	if (isTauri) {
 		return tauriInvoke('send_voice', {
 			conversationId,
 			audioData: Array.from(audioData),
 			contentType,
 			durationMs,
-			waveform,
+			waveform: boundedWaveform,
 			transcript
 		});
 	}
@@ -1961,7 +2308,7 @@ export async function sendVoice(
 		audioData,
 		contentType,
 		durationMs,
-		waveform,
+		boundedWaveform,
 		transcript
 	) as Promise<Message>;
 }
@@ -1970,26 +2317,51 @@ export async function fetchAndDecryptBlob(
 	blobId: string,
 	key: Uint8Array | number[],
 	iv: Uint8Array | number[],
-	sha256: string
+	sha256: string,
+	declaredSize?: number
 ): Promise<Uint8Array> {
+	const normalizedDeclared =
+		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
+			? Math.trunc(declaredSize)
+			: 0;
+	if (normalizedDeclared > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Attachment exceeds maximum allowed size (${normalizedDeclared} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
 	const keyArr = key instanceof Uint8Array ? Array.from(key) : key;
 	const ivArr = iv instanceof Uint8Array ? Array.from(iv) : iv;
+	let out: Uint8Array;
 	if (isTauri) {
 		const bytes = await tauriInvoke<number[]>('fetch_and_decrypt_blob', {
 			blobId,
 			key: keyArr,
 			iv: ivArr,
-			sha256
+			sha256,
+			declaredSize: normalizedDeclared > 0 ? normalizedDeclared : undefined
 		});
-		return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	} else {
+		const w = getWorker();
+		out = (await w.fetchAndDecryptBlob(
+			blobId,
+			key instanceof Uint8Array ? key : new Uint8Array(key),
+			iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+			sha256,
+			normalizedDeclared
+		)) as Uint8Array;
 	}
-	const w = getWorker();
-	return w.fetchAndDecryptBlob(
-		blobId,
-		key instanceof Uint8Array ? key : new Uint8Array(key),
-		iv instanceof Uint8Array ? iv : new Uint8Array(iv),
-		sha256
-	) as Promise<Uint8Array>;
+	if (out.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+		throw new Error(
+			`Decrypted attachment exceeds maximum allowed size (${out.byteLength} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	if (normalizedDeclared > 0 && out.byteLength > normalizedDeclared) {
+		throw new Error(
+			`Decrypted attachment (${out.byteLength} bytes) exceeds declared size (${normalizedDeclared} bytes)`
+		);
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,11 +2408,96 @@ export async function confirmManualReset(conversationId: string): Promise<void> 
 export interface LabyrinthDeviceMetadataView {
 	device_id: string;
 	device_name?: string;
-	status?: 'active' | 'pending_approval' | 'dormant';
+	status?: 'active' | 'pending_approval' | 'dormant' | 'pds_only' | 'ds_unavailable' | 'revoked';
 	pending_approval?: boolean;
 	is_current?: boolean;
+	/** The name `RegisteredDeviceInfo` (catbird-mls) serializes. */
+	is_current_device?: boolean;
+	/** True when the device is unrecognized locally or present only on the PDS (`P0 S4`). */
+	unrecognized?: boolean;
+	verification_tier?: string | null;
 	last_active_at?: string | null;
 	dormant_at?: string | null;
+}
+
+export interface PasskeyBundleView {
+	virtual_device_id?: string;
+	credential_id: number[];
+	rp_id?: string | null;
+	created_at?: string | null;
+}
+
+export interface OtcInitiatedPairingView {
+	session_id_hex: string;
+	six_digit_code: string;
+	formatted_code: string;
+	expires_at_ms: number;
+	initiator_mlkem768_ek_len: number;
+}
+
+export type OtcPairingPollOutcomeView =
+	| 'WaitingForApproval'
+	| 'Expired'
+	| 'WrongCode'
+	| { Completed: OtcPairingCompletionView }
+	| { status: 'waiting_for_approval' | 'expired' | 'wrong_code' }
+	| { status: 'completed'; completion: OtcPairingCompletionView };
+
+export interface PendingOtcSessionView {
+	session_id_hex: string;
+	initiator_device_key_pubkey: number[];
+	created_at_ms: number;
+	expires_at_ms: number;
+}
+
+export interface PeerRepinProposalView {
+	did: string;
+	previous_seq: number;
+	old_safety_number: string;
+	offered_seq: number;
+	offered_head_hex: string;
+	safety_number: string;
+	eligible_at_ms: number;
+	hold_remaining_ms: number;
+}
+
+export interface WitnessCrossCheckReportView {
+	witness_available: boolean;
+	anomalies_detected: boolean;
+	missing_from_pds_devices: string[];
+	divergent_device_keys: string[];
+	recorded_anomalies: string[];
+}
+
+export interface PartridgeAppHandoffView {
+	partridge_epoch_root: string;
+	sibling_approve_sig: string;
+	sibling_leaf_cert_json: string;
+}
+
+export interface QrRendezvousStartView {
+	channelUrl: string;
+	qrJson: string;
+	expiresIn: number;
+	jkt: string;
+}
+
+export interface QrRendezvousPollView {
+	stage: 'waiting' | 'check_code' | 'completed' | 'oauth_required' | 'expired';
+	checkCode?: string | null;
+	did?: string | null;
+	appHandoff?: PartridgeAppHandoffView | null;
+}
+
+export interface QrRendezvousScannedView {
+	channelUrl: string;
+	checkCode: string;
+	deviceLabel?: string | null;
+	requestedJkt: string;
+}
+
+export interface QrRendezvousConfirmView {
+	channelUrl: string;
 }
 
 export interface LabyrinthBackupStatusView {
@@ -2102,16 +2559,25 @@ export interface OtcPairingCompletionView {
 
 async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<WorkerApi>> {
 	const accountDid = normalizeAccountDid(did);
-	const didHash = await accountDidHashHex(accountDid);
-	const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
 	const savedAuth = readBrowserAuth();
 	if (savedAuth && normalizeAccountDid(savedAuth.did) !== accountDid) {
 		throw new Error('The signed-in account changed before the encrypted chat client opened.');
 	}
+	if (
+		_worker &&
+		_openUnifiedClientWorker === _worker &&
+		_openUnifiedClientDid === accountDid &&
+		!_restoreAuthOnNextOpen
+	) {
+		return _worker;
+	}
+	const didHash = await accountDidHashHex(accountDid);
+	const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
 	const authToken =
 		savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
 	const w = getWorker();
-	await w.openUnifiedClient({
+	await ensureWorkerAuthRestored(w);
+	const openResult = await w.openUnifiedClient({
 		accountDid,
 		deviceId: getOrCreateBrowserDeviceId(didHash),
 		homeDsDid: HOME_DS_DID,
@@ -2121,6 +2587,16 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 		authToken,
 		oauthConfig: getBrowserOAuthConfig()
 	});
+	_lastClientOpenResetLocalState = Boolean(
+		(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
+	);
+	if (!_lastClientOpenResetLocalState && _worker === w) {
+		_openUnifiedClientDid = accountDid;
+		_openUnifiedClientWorker = w;
+	} else {
+		_openUnifiedClientDid = null;
+		_openUnifiedClientWorker = null;
+	}
 	return w;
 }
 
@@ -2143,19 +2619,47 @@ export async function enableMlsAndEnroll(
 	if (!gate.eligible) {
 		throw new Error(gate.message);
 	}
-	setMlsOptedInForDid(accountDid, true);
 	cancelDeviceRecordRetry();
+	// Sign-out moves the epoch on and clears the marker before it retires and wipes this
+	// device; an enrollment that finishes after that must not write the marker back.
+	const epoch = getEnrollmentEpoch();
+	const signedOutSince = (): boolean => getEnrollmentEpoch() !== epoch;
 	try {
-		const w = await ensureUnifiedBrowserClientOpen(accountDid);
+		const assertStillSignedIn = (): void => {
+			if (signedOutSince()) throw new StaleEnrollmentError();
+		};
+		let w: Remote<WorkerApi>;
+		try {
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		} catch (openErr) {
+			if (!isUnsupportedDataGenerationError(openErr)) throw openErr;
+			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		}
+		if (_lastClientOpenResetLocalState || _pendingGenerationResetDid === accountDid) {
+			_pendingGenerationResetDid = accountDid;
+			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
+			w = await ensureUnifiedBrowserClientOpen(accountDid);
+		}
 		await w.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
+		if (signedOutSince()) throw new StaleEnrollmentError();
+		// The marker means "enrolled on this browser", and a set marker skips enrollment on the
+		// next load. Write it only once enrollment has succeeded: a tab closed mid-enrollment
+		// must leave it unset so the next load enrolls again (enrollDevice resumes a half-done
+		// attempt: it adopts a device the chat service already holds and finishes its records).
+		setMlsOptedInForDid(accountDid, true);
+		setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 		startKeyPackageReplenishment();
 		await w.startBackgroundTasks(30_000);
 		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
 	} catch (err) {
+		if (signedOutSince()) throw err;
 		// The chat service already holds this device: dropping the opt-in would strand it there
 		// with no PDS record, and phone approval would keep failing. Keep it and keep retrying.
 		if (await deviceRecordPending(accountDid)) {
 			console.warn('[catmos] device record write failed; retrying in the background:', err);
+			// Set before scheduling: the retry gives up when the marker is unset.
+			setMlsOptedInForDid(accountDid, true);
 			scheduleDeviceRecordRetry(accountDid, Boolean(pdsSupportsSpaces), plainScopes, 0);
 			throw new DeviceRecordPendingError();
 		}
@@ -2288,6 +2792,22 @@ const _enrollmentFlights = new Map<string, { epoch: number; promise: Promise<Cha
 /** Last scopes each DID signed in with, so a retry can re-run enrollment. */
 const _enrollmentScopes = new Map<string, string[]>();
 
+/**
+ * Resolves once every in-flight enrollment has settled, or after `timeoutMs`.
+ * Call before reloading the document so a reload does not cut enrollment short
+ * (the next load would then have to enroll again).
+ */
+export async function settleChatEnrollmentFlights(timeoutMs: number): Promise<void> {
+	const flights = [..._enrollmentFlights.values()].map((f) => f.promise);
+	if (flights.length === 0) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs);
+	});
+	await Promise.race([Promise.allSettled(flights), timeout]);
+	clearTimeout(timer);
+}
+
 class StaleEnrollmentError extends Error {
 	constructor() {
 		super('enrollment superseded by sign-out');
@@ -2310,7 +2830,9 @@ function forgetChatEnrollment(did: string): void {
 	cancelDeviceRecordRetry();
 	_enrollmentFlights.clear();
 	if (did) {
-		_enrollmentScopes.delete(normalizeOrSelf(did));
+		const normalized = normalizeOrSelf(did);
+		_enrollmentScopes.delete(normalized);
+		if (_pendingGenerationResetDid === normalized) _pendingGenerationResetDid = null;
 		setMlsOptedInForDid(did, false);
 		setWelcomeDone(did, false);
 	}
@@ -2319,16 +2841,40 @@ function forgetChatEnrollment(did: string): void {
 
 /** Publishes `next` unless the store was reset (sign-out) or moved to another DID meanwhile. */
 function publishEnrollment(next: ChatEnrollment): ChatEnrollment {
-	if (getChatEnrollment().did === next.did) setChatEnrollment(next);
-	return next;
+	const normalized = scopeRefusalAsSignInAgain(next);
+	if (getChatEnrollment().did === normalized.did) setChatEnrollment(normalized);
+	return normalized;
+}
+
+/**
+ * An `error` whose message is the core's scope refusal is really "sign in again": republish it
+ * as `blocked_scopes`, whichever call produced it, so the raw refusal never reaches a screen.
+ */
+export function scopeRefusalAsSignInAgain(next: ChatEnrollment): ChatEnrollment {
+	if (next.state !== 'error' || !isScopeRefusal(next.message)) return next;
+	return {
+		did: next.did,
+		state: 'blocked_scopes',
+		message: SCOPE_REFUSAL_MESSAGE,
+		missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
+	};
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return err instanceof Error && err.message ? err.message : String(err);
+	return isWasmTrap(err)
+		? humanizeWasmError(err)
+		: userFacingError(err, 'We could not finish setting up Catbird Chat. Try again.');
 }
 
-const NEEDS_RESTORE_MESSAGE =
-	'Catbird Chat found an encrypted backup for this account. Restore it with your recovery code or approve this device from another one.';
+/** Another device can approve this one. */
+const NEEDS_APPROVAL_MESSAGE =
+	'Catbird Chat is set up on another of your devices. Approve this one from there, or unlock your backup with your recovery code.';
+/**
+ * No other device can approve this one. The browser cannot tell from here whether a backup exists,
+ * so the message covers both: unlock it if there is one, start over if there never was.
+ */
+const NEEDS_UNLOCK_MESSAGE =
+	'This account used Catbird Chat on a device that is now signed out. Unlock your backup with your recovery code or passkey. If you never set one up, sign out and sign back in to start fresh.';
 
 /**
  * Reads the backup status plus the device list and turns them into a store state.
@@ -2363,12 +2909,27 @@ async function classifyEnrollment(
 		}
 	}
 	let activeCount = status.active_device_ids?.length ?? 0;
+	// Devices other than this one that could approve it (active or dormant, never pending).
+	let otherApprovers = (status.active_device_ids ?? []).filter(
+		(id) => id !== status.current_device_id
+	).length;
 	try {
 		const devices = await listRegisteredLabyrinthDevices(accountDid);
 		if (Array.isArray(devices) && devices.length > 0) {
 			activeCount = devices.filter(
 				(d) => !d.pending_approval && (d.status ?? 'active') === 'active'
 			).length;
+			// getOwnDevices also lists revoked (signed-out) devices; only a live one can approve.
+			otherApprovers = devices.filter((d) => {
+				const state = String(d.status ?? 'active');
+				return (
+					!d.is_current &&
+					!d.is_current_device &&
+					d.device_id !== status.current_device_id &&
+					!d.pending_approval &&
+					(state === 'active' || state === 'dormant')
+				);
+			}).length;
 		}
 	} catch (err) {
 		console.warn('[catmos] device list failed; using backup status:', err);
@@ -2376,7 +2937,7 @@ async function classifyEnrollment(
 	let hasLocalConversations = false;
 	if (activeCount > 1 && status.archive_established === false && !pending) {
 		try {
-			hasLocalConversations = ((await getConversations()) ?? []).length > 0;
+			hasLocalConversations = ((await getConversations(false)) ?? []).length > 0;
 		} catch {
 			// Client not readable: fall back to the backup status alone.
 		}
@@ -2392,7 +2953,14 @@ async function classifyEnrollment(
 		pending ||
 		(activeCount > 1 && status.archive_established === false && !hasLocalConversations)
 	) {
-		return { ...base, state: 'needs_restore', message: NEEDS_RESTORE_MESSAGE, firstDevice: false };
+		const approverAvailable = otherApprovers > 0;
+		return {
+			...base,
+			state: 'needs_restore',
+			message: approverAvailable ? NEEDS_APPROVAL_MESSAGE : NEEDS_UNLOCK_MESSAGE,
+			firstDevice: false,
+			approverAvailable
+		};
 	}
 	const firstDevice = activeCount <= 1;
 	if (recordPending) {
@@ -2406,10 +2974,19 @@ async function classifyEnrollment(
 	return { ...base, state: 'active', firstDevice };
 }
 
-/** Browser reload-equivalent activation: open client, content key, setup, KeyPackages. */
-async function activateWebClient(accountDid: string, check: () => void): Promise<void> {
+/**
+ * Browser reload-equivalent activation: open client, content key, setup, KeyPackages.
+ * Returns `true` when opening the client automatically wiped a pre-cutover OPFS database
+ * (caller must rotate the device ID and re-enroll instead of continuing activation).
+ */
+async function activateWebClient(accountDid: string, check: () => void): Promise<boolean> {
 	check();
 	await initWasm(accountDid);
+	if (_lastClientOpenResetLocalState) {
+		_lastClientOpenResetLocalState = false;
+		_pendingGenerationResetDid = accountDid;
+		return true;
+	}
 	check();
 	await installContentRootKey(accountDid);
 	check();
@@ -2417,6 +2994,7 @@ async function activateWebClient(accountDid: string, check: () => void): Promise
 	check();
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
+	return false;
 }
 
 function blockedFromGate(
@@ -2452,10 +3030,31 @@ function backfillWelcomeIfEstablished(accountDid: string, established: boolean):
 
 async function backfillWelcomeFromConversations(accountDid: string): Promise<void> {
 	try {
-		if (((await getConversations()) ?? []).length > 0) setWelcomeDone(accountDid, true);
+		if (((await getConversations(false)) ?? []).length > 0) setWelcomeDone(accountDid, true);
 	} catch {
 		// Not readable yet; the flag stays as it was.
 	}
+}
+
+async function resetStaleWebChatGeneration(accountDid: string, check: () => void): Promise<void> {
+	console.warn(
+		'[catmos] resetting pre-cutover local chat database for PQ 0x0010 generation',
+		CHAT_DATA_GENERATION
+	);
+	await getWorker().resetLocalDatabase(accountDid);
+	_workerDid = null;
+	_wasmReady = null;
+	_openUnifiedClientDid = null;
+	_openUnifiedClientWorker = null;
+	_lastClientOpenResetLocalState = false;
+	if (_pendingGenerationResetDid === accountDid) _pendingGenerationResetDid = null;
+	check();
+	const didHash = await accountDidHashHex(accountDid);
+	check();
+	wipeBrowserDeviceId(didHash);
+	setMlsOptedInForDid(accountDid, false);
+	setWelcomeDone(accountDid, false);
+	setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 }
 
 async function runEnrollment(
@@ -2480,17 +3079,39 @@ async function runEnrollment(
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
 
-	if (isMlsOptedInForDid(accountDid)) {
+	const recordedGeneration = getChatDataGenerationForDid(accountDid);
+	if (
+		_pendingGenerationResetDid === accountDid ||
+		(recordedGeneration && recordedGeneration !== CHAT_DATA_GENERATION)
+	) {
+		await resetStaleWebChatGeneration(accountDid, check);
+	} else if (isMlsOptedInForDid(accountDid)) {
 		// Fast path: already enrolled on this browser. No probe, no enrollment call.
 		const gate = evaluateSpacesGateForUi(true, scopes, accountDid);
 		if (!gate.eligible) return publishEnrollment(blockedFromGate(accountDid, gate, true));
-		await activateWebClient(accountDid, check);
-		void resumePendingDeviceRecord(accountDid, scopes);
-		const owed = await deviceRecordPending(accountDid);
-		check();
-		const result = await classifyEnrollment(accountDid, owed);
-		check();
-		return publishEnrollment(result);
+		let resetForGeneration = false;
+		try {
+			resetForGeneration = await activateWebClient(accountDid, check);
+			if (resetForGeneration) {
+				await resetStaleWebChatGeneration(accountDid, check);
+			}
+		} catch (err) {
+			if (isUnsupportedDataGenerationError(err)) {
+				await resetStaleWebChatGeneration(accountDid, check);
+				resetForGeneration = true;
+			} else {
+				throw err;
+			}
+		}
+		if (!resetForGeneration) {
+			setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
+			void resumePendingDeviceRecord(accountDid, scopes);
+			const owed = await deviceRecordPending(accountDid);
+			check();
+			const result = await classifyEnrollment(accountDid, owed);
+			check();
+			return publishEnrollment(result);
+		}
 	}
 
 	const probe = await probePdsSpacesSupportDetailed();
@@ -2518,13 +3139,13 @@ async function runEnrollment(
  * still means "sign in again to approve backups", so show the sign-in-again card, not an error.
  */
 export function enrollmentFailure(accountDid: string, err: unknown): ChatEnrollment {
-	const text = err instanceof Error ? err.message : String(err);
-	if (/Re-authentication is required to grant ATProto Spaces/i.test(text)) {
+	// Tauri IPC rejects with the bare `Insufficient permissions: …` string, the browser worker
+	// with an Error: `isScopeRefusal` reads both.
+	if (isScopeRefusal(err)) {
 		return {
 			did: accountDid,
 			state: 'blocked_scopes',
-			message:
-				'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.',
+			message: SCOPE_REFUSAL_MESSAGE,
 			missingScopes: [...REQUIRED_LABYRINTH_OAUTH_SCOPES]
 		};
 	}
@@ -2565,6 +3186,10 @@ export function ensureChatEnrolled(
 	};
 	const flight = runEnrollment(accountDid, scopes, check)
 		.then(async (result) => {
+			// This browser now holds chat data: ask it not to evict it. Not awaited.
+			if (!isTauri && (chatUsable(result) || result.state === 'needs_restore')) {
+				void requestStoragePersistence();
+			}
 			if (chatUsable(result)) await backfillWelcomeFromConversations(accountDid);
 			return result;
 		})
@@ -2573,6 +3198,8 @@ export function ensureChatEnrolled(
 				return { did: accountDid, state: 'idle' };
 			}
 			console.error('[catmos] Catbird Chat enrollment failed:', err);
+			// Retry must not reuse a poisoned wasm instance.
+			resetWorkerAfterWasmTrap(err);
 			return publishEnrollment(enrollmentFailure(accountDid, err));
 		})
 		.finally(() => {
@@ -2667,17 +3294,30 @@ export async function getCurrentLabyrinthDeviceId(did: string): Promise<string |
 export async function registerLabyrinthPasskeyPrf(
 	did: string,
 	credentialId: Uint8Array,
-	prfOutput32: Uint8Array
+	prfOutput32: Uint8Array,
+	rpId: string | null = 'passkey.catbird.blue'
 ): Promise<LabyrinthBackupStatusView> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_register_passkey_prf', {
 			did,
 			credentialId: Array.from(credentialId),
-			prfOutput32: Array.from(prfOutput32)
+			prfOutput32: Array.from(prfOutput32),
+			rpId
 		});
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.registerPasskeyPrf(credentialId, prfOutput32)) as LabyrinthBackupStatusView;
+	return (await w.registerPasskeyPrf(credentialId, prfOutput32, rpId)) as LabyrinthBackupStatusView;
+}
+
+export async function listPasskeyBundlesForRpId(
+	did: string,
+	rpId = 'passkey.catbird.blue'
+): Promise<PasskeyBundleView[]> {
+	if (isTauri) {
+		return tauriInvoke('list_passkey_bundles_for_rp_id', { did, rpId });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.listPasskeyBundlesForRpId(rpId)) as PasskeyBundleView[];
 }
 
 export async function restoreWithLabyrinthPasskeyPrf(
@@ -2732,7 +3372,436 @@ export async function completeLabyrinthOtcPairing(
 		return tauriInvoke('labyrinth_complete_otc', { did, sixDigitCode });
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.completeOtcPairing(sixDigitCode)) as OtcPairingCompletionView;
+	return (await w.completeLiveOtcPairing(sixDigitCode)) as OtcPairingCompletionView;
+}
+
+export async function startOtcPairingWithGeneratedCode(
+	did: string
+): Promise<OtcInitiatedPairingView> {
+	if (isTauri) {
+		return tauriInvoke('start_otc_with_generated_code', { did });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.startOtcPairingWithGeneratedCode()) as OtcInitiatedPairingView;
+}
+
+export async function pollOtcPairing(
+	did: string,
+	sixDigitCode: string
+): Promise<OtcPairingPollOutcomeView> {
+	if (isTauri) {
+		return tauriInvoke('poll_otc', { did, sixDigitCode });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.pollOtcPairing(sixDigitCode)) as OtcPairingPollOutcomeView;
+}
+
+export async function listPendingOtcSessions(did: string): Promise<PendingOtcSessionView[]> {
+	if (isTauri) {
+		return tauriInvoke('list_pending_otc', { did });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.listPendingOtcSessions()) as PendingOtcSessionView[];
+}
+
+export async function cancelOtcPairing(did: string): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('cancel_otc', { did });
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.cancelOtcPairing();
+}
+
+export async function proposePeerRepin(
+	did: string,
+	peerDid: string
+): Promise<PeerRepinProposalView> {
+	if (isTauri) {
+		return tauriInvoke('propose_peer_repin', { did, peerDid });
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	return (await w.proposePeerRepin(peerDid)) as PeerRepinProposalView;
+}
+
+export async function repinPeer(
+	did: string,
+	peerDid: string,
+	confirmedHead: Uint8Array
+): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('repin_peer', {
+			did,
+			peerDid,
+			confirmedHead: Array.from(confirmedHead)
+		});
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.repinPeer(peerDid, confirmedHead);
+}
+
+const WITNESS_ENDPOINT_STORAGE_KEY = 'catbird:witness_endpoint';
+
+export function getConfiguredWitnessEndpoint(): string | null {
+	if (typeof localStorage === 'undefined') return null;
+	const raw = localStorage.getItem(WITNESS_ENDPOINT_STORAGE_KEY)?.trim();
+	return raw ? raw : null;
+}
+
+export async function setWitnessEndpoint(did: string, endpoint: string | null): Promise<void> {
+	const cleaned = endpoint?.trim().replace(/\/+$/, '') || null;
+	if (typeof localStorage !== 'undefined') {
+		if (cleaned) localStorage.setItem(WITNESS_ENDPOINT_STORAGE_KEY, cleaned);
+		else localStorage.removeItem(WITNESS_ENDPOINT_STORAGE_KEY);
+	}
+	if (isTauri) {
+		await tauriInvoke('set_witness_endpoint', { did, endpoint: cleaned });
+	}
+}
+
+export async function crossCheckWitness(
+	did: string,
+	targetDid?: string
+): Promise<WitnessCrossCheckReportView> {
+	const subjectDid = normalizeAccountDid(targetDid ?? did);
+	if (isTauri) {
+		return tauriInvoke('cross_check_witness', { did, targetDid: subjectDid });
+	}
+	const endpoint = getConfiguredWitnessEndpoint();
+	if (!endpoint) {
+		return {
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+	}
+	try {
+		const url = `${endpoint.replace(/\/+$/, '')}/witness/v1/actor?did=${encodeURIComponent(subjectDid)}`;
+		const resp = await fetch(url, { headers: { Accept: 'application/json' } });
+		if (!resp.ok) {
+			return {
+				witness_available: false,
+				anomalies_detected: false,
+				missing_from_pds_devices: [],
+				divergent_device_keys: [],
+				recorded_anomalies: []
+			};
+		}
+		const snapshot = (await resp.json()) as {
+			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
+			devices?: Array<{ rkey?: string; deviceId?: string; revoked?: boolean; revokedAt?: string | null }>;
+		};
+		const recorded = (snapshot.anomalies ?? [])
+			.map((a) => String(a.kind ?? a.anomalyKind ?? '').trim())
+			.filter(Boolean);
+		return {
+			witness_available: true,
+			anomalies_detected: recorded.length > 0,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: recorded
+		};
+	} catch {
+		return {
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+	}
+}
+
+export async function storeOwnAdmissionProof(did: string, proofJson: string): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('store_own_admission_proof', { did, proofJson });
+		return;
+	}
+	const w = await ensureUnifiedBrowserClientOpen(did);
+	await w.storeOwnAdmissionProof(proofJson);
+}
+
+interface WebQrInitiatorSession {
+	channelUrl: string;
+	lastEtag: string;
+	checkCode: string | null;
+}
+
+interface WebQrResponderSession {
+	channelUrl: string;
+	checkCode: string;
+	requestedJkt: string;
+	deviceLabel: string | null;
+}
+
+let _webQrInitiator: WebQrInitiatorSession | null = null;
+let _webQrResponder: WebQrResponderSession | null = null;
+
+function randomBase64Url32(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	let bin = '';
+	for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+	return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function defaultWebDeviceLabel(): string {
+	if (typeof navigator === 'undefined') return 'Catbird Chat Web';
+	const ua = navigator.userAgent || '';
+	if (/Mac/i.test(ua)) return 'Catbird Chat Web (macOS)';
+	if (/Windows/i.test(ua)) return 'Catbird Chat Web (Windows)';
+	if (/Linux/i.test(ua)) return 'Catbird Chat Web (Linux)';
+	if (/iPhone|iPad/i.test(ua)) return 'Catbird Chat Web (iOS)';
+	if (/Android/i.test(ua)) return 'Catbird Chat Web (Android)';
+	return 'Catbird Chat Web';
+}
+
+function ctEqCheckCode(a: string, b: string): boolean {
+	const left = a.trim();
+	const right = b.trim();
+	if (left.length !== right.length) return false;
+	let diff = 0;
+	for (let i = 0; i < left.length; i += 1) {
+		diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+	}
+	return diff === 0;
+}
+
+export async function qrRendezvousStartLogin(
+	relayUrl?: string,
+	deviceLabel?: string
+): Promise<QrRendezvousStartView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_start_login', {
+			relayUrl: relayUrl ?? null,
+			deviceLabel: deviceLabel ?? null
+		});
+	}
+	await qrRendezvousCancelLogin();
+	const w = getWorker();
+	const jkt = randomBase64Url32();
+	const label = deviceLabel?.trim() || defaultWebDeviceLabel();
+	const clientId = getBrowserOAuthConfig().clientId ?? 'https://catmos.catbird.blue/oauth/client-metadata.json';
+	const offerBytes = await w.qrRendezvousStart(jkt, clientId, label);
+	const relayBase = (relayUrl?.trim() || HOME_DS_URL).replace(/\/+$/, '');
+	const resp = await fetch(`${relayBase}/rendezvous`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			Accept: 'application/json'
+		},
+		body: new Uint8Array(offerBytes)
+	});
+	if (!resp.ok) {
+		await w.qrRendezvousCancelInitiator();
+		throw new Error(`Could not open QR rendezvous channel (HTTP ${resp.status}).`);
+	}
+	const created = (await resp.json()) as { id: string; url: string; expires_in: number; etag: string };
+	const qrJson = await w.qrRendezvousQrPayloadJson(created.url);
+	_webQrInitiator = {
+		channelUrl: created.url,
+		lastEtag: created.etag || '"1"',
+		checkCode: null
+	};
+	return {
+		channelUrl: created.url,
+		qrJson,
+		expiresIn: created.expires_in ?? 180,
+		jkt
+	};
+}
+
+export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_poll_login');
+	}
+	if (!_webQrInitiator) {
+		return { stage: 'expired' };
+	}
+	const current = _webQrInitiator;
+	const resp = await fetch(current.channelUrl, {
+		method: 'GET',
+		headers: { 'If-None-Match': current.lastEtag }
+	});
+	if (resp.status === 304) {
+		return {
+			stage: current.checkCode ? 'check_code' : 'waiting',
+			checkCode: current.checkCode
+		};
+	}
+	if (resp.status === 404) {
+		await qrRendezvousCancelLogin();
+		return { stage: 'expired' };
+	}
+	if (!resp.ok) {
+		throw new Error(`QR rendezvous poll failed (HTTP ${resp.status}).`);
+	}
+	const etag = resp.headers.get('etag') || (current.checkCode ? '"3"' : '"2"');
+	const body = new Uint8Array(await resp.arrayBuffer());
+	const w = getWorker();
+	if (!current.checkCode) {
+		const code = await w.qrRendezvousAcceptKemReply(body);
+		current.lastEtag = etag;
+		current.checkCode = code;
+		return { stage: 'check_code', checkCode: code };
+	}
+	_webQrInitiator = null;
+	void fetch(current.channelUrl, { method: 'DELETE' }).catch(() => {});
+	const bundle = (await w.qrRendezvousFinishHandoff(body)) as {
+		did: string;
+		app_handoff?: PartridgeAppHandoffView | null;
+	};
+	const signedInDid = readBrowserAuth()?.did;
+	if (signedInDid && normalizeAccountDid(signedInDid) === normalizeAccountDid(bundle.did)) {
+		if (bundle.app_handoff?.sibling_leaf_cert_json?.trim()) {
+			await storeOwnAdmissionProof(bundle.did, bundle.app_handoff.sibling_leaf_cert_json).catch(() => {});
+		}
+		return {
+			stage: 'completed',
+			checkCode: current.checkCode,
+			did: bundle.did,
+			appHandoff: bundle.app_handoff ?? null
+		};
+	}
+	return {
+		stage: 'oauth_required',
+		checkCode: current.checkCode,
+		did: bundle.did,
+		appHandoff: bundle.app_handoff ?? null
+	};
+}
+
+export async function qrRendezvousCancelLogin(): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('qr_rendezvous_cancel_login');
+		return;
+	}
+	const prev = _webQrInitiator;
+	_webQrInitiator = null;
+	if (prev) {
+		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+	}
+	if (_worker) {
+		await _worker.qrRendezvousCancelInitiator().catch(() => {});
+	}
+}
+
+export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvousScannedView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_scan_offer', { qrJson });
+	}
+	const w = getWorker();
+	const parsed = (await w.parseQrRendezvousPayload(qrJson)) as { v: number; r: string; k: string };
+	if (parsed.r.startsWith('at:space/')) {
+		throw new Error('OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.');
+	}
+	const getResp = await fetch(parsed.r, { method: 'GET' });
+	if (!getResp.ok) {
+		throw new Error('QR code expired or was not found on the relay.');
+	}
+	const offerBytes = new Uint8Array(await getResp.arrayBuffer());
+	const scanned = await w.qrRendezvousScanOffer(qrJson, offerBytes);
+	const putResp = await fetch(parsed.r, {
+		method: 'PUT',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			'If-Match': '"1"'
+		},
+		body: new Uint8Array(scanned.kemAcceptBytes)
+	});
+	if (!putResp.ok) {
+		await w.qrRendezvousCancelResponder().catch(() => {});
+		throw new Error(`Could not accept QR offer (HTTP ${putResp.status}).`);
+	}
+	_webQrResponder = {
+		channelUrl: parsed.r,
+		checkCode: scanned.checkCode,
+		requestedJkt: scanned.requestedJkt,
+		deviceLabel: scanned.deviceLabel
+	};
+	return {
+		channelUrl: parsed.r,
+		checkCode: scanned.checkCode,
+		deviceLabel: scanned.deviceLabel,
+		requestedJkt: scanned.requestedJkt
+	};
+}
+
+export async function qrRendezvousConfirmHandoff(
+	did: string,
+	enteredCheckCode: string,
+	handoff?: Partial<PartridgeAppHandoffView>
+): Promise<QrRendezvousConfirmView> {
+	if (isTauri) {
+		return tauriInvoke('qr_rendezvous_confirm_handoff', {
+			enteredCheckCode,
+			partridgeEpochRoot: handoff?.partridge_epoch_root ?? null,
+			siblingApproveSig: handoff?.sibling_approve_sig ?? null,
+			siblingLeafCertJson: handoff?.sibling_leaf_cert_json ?? null
+		});
+	}
+	const active = _webQrResponder;
+	_webQrResponder = null;
+	if (!active) {
+		throw new Error('No pending QR approval session.');
+	}
+	if (!ctEqCheckCode(enteredCheckCode, active.checkCode)) {
+		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
+		throw new Error('The 2-digit security check code did not match. Approval aborted for your safety.');
+	}
+	const w = getWorker();
+	const bundle = {
+		v: 1,
+		did: normalizeAccountDid(did),
+		issuer: null,
+		token_endpoint: null,
+		delegated_auth_code: null,
+		scope: null,
+		app_handoff:
+			handoff?.partridge_epoch_root && handoff?.sibling_approve_sig && handoff?.sibling_leaf_cert_json
+				? handoff
+				: null
+	};
+	let sealed: Uint8Array;
+	try {
+		sealed = await w.qrRendezvousSealHandoff(enteredCheckCode, bundle);
+	} catch (err) {
+		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		throw err;
+	}
+	const putResp = await fetch(active.channelUrl, {
+		method: 'PUT',
+		headers: {
+			'Content-Type': 'application/octet-stream',
+			'If-Match': '"2"'
+		},
+		body: new Uint8Array(sealed)
+	});
+	if (!putResp.ok) {
+		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
+	}
+	return {
+		channelUrl: active.channelUrl
+	};
+}
+
+export async function qrRendezvousAbortResponder(): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('qr_rendezvous_abort_responder');
+		return;
+	}
+	const prev = _webQrResponder;
+	_webQrResponder = null;
+	if (prev) {
+		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+	}
+	if (_worker) {
+		await _worker.qrRendezvousCancelResponder().catch(() => {});
+	}
 }
 
 export async function revokeLabyrinthDevice(
@@ -2748,10 +3817,14 @@ export async function revokeLabyrinthDevice(
 	return (await w.revokeLabyrinthDevice(targetDeviceId)) as LabyrinthRevocationOutcomeView;
 }
 
+/**
+ * catbird-mls `OtcInitiatedSession`, as both Tauri and the browser worker return it. It does not
+ * echo the six-digit code: the caller generated that code and must keep it.
+ */
 export interface LiveOtcInitiationView {
 	session_id_hex: string;
-	formatted_code: string;
-	six_digit_code: string;
+	expires_at_ms?: number;
+	initiator_mlkem768_ek_len?: number;
 }
 
 export interface ReadStateView {
@@ -2970,4 +4043,207 @@ export async function listCircleOwnerStates(did: string): Promise<CircleOwnerSta
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.listCircleOwnerStates()) as CircleOwnerStateView[];
+}
+
+// ---------------------------------------------------------------------------
+// First-Class Group Invite Links & Join Requests (`Spec §5.1–§5.6`)
+// ---------------------------------------------------------------------------
+
+const _inviteLinkListeners = new Set<(event: InviteLinksUpdatedEvent) => void>();
+const _joinRequestListeners = new Set<(event: JoinRequestsUpdatedEvent) => void>();
+
+export function emitInviteLinksUpdated(event: InviteLinksUpdatedEvent): void {
+	for (const listener of _inviteLinkListeners) {
+		try {
+			listener(event);
+		} catch (err) {
+			console.warn('[catmos] inviteLinksUpdated listener error:', err);
+		}
+	}
+}
+
+export function emitJoinRequestsUpdated(event: JoinRequestsUpdatedEvent): void {
+	for (const listener of _joinRequestListeners) {
+		try {
+			listener(event);
+		} catch (err) {
+			console.warn('[catmos] joinRequestsUpdated listener error:', err);
+		}
+	}
+}
+
+export function onInviteLinksUpdated(
+	listener: (event: InviteLinksUpdatedEvent) => void
+): () => void {
+	_inviteLinkListeners.add(listener);
+	return () => {
+		_inviteLinkListeners.delete(listener);
+	};
+}
+
+export function onJoinRequestsUpdated(
+	listener: (event: JoinRequestsUpdatedEvent) => void
+): () => void {
+	_joinRequestListeners.add(listener);
+	return () => {
+		_joinRequestListeners.delete(listener);
+	};
+}
+
+async function ensureActiveWorkerForInviteOps(): Promise<Remote<WorkerApi>> {
+	if (_worker && _workerDid) return _worker;
+	const saved = readBrowserAuth();
+	if (!saved?.did) {
+		throw new Error('Not authenticated');
+	}
+	return ensureUnifiedBrowserClientOpen(saved.did);
+}
+
+export async function getDesktopContactInvitePolicy(
+	did: string
+): Promise<'all' | 'none' | 'following' | null> {
+	return tauriInvoke('get_contact_invite_policy', { did });
+}
+
+export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<ParsedInviteLink> {
+	if (isTauri) {
+		return tauriInvoke('parse_invite_link_url', { rawUrlOrFragment });
+	}
+	const w = getWorker();
+	return (await w.parseInviteLinkUrl(rawUrlOrFragment)) as ParsedInviteLink;
+}
+
+export async function createInviteLink(input: CreateInviteLinkInput): Promise<InviteLinkInfo> {
+	const result = isTauri
+		? await tauriInvoke<InviteLinkInfo>('create_invite_link', { input })
+		: ((await (await ensureActiveWorkerForInviteOps()).createInviteLink(input)) as InviteLinkInfo);
+	emitInviteLinksUpdated({ conversationId: result.conversationId });
+	return result;
+}
+
+export async function revokeInviteLink(
+	conversationId: string,
+	inviteLinkId: string
+): Promise<void> {
+	if (isTauri) {
+		await tauriInvoke('revoke_invite_link', { conversationId, inviteLinkId });
+	} else {
+		const w = await ensureActiveWorkerForInviteOps();
+		await w.revokeInviteLink(conversationId, inviteLinkId);
+	}
+	emitInviteLinksUpdated({ conversationId });
+}
+
+export async function previewInviteLink(rawUrlOrFragment: string): Promise<InviteLinkPreviewInfo> {
+	if (isTauri) {
+		return tauriInvoke('preview_invite_link', { rawUrlOrFragment });
+	}
+	if (_worker && _workerDid) {
+		return (await _worker.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+	}
+	const saved = readBrowserAuth();
+	if (saved?.did && isMlsOptedInForDid(saved.did)) {
+		const w = await ensureUnifiedBrowserClientOpen(saved.did);
+		return (await w.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+	}
+	const { fetchAndDecryptPublicInvitePreview } = await import('./invite-links.ts');
+	return fetchAndDecryptPublicInvitePreview(rawUrlOrFragment);
+}
+
+export async function listInviteLinks(
+	conversationId: string,
+	includeRevoked = false
+): Promise<InviteLinkInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_invite_links', { conversationId, includeRevoked });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listInviteLinks(conversationId, includeRevoked)) as InviteLinkInfo[];
+}
+
+export async function redeemInviteLink(
+	rawUrlOrFragment: string
+): Promise<RedeemInviteLinkResult> {
+	const result = isTauri
+		? await tauriInvoke<RedeemInviteLinkResult>('redeem_invite_link', { rawUrlOrFragment })
+		: ((await (await ensureActiveWorkerForInviteOps()).redeemInviteLink(
+				rawUrlOrFragment
+			)) as RedeemInviteLinkResult);
+	if (result.outcome === 'joinRequested' && result.joinRequest) {
+		emitJoinRequestsUpdated({
+			conversationId: result.conversationId,
+			kind: 'requested',
+			joinRequestId: result.joinRequest.joinRequestId
+		});
+	}
+	return result;
+}
+
+export async function resolveJoinRequest(
+	conversationId: string,
+	joinRequestId: string,
+	approve: boolean
+): Promise<ResolveJoinRequestResult> {
+	const result = isTauri
+		? await tauriInvoke<ResolveJoinRequestResult>('resolve_join_request', {
+				conversationId,
+				joinRequestId,
+				approve
+			})
+		: ((await (await ensureActiveWorkerForInviteOps()).resolveJoinRequest(
+				conversationId,
+				joinRequestId,
+				approve
+			)) as ResolveJoinRequestResult);
+	emitJoinRequestsUpdated({
+		conversationId,
+		kind: approve ? 'approved' : 'rejected',
+		joinRequestId
+	});
+	if (approve) {
+		emitInviteLinksUpdated({ conversationId });
+	}
+	return result;
+}
+
+export async function withdrawJoinRequest(
+	conversationId: string,
+	sequencerDid: string,
+	joinRequestId: string
+): Promise<OwnJoinRequestInfo> {
+	const result = isTauri
+		? await tauriInvoke<OwnJoinRequestInfo>('withdraw_join_request', {
+				conversationId,
+				sequencerDid,
+				joinRequestId
+			})
+		: ((await (await ensureActiveWorkerForInviteOps()).withdrawJoinRequest(
+				conversationId,
+				sequencerDid,
+				joinRequestId
+			)) as OwnJoinRequestInfo);
+	emitJoinRequestsUpdated({
+		conversationId,
+		kind: 'withdrawn',
+		joinRequestId
+	});
+	return result;
+}
+
+export async function listJoinRequests(conversationId: string): Promise<JoinRequestInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_join_requests', { conversationId });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listJoinRequests(conversationId)) as JoinRequestInfo[];
+}
+
+export async function listOwnJoinRequests(
+	includeResolved = false
+): Promise<OwnJoinRequestInfo[]> {
+	if (isTauri) {
+		return tauriInvoke('list_own_join_requests', { includeResolved });
+	}
+	const w = await ensureActiveWorkerForInviteOps();
+	return (await w.listOwnJoinRequests(includeResolved)) as OwnJoinRequestInfo[];
 }

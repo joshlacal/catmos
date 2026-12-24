@@ -11,6 +11,7 @@
 	import { connection } from '#lib/stores/connection.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
+	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import { applyPreferencesToDom, preferences } from '#lib/stores/preferences.ts';
 	import { acquireTabLock, type TabLockStatus } from '#lib/stores/tab-lock.ts';
 	import {
@@ -23,6 +24,7 @@
 		toggleSidebar,
 		ui
 	} from '#lib/stores/ui.ts';
+	import { focusSkipLinkTarget } from '#lib/skip-link.ts';
 	import * as api from '#lib/wasm.ts';
 	import { isTauri } from '#lib/wasm.ts';
 
@@ -36,6 +38,18 @@
 	let releaseTabLock: (() => void) | undefined = undefined;
 	let tabSessionBootstrapped = false;
 	let demoActive = false;
+	let disposed = false;
+	let unlistenInviteChanges: (() => void) | undefined;
+	let unlistenTauriChanges: (() => void) | undefined;
+
+	type InvitePlatformChange = {
+		InviteLinksUpdated?: { conversation_id: string };
+		JoinRequestsUpdated?: {
+			conversation_id: string;
+			kind: string;
+			join_request_id: string;
+		};
+	};
 
 	const isSettingsRoute = $derived(page.url.pathname.startsWith('/settings/'));
 
@@ -123,19 +137,27 @@
 		}
 	}
 
-	function handleVisibilityChange() {
-		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+	function triggerBrowserCatchupSync(reason: 'visibility' | 'online') {
 		if (isTauri) return;
 		const user = get(auth).user;
 		if (!user) return;
 		if (!demoActive && !chatUsable(get(chatEnrollment))) return;
 		const connState = get(connection).state;
-		if (connState === 'offline') return;
+		if (reason !== 'online' && connState === 'offline') return;
 		if (demoActive && connState !== 'connected') return;
 
 		api.runDeferredRecovery().catch((err) => {
-			console.warn('[catmos] deferred recovery failed:', err);
+			console.warn(`[catmos] ${reason} recovery failed:`, err);
 		});
+	}
+
+	function handleVisibilityChange() {
+		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+		triggerBrowserCatchupSync('visibility');
+	}
+
+	function handleOnline() {
+		triggerBrowserCatchupSync('online');
 	}
 
 	async function handleResetStorage() {
@@ -167,7 +189,37 @@
 
 	onMount(async () => {
 		applyPreferencesToDom();
+		const offInvite = api.onInviteLinksUpdated(({ conversationId }) => {
+			inviteLinksUi.bumpConversationRevision(conversationId);
+		});
+		const offRequest = api.onJoinRequestsUpdated(({ conversationId }) => {
+			inviteLinksUi.bumpConversationRevision(conversationId);
+		});
+		unlistenInviteChanges = () => {
+			offInvite();
+			offRequest();
+		};
+		if (isTauri) {
+			void api.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
+				if (typeof event === 'string') return;
+				if (event.InviteLinksUpdated) {
+					api.emitInviteLinksUpdated({ conversationId: event.InviteLinksUpdated.conversation_id });
+				}
+				if (event.JoinRequestsUpdated) {
+					const request = event.JoinRequestsUpdated;
+					api.emitJoinRequestsUpdated({
+						conversationId: request.conversation_id,
+						kind: request.kind,
+						joinRequestId: request.join_request_id
+					});
+				}
+			}).then((unlisten) => {
+				if (disposed) unlisten();
+				else unlistenTauriChanges = unlisten;
+			}).catch((err) => console.warn('[catmos] invite change listener failed:', err));
+		}
 		window.addEventListener('keydown', handleGlobalKeydown);
+		window.addEventListener('online', handleOnline);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
 
 		if (import.meta.env.DEV) {
@@ -225,8 +277,12 @@
 	});
 
 	onDestroy(() => {
+		disposed = true;
+		unlistenInviteChanges?.();
+		unlistenTauriChanges?.();
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('keydown', handleGlobalKeydown);
+			window.removeEventListener('online', handleOnline);
 		}
 		if (typeof document !== 'undefined') {
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -234,14 +290,18 @@
 		releaseTabLock?.();
 		releaseTabLock = undefined;
 	});
+	function handleSkipLinkClick(event: MouseEvent) {
+		if (typeof document === 'undefined') return;
+		focusSkipLinkTarget(document, event);
+	}
 </script>
 
-<a href="#main-thread" class="skip-link">Skip to content</a>
+<a href="#main-thread" class="skip-link" onclick={handleSkipLinkClick}>Skip to content</a>
 <LiveAnnouncer />
 <ToastHost />
 
 {#if initError}
-	<main id="main-thread" class="status-shell">
+	<main id="main-thread" tabindex="-1" class="status-shell">
 		<section class="status-card" aria-labelledby="init-error-heading">
 			<span class="status-icon squircle" aria-hidden="true">
 				<Icon name="shield-alert" size={26} />
@@ -271,14 +331,14 @@
 {:else if tabLockStatus === 'blocked'}
 	<TabBlockedMessage />
 {:else if tabLockStatus === 'acquiring'}
-	<main id="main-thread" class="status-shell" role="status" aria-live="polite">
-		<div class="acquiring-state">
+	<main id="main-thread" tabindex="-1" class="status-shell">
+		<div class="acquiring-state" role="status" aria-live="polite">
 			<progress class="catmos-progress acquiring-progress" aria-label="Preparing secure storage"></progress>
 			<p class="acquiring-label">Preparing secure storage...</p>
 		</div>
 	</main>
 {:else if isSettingsRoute}
-	<main id="main-thread" class="subroute-shell">
+	<main id="main-thread" tabindex="-1" class="subroute-shell">
 		{@render children()}
 	</main>
 {:else}
@@ -314,7 +374,7 @@
 		padding: var(--space-8) var(--space-6);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius-xl);
 		box-shadow: var(--shadow-md);
 	}
 

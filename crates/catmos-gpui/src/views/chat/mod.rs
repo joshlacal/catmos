@@ -161,6 +161,7 @@ mod tests {
                             audio: None,
                             audio_attachment: None,
                             embed: None,
+                            reaction: None,
                             reactions: HashMap::new(),
                         },
                         Message {
@@ -185,6 +186,7 @@ mod tests {
                                     "description": "Bluesky client"
                                 }
                             })),
+                            reaction: None,
                             reactions,
                         },
                         Message {
@@ -202,6 +204,7 @@ mod tests {
                             audio: None,
                             audio_attachment: None,
                             embed: None,
+                            reaction: None,
                             reactions: HashMap::new(),
                         },
                         Message {
@@ -219,6 +222,7 @@ mod tests {
                             audio: None,
                             audio_attachment: None,
                             embed: None,
+                            reaction: None,
                             reactions: HashMap::new(),
                         },
                         Message {
@@ -248,6 +252,7 @@ mod tests {
                             }),
                             audio_attachment: None,
                             embed: None,
+                            reaction: None,
                             reactions: HashMap::new(),
                         },
                     ],

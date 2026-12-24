@@ -17,8 +17,12 @@ import { normalizeAccountDid } from './did.ts';
 
 export const WEBCRYPTO_DB_NAME = 'catbird_mls_webcrypto_v2';
 export const WEBCRYPTO_STORE_NAME = 'keystore';
+export const OAUTH_IDB_NAME = 'catmos-oauth-v1';
+export const OAUTH_SECRETS_STORE = 'secrets';
+export const OAUTH_DPOP_KEYS_STORE = 'dpop_keys';
 const LEGACY_KEYRING_DB_NAME = 'catbird_mls_keyring';
 const LEGACY_KEYRING_STORE_NAME = 'keys';
+const LEGACY_CREDENTIALS_DB_NAME = 'catbird-mls-credentials';
 
 export interface WrappedSecretEnvelope {
 	iv: Uint8Array;
@@ -224,6 +228,188 @@ export async function deleteAccountKeyStoreEntries(
 			}
 		}
 		await purgeLegacyKeyringEntry(legacySanitizedDid);
+		await purgeLegacyCredentialsIndexedDb(legacySanitizedDid);
+	});
+}
+
+function bestEffortDeleteDatabase(dbName: string): Promise<void> {
+	if (typeof indexedDB === 'undefined' || typeof indexedDB.deleteDatabase !== 'function') {
+		return Promise.resolve();
+	}
+	return new Promise<void>((resolve) => {
+		let settled = false;
+		const finish = () => {
+			if (!settled) {
+				settled = true;
+				resolve();
+			}
+		};
+		try {
+			const req = indexedDB.deleteDatabase(dbName);
+			req.onsuccess = finish;
+			req.onerror = finish;
+			req.onblocked = finish;
+		} catch {
+			finish();
+		}
+	});
+}
+
+/**
+ * Best-effort erasure of retired plaintext IndexedDB credential databases (`acf_0664d674`).
+ */
+export async function purgeLegacyCredentialsIndexedDb(legacySanitizedDid?: string): Promise<void> {
+	if (typeof indexedDB === 'undefined') return;
+	const candidates = [LEGACY_CREDENTIALS_DB_NAME];
+	if (legacySanitizedDid) {
+		candidates.push(`catbird_mls_${legacySanitizedDid}-credentials`);
+		candidates.push(`${legacySanitizedDid}-credentials`);
+	}
+	await Promise.all(candidates.map((name) => bestEffortDeleteDatabase(name)));
+}
+
+/**
+ * Unconditionally purge persisted browser OAuth secrets and DPoP keys (`catmos-oauth-v1`),
+ * plus any legacy plaintext credential databases, directly from the caller context without
+ * depending on a live or unblocked Worker (`acf_385072e2`, `acf_6f82c856`, `acf_0664d674`).
+ */
+export async function purgeBrowserOAuthIdb(legacySanitizedDid?: string): Promise<void> {
+	await purgeLegacyCredentialsIndexedDb(legacySanitizedDid);
+	if (typeof indexedDB === 'undefined') return;
+
+	const db = await new Promise<IDBDatabase | null>((resolve, reject) => {
+		const req = indexedDB.open(OAUTH_IDB_NAME, 1);
+		req.onupgradeneeded = () => {
+			const candidate = req.result;
+			if (!candidate.objectStoreNames.contains(OAUTH_SECRETS_STORE)) {
+				candidate.createObjectStore(OAUTH_SECRETS_STORE);
+			}
+			if (!candidate.objectStoreNames.contains(OAUTH_DPOP_KEYS_STORE)) {
+				candidate.createObjectStore(OAUTH_DPOP_KEYS_STORE);
+			}
+		};
+		req.onsuccess = () => resolve(req.result);
+		req.onerror = () =>
+			reject(req.error ?? new Error('Failed to open catmos-oauth-v1 IndexedDB for purge'));
+		req.onblocked = () => reject(new Error('Opening catmos-oauth-v1 IndexedDB for purge was blocked'));
+	});
+
+	if (db) {
+		try {
+			const stores = [OAUTH_SECRETS_STORE, OAUTH_DPOP_KEYS_STORE].filter((name) =>
+				db.objectStoreNames.contains(name)
+			);
+			if (stores.length > 0) {
+				await new Promise<void>((resolve, reject) => {
+					const tx = db.transaction(stores, 'readwrite');
+					for (const name of stores) {
+						tx.objectStore(name).clear();
+					}
+					tx.oncomplete = () => resolve();
+					tx.onabort = () =>
+						reject(tx.error ?? new Error('Aborted while clearing catmos-oauth-v1 IndexedDB'));
+					tx.onerror = () =>
+						reject(tx.error ?? new Error('Failed while clearing catmos-oauth-v1 IndexedDB'));
+				});
+			}
+		} finally {
+			db.close();
+		}
+	}
+
+	await bestEffortDeleteDatabase(OAUTH_IDB_NAME);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+	let bin = '';
+	for (let i = 0; i < bytes.byteLength; i += 1) {
+		bin += String.fromCharCode(bytes[i]);
+	}
+	return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i += 1) {
+		out[i] = bin.charCodeAt(i);
+	}
+	return out;
+}
+
+/**
+ * Encrypt per-account draft JSON under the account's non-extractable WebCrypto `CryptoKey`
+ * (`kek:<didHash>`) with domain-separated AAD (`acf_cc8a4d01`).
+ */
+export async function encryptAccountDraftsJson(did: string, plaintextJson: string): Promise<string> {
+	const didHash = await accountDidHashHex(did);
+	return withAccountKeyStoreLock(didHash, async () => {
+		const kek = await getOrCreateAccountWrappingKey(didHash);
+		const iv = crypto.getRandomValues(new Uint8Array(12));
+		const aad = new TextEncoder().encode(`catmos-drafts-v1:${didHash}`);
+		const pt = new TextEncoder().encode(plaintextJson);
+		try {
+			const ctBuf = await crypto.subtle.encrypt(
+				{
+					name: 'AES-GCM',
+					iv: iv as BufferSource,
+					additionalData: aad as BufferSource
+				},
+				kek,
+				pt as BufferSource
+			);
+			return JSON.stringify({
+				v: 1,
+				iv: bytesToBase64(iv),
+				ct: bytesToBase64(new Uint8Array(ctBuf))
+			});
+		} finally {
+			pt.fill(0);
+		}
+	});
+}
+
+/**
+ * Decrypt per-account draft JSON previously sealed with {@link encryptAccountDraftsJson}.
+ */
+export async function decryptAccountDraftsJson(did: string, envelopeJson: string): Promise<string> {
+	const parsed = JSON.parse(envelopeJson) as { v?: unknown; iv?: unknown; ct?: unknown };
+	if (
+		!parsed ||
+		typeof parsed !== 'object' ||
+		parsed.v !== 1 ||
+		typeof parsed.iv !== 'string' ||
+		typeof parsed.ct !== 'string'
+	) {
+		throw new Error('Invalid encrypted drafts envelope');
+	}
+	const iv = base64ToBytes(parsed.iv);
+	const ct = base64ToBytes(parsed.ct);
+	if (iv.byteLength !== 12 || ct.byteLength < 16) {
+		throw new Error('Invalid encrypted drafts IV or ciphertext length');
+	}
+	const didHash = await accountDidHashHex(did);
+	return withAccountKeyStoreLock(didHash, async () => {
+		const kek = await storeGet<unknown>(`kek:${didHash}`);
+		if (!isNonExtractableAesGcmKey(kek)) {
+			throw new Error('Account wrapping key unavailable for drafts decryption');
+		}
+		const aad = new TextEncoder().encode(`catmos-drafts-v1:${didHash}`);
+		const ptBuf = await crypto.subtle.decrypt(
+			{
+				name: 'AES-GCM',
+				iv: iv as BufferSource,
+				additionalData: aad as BufferSource
+			},
+			kek,
+			ct as BufferSource
+		);
+		const pt = new Uint8Array(ptBuf);
+		try {
+			return new TextDecoder().decode(pt);
+		} finally {
+			pt.fill(0);
+		}
 	});
 }
 

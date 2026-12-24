@@ -210,7 +210,13 @@
 					onNext={advance}
 				/>
 			{:else if step === 'restore'}
-				<StepRestore did={user.did} {passkeyOffered} onNext={advance} onSignOut={signOut} />
+				<StepRestore
+					did={user.did}
+					{passkeyOffered}
+					approverAvailable={enrollment.approverAvailable ?? true}
+					onNext={advance}
+					onSignOut={signOut}
+				/>
 			{:else}
 				<StepDone onStart={finish} />
 			{/if}

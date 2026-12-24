@@ -313,11 +313,11 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
-		padding-block: var(--space-2);
-		padding-inline: var(--space-3);
+		padding-block: 5px;
+		padding-inline: 6px;
 		background: var(--danger-bg);
-		border: 1px solid var(--danger);
-		border-radius: var(--radius-lg);
+		border: 1px solid color-mix(in oklab, var(--danger) 40%, transparent);
+		border-radius: 1.5rem;
 		min-block-size: 3rem;
 	}
 

@@ -1,0 +1,132 @@
+name: Frontend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  PETREL_REF: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
+  PETREL_CATBIRD_REF: e329c626f176a58935f67c559a2718c13e9e3de2
+  CATBIRD_MLS_REF: 1e20815ea71e93a08d5787083e06a941cb63af9c
+  CATBIRD_MLS_WEB_REF: ce907f69058ec549aa6cb9af65d0e86ec2a9286f
+  CATBIRD_ATPROTO_REF: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
+  LABYRINTH_REF: 156e1a4de47a4d12f72436f71abb08dc8cb76061
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  frontend:
+    name: SvelteKit check, Node tests, and production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - id: wasm-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: catbird-mls-web/pkg
+          key: catmos-wasm-pkg-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        name: Install Rust toolchain for WASM package
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add llvm-tools
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls-web
+          shared-key: catmos-frontend-wasm
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        name: Build catbird-mls-web WASM package
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          cargo install --locked --version 0.14.0 wasm-pack
+          ./build.sh
+
+      - name: Install npm dependencies
+        working-directory: catmos
+        run: npm ci
+
+      - name: Run Svelte and TypeScript checks
+        working-directory: catmos
+        run: npm run check
+
+      - name: Run unit tests
+        working-directory: catmos
+        run: npm test
+
+      - name: Build production frontend bundle
+        working-directory: catmos
+        run: npm run build

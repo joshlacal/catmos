@@ -1,11 +1,20 @@
 import { writable, type Writable } from 'svelte/store';
+import type { SearchResult } from '#lib/tauri.ts';
 
 export type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
+
+export interface NewConversationInitialConfig {
+	mode: 'direct' | 'group';
+	members: SearchResult[];
+	groupName?: string;
+}
 
 export interface UiState {
 	sidebarCollapsed: boolean;
 	showInspector: boolean;
+	inspectorFocusSection: 'join-requests' | 'invite-links' | null;
 	showNewConversation: boolean;
+	newConversationInitial: NewConversationInitialConfig | null;
 	showCommandPalette: boolean;
 	showSettings: boolean;
 	settingsTab: SettingsTab;
@@ -16,7 +25,9 @@ function createInitialUiState(): UiState {
 	return {
 		sidebarCollapsed: false,
 		showInspector: false,
+		inspectorFocusSection: null,
 		showNewConversation: false,
+		newConversationInitial: null,
 		showCommandPalette: false,
 		showSettings: false,
 		settingsTab: 'appearance',
@@ -35,24 +46,44 @@ export function setSidebarCollapsed(v: boolean): void {
 }
 
 export function toggleInspector(): void {
-	_ui.update((s) => ({ ...s, showInspector: !s.showInspector }));
+	_ui.update((s) => ({
+		...s,
+		showInspector: !s.showInspector,
+		inspectorFocusSection: !s.showInspector ? s.inspectorFocusSection : null
+	}));
 }
 
-export function setShowInspector(v: boolean): void {
-	_ui.update((s) => ({ ...s, showInspector: Boolean(v) }));
+export function setShowInspector(
+	v: boolean,
+	focusSection: 'join-requests' | 'invite-links' | null = null
+): void {
+	_ui.update((s) => ({
+		...s,
+		showInspector: Boolean(v),
+		inspectorFocusSection: v ? focusSection : null
+	}));
 }
 
-export function openNewConversation(): void {
+export function clearInspectorFocusSection(): void {
+	_ui.update((s) => ({ ...s, inspectorFocusSection: null }));
+}
+
+export function openNewConversation(initial?: NewConversationInitialConfig): void {
 	_ui.update((s) => ({
 		...s,
 		showNewConversation: true,
+		newConversationInitial: initial ?? null,
 		showCommandPalette: false,
 		showSettings: false
 	}));
 }
 
 export function closeNewConversation(): void {
-	_ui.update((s) => ({ ...s, showNewConversation: false }));
+	_ui.update((s) => ({
+		...s,
+		showNewConversation: false,
+		newConversationInitial: null
+	}));
 }
 
 export function openCommandPalette(): void {
@@ -95,6 +126,7 @@ export interface UiStore extends Writable<UiState> {
 	setSidebarCollapsed: typeof setSidebarCollapsed;
 	toggleInspector: typeof toggleInspector;
 	setShowInspector: typeof setShowInspector;
+	clearInspectorFocusSection: typeof clearInspectorFocusSection;
 	openNewConversation: typeof openNewConversation;
 	closeNewConversation: typeof closeNewConversation;
 	openCommandPalette: typeof openCommandPalette;
@@ -113,6 +145,7 @@ export const ui: UiStore = {
 	setSidebarCollapsed,
 	toggleInspector,
 	setShowInspector,
+	clearInspectorFocusSection,
 	openNewConversation,
 	closeNewConversation,
 	openCommandPalette,

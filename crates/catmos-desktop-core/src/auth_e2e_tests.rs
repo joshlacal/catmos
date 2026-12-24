@@ -85,6 +85,7 @@ fn desktop_auth(store: SessionStore, plc: &FakePlc, cab: &url::Url) -> Arc<Deskt
             Arc::new(OAuthIdentityAdapter::new(resolver).with_loopback_development()),
             store,
             config,
+            CAB_CLIENT_ID.to_owned(),
             redirect,
             None,
             true,

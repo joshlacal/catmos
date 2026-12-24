@@ -4,20 +4,24 @@
 	import { page } from '$app/state';
 	import Icon from '#lib/components/Icon.svelte';
 	import { validateWebOAuthCallbackUrl } from '#lib/oauth-callback.ts';
+	import { readPendingInviteLink, resolveOAuthCallbackDestination } from '#lib/invite-links.ts';
 	import { auth } from '#lib/stores/auth.ts';
 
 	let phase = $state<'loading' | 'error'>('loading');
 	let errorMessage = $state('');
+	let hasPendingInvite = $state(false);
 
 	onMount(async () => {
+		hasPendingInvite = Boolean(readPendingInviteLink());
 		const rawHref = page.url.toString();
 		const expectedOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
 
 		// Scrub OAuth query parameters from browser history immediately so one-time
 		// authorization codes do not linger in the address bar or Referer header.
-		if (typeof window !== 'undefined' && window.history?.replaceState) {
-			window.history.replaceState({}, '', '/auth/callback');
-		}
+		// Router-aware shallow replace (raw history.replaceState trips history_api_conflict).
+		await goto('/auth/callback', { shallow: true, replace: true, state: {} }).catch(() => {
+			if (typeof window !== 'undefined') window.history.replaceState(history.state, '', '/auth/callback');
+		});
 
 		try {
 			const validated = validateWebOAuthCallbackUrl(rawHref, expectedOrigin);
@@ -50,19 +54,8 @@
 			}
 
 			await auth.completeOAuthCallbackUrl(rawHref);
-			let destination = '/';
-			if (typeof sessionStorage !== 'undefined') {
-				try {
-					const savedReturn = sessionStorage.getItem('catmos_oauth_return_to');
-					sessionStorage.removeItem('catmos_oauth_return_to');
-					if (savedReturn && savedReturn.startsWith('/') && !savedReturn.startsWith('//')) {
-						destination = savedReturn;
-					}
-				} catch {
-					// Ignore storage errors
-				}
-			}
-			await goto(destination, { replaceState: true });
+			const destination = resolveOAuthCallbackDestination();
+			await goto(destination, { replace: true });
 		} catch (e) {
 			phase = 'error';
 			const raw = e instanceof Error ? e.message : String(e);
@@ -77,7 +70,7 @@
 	<title>Completing sign in · Catbird Chat</title>
 </svelte:head>
 
-<main id="main-thread" class="callback-shell">
+<main id="main-thread" tabindex="-1" class="callback-shell">
 	<section class="callback-card" aria-live="polite">
 		{#if phase === 'loading'}
 			<div class="callback-state" role="status">
@@ -93,7 +86,12 @@
 				<h1 class="callback-heading">Could not sign in</h1>
 				<p class="callback-error">{errorMessage}</p>
 				<div class="callback-actions">
-					<a class="catmos-btn-primary callback-link" href="/">Back to sign in</a>
+					{#if hasPendingInvite}
+						<a class="catmos-btn-primary callback-link" href="/join">Back to group invite</a>
+						<a class="catmos-btn-secondary callback-link" href="/">Back to sign in</a>
+					{:else}
+						<a class="catmos-btn-primary callback-link" href="/">Back to sign in</a>
+					{/if}
 				</div>
 			</div>
 		{/if}

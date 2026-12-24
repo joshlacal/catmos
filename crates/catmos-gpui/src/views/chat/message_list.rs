@@ -623,11 +623,20 @@ impl MessageListView {
             Some(audio.iv_b64.clone())
         };
         let sha256 = audio.sha256.clone();
+        let declared_size = Some(audio.size);
 
         let blob_id_task = blob_id.clone();
         let task = runtime::spawn(cx, async move {
             let plaintext = engine
-                .fetch_and_decrypt_blob(blob_id_task, key, iv, key_b64, iv_b64, sha256)
+                .fetch_and_decrypt_blob(
+                    blob_id_task,
+                    key,
+                    iv,
+                    key_b64,
+                    iv_b64,
+                    sha256,
+                    declared_size,
+                )
                 .await?;
             tokio::task::spawn_blocking(move || {
                 decode_voice_audio(&plaintext, Some(&content_type)).map_err(|e| e.to_string())
@@ -1038,6 +1047,7 @@ impl MessageListView {
         let key_b64 = attachment.key_b64.clone();
         let iv_b64 = attachment.iv_b64.clone();
         let sha256 = attachment.sha256.clone();
+        let declared_size = Some(attachment.size);
 
         let blob_id_task = blob_id.clone();
         let task = runtime::spawn(cx, async move {
@@ -1049,6 +1059,7 @@ impl MessageListView {
                     Some(key_b64),
                     Some(iv_b64),
                     sha256,
+                    declared_size,
                 )
                 .await?;
             let bytes_for_decode = raw_bytes.clone();
@@ -1833,6 +1844,7 @@ mod tests {
             audio: None,
             audio_attachment: None,
             embed: None,
+            reaction: None,
             reactions: HashMap::new(),
         }
     }

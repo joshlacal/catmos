@@ -22,6 +22,11 @@ export interface ChatEnrollment {
 	missingScopes?: string[];
 	/** True when this is the only device and nothing is pending approval. */
 	firstDevice?: boolean;
+	/**
+	 * `needs_restore` only: true when another active (or dormant) device on the account can approve
+	 * this one. False means no device can, so pairing is not offered.
+	 */
+	approverAvailable?: boolean;
 	/** True when a recovery code or passkey protects the backup. */
 	protected?: boolean;
 	status?: LabyrinthBackupStatusView;

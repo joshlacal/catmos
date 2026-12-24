@@ -68,6 +68,9 @@ pub fn run() {
             commands::delete_account_data,
             commands::retire_current_device,
             commands::get_conversations,
+            commands::list_direct_requests,
+            commands::accept_direct_request,
+            commands::decline_direct_request,
             commands::create_group,
             commands::send_message,
             commands::warm_send_service_auth,
@@ -100,6 +103,7 @@ pub fn run() {
             commands::reset_group,
             commands::republish_group_metadata,
             commands::create_block,
+            commands::delete_block,
             commands::list_own_blocks,
             commands::get_quarantine_state,
             commands::confirm_manual_reset,
@@ -123,6 +127,22 @@ pub fn run() {
             commands::labyrinth_start_otc,
             commands::labyrinth_respond_otc,
             commands::labyrinth_complete_otc,
+            commands::start_otc_with_generated_code,
+            commands::poll_otc,
+            commands::list_pending_otc,
+            commands::cancel_otc,
+            commands::propose_peer_repin,
+            commands::repin_peer,
+            commands::list_passkey_bundles_for_rp_id,
+            commands::set_witness_endpoint,
+            commands::cross_check_witness,
+            commands::store_own_admission_proof,
+            commands::qr_rendezvous_start_login,
+            commands::qr_rendezvous_poll_login,
+            commands::qr_rendezvous_cancel_login,
+            commands::qr_rendezvous_scan_offer,
+            commands::qr_rendezvous_confirm_handoff,
+            commands::qr_rendezvous_abort_responder,
             commands::labyrinth_verify_and_reindex_history,
             commands::labyrinth_get_read_state,
             commands::labyrinth_advance_read_state,
@@ -132,6 +152,17 @@ pub fn run() {
             commands::labyrinth_merge_circle_owner_state,
             commands::labyrinth_clear_circle_acl_tombstone,
             commands::labyrinth_list_circle_owner_states,
+            commands::get_contact_invite_policy,
+            commands::parse_invite_link_url,
+            commands::create_invite_link,
+            commands::revoke_invite_link,
+            commands::preview_invite_link,
+            commands::list_invite_links,
+            commands::redeem_invite_link,
+            commands::resolve_join_request,
+            commands::withdraw_join_request,
+            commands::list_join_requests,
+            commands::list_own_join_requests,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -159,19 +190,47 @@ pub fn run() {
                             let _ = app_handle.emit("mls-connection-status", &status);
                         }
                         Ok(DesktopEvent::Reaction(ev)) => {
-                            let _ = app_handle.emit("mls-reaction", &ev);
+                            let _ = app_handle.emit("mls-reaction-event", &ev);
                         }
                         Ok(DesktopEvent::Typing(ev)) => {
-                            let _ = app_handle.emit("mls-typing", &ev);
+                            let _ = app_handle.emit(
+                                "mls-typing-event",
+                                serde_json::json!({
+                                    "conversationId": ev.conversation_id,
+                                    "senderDid": ev.actor_did,
+                                    "isTyping": ev.is_typing,
+                                }),
+                            );
                         }
                         Ok(DesktopEvent::GroupReset(ev)) => {
-                            let _ = app_handle.emit("mls-group-reset", &ev);
+                            let _ = app_handle.emit(
+                                "mls:group-reset",
+                                serde_json::json!({
+                                    "convoId": ev.conversation_id,
+                                    "newGroupId": ev.new_group_id,
+                                    "resetGeneration": ev.new_reset_generation,
+                                    "resetBy": ev.reset_by,
+                                    "reason": ev.reason,
+                                }),
+                            );
                         }
                         Ok(DesktopEvent::QuarantineEntered(ev)) => {
-                            let _ = app_handle.emit("mls-quarantine-entered", &ev);
+                            let _ = app_handle.emit(
+                                "mls://quarantined",
+                                serde_json::json!({
+                                    "convoId": ev.conversation_id,
+                                    "reasonTag": ev.state.reason_tag,
+                                    "suspectedDids": ev.state.suspected_dids,
+                                }),
+                            );
                         }
                         Ok(DesktopEvent::QuarantineCleared(ev)) => {
-                            let _ = app_handle.emit("mls-quarantine-cleared", &ev);
+                            let _ = app_handle.emit(
+                                "mls://quarantine-cleared",
+                                serde_json::json!({
+                                    "convoId": ev.conversation_id,
+                                }),
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

@@ -341,8 +341,8 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
         }
 
         // Check PDS Spaces support before enrolling.
-        let pds_supports_spaces = match engine.labyrinth_probe_pds_spaces().await {
-            Ok(true) => true,
+        match engine.labyrinth_probe_pds_spaces().await {
+            Ok(true) => {}
             Ok(false) => {
                 return Ok(ChatEnrollment {
                     did: did_for_task,
@@ -352,7 +352,7 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
                 });
             }
             Err(err) => return Err(err),
-        };
+        }
 
         let missing = missing_required_scopes(&scopes_for_task);
         if !missing.is_empty() {
@@ -371,11 +371,7 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
             Some(scopes_for_task)
         };
         engine
-            .labyrinth_enable_and_enroll(
-                did_for_task.clone(),
-                Some(pds_supports_spaces),
-                scopes_arg,
-            )
+            .labyrinth_enable_and_enroll(did_for_task.clone(), scopes_arg)
             .await?;
 
         classify_from_engine(&engine, &did_for_task).await

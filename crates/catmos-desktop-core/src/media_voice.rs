@@ -778,8 +778,7 @@ mod tests {
                     "blue.catbird.chat.replenishKeyPackages" => {
                         Self::ok_json(serde_json::json!({ "acceptedCount": 4 }))
                     }
-                    "blue.catbird.partridge.publishEpochHead"
-                    | "blue.catbird.labyrinth.publishEpochHead" => {
+                    "blue.catbird.partridge.publishEpochHead" => {
                         let epoch = body["epoch"].clone();
                         let n = epoch["epochNumber"].as_u64();
                         let list = st.heads.entry(self.did.clone()).or_default();
@@ -788,8 +787,7 @@ mod tests {
                         list.sort_by_key(|e| e["epochNumber"].as_u64());
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.partridge.getEpochHead"
-                    | "blue.catbird.labyrinth.getEpochHead" => {
+                    "blue.catbird.partridge.getEpochHead" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let list = st.heads.get(&did).cloned().unwrap_or_default();
                         match list.last().cloned() {
@@ -803,9 +801,7 @@ mod tests {
                         }
                     }
                     "blue.catbird.partridge.getChatDeviceKeys"
-                    | "blue.catbird.partridge.getMemberDevices"
-                    | "blue.catbird.labyrinth.getChatDeviceKeys"
-                    | "blue.catbird.labyrinth.getMemberDevices" => {
+                    | "blue.catbird.partridge.getMemberDevices" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let items: Vec<serde_json::Value> = st
                             .chat_keys
@@ -871,8 +867,7 @@ mod tests {
             ds_url,
             ds_did,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
-            .expect("enroll");
+        mgr.enable_and_enroll(did, None).expect("enroll");
 
         let (group, _, _) = mgr
             .create_group_detailed(did, "Voice Room".to_string(), vec![], None)

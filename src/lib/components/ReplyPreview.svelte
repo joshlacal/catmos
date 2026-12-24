@@ -52,6 +52,7 @@
 </script>
 
 <div class="reply-preview" role="region" aria-label="Replying to message">
+	<span class="reply-bar" aria-hidden="true"></span>
 	<div class="reply-content">
 		<span class="reply-sender">Replying to {senderName}</span>
 		<span class="reply-text">{previewText}</span>
@@ -61,9 +62,9 @@
 		class="reply-cancel"
 		onclick={onCancel}
 		aria-label="Cancel reply"
-		title="Cancel reply"
+		title="Cancel reply (Esc)"
 	>
-		<Icon name="x" size={16} />
+		<Icon name="x" size={15} />
 	</button>
 </div>
 
@@ -71,13 +72,20 @@
 	.reply-preview {
 		display: flex;
 		align-items: center;
-		gap: var(--space-2);
+		gap: var(--space-3);
 		padding-block: var(--space-2);
 		padding-inline: var(--space-3);
-		margin-block-end: var(--space-2);
-		background: var(--bg-surface);
-		border-inline-start: 3px solid var(--accent-fill);
-		border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+		background: color-mix(in oklab, var(--bg-surface) 60%, transparent);
+		border-block-end: 1px solid var(--border);
+	}
+
+	.reply-bar {
+		inline-size: 2.5px;
+		align-self: stretch;
+		min-block-size: 1.75rem;
+		border-radius: var(--radius-full);
+		background: var(--accent-fill);
+		flex-shrink: 0;
 	}
 
 	.reply-content {
@@ -85,11 +93,11 @@
 		min-inline-size: 0;
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: 1px;
 	}
 
 	.reply-sender {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		line-height: 1.35;
 		color: var(--text-link);
@@ -114,7 +122,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),

@@ -61,5 +61,9 @@ test('subscriptions observe changes committed by full sync, including partial fa
 	rows = [];
 	fail = true;
 	await assert.rejects(api.syncUnified(), /partial sync/);
-	assert.deepEqual(events, Array.from({ length: 3 }, () => ({ type: 'messagesChanged' })));
+	assert.deepEqual(events, [
+		{ type: 'messagesChanged' },
+		{ type: 'messagesChanged', conversationId: 'room' },
+		{ type: 'messagesChanged' }
+	]);
 });

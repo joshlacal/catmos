@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 
 	onMount(() => {
-		void goto('/welcome', { replaceState: true });
+		void goto('/welcome', { replace: true });
 	});
 </script>
 
@@ -11,7 +11,7 @@
 	<title>Finishing setup · Catbird Chat</title>
 </svelte:head>
 
-<main id="main-thread" class="callback-shell">
+<main id="main-thread" tabindex="-1" class="callback-shell">
 	<section class="callback-card" aria-live="polite">
 		<div class="callback-state" role="status">
 			<progress

@@ -37,7 +37,10 @@ function createConnectionStore() {
 
 	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let onReconnectCallback: (() => Promise<void>) | null = null;
-	let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+	let isOnline =
+		typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+			? navigator.onLine
+			: true;
 
 	function clearTimer() {
 		if (reconnectTimer !== null) {
@@ -86,10 +89,6 @@ function createConnectionStore() {
 				if (onReconnectCallback) {
 					await onReconnectCallback();
 				}
-				const after = get(store);
-				if (after.state === 'reconnecting' || after.state === 'connecting') {
-					set({ state: 'connected', retryCount: 0, lastError: null, category: null });
-				}
 			} catch (e) {
 				const notice = recoveryNotice(e);
 				if (notice.category !== 'retry') {
@@ -131,6 +130,13 @@ function createConnectionStore() {
 		setConnected() {
 			clearTimer();
 			set({ state: 'connected', retryCount: 0, lastError: null, category: null });
+		},
+		setConnecting() {
+			update((s) =>
+				s.state === 'connected'
+					? { state: 'connecting', retryCount: 0, lastError: null, category: null }
+					: s
+			);
 		},
 		setReconnecting(retryCount = 1, lastError: string | null = 'Reconnecting to message stream...') {
 			clearTimer();

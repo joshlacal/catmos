@@ -13,10 +13,15 @@
 		fallbackAlt?: string;
 	} = $props();
 
+	const instanceId = $props.id();
+	const lightboxTitleId = `${instanceId}-lightbox-title`;
+
 	let src = $state('');
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let retryNonce = $state(0);
+	let shellEl: HTMLDivElement | undefined = $state();
+	let inViewport = $state(typeof IntersectionObserver === 'undefined');
 	let lightboxEl: HTMLDialogElement | undefined = $state();
 	let lightboxOpen = $state(false);
 	let ownedObjectUrl: string | null = null;
@@ -54,8 +59,33 @@
 	});
 
 	$effect(() => {
+		const target = shellEl;
+		void image.blobId;
+		if (typeof IntersectionObserver === 'undefined') {
+			inViewport = true;
+			return;
+		}
+		if (!target) return;
+		inViewport = false;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					inViewport = true;
+					observer.disconnect();
+				}
+			},
+			{ rootMargin: '300px 0px' }
+		);
+		observer.observe(target);
+		return () => {
+			observer.disconnect();
+		};
+	});
+
+	$effect(() => {
 		const currentDirect = directUrl;
 		const currentImage = image;
+		const visible = inViewport;
 		void retryNonce;
 
 		revokeOwnedUrl();
@@ -74,13 +104,20 @@
 			return;
 		}
 
+		if (!visible) {
+			src = '';
+			loading = true;
+			return;
+		}
+
 		let active = true;
+		const abortController = new AbortController();
 		src = '';
 		loading = true;
 
 		(async () => {
 			try {
-				const resolved = await getImageAttachment(currentImage);
+				const resolved = await getImageAttachment(currentImage, abortController.signal);
 				if (!active) {
 					if (resolved.startsWith('blob:')) {
 						URL.revokeObjectURL(resolved);
@@ -93,7 +130,7 @@
 				src = resolved;
 				loading = false;
 			} catch (err) {
-				if (!active) return;
+				if (!active || abortController.signal.aborted) return;
 				console.error('[catmos] getImageAttachment failed:', err);
 				error = 'Image unavailable';
 				loading = false;
@@ -102,6 +139,7 @@
 
 		return () => {
 			active = false;
+			abortController.abort();
 		};
 	});
 
@@ -137,7 +175,7 @@
 	});
 </script>
 
-<div class="image-shell" style={`aspect-ratio: ${safeWidth} / ${safeHeight};`}>
+<div bind:this={shellEl} class="image-shell" style={`aspect-ratio: ${safeWidth} / ${safeHeight};`}>
 	{#if src}
 		<button
 			type="button"
@@ -165,12 +203,13 @@
 <dialog
 	bind:this={lightboxEl}
 	class="catmos-dialog image-lightbox"
+	aria-labelledby={lightboxTitleId}
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleLightboxClose}
 >
 	<div class="lightbox-header">
-		<h1 class="lightbox-title">Image preview</h1>
+		<h1 id={lightboxTitleId} class="lightbox-title">Image preview</h1>
 		<div class="lightbox-actions">
 			{#if src && lightboxOpen}
 				<a
@@ -262,9 +301,9 @@
 		padding-block: var(--space-1);
 		padding-inline: var(--space-3);
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		background: var(--bg-elevated);
-		border: 1px solid var(--border-strong);
+		border: 1px solid var(--border);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -314,7 +353,7 @@
 		gap: var(--space-1);
 		min-inline-size: max(2.25rem, var(--touch-min));
 		min-block-size: max(2.25rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-primary);
@@ -325,7 +364,7 @@
 	.lightbox-action-btn {
 		padding-inline: var(--space-3);
 		background: var(--bg-surface);
-		border: 1px solid var(--border-strong);
+		border: 1px solid var(--border);
 	}
 
 	.lightbox-action-btn:hover,

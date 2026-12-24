@@ -7,8 +7,10 @@
 	import CommandPalette from '#lib/components/CommandPalette.svelte';
 	import Composer from '#lib/components/Composer.svelte';
 	import ConnectionStatus from '#lib/components/ConnectionStatus.svelte';
+	import DeviceSecurityBanner from '#lib/components/DeviceSecurityBanner.svelte';
 	import ConversationInspector from '#lib/components/ConversationInspector.svelte';
 	import EmptyWorkspace from '#lib/components/EmptyWorkspace.svelte';
+	import GroupThreadBanners from '#lib/components/GroupThreadBanners.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageList from '#lib/components/MessageList.svelte';
 	import NewConversationDialog from '#lib/components/NewConversationDialog.svelte';
@@ -18,18 +20,24 @@
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import {
 		conversations,
 		reconcileBlockedConversations,
-		selectedConversation
+		selectedConversation,
+		selectedConversationId
 	} from '#lib/stores/conversations.ts';
 	import { getCursor, saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
+	import {
+		securityAlerts,
+		type PlatformSecurityEventPayload
+	} from '#lib/stores/security-alerts.ts';
 	import {
 		closeCommandPalette,
 		closeNewConversation,
@@ -47,6 +55,8 @@
 	import type {
 		Conversation,
 		GroupResetEvent,
+		InviteLinksUpdatedEvent,
+		JoinRequestsUpdatedEvent,
 		Message,
 		QuarantineClearedEvent,
 		QuarantineEnteredEvent,
@@ -65,6 +75,8 @@
 	let replyingTo = $state<Message | null>(null);
 	let signOutDialog = $state<HTMLDialogElement | null>(null);
 	let signingOut = $state(false);
+	let checkingWelcome = $state(false);
+	let inviteAdminConversationId = $state<string | null>(null);
 
 	let unlistenMessage: (() => void) | null = null;
 	let unlistenMessagesChanged: (() => void) | null = null;
@@ -85,6 +97,29 @@
 	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
+	const signedInDid = $derived($auth.user?.did);
+	let resolvingRequest = $state<string | null>(null);
+
+	async function resolvePendingRequest(conversation: Conversation, accept: boolean) {
+		const request = conversation.directRequest;
+		if (!request || resolvingRequest !== null) return;
+		const account = $auth.user?.did;
+		resolvingRequest = request.id;
+		try {
+			await api.resolveDirectRequest(request.id, accept);
+			if ($auth.user?.did !== account) return;
+			if (!accept && $conversations.selectedId === conversation.id) conversations.select(null);
+			await conversations.load();
+		} catch {
+			if ($auth.user?.did === account) {
+				showToast({ message: accept ? 'Could not accept the request. Try again.' : 'Could not decline the request. Try again.', tone: 'error' });
+			}
+		} finally {
+			resolvingRequest = null;
+		}
+	}
+
+	const awaitingWelcome = $derived(Boolean(currentConversation?.awaitingLeaf));
 	const currentQuarantine = $derived(
 		currentConversation ? ($quarantine[currentConversation.id] ?? null) : null
 	);
@@ -192,6 +227,12 @@
 		return null;
 	}
 
+	function refreshRequestConsent() {
+		void conversations.refreshDirectRequests().catch(err => {
+			console.warn('[catmos] Could not refresh message requests', err);
+		});
+	}
+
 	async function subscribeToConversation(
 		convoId: string,
 		options: { force?: boolean; switchToken?: number; throwOnError?: boolean } = {}
@@ -221,12 +262,14 @@
 
 		if (!isTauri) {
 			const savedCursor = getCursor(convoId);
+			let lastOnMessageAt = 0;
 			try {
 				await api.subscribeConversation(
 					convoId,
 					(msg) => {
 						if (!isCurrent()) return;
 						const incoming = msg as Message;
+						lastOnMessageAt = Date.now();
 						void messages.refreshLocal(convoId);
 						saveCursor(convoId, incoming.id);
 						const currentUserDid = get(auth).user?.did;
@@ -241,21 +284,44 @@
 							incoming.senderDid,
 							incoming.senderHandle
 						);
-						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
-							senderDid: incoming.senderDid,
-							currentUserDid,
-							onSelectConversation: handleSelectConvo
-						});
+						// Removed reactions, edits, receipts and unknown payloads have no words to show.
+						if (!isSilentIncoming(incoming)) {
+							notifyIncomingMessage(senderLabel, incoming.content, convoId, {
+								senderDid: incoming.senderDid,
+								currentUserDid,
+								onSelectConversation: handleSelectConvo
+							});
+						}
 					},
 					(event) => {
 						if (!isCurrent()) return;
-						const e = event as { type: string; data: unknown; reason?: string };
+						const e = event as {
+							type: string;
+							data?: unknown;
+							reason?: string;
+							conversationId?: string;
+						};
 						if (e?.type === 'reaction') {
 							messages.applyReaction(e.data as ReactionEvent);
 						} else if (e?.type === 'typing') {
 							messages.applyTyping(e.data as TypingEvent);
+						} else if (e?.type === 'inviteLinksUpdated') {
+							api.emitInviteLinksUpdated(e.data as InviteLinksUpdatedEvent);
+						} else if (e?.type === 'joinRequestsUpdated') {
+							api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 						} else if (e?.type === 'messagesChanged') {
-							void messages.refreshCached(convoId);
+							refreshRequestConsent();
+							const changedId =
+								typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+							if (changedId) {
+								const justRefreshedActive =
+									changedId === convoId && Date.now() - lastOnMessageAt < 100;
+								if (!justRefreshedActive) {
+									void messages.refreshLocal(changedId);
+								}
+							} else {
+								void messages.refreshCached(convoId);
+							}
 						} else if (e?.type === 'fetchNeeded') {
 							const reason = e.reason ?? 'unknown';
 							console.warn(`[catmos] WS decrypt failed (${reason}), fetching via HTTP`);
@@ -265,7 +331,9 @@
 					(rawStatus) => {
 						if (!isCurrent()) return;
 						const normalized = normalizeWsStatus(rawStatus);
-						if (normalized.type === 'connected' || normalized.type === 'open') {
+						if (normalized.type === 'connecting') {
+							connection.setConnecting();
+						} else if (normalized.type === 'connected' || normalized.type === 'open') {
 							if (
 								isDemoActive() &&
 								get(connection).state !== 'connecting' &&
@@ -295,7 +363,10 @@
 				}
 				return;
 			}
-		} else if (get(connection).state === 'connecting') {
+		} else if (
+			get(connection).state === 'connecting' ||
+			get(connection).state === 'reconnecting'
+		) {
 			connection.setConnected();
 		}
 
@@ -338,6 +409,16 @@
 			});
 		} catch {
 			bootstrappedGroupIds.delete(convo.groupId);
+		}
+	}
+
+	async function checkWelcome() {
+		if (checkingWelcome) return;
+		checkingWelcome = true;
+		try {
+			await conversations.load();
+		} finally {
+			checkingWelcome = false;
 		}
 	}
 
@@ -404,8 +485,12 @@
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
-				if (!mounted || !subscribedConvoId) return;
-				const targetId = subscribedConvoId;
+				if (!mounted) return;
+				const targetId = subscribedConvoId ?? get(conversations).selectedId;
+				if (!targetId) {
+					connection.setConnected();
+					return;
+				}
 				await messages.fetchFromServer(targetId);
 				await subscribeToConversation(targetId, { force: true, throwOnError: true });
 			});
@@ -426,6 +511,9 @@
 				payload.senderDid,
 				payload.senderHandle
 			);
+			// Same rule as web: removed reactions and control payloads are never announced;
+			// an added reaction is announced as "Reacted X to a message".
+			if (isSilentIncoming(payload)) return;
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
@@ -439,13 +527,30 @@
 			unlistenMessage = unlisten;
 		});
 
-		listenForEvent<'ConversationsUpdated' | { MessagesUpdated?: { conversation_id: string } }>(
+		listenForEvent<
+			| 'ConversationsUpdated'
+			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
+		>(
 			'mls://platform-change',
 			(event) => {
 				if (event === 'ConversationsUpdated') {
-					void messages.refreshCached(get(selectedConversation)?.id);
-				} else if (typeof event === 'object' && event.MessagesUpdated) {
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					refreshRequestConsent();
+					const current = get(selectedConversation);
+					if (current?.awaitingLeaf) void checkWelcome();
+					else void messages.refreshCached(current?.id);
+				} else if (typeof event === 'object' && event !== null) {
+					if (event.MessagesUpdated) {
+						refreshRequestConsent();
+						void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					}
+					if (
+						event.UnrecognizedOwnDeviceDetected ||
+						event.UnexpectedOwnLeafAdded ||
+						event.PeerDeviceAdded ||
+						event.PeerIdentityKeyChanged
+					) {
+						securityAlerts.applyPlatformChangeEvent(event, get(auth).user?.did);
+					}
 				}
 			}
 		).then((unlisten) => {
@@ -549,6 +654,8 @@
 			console.warn('[catmos] subscribeAllEvents failed:', err);
 		});
 
+		void securityAlerts.refreshDevicesAndWitness(activeDid);
+
 		conversations.load().then(() => {
 			if (!blockReconcileRan) {
 				blockReconcileRan = true;
@@ -568,7 +675,7 @@
 		const needsUser =
 			state === 'blocked_spaces' || state === 'blocked_scopes' || state === 'needs_restore';
 		if (!isWelcomeDone(activeDid) || needsUser) {
-			void goto('/welcome', { replaceState: true });
+			void goto('/welcome', { replace: true });
 		}
 	});
 
@@ -587,11 +694,11 @@
 
 	// Track ONLY selectedId + account DID with stale-switch cancellation & cleanup
 	$effect(() => {
-		const selectedId = $conversations.selectedId;
-		const activeDid = $auth.user?.did;
+		const selectedId = $selectedConversationId;
+		const activeDid = signedInDid;
 		replyingTo = null;
 
-		if (!activeDid || !selectedId) {
+		if (!activeDid || !selectedId || awaitingWelcome) {
 			activeSwitchToken += 1;
 			return;
 		}
@@ -632,6 +739,13 @@
 				void api.unsubscribeConversation(prev).catch(() => {});
 			}
 		};
+	});
+
+
+	$effect(() => {
+		if (!$auth.user || !awaitingWelcome) return;
+		const timer = setInterval(() => void checkWelcome(), 10_000);
+		return () => clearInterval(timer);
 	});
 
 	// Auto-clear search highlight after animation window so repeated jumps work cleanly
@@ -692,8 +806,9 @@
 			/>
 		</div>
 
-		<main id="main-thread" class="main-content">
+		<main id="main-thread" tabindex="-1" class="main-content">
 			<ConnectionStatus />
+			<DeviceSecurityBanner />
 
 			{#if currentConversation}
 				<div class="thread-workspace">
@@ -708,6 +823,16 @@
 							onToggleInspector={toggleInspector}
 						/>
 
+						<GroupThreadBanners
+							conversation={currentConversation}
+							isAdmin={inviteAdminConversationId === currentConversation.id}
+							refreshPending={!$ui.showInspector}
+							{checkingWelcome}
+							onCheckWelcome={checkWelcome}
+							onReviewRequests={() => setShowInspector(true, 'join-requests')}
+							onOpenInviteSettings={() => setShowInspector(true, 'invite-links')}
+						/>
+
 						{#if currentQuarantine}
 							<QuarantineBanner
 								conversationId={currentConversation.id}
@@ -716,30 +841,54 @@
 							/>
 						{/if}
 
-						<MessageList
-							conversation={currentConversation}
-							highlightMessageId={$ui.highlightMessageId}
-							onReply={(msg) => {
-								replyingTo = msg;
-							}}
-						/>
+						{#if currentConversation.directRequest}
+							<section class="direct-request" aria-label="Message request">
+								<h2>Message request</h2>
+								{#if currentConversation.directRequest.preview}
+									<p>{currentConversation.directRequest.preview}</p>
+								{/if}
+								{#if currentConversation.directRequest.consent === 'incomingPending'}
+									<div class="direct-request-actions">
+										<button class="catmos-btn-primary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, true)}>Accept</button>
+										<button class="catmos-btn-secondary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, false)}>Decline</button>
+									</div>
+								{:else if currentConversation.directRequest.consent === 'openingUnavailable'}
+									<p role="status">The first message is unavailable on this device.</p>
+								{:else}
+									<p role="status">Waiting for the recipient to accept.</p>
+								{/if}
+							</section>
+						{:else}
+							<MessageList
+								conversation={currentConversation}
+								highlightMessageId={$ui.highlightMessageId}
+								onReply={(msg) => {
+									replyingTo = msg;
+								}}
+							/>
 
-						<Composer
-							conversationId={currentConversation.id}
-							replyTo={replyingTo}
-							disabled={Boolean(currentQuarantine)}
-							disabledReason={currentQuarantine
-								? 'This conversation is paused until its encryption session is reset.'
-								: null}
-							onCancelReply={() => {
-								replyingTo = null;
-							}}
-						/>
+							<Composer
+								conversationId={currentConversation.id}
+								replyTo={replyingTo}
+								disabled={awaitingWelcome || Boolean(currentQuarantine)}
+								disabledReason={awaitingWelcome
+									? 'You can send messages after encryption setup finishes.'
+									: currentQuarantine
+									? 'This conversation is paused until its encryption session is reset.'
+									: null}
+								onCancelReply={() => {
+									replyingTo = null;
+								}}
+							/>
+						{/if}
 					</div>
 
 					<ConversationInspector
 						conversation={currentConversation}
 						open={$ui.showInspector}
+						focusSection={$ui.inspectorFocusSection}
+						onInviteAdminChange={(id) => { inviteAdminConversationId = id; }}
+						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
 						onClose={() => setShowInspector(false)}
 						onLeftConversation={handleLeftConversation}
 					/>
@@ -771,6 +920,7 @@
 
 	<NewConversationDialog
 		open={$ui.showNewConversation}
+		initialConfig={$ui.newConversationInitial}
 		onClose={closeNewConversation}
 		onCreated={(id: string) => {
 			handleSelectConvo(id);
@@ -818,12 +968,13 @@
 	<dialog
 		bind:this={signOutDialog}
 		class="catmos-dialog sign-out-dialog"
+		aria-labelledby="sign-out-dialog-title"
 		closedby="any"
 		use:useDialogLightDismiss
 		onclose={handleSignOutDialogClose}
 	>
 		<div class="dialog-inner">
-			<h1 class="dialog-title">Sign out of Catbird Chat?</h1>
+			<h1 id="sign-out-dialog-title" class="dialog-title">Sign out of Catbird Chat?</h1>
 			<p class="dialog-copy">
 				You will need to sign in with Bluesky again to read or send encrypted messages on this
 				device.
@@ -851,6 +1002,18 @@
 {/if}
 
 <style>
+	.direct-request {
+		margin: auto;
+		max-width: 32rem;
+		padding: var(--space-4);
+		overflow-wrap: anywhere;
+	}
+	.direct-request-actions {
+		display: flex;
+		gap: var(--space-2);
+		margin-top: var(--space-3);
+	}
+
 	.app-shell {
 		display: flex;
 		block-size: 100dvh;

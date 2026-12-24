@@ -3,7 +3,15 @@ import type { DisplayEmbed } from './message-embed.ts';
 
 export type { DisplayEmbed };
 
+export interface DirectRequest {
+	id: string;
+	consent: 'incomingPending' | 'outgoingPending' | 'openingUnavailable';
+	senderDid: string;
+	preview: string;
+}
+
 export interface Conversation {
+	directRequest?: DirectRequest;
 	id: string;
 	/** Current MLS group identifier (hex). Changes on group reset. */
 	groupId?: string;
@@ -22,6 +30,8 @@ export interface Conversation {
 	 * bootstrap hasn't run yet).
 	 */
 	avatarDataUrl?: string;
+	/** True while this device joined via invite link and is awaiting its MLS Welcome. */
+	awaitingLeaf?: boolean;
 }
 
 export interface Message {
@@ -34,7 +44,9 @@ export interface Message {
 	timestamp: string;
 	status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 	isOwn?: boolean;
-	messageType?: 'text' | 'image' | 'voice' | 'system' | 'event';
+	messageType?: 'text' | 'image' | 'voice' | 'system' | 'event' | 'reaction' | 'control';
+	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
+	reaction?: { messageId: string; emoji: string; action: 'add' | 'remove' };
 	image?: ImageAttachment;
 	audio?: AudioAttachment;
 	audioAttachment?: AudioAttachment;
@@ -359,4 +371,189 @@ export async function getQuarantineState(
 
 export async function confirmManualReset(conversationId: string): Promise<void> {
 	return invoke('confirm_manual_reset', { conversationId });
+}
+
+// ── Group Invite Links & Join Requests (`Spec §5.1–§5.6`) ────────────────────
+
+export type InviteLinkMode = 'open' | 'approvalRequired';
+
+export interface ParsedInviteLink {
+	inviteLinkId: string;
+	sequencerDid: string;
+	canonicalUrl: string;
+}
+
+export interface CreateInviteLinkInput {
+	conversationId: string;
+	mode: InviteLinkMode;
+	allowedDids?: string[] | null;
+	maxUses?: number | null;
+	expiresAt?: string | null;
+	replaceInviteLinkId?: string | null;
+	previewTitle?: string | null;
+	previewDescription?: string | null;
+	inviterHandle?: string | null;
+}
+
+export interface InviteLinkInfo {
+	inviteLinkId: string;
+	conversationId: string;
+	sequencerDid: string;
+	generation: number;
+	createdSeq: number;
+	createdByDid: string;
+	createdByDeviceId: string;
+	inviteKeyId: string;
+	mode: InviteLinkMode;
+	allowedDids?: string[] | null;
+	maxUses?: number | null;
+	useCount: number;
+	expiresAt?: string | null;
+	status: string;
+	createdAt: string;
+	revokedAt?: string | null;
+	revokedByDid?: string | null;
+	replacedByInviteLinkId?: string | null;
+	inviteUrl?: string | null;
+}
+
+export interface InviteLinkPreviewInfo {
+	inviteLinkId: string;
+	sequencerDid: string;
+	active: boolean;
+	inactiveReason?: string | null;
+	mode?: InviteLinkMode | null;
+	conversationId?: string | null;
+	title?: string | null;
+	description?: string | null;
+	inviterHandle?: string | null;
+	memberCount?: number | null;
+	expiresAt?: string | null;
+	restrictedByAllowlist: boolean;
+}
+
+export type RedeemInviteLinkOutcome =
+	| 'joinedAwaitingLeaf'
+	| 'joinRequested'
+	| 'alreadyParticipant';
+
+export interface JoinRequestInfo {
+	joinRequestId: string;
+	conversationId: string;
+	inviteLinkId: string;
+	requesterDid: string;
+	requesterDeviceId: string;
+	recoveryRequestId: string;
+	status: string;
+	requestedAt: string;
+	expiresAt: string;
+	resolvedAt?: string | null;
+	resolvedByDid?: string | null;
+	verifiedRedemption: boolean;
+}
+
+export interface OwnJoinRequestInfo {
+	joinRequestId: string;
+	conversationId: string;
+	sequencerDid: string;
+	inviteLinkId: string;
+	status: string;
+	requestedAt: string;
+	resolvedAt?: string | null;
+}
+
+export interface RedeemInviteLinkResult {
+	outcome: RedeemInviteLinkOutcome;
+	conversationId: string;
+	sequencerDid: string;
+	inviteLinkId: string;
+	recoveryRequestId?: string | null;
+	joinRequest?: JoinRequestInfo | null;
+}
+
+export interface ResolveJoinRequestResult {
+	joinRequest: JoinRequestInfo;
+	approved: boolean;
+	fulfilledWelcome: boolean;
+}
+
+export interface InviteLinksUpdatedEvent {
+	conversationId: string;
+}
+
+export interface JoinRequestsUpdatedEvent {
+	conversationId: string;
+	kind: string;
+	joinRequestId: string;
+	requesterDid?: string | null;
+}
+
+export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<ParsedInviteLink> {
+	return invoke('parse_invite_link_url', { rawUrlOrFragment });
+}
+
+export async function createInviteLink(input: CreateInviteLinkInput): Promise<InviteLinkInfo> {
+	return invoke('create_invite_link', { input });
+}
+
+export async function revokeInviteLink(
+	conversationId: string,
+	inviteLinkId: string
+): Promise<void> {
+	return invoke('revoke_invite_link', { conversationId, inviteLinkId });
+}
+
+export async function previewInviteLink(rawUrlOrFragment: string): Promise<InviteLinkPreviewInfo> {
+	return invoke('preview_invite_link', { rawUrlOrFragment });
+}
+
+export async function listInviteLinks(
+	conversationId: string,
+	includeRevoked = false
+): Promise<InviteLinkInfo[]> {
+	return invoke('list_invite_links', { conversationId, includeRevoked });
+}
+
+export async function redeemInviteLink(
+	rawUrlOrFragment: string
+): Promise<RedeemInviteLinkResult> {
+	return invoke('redeem_invite_link', { rawUrlOrFragment });
+}
+
+export async function resolveJoinRequest(
+	conversationId: string,
+	joinRequestId: string,
+	approve: boolean
+): Promise<ResolveJoinRequestResult> {
+	return invoke('resolve_join_request', { conversationId, joinRequestId, approve });
+}
+
+export async function withdrawJoinRequest(
+	conversationId: string,
+	sequencerDid: string,
+	joinRequestId: string
+): Promise<OwnJoinRequestInfo> {
+	return invoke('withdraw_join_request', { conversationId, sequencerDid, joinRequestId });
+}
+
+export async function listJoinRequests(conversationId: string): Promise<JoinRequestInfo[]> {
+	return invoke('list_join_requests', { conversationId });
+}
+
+export async function listOwnJoinRequests(
+	includeResolved = false
+): Promise<OwnJoinRequestInfo[]> {
+	return invoke('list_own_join_requests', { includeResolved });
+}
+
+export async function createBlock(subjectDid: string): Promise<string> {
+	return invoke('create_block', { subjectDid });
+}
+
+export async function deleteBlock(subjectDid: string): Promise<number> {
+	return invoke('delete_block', { subjectDid });
+}
+
+export async function listOwnBlocks(): Promise<string[]> {
+	return invoke('list_own_blocks');
 }

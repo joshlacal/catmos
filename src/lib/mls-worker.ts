@@ -1,8 +1,47 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
 import { expose } from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
-import { decodeBase64Bytes, extractMessageDetails } from './message-embed.ts';
+import {
+	decodeBase64Bytes,
+	extractMessageDetails,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_WAVEFORM_SEND_SAMPLES,
+	normalizeWaveform,
+	sanitizeRasterImageMime
+} from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
+import { createInventoryPoll } from './inventory-poll.ts';
+import { createSerialQueue } from './wasm-recovery.ts';
+
+export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
+export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
+export const MAX_LIVE_EVENT_QUEUE_BYTES = 16 * 1024 * 1024;
+
+function utf8ByteLength(text: string): number {
+	let bytes = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
+		if (code < 0x80) {
+			bytes += 1;
+		} else if (code < 0x800) {
+			bytes += 2;
+		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i += 1;
+			} else {
+				bytes += 3;
+			}
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
+/** One in-flight client open / OAuth bind at a time (they share `unifiedClient` borrows). */
+const clientLifecycle = createSerialQueue();
 
 // Initialize the WASM binary when the worker starts.
 // Stored as a module-level promise — each exposed method awaits it before calling WASM.
@@ -15,13 +54,30 @@ const wasmReady = init().then(() => undefined);
 const subscriptions = new Map<string, {
 	client: wasm.WasmMlsClient;
 	storageChanged(conversationId?: string): void;
+	isWsOpen(): boolean;
 	close(): void;
 }>();
+
+const WS_OPEN_RECONCILE_INTERVAL_MS = 60_000;
+const SUBSCRIPTION_POLL_INTERVAL_MS = 3_000;
+const WS_OPEN_FALLBACK_POLL_TICKS = Math.max(
+	1,
+	Math.ceil(WS_OPEN_RECONCILE_INTERVAL_MS / SUBSCRIPTION_POLL_INTERVAL_MS)
+);
+
+function hasOpenLiveSocket(): boolean {
+	for (const sub of subscriptions.values()) {
+		if (sub.isWsOpen()) return true;
+	}
+	return false;
+}
 
 let unifiedClient: wasm.WasmMlsClient | null = null;
 let unifiedDeviceId: string | null = null;
 let latestAuthToken: string | null = null;
 let backgroundSyncTimer: ReturnType<typeof setInterval> | null = null;
+let activeQrInitiator: wasm.WasmQrRendezvousInitiator | null = null;
+let activeQrResponder: wasm.WasmQrRendezvousResponder | null = null;
 
 export interface BrowserOAuthConfig {
 	clientId?: string;
@@ -261,10 +317,20 @@ const plain = normalizeWasmValue;
 
 const lastAdvancedReadSeq = new Map<string, number>();
 const inFlightReadSeq = new Map<string, number>();
+const roomHighWaterSeq = new Map<string, number>();
+
+function recordRoomHighWaterSeq(convoId: string, seq: number) {
+	if (!convoId || !Number.isFinite(seq) || seq < 0) return;
+	const prev = roomHighWaterSeq.get(convoId) ?? -1;
+	if (seq > prev) {
+		roomHighWaterSeq.set(convoId, seq);
+	}
+}
 
 function resetReadStateWatermarks() {
 	lastAdvancedReadSeq.clear();
 	inFlightReadSeq.clear();
+	roomHighWaterSeq.clear();
 }
 
 function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
@@ -298,7 +364,7 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed } = extractMessageDetails(
+	const { messageType, content, image, audio, embed, reaction } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
 	);
 	const createdMs = Number(row.created_at_ms ?? Date.now());
@@ -314,6 +380,7 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		status: isOwn ? 'sent' : 'delivered',
 		isOwn,
 		messageType,
+		...(reaction ? { reaction } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
 		...(embed ? { embed } : {})
@@ -374,7 +441,7 @@ function mapDetailedConversationToUi(item: any) {
 		lastMessage,
 		lastMessageAt,
 		unreadCount: Math.max(0, Number(item.unreadCount ?? 0)),
-		isGroup: members.length > 2 || Boolean(item.hasMetadata)
+		isGroup: members.length > 2 || members.length <= 1 || Boolean(item.hasMetadata)
 	};
 }
 
@@ -408,7 +475,7 @@ function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, ra
 		lastMessage,
 		lastMessageAt,
 		unreadCount: Math.max(0, Number(row.unread_count ?? 0)),
-		isGroup: members.length > 2 || meta !== null
+		isGroup: members.length > 2 || members.length <= 1 || meta !== null
 	};
 }
 
@@ -431,12 +498,14 @@ function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: strin
 	}
 }
 
-async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string) {
+const syncAccount = createInventoryPoll();
+
+async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
 	let applied: number | undefined;
 	try {
 		applied = conversationId && typeof client.syncConversation === 'function'
 			? await client.syncConversation(conversationId)
-			: await client.sync();
+			: await syncAccount(client, periodic);
 		return applied;
 	} finally {
 		// A rejected sync can still have committed a deletion or an earlier room's entries.
@@ -467,15 +536,26 @@ const api = {
 		if (backgroundSyncTimer) {
 			clearInterval(backgroundSyncTimer);
 		}
+		const effectiveIntervalMs = Math.max(5_000, intervalMs);
+		const liveReconcileEveryTicks = Math.max(
+			2,
+			Math.ceil(WS_OPEN_RECONCILE_INTERVAL_MS / effectiveIntervalMs)
+		);
+		let bgTickCount = 0;
 		backgroundSyncTimer = setInterval(() => {
+			bgTickCount += 1;
 			if (unifiedClient) {
-				// `sync()` already executes `fulfill_pending_group_leave_for_conversation` per room.
-				syncMessages(unifiedClient).catch((e) => console.warn('[catmos] background sync warning:', e));
+				// Keep a slow reconciliation sync (~60s) even while a live WebSocket is open so
+				// half-open sockets after sleep/network switches recover and pending browser group
+				// leaves (`fulfill_pending_group_leave_for_conversation` inside `sync()`) complete.
+				if (!hasOpenLiveSocket() || bgTickCount % liveReconcileEveryTicks === 0) {
+					syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
+				}
 				unifiedClient
 					.flushLabyrinthQueue()
 					.catch((e) => console.warn('[catmos] background labyrinth flush warning:', e));
 			}
-		}, Math.max(5_000, intervalMs));
+		}, effectiveIntervalMs);
 	},
 	stopBackgroundTasks: async () => {
 		await wasmReady;
@@ -489,46 +569,75 @@ const api = {
 		const client = await ensurePetrelAuthClient(config);
 		return client.startLogin(identifier);
 	},
-	oauthCompleteLogin: async (
+	// Login/restore/logout and openUnifiedClient all mutate the OAuth binding on the unified
+	// client; `clientLifecycle` keeps them from interleaving at await points (I-B QA fix).
+	oauthCompleteLogin: (
 		callbackUrl: string,
 		config?: BrowserOAuthConfig
-	): Promise<BrowserSignedInAccount> => {
-		const client = await ensurePetrelAuthClient(config);
-		const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
-		activeOAuthDid = result.did;
-		activeOAuthPds = result.pds;
-		if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
-			unifiedClient.bindPetrelAuth(client);
-		}
-		return result;
-	},
-	oauthRestoreSession: async (
-		config?: BrowserOAuthConfig
-	): Promise<BrowserSignedInAccount | null> => {
-		const client = await ensurePetrelAuthClient(config);
-		const raw = await client.restoreSession();
-		if (!raw) {
-			activeOAuthDid = null;
-			activeOAuthPds = null;
-			return null;
-		}
-		const result = plain(raw) as BrowserSignedInAccount;
-		activeOAuthDid = result.did;
-		activeOAuthPds = result.pds;
-		if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
-			unifiedClient.bindPetrelAuth(client);
-		}
-		return result;
-	},
+	): Promise<BrowserSignedInAccount> =>
+		clientLifecycle(async () => {
+			const client = await ensurePetrelAuthClient(config);
+			const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
+			activeOAuthDid = result.did;
+			activeOAuthPds = result.pds;
+			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
+				unifiedClient.bindPetrelAuth(client);
+			}
+			return result;
+		}),
+	oauthRestoreSession: (config?: BrowserOAuthConfig): Promise<BrowserSignedInAccount | null> =>
+		clientLifecycle(async () => {
+			const client = await ensurePetrelAuthClient(config);
+			const raw = await client.restoreSession();
+			if (!raw) {
+				activeOAuthDid = null;
+				activeOAuthPds = null;
+				return null;
+			}
+			const result = plain(raw) as BrowserSignedInAccount;
+			activeOAuthDid = result.did;
+			activeOAuthPds = result.pds;
+			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
+				unifiedClient.bindPetrelAuth(client);
+			}
+			return result;
+		}),
 	oauthLogout: async (did: string, config?: BrowserOAuthConfig): Promise<void> => {
-		const client = await ensurePetrelAuthClient(config);
+		// Do NOT queue on `clientLifecycle`: a hung `oauthRestoreSession` or `openUnifiedClient`
+		// must never block sign-out from revoking/erasing `catmos-oauth-v1` (`acf_6f82c856`).
+		activeOAuthDid = null;
+		activeOAuthPds = null;
+		if (unifiedClient) {
+			try {
+				unifiedClient.clearPetrelAuth();
+			} catch {
+				// Ignore borrow/closed handle warning during teardown
+			}
+		}
 		try {
+			const client = await ensurePetrelAuthClient(config);
 			await client.logout(did);
 		} finally {
-			activeOAuthDid = null;
-			activeOAuthPds = null;
-			if (unifiedClient) {
-				unifiedClient.clearPetrelAuth();
+			if (typeof indexedDB !== 'undefined') {
+				try {
+					const db = await openOAuthIdb();
+					const stores = [OAUTH_SECRETS_STORE, OAUTH_DPOP_KEYS_STORE].filter((name) =>
+						db.objectStoreNames.contains(name)
+					);
+					if (stores.length > 0) {
+						const tx = db.transaction(stores, 'readwrite');
+						const done = idbTxComplete(tx);
+						for (const name of stores) {
+							tx.objectStore(name).clear();
+						}
+						await done;
+					}
+					db.close();
+				} catch {
+					// Main-thread `purgeBrowserOAuthIdb` enforces final deletion after worker termination.
+				} finally {
+					oauthDbPromise = null;
+				}
 			}
 		}
 	},
@@ -672,19 +781,23 @@ const api = {
 	replenishKeyPackages: async () => {
 		await wasmReady;
 		if (unifiedClient) {
-			await unifiedClient.replenishKeyPackages(10);
+			// 0 = the service already holds a full inventory for this device.
+			return await unifiedClient.replenishKeyPackages(10);
 		}
+		return undefined;
 	},
 	ping: () => wasm.catbird_mls_ping(),
 
 	// Conversations — unified WasmMlsClient (`Spec §4` single DB)
-	listConversations: async () => {
+	listConversations: async (sync = true) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
-		try {
-			await syncMessages(unifiedClient);
-		} catch (e) {
-			console.warn('[catmos] listConversations sync warning:', e);
+		if (sync) {
+			try {
+				await syncMessages(unifiedClient, undefined, true);
+			} catch (e) {
+				console.warn('[catmos] listConversations sync warning:', e);
+			}
 		}
 		const dynamicClient = unifiedClient as unknown as {
 			listConversationsDetailed?: (beforeUpdatedMs: bigint | null, limit: number) => unknown[];
@@ -820,6 +933,7 @@ const api = {
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
+		if (!before) recordRoomHighWaterSeq(convoId, maxSeq);
 		if (markRead && !before) bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -829,9 +943,13 @@ const api = {
 		ivB64: string,
 		sha256: string,
 		contentType: string,
-		_convoId = ''
+		_convoId = '',
+		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const keyBytes = decodeBase64Bytes(keyB64);
 		const ivBytes = decodeBase64Bytes(ivB64);
@@ -842,7 +960,15 @@ const api = {
 			ivBytes,
 			shaBytes
 		);
-		const mime = contentType || 'image/jpeg';
+		if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Decrypted attachment exceeds maximum size (${bytes.byteLength} bytes)`);
+		}
+		if (declaredSize > 0 && bytes.byteLength > declaredSize) {
+			throw new Error(
+				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
+			);
+		}
+		const mime = sanitizeRasterImageMime(contentType);
 		return `data:${mime};base64,${encodeBase64Bytes(bytes)}`;
 	},
 	fetchNewMessages: async (convoId: string) => {
@@ -857,6 +983,7 @@ const api = {
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
+		recordRoomHighWaterSeq(convoId, maxSeq);
 		bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -912,46 +1039,170 @@ const api = {
 
 		const client = unifiedClient;
 		const seenIds = new Set<string>();
-		const seedConvo = (cid: string) => {
+		// Baseline sequence watermark captured before live updates for each room so pre-existing
+		// history does not fire `onMessage` without running a 50-row seed read, while newer
+		// out-of-order lower-sequence messages still deliver via `seenIds`.
+		const seedHighWaterSeq = new Map<string, number>();
+
+		const ensureHighWaterSeeded = (cid: string): number => {
+			const existing = seedHighWaterSeq.get(cid);
+			if (existing !== undefined) return existing;
+			const cached = roomHighWaterSeq.get(cid);
+			if (cached !== undefined) {
+				seedHighWaterSeq.set(cid, cached);
+				return cached;
+			}
+			let seq = 0;
 			try {
-				const initial = (plain(unifiedClient!.listMessages(cid, null, 50)) as unknown[]) ?? [];
-				for (const row of initial) {
+				const latestRows = (plain(client.listMessages(cid, null, 1)) as unknown[]) ?? [];
+				if (latestRows.length > 0) {
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					const id = String((row as any)?.message_id ?? '');
-					if (id) seenIds.add(`${cid}:${id}`);
+					const latest = latestRows[0] as any;
+					seq = Math.max(0, Number(latest?.seq ?? 0));
+					const latestId = String(latest?.message_id ?? '');
+					if (latestId) seenIds.add(`${cid}:${latestId}`);
 				}
 			} catch {
 				// Ignore seeding errors on empty/unjoined conversations
 			}
+			seedHighWaterSeq.set(cid, seq);
+			recordRoomHighWaterSeq(cid, seq);
+			return seq;
 		};
 
-		if (convoId === '*') {
-			const convos = (plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
-			for (const c of convos) {
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				const cid = String((c as any)?.conversation_id ?? '');
-				if (cid) seedConvo(cid);
-			}
-		} else {
-			seedConvo(convoId);
+		if (convoId !== '*') {
+			ensureHighWaterSeeded(convoId);
 		}
 
-		onStatus('connected');
 		let closed = false;
 		let running = false;
+		let catchupQueued = false;
 		let tickCount = 0;
+		let liveOpenTicks = 0;
 		let ws: WebSocket | null = null;
-		let wsQueue: Promise<void> = Promise.resolve();
+		let wsOpen = false;
+		let disconnectReported = false;
+		const pendingFrames: Array<{ raw: string; bytes: number }> = [];
+		let queuedBytes = 0;
+		let drainingWs = false;
+
+		const reportDisconnect = (type: 'disconnected' | 'error', reason: string) => {
+			if (closed || unifiedClient !== client || disconnectReported) return;
+			disconnectReported = true;
+			wsOpen = false;
+			liveOpenTicks = 0;
+			onStatus({ type, reason });
+		};
+
+		const triggerCatchupSync = () => {
+			if (closed || unifiedClient !== client) return;
+			if (running) {
+				catchupQueued = true;
+				return;
+			}
+			running = true;
+			catchupQueued = false;
+			const room = convoId !== '*' ? convoId : undefined;
+			syncMessages(client, room)
+				.catch((err) => {
+					console.warn('[catmos] live event catch-up sync warning:', err);
+				})
+				.finally(() => {
+					running = false;
+					if (catchupQueued && !closed && unifiedClient === client) {
+						catchupQueued = false;
+						triggerCatchupSync();
+					}
+				});
+		};
+
+		const drainLiveFrames = async () => {
+			if (drainingWs) return;
+			drainingWs = true;
+			try {
+				while (!closed && unifiedClient === client && pendingFrames.length > 0) {
+					const next = pendingFrames.shift()!;
+					queuedBytes = Math.max(0, queuedBytes - next.bytes);
+					try {
+						const outcome = await ingestAndNotify(client, next.raw);
+						if (closed || unifiedClient !== client || !outcome) continue;
+						const evType = String(outcome.eventType ?? '');
+						const evCid =
+							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
+						if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+							onEvent({
+								type: 'typing',
+								data: {
+									conversationId: evCid,
+									senderDid: String(outcome.typingSenderDid ?? ''),
+									isTyping: Boolean(outcome.isTyping)
+								}
+							});
+							continue;
+						}
+						if (evType.endsWith('joinRequestEvent') && evCid) {
+							onEvent({
+								type: 'joinRequestsUpdated',
+								data: {
+									conversationId: evCid,
+									kind: String(outcome.joinRequestKind ?? ''),
+									joinRequestId: String(outcome.joinRequestId ?? ''),
+									requesterDid:
+										typeof outcome.requesterDid === 'string' ? outcome.requesterDid : null
+								}
+							});
+							if (Number(outcome.applied) > 0) {
+								onEvent({
+									type: 'inviteLinksUpdated',
+									data: { conversationId: evCid }
+								});
+							}
+							continue;
+						}
+						if (
+							evCid &&
+							(evType.endsWith('conversationChangedEvent') ||
+								evType.endsWith('inviteLinkCreatedEntry') ||
+								evType.endsWith('inviteLinkRevokedEntry'))
+						) {
+							onEvent({
+								type: 'inviteLinksUpdated',
+								data: { conversationId: evCid }
+							});
+						}
+					} catch (err) {
+						console.warn('[catmos] live event ingest failed; scheduling catch-up sync:', err);
+						triggerCatchupSync();
+					}
+				}
+			} finally {
+				drainingWs = false;
+				if (!closed && unifiedClient === client && pendingFrames.length > 0) {
+					void drainLiveFrames();
+				}
+			}
+		};
 
 		const emitUnseenMessages = (targetIds: string[]) => {
 			for (const cid of targetIds) {
+				let baseline = seedHighWaterSeq.get(cid);
+				if (baseline === undefined) {
+					baseline = roomHighWaterSeq.get(cid) ?? 0;
+					seedHighWaterSeq.set(cid, baseline);
+				}
 				const rows = (plain(client.listMessages(cid, null, 20)) as unknown[]) ?? [];
 				const ordered = rows
 					.map((r) => mapMessageRowToUi(r, true))
 					.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 				for (const msg of ordered) {
 					const key = `${cid}:${msg.id}`;
-					if (msg.id && !seenIds.has(key)) {
+					if (!msg.id) continue;
+					if (msg.sequenceNumber > 0) {
+						recordRoomHighWaterSeq(cid, msg.sequenceNumber);
+						if (msg.sequenceNumber <= baseline || seenIds.has(key)) continue;
+						seenIds.add(key);
+						onMessage(msg);
+					} else if (!seenIds.has(key)) {
 						seenIds.add(key);
 						onMessage(msg);
 					}
@@ -970,98 +1221,172 @@ const api = {
 					emitUnseenMessages(rooms.map((room) => room.conversation_id).filter(Boolean));
 				}
 			} finally {
-				onEvent({ type: 'messagesChanged' });
+				onEvent(
+					changedId ? { type: 'messagesChanged', conversationId: changedId } : { type: 'messagesChanged' }
+				);
 			}
 		};
 
 		// Connect live `subscribeEvents` WebSocket (`WP-1` 0-RTT inline push) when available,
-		// keeping the periodic delta sync below as a resilient fallback.
+		// keeping the periodic delta sync below as a resilient fallback during outages.
 		const dynStreamClient = unifiedClient as unknown as {
 			prepareSubscriptionTicket?: () => Promise<unknown>;
 			ingestLiveEvent?: (raw: string) => Promise<unknown>;
 		};
-		if (
+		const canLiveStream =
 			typeof WebSocket !== 'undefined' &&
 			hasLiveAuth() &&
 			typeof dynStreamClient.prepareSubscriptionTicket === 'function' &&
-			typeof dynStreamClient.ingestLiveEvent === 'function'
-		) {
+			typeof dynStreamClient.ingestLiveEvent === 'function';
+
+		if (canLiveStream) {
+			onStatus('connecting');
 			void dynStreamClient
-				.prepareSubscriptionTicket()
+				.prepareSubscriptionTicket!()
 				.then((rawTicket) => {
 					if (closed || unifiedClient !== client) return;
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					const ticketObj = plain(rawTicket) as any;
 					const endpoint = String(ticketObj?.endpoint ?? '');
 					const ticket = String(ticketObj?.ticket ?? '');
-					if (!endpoint || !ticket) return;
-					const url = new URL(endpoint);
-					url.searchParams.set('ticket', ticket);
-					if (typeof ticketObj?.eventCursor === 'string' && ticketObj.eventCursor) {
-						url.searchParams.set('cursor', ticketObj.eventCursor);
+					if (!endpoint || !ticket) {
+						reportDisconnect('error', 'Subscription ticket missing endpoint or token');
+						return;
 					}
-					const socket = new WebSocket(url.toString());
+					let socket: WebSocket;
+					try {
+						const url = new URL(endpoint);
+						url.searchParams.set('ticket', ticket);
+						if (typeof ticketObj?.eventCursor === 'string' && ticketObj.eventCursor) {
+							url.searchParams.set('cursor', ticketObj.eventCursor);
+						}
+						socket = new WebSocket(url.toString());
+					} catch (err) {
+						reportDisconnect(
+							'error',
+							err instanceof Error ? err.message : String(err || 'Failed to open WebSocket')
+						);
+						return;
+					}
 					ws = socket;
+					socket.onopen = () => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						wsOpen = true;
+						disconnectReported = false;
+						onStatus('connected');
+					};
+					socket.onerror = () => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						wsOpen = false;
+						reportDisconnect('error', 'WebSocket connection error');
+					};
+					socket.onclose = (ev) => {
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						ws = null;
+						wsOpen = false;
+						const reason =
+							ev?.reason || (ev?.code ? `WebSocket closed (${ev.code})` : 'WebSocket closed');
+						reportDisconnect('disconnected', reason);
+					};
 					socket.onmessage = (ev) => {
-						if (closed || typeof ev.data !== 'string') return;
+						if (closed || ws !== socket || typeof ev.data !== 'string') return;
 						const rawFrame = ev.data;
-						wsQueue = wsQueue
-							.then(async () => {
-								if (closed || unifiedClient !== client) return;
-								const outcome = await ingestAndNotify(client, rawFrame);
-								if (closed || unifiedClient !== client || !outcome) return;
-								const evType = String(outcome.eventType ?? '');
-								const evCid =
-									typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
-								if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
-									onEvent({
-										type: 'typing',
-										data: {
-											conversationId: evCid,
-											senderDid: String(outcome.typingSenderDid ?? ''),
-											isTyping: Boolean(outcome.isTyping)
-										}
-									});
-									return;
-								}
-							})
-							.catch(() => {
-								// Fallback sync tick will reconcile any rejected/gapped hint.
-							});
+						// Quick upper-bound check before exact UTF-8 byte scan (`max 4 bytes/UTF-16 code unit`).
+						const frameBytes =
+							rawFrame.length > MAX_LIVE_EVENT_FRAME_BYTES
+								? rawFrame.length
+								: utf8ByteLength(rawFrame);
+						if (
+							frameBytes > MAX_LIVE_EVENT_FRAME_BYTES ||
+							pendingFrames.length >= MAX_LIVE_EVENT_QUEUE_FRAMES ||
+							queuedBytes + frameBytes > MAX_LIVE_EVENT_QUEUE_BYTES
+						) {
+							pendingFrames.length = 0;
+							queuedBytes = 0;
+							wsOpen = false;
+							if (ws === socket) {
+								ws = null;
+							}
+							try {
+								socket.close(1008, 'Live event buffer exceeded');
+							} catch {
+								// Ignore WebSocket close error
+							}
+							triggerCatchupSync();
+							reportDisconnect('disconnected', 'Live event buffer exceeded');
+							return;
+						}
+						pendingFrames.push({ raw: rawFrame, bytes: frameBytes });
+						queuedBytes += frameBytes;
+						void drainLiveFrames();
 					};
 				})
-				.catch(() => {
-					// Mock or offline environments without `getSubscriptionTicket` rely on the sync timer.
+				.catch((err) => {
+					if (closed || unifiedClient !== client) return;
+					const reason =
+						err instanceof Error ? err.message : String(err || 'Subscription ticket request failed');
+					reportDisconnect('error', reason);
 				});
+		} else {
+			// Offline, mock, or demo environments without live WebSocket auth rely on the fallback timer.
+			onStatus('connected');
 		}
 
 		const timer = setInterval(async () => {
 			if (closed || running || unifiedClient !== client) return;
+			if (wsOpen) {
+				// While the live WebSocket is open, skip aggressive 3s polling. If no background
+				// task timer is running to perform the ~60s reconciliation sync, reconcile here.
+				liveOpenTicks += 1;
+				if (backgroundSyncTimer !== null || liveOpenTicks < WS_OPEN_FALLBACK_POLL_TICKS) {
+					return;
+				}
+				liveOpenTicks = 0;
+				running = true;
+				try {
+					await syncMessages(client, undefined, true);
+				} catch (err) {
+					console.warn('[catmos] unified subscription reconciliation sync warning:', err);
+				} finally {
+					running = false;
+				}
+				return;
+			}
+			liveOpenTicks = 0;
 			running = true;
 			tickCount += 1;
 			try {
 				const room = convoId !== '*' && tickCount % 5 !== 0 ? convoId : undefined;
-				await syncMessages(client, room);
+				await syncMessages(client, room, true);
 			} catch (err) {
 				console.warn('[catmos] unified subscription sync warning:', err);
 			} finally {
 				running = false;
 			}
-		}, 3000);
+		}, SUBSCRIPTION_POLL_INTERVAL_MS);
 
 		subscriptions.set(convoId, {
 			client,
 			storageChanged,
+			isWsOpen: () => !closed && wsOpen,
 			close() {
 				closed = true;
+				wsOpen = false;
+				pendingFrames.length = 0;
+				queuedBytes = 0;
 				clearInterval(timer);
 				if (ws) {
+					const socket = ws;
+					ws = null;
+					socket.onopen = null;
+					socket.onerror = null;
+					socket.onclose = null;
+					socket.onmessage = null;
 					try {
-						ws.close();
+						socket.close();
 					} catch {
 						// Ignore WebSocket close error
 					}
-					ws = null;
 				}
 			}
 		});
@@ -1116,7 +1441,56 @@ const api = {
 	removeParticipants: async (convoId: string, did: string) => {
 		await wasmReady;
 		const client = requireUnified();
-		await client.removeGroupMember(true, convoId, did);
+		const selfDid = String(client.accountDid() ?? '')
+			.trim()
+			.toLowerCase();
+		let isCallerAdmin = false;
+
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const rawMeta = plain(client.getGroupMetadata(convoId)) as any;
+			const metaJson =
+				typeof rawMeta?.metadata_json === 'string' && rawMeta.metadata_json.trim()
+					? JSON.parse(rawMeta.metadata_json)
+					: rawMeta;
+			if (metaJson && typeof metaJson === 'object') {
+				const roster = metaJson.roster;
+				if (roster && typeof roster === 'object' && !Array.isArray(roster)) {
+					for (const [memberDid, entry] of Object.entries(roster as Record<string, unknown>)) {
+						if (memberDid.trim().toLowerCase() !== selfDid || !entry || typeof entry !== 'object') {
+							continue;
+						}
+						const rec = entry as Record<string, unknown>;
+						const status = String(rec.status ?? 'active').toLowerCase();
+						const role = String(rec.role ?? '').toLowerCase();
+						isCallerAdmin = status === 'active' && (role === 'admin' || role === 'owner');
+						break;
+					}
+				} else if (Array.isArray(metaJson.admin_dids ?? metaJson.admins)) {
+					const adminList = (metaJson.admin_dids ?? metaJson.admins) as unknown[];
+					isCallerAdmin = adminList.some(
+						(entry) => String(entry ?? '').trim().toLowerCase() === selfDid
+					);
+				}
+			}
+		} catch {
+			// Fall back to member roster role projection below.
+		}
+
+		if (!isCallerAdmin) {
+			const rawMembers = (plain(client.listMembers(convoId)) as unknown[]) ?? [];
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const selfEntry = rawMembers.find((m: any) => {
+				if (!m || typeof m !== 'object') return false;
+				return String(m.did ?? '').trim().toLowerCase() === selfDid;
+			}) as Record<string, unknown> | undefined;
+			if (selfEntry) {
+				const role = String(selfEntry.role ?? '').toLowerCase();
+				isCallerAdmin = role === 'admin' || role === 'owner' || selfEntry.is_admin === true;
+			}
+		}
+
+		await client.removeGroupMember(isCallerAdmin, convoId, did);
 	},
 	leaveConversation: async (convoId: string) => {
 		await wasmReady;
@@ -1244,8 +1618,12 @@ const api = {
 		transcript?: string
 	) => {
 		await wasmReady;
+		if (audioData.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Voice message exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const mime = contentType || 'audio/webm;codecs=opus';
+		const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 		const uploaded = await client.uploadConversationAttachment(convoId, audioData, mime);
 		const msgId = crypto.randomUUID().toLowerCase();
 		const row = await client.sendMediaAttachmentMessage(
@@ -1257,7 +1635,7 @@ const api = {
 			null,
 			null,
 			BigInt(Math.max(1, Math.round(durationMs))),
-			waveform,
+			boundedWaveform,
 			transcript ?? null
 		);
 		client.flushLabyrinthQueue().catch(() => {});
@@ -1267,14 +1645,27 @@ const api = {
 		blobId: string,
 		key: Uint8Array | number[],
 		iv: Uint8Array | number[],
-		sha256: string
+		sha256: string,
+		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+		}
 		const client = requireUnified();
 		const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
 		const ivBytes = iv instanceof Uint8Array ? iv : new Uint8Array(iv);
 		const shaBytes = decodeSha256Bytes(sha256);
-		return client.downloadConversationAttachment(blobId, keyBytes, ivBytes, shaBytes);
+		const bytes = await client.downloadConversationAttachment(blobId, keyBytes, ivBytes, shaBytes);
+		if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+			throw new Error(`Decrypted attachment exceeds maximum size (${bytes.byteLength} bytes)`);
+		}
+		if (declaredSize > 0 && bytes.byteLength > declaredSize) {
+			throw new Error(
+				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
+			);
+		}
+		return bytes;
 	},
 
 	// -----------------------------------------------------------------------
@@ -1289,17 +1680,56 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}) => {
-		await wasmReady;
-		if (params.authToken !== undefined) {
-			latestAuthToken = params.authToken;
-		}
-		const effectivePds = params.pdsEndpoint.trim() || activeOAuthPds || '';
-		const authClient =
-			petrelAuthClient ??
-			(params.oauthConfig ? await ensurePetrelAuthClient(params.oauthConfig) : null);
-		const normalizedTarget = params.accountDid.trim().toLowerCase();
-		if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+	}): Promise<{ accountDid: string; accountDidHash: string; localStateWasReset?: boolean }> =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			if (params.authToken !== undefined) {
+				latestAuthToken = params.authToken;
+			}
+			const effectivePds = params.pdsEndpoint.trim() || activeOAuthPds || '';
+			const authClient =
+				petrelAuthClient ??
+				(params.oauthConfig ? await ensurePetrelAuthClient(params.oauthConfig) : null);
+			const normalizedTarget = params.accountDid.trim().toLowerCase();
+			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				unifiedDeviceId = params.deviceId;
+				if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
+					unifiedClient.bindPetrelAuth(authClient);
+				}
+				if (latestAuthToken !== null) {
+					unifiedClient.setAuthToken(latestAuthToken);
+				}
+				return {
+					accountDid: unifiedClient.accountDid(),
+					accountDidHash: unifiedClient.accountDidHash(),
+					localStateWasReset: false
+				};
+			}
+			if (unifiedClient) {
+				try {
+					unifiedClient.close();
+				} catch {
+					// Ignore prior handle close
+				}
+				unifiedClient = null;
+				unifiedDeviceId = null;
+			}
+			resetReadStateWatermarks();
+			unifiedClient = await wasm.WasmMlsClient.openAsync(
+				params.accountDid,
+				params.deviceId,
+				params.homeDsDid,
+				params.homeDsEndpoint,
+				effectivePds,
+				params.dbKeyHex
+			);
+			const clientWithResetFlag = unifiedClient as unknown as {
+				localStateWasReset?: () => boolean;
+			};
+			const localStateWasReset =
+				typeof clientWithResetFlag.localStateWasReset === 'function'
+					? Boolean(clientWithResetFlag.localStateWasReset())
+					: false;
 			unifiedDeviceId = params.deviceId;
 			if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
 				unifiedClient.bindPetrelAuth(authClient);
@@ -1309,38 +1739,35 @@ const api = {
 			}
 			return {
 				accountDid: unifiedClient.accountDid(),
-				accountDidHash: unifiedClient.accountDidHash()
+				accountDidHash: unifiedClient.accountDidHash(),
+				localStateWasReset
 			};
-		}
-		if (unifiedClient) {
-			try {
-				unifiedClient.close();
-			} catch {
-				// Ignore prior handle close
+		}),
+	resetLocalDatabase: async (accountDid: string) =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			const normalizedTarget = accountDid.trim().toLowerCase();
+			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				try {
+					unifiedClient.close();
+				} catch {
+					// Ignore prior handle close
+				}
+				unifiedClient = null;
+				unifiedDeviceId = null;
 			}
-			unifiedClient = null;
-			unifiedDeviceId = null;
-		}
-		resetReadStateWatermarks();
-		unifiedClient = await wasm.WasmMlsClient.openAsync(
-			params.accountDid,
-			params.deviceId,
-			params.homeDsDid,
-			params.homeDsEndpoint,
-			effectivePds,
-			params.dbKeyHex
-		);
-		unifiedDeviceId = params.deviceId;
-		if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
-			unifiedClient.bindPetrelAuth(authClient);
-		}
-		if (latestAuthToken !== null) {
-			unifiedClient.setAuthToken(latestAuthToken);
-		}
-		return {
-			accountDid: unifiedClient.accountDid(),
-			accountDidHash: unifiedClient.accountDidHash()
+			resetReadStateWatermarks();
+			const staticClient = wasm.WasmMlsClient as unknown as {
+				resetLocalDatabase: (did: string) => Promise<void>;
+			};
+			await staticClient.resetLocalDatabase(accountDid);
+		}),
+	chatDataGeneration: async () => {
+		await wasmReady;
+		const dynWasm = wasm as unknown as {
+			catbird_mls_chat_data_generation: () => string;
 		};
+		return dynWasm.catbird_mls_chat_data_generation();
 	},
 	currentDeviceId: async () => {
 		await wasmReady;
@@ -1388,26 +1815,28 @@ const api = {
 	setupRecoveryCode: async () => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return client.createRecoveryCodeLive();
-		}
-		return client.setupRecoveryCode();
+		return client.createRecoveryCodeLive();
 	},
 	restoreWithRecoveryCode: async (recoveryCodeInput: string) => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.restoreWithRecoveryCodeLive(recoveryCodeInput));
-		}
-		return plain(client.restoreWithRecoveryCode(recoveryCodeInput));
+		return plain(await client.restoreWithRecoveryCodeLive(recoveryCodeInput));
 	},
-	registerPasskeyPrf: async (credentialId: Uint8Array, prfOutput32: Uint8Array) => {
+	registerPasskeyPrf: async (
+		credentialId: Uint8Array,
+		prfOutput32: Uint8Array,
+		rpId?: string | null
+	) => {
 		await wasmReady;
 		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.registerPasskeyPrfLive(credentialId, prfOutput32));
-		}
-		return plain(client.registerPasskeyPrf(credentialId, prfOutput32));
+		return plain(
+			await client.registerPasskeyPrfLive(credentialId, prfOutput32, rpId ?? undefined)
+		);
+	},
+	listPasskeyBundlesForRpId: async (rpId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listPasskeyBundlesForRpId(rpId));
 	},
 	restoreWithPasskeyPrf: async (credentialId: Uint8Array, prfOutput32: Uint8Array) => {
 		await wasmReady;
@@ -1464,6 +1893,22 @@ const api = {
 		await wasmReady;
 		return plain(await requireUnified().startOtcPairing(sixDigitCode));
 	},
+	startOtcPairingWithGeneratedCode: async () => {
+		await wasmReady;
+		return plain(await requireUnified().startOtcPairingWithGeneratedCode());
+	},
+	pollOtcPairing: async (sixDigitCode: string) => {
+		await wasmReady;
+		return plain(await requireUnified().pollOtcPairing(sixDigitCode));
+	},
+	listPendingOtcSessions: async () => {
+		await wasmReady;
+		return plain(await requireUnified().listPendingOtcSessions());
+	},
+	cancelOtcPairing: async () => {
+		await wasmReady;
+		requireUnified().cancelOtcPairing();
+	},
 	respondLiveOtcPairing: async (sessionIdHex: string, sixDigitCode?: string | null) => {
 		await wasmReady;
 		await requireUnified().respondOtcPairing(sessionIdHex, sixDigitCode ?? null);
@@ -1472,13 +1917,136 @@ const api = {
 		await wasmReady;
 		return plain(await requireUnified().completeLiveOtcPairing(sixDigitCode));
 	},
-	completeOtcPairing: async (sixDigitCode: string) => {
+	proposePeerRepin: async (peerDid: string) => {
 		await wasmReady;
-		const client = requireUnified();
-		if (hasLiveAuth()) {
-			return plain(await client.completeLiveOtcPairing(sixDigitCode));
+		return plain(await requireUnified().proposePeerRepin(peerDid));
+	},
+	repinPeer: async (peerDid: string, confirmedHead: Uint8Array) => {
+		await wasmReady;
+		await requireUnified().repinPeer(peerDid, confirmedHead);
+	},
+	signSiblingLeafApproval: async (
+		targetDeviceId: string,
+		targetSignaturePublicKey: Uint8Array,
+		targetAuthGeneration: number
+	) => {
+		await wasmReady;
+		return requireUnified().signSiblingLeafApproval(
+			targetDeviceId,
+			targetSignaturePublicKey,
+			BigInt(Math.trunc(targetAuthGeneration))
+		);
+	},
+	issuedSiblingLeafApproval: async (targetDeviceId: string) => {
+		await wasmReady;
+		return requireUnified().issuedSiblingLeafApproval(targetDeviceId) ?? null;
+	},
+	storeOwnAdmissionProof: async (proofJson: string) => {
+		await wasmReady;
+		requireUnified().storeOwnAdmissionProof(proofJson);
+	},
+	parseQrRendezvousPayload: async (qrJson: string) => {
+		await wasmReady;
+		return plain(wasm.parseQrRendezvousPayload(qrJson));
+	},
+	qrRendezvousStart: async (
+		jktNew: string,
+		clientId?: string | null,
+		deviceLabel?: string | null
+	) => {
+		await wasmReady;
+		if (activeQrInitiator) {
+			try {
+				activeQrInitiator.free();
+			} catch {
+				// ignore
+			}
+			activeQrInitiator = null;
 		}
-		return plain(client.completeOtcPairing(sixDigitCode));
+		activeQrInitiator = new wasm.WasmQrRendezvousInitiator(
+			jktNew,
+			clientId ?? undefined,
+			deviceLabel ?? undefined
+		);
+		return activeQrInitiator.offerBytes();
+	},
+	qrRendezvousQrPayloadJson: async (channelUrl: string) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		return activeQrInitiator.qrPayloadJson(channelUrl);
+	},
+	qrRendezvousAcceptKemReply: async (kemAcceptBytes: Uint8Array) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		return activeQrInitiator.acceptKemReply(kemAcceptBytes);
+	},
+	qrRendezvousFinishHandoff: async (handoffFrameBytes: Uint8Array) => {
+		await wasmReady;
+		if (!activeQrInitiator) throw new Error('No active QR rendezvous initiator');
+		const inst = activeQrInitiator;
+		activeQrInitiator = null;
+		try {
+			return plain(inst.finishHandoff(handoffFrameBytes));
+		} finally {
+			try {
+				inst.free();
+			} catch {
+				// ignore
+			}
+		}
+	},
+	qrRendezvousCancelInitiator: async () => {
+		if (activeQrInitiator) {
+			try {
+				activeQrInitiator.free();
+			} catch {
+				// ignore
+			}
+			activeQrInitiator = null;
+		}
+	},
+	qrRendezvousScanOffer: async (qrJson: string, offerBytes: Uint8Array) => {
+		await wasmReady;
+		if (activeQrResponder) {
+			try {
+				activeQrResponder.free();
+			} catch {
+				// ignore
+			}
+			activeQrResponder = null;
+		}
+		activeQrResponder = new wasm.WasmQrRendezvousResponder(qrJson, offerBytes);
+		return {
+			kemAcceptBytes: activeQrResponder.kemAcceptBytes(),
+			checkCode: activeQrResponder.checkCode(),
+			requestedJkt: activeQrResponder.requestedJkt(),
+			deviceLabel: activeQrResponder.deviceLabel() ?? null
+		};
+	},
+	qrRendezvousSealHandoff: async (enteredCheckCode: string, bundle: unknown) => {
+		await wasmReady;
+		if (!activeQrResponder) throw new Error('No active QR rendezvous responder');
+		const inst = activeQrResponder;
+		activeQrResponder = null;
+		try {
+			return inst.sealConfirmedHandoff(enteredCheckCode, bundle);
+		} finally {
+			try {
+				inst.free();
+			} catch {
+				// ignore
+			}
+		}
+	},
+	qrRendezvousCancelResponder: async () => {
+		if (activeQrResponder) {
+			try {
+				activeQrResponder.free();
+			} catch {
+				// ignore
+			}
+			activeQrResponder = null;
+		}
 	},
 	revokeLabyrinthDevice: async (targetDeviceId: string) => {
 		await wasmReady;
@@ -1541,14 +2109,77 @@ const api = {
 		const client = requireUnified();
 		await client.declineDirectRequest(requestId);
 	},
-	closeUnifiedClient: async () => {
+
+	// -----------------------------------------------------------------------
+	// First-Class Group Invite Links & Join Requests (`Spec §5.1–§5.6`)
+	// -----------------------------------------------------------------------
+	parseInviteLinkUrl: async (rawUrlOrFragment: string) => {
 		await wasmReady;
-		if (unifiedClient) {
-			unifiedClient.close();
-			unifiedClient = null;
-		}
-		unifiedDeviceId = null;
-	}
+		return plain(wasm.parseInviteLinkUrl(rawUrlOrFragment));
+	},
+	createInviteLink: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.createInviteLink(input));
+	},
+	revokeInviteLink: async (conversationId: string, inviteLinkId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		await client.revokeInviteLink(conversationId, inviteLinkId);
+	},
+	previewInviteLink: async (rawUrlOrFragment: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.previewInviteLink(rawUrlOrFragment));
+	},
+	listInviteLinks: async (conversationId: string, includeRevoked = false) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listInviteLinks(conversationId, Boolean(includeRevoked)));
+	},
+	redeemInviteLink: async (rawUrlOrFragment: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.redeemInviteLink(rawUrlOrFragment));
+	},
+	resolveJoinRequest: async (conversationId: string, joinRequestId: string, approve: boolean) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.resolveJoinRequest(conversationId, joinRequestId, Boolean(approve)));
+	},
+	withdrawJoinRequest: async (
+		conversationId: string,
+		sequencerDid: string,
+		joinRequestId: string
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.withdrawJoinRequest(conversationId, sequencerDid, joinRequestId));
+	},
+	listJoinRequests: async (conversationId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listJoinRequests(conversationId));
+	},
+	listOwnJoinRequests: async (includeResolved = false) => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(await client.listOwnJoinRequests(Boolean(includeResolved)));
+	},
+	closeUnifiedClient: () =>
+		clientLifecycle(async () => {
+			await wasmReady;
+			for (const sub of subscriptions.values()) {
+				sub.close();
+			}
+			subscriptions.clear();
+			resetReadStateWatermarks();
+			if (unifiedClient) {
+				unifiedClient.close();
+				unifiedClient = null;
+			}
+			unifiedDeviceId = null;
+		})
 };
 
 export type WorkerApi = typeof api;
