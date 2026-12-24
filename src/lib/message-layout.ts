@@ -55,8 +55,8 @@ function getNormalizedSender(rawDid: string | undefined | null): string {
 	return norm;
 }
 
-function isSystemMsg(msg: Message): boolean {
-	return msg.messageType === 'system' || msg.messageType === 'event';
+function isEventMsg(msg: Message): boolean {
+	return msg.messageType === 'event';
 }
 
 export function computeRenderedRows(
@@ -72,7 +72,7 @@ export function computeRenderedRows(
 	for (let i = 0; i < total; i += 1) {
 		const msg = list[i];
 		metas[i] = getTimeMeta(msg.timestamp);
-		senders[i] = isSystemMsg(msg) ? '' : getNormalizedSender(msg.senderDid);
+		senders[i] = isEventMsg(msg) ? '' : getNormalizedSender(msg.senderDid);
 	}
 
 	const positionByIndex = new Array<ClusterPosition>(total).fill('single');
@@ -103,8 +103,8 @@ export function computeRenderedRows(
 			clusterLen < MAX_CLUSTER_SIZE &&
 			senders[prevIdx] !== '' &&
 			senders[prevIdx] === senders[i] &&
-			!isSystemMsg(prevMsg) &&
-			!isSystemMsg(msg) &&
+			!isEventMsg(prevMsg) &&
+			!isEventMsg(msg) &&
 			prevMeta.valid &&
 			curMeta.valid &&
 			prevMeta.dayKey === curMeta.dayKey &&

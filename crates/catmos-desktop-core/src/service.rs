@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use catbird_mls::payload_types::{MLSMessagePayload, MLSMessageType};
+use catbird_mls::payload_types::MLSMessagePayload;
 use petrel::xrpc::{CallOptions, XrpcBody, XrpcClient};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2212,66 +2212,6 @@ impl DesktopEngine {
             .map_err(|e| format!("task join error: {e}"))?
     }
 
-    pub async fn labyrinth_get_circle_owner_state(
-        &self,
-        did: String,
-        circle_id: String,
-    ) -> DesktopResult<Option<catbird_mls::client::CircleOwnerStateDto>> {
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || mgr.get_circle_owner_state(&did, &circle_id))
-            .await
-            .map_err(|e| format!("task join error: {e}"))?
-    }
-
-    pub async fn labyrinth_put_circle_owner_state(
-        &self,
-        did: String,
-        state_dto: catbird_mls::client::CircleOwnerStateDto,
-        swap_record_cid: Option<String>,
-    ) -> DesktopResult<String> {
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || {
-            mgr.put_circle_owner_state(&did, state_dto, swap_record_cid)
-        })
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-    }
-
-    pub async fn labyrinth_merge_circle_owner_state(
-        &self,
-        did: String,
-        update: catbird_mls::client::CircleOwnerStateDto,
-    ) -> DesktopResult<catbird_mls::client::CircleOwnerStateDto> {
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || mgr.merge_circle_owner_state(&did, update))
-            .await
-            .map_err(|e| format!("task join error: {e}"))?
-    }
-
-    pub async fn labyrinth_clear_circle_acl_tombstone(
-        &self,
-        did: String,
-        circle_id: String,
-        member_did: String,
-    ) -> DesktopResult<Option<catbird_mls::client::CircleOwnerStateDto>> {
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || {
-            mgr.clear_circle_acl_tombstone(&did, &circle_id, &member_did)
-        })
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-    }
-
-    pub async fn labyrinth_list_circle_owner_states(
-        &self,
-        did: String,
-    ) -> DesktopResult<Vec<catbird_mls::client::CircleOwnerStateDto>> {
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || mgr.list_circle_owner_states(&did))
-            .await
-            .map_err(|e| format!("task join error: {e}"))?
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // Invite Links & Join Requests
     // ─────────────────────────────────────────────────────────────────────────
@@ -3066,17 +3006,6 @@ fn extract_message_text_and_type(plaintext_json: &str) -> (String, String) {
         return (control.message_type.to_string(), control.content);
     }
     if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
-        if payload.message_type == MLSMessageType::System {
-            let display_text = match payload.text.as_deref() {
-                Some("history_boundary.new_member") => "You joined this conversation".to_string(),
-                Some("history_boundary.device_rejoined") => {
-                    "Messages before this point aren't available on this device".to_string()
-                }
-                Some(other) => other.to_string(),
-                None => String::new(),
-            };
-            return ("system".to_string(), display_text);
-        }
         if let Some(embed) = payload.embed.as_ref() {
             if embed.as_image().is_some() {
                 return ("image".to_string(), payload.text.unwrap_or_default());
@@ -3095,6 +3024,8 @@ fn extract_message_text_and_type(plaintext_json: &str) -> (String, String) {
             .get("messageType")
             .or_else(|| val.get("type"))
             .and_then(|v| v.as_str())
+            // Only `classify_control_payload` produces events; other text is its sender's own.
+            .filter(|t| !matches!(*t, "system" | "event"))
             .unwrap_or("text")
             .to_string();
         let text = val
@@ -3141,17 +3072,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
     let content: String;
 
     if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(&row.plaintext_json) {
-        if payload.message_type == MLSMessageType::System {
-            message_type = "system".to_string();
-            content = match payload.text.as_deref() {
-                Some("history_boundary.new_member") => "You joined this conversation".to_string(),
-                Some("history_boundary.device_rejoined") => {
-                    "Messages before this point aren't available on this device".to_string()
-                }
-                Some(other) => other.to_string(),
-                None => String::new(),
-            };
-        } else if let Some(embed) = payload.embed {
+        if let Some(embed) = payload.embed {
             if let Some(img) = embed.as_image() {
                 message_type = "image".to_string();
                 content = payload.text.unwrap_or_default();
@@ -3796,6 +3717,51 @@ mod tests {
             br#"{"error":"XRPCNotSupported"}"#
         ));
         assert!(!classify_pds_spaces_probe_response(500, b""));
+    }
+
+    #[test]
+    fn system_typed_text_is_the_senders_own_message() {
+        for (kind, text) in [
+            ("system", "See you at six"),
+            ("system", "history_boundary.new_member"),
+            ("event", "Group settings updated"),
+        ] {
+            for version in ["\"version\":1,", ""] {
+                let msg = ui_message_from_row(row_with_payload(format!(
+                    r#"{{{version}"messageType":"{kind}","text":"{text}"}}"#
+                )));
+                assert_eq!(msg.message_type, "text", "{kind}: {text}");
+                assert_eq!(msg.content, text);
+                assert_eq!(msg.sender_did, "did:plc:bob");
+            }
+        }
+    }
+
+    #[test]
+    fn status_rows_are_event_lines_with_fixed_wording() {
+        for (payload, line) in [
+            (
+                r#"{"version":1,"messageType":"system","text":"ignored","historyBackupChange":false,"backupPolicy":1,"noBackup":true}"#,
+                "History backup turned off",
+            ),
+            (
+                r#"{"version":1,"messageType":"system","historyBackupChange":true,"backupPolicy":1,"noBackup":true}"#,
+                "History backup turned on",
+            ),
+            (
+                r#"{"version":1,"messageType":"system","text":"message.undecryptable"}"#,
+                "This message couldn't be decrypted on this device",
+            ),
+            (
+                r#"{"version":1,"messageType":"system","text":"message.unavailable"}"#,
+                "This message is no longer available",
+            ),
+        ] {
+            let msg = ui_message_from_row(row_with_payload(payload.to_string()));
+            assert_eq!(msg.message_type, "event");
+            assert_eq!(msg.content, line);
+            assert_eq!(msg.sender_did, "did:plc:bob");
+        }
     }
 
     #[test]

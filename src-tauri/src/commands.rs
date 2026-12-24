@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use catbird_mls::client::{
-    CircleOwnerStateDto, CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo,
-    InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
-    PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, RedeemInviteLinkResult,
-    RegisteredDeviceInfo, ResolveJoinRequestResult, WitnessCrossCheckReport,
+    CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo, InviteLinkPreviewInfo,
+    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto, PasskeyBundleView,
+    PeerRepinProposalInfo, PendingOtcSessionInfo, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, WitnessCrossCheckReport,
 };
 use catbird_mls::storage::RequestRow;
 use catmos_desktop_core::{
@@ -652,56 +652,6 @@ pub async fn labyrinth_list_read_states(
     did: String,
 ) -> Result<Vec<MailboxReadStateRecord>, String> {
     state.labyrinth_list_read_states(did).await
-}
-
-#[tauri::command]
-pub async fn labyrinth_get_circle_owner_state(
-    state: State<'_, Arc<DesktopEngine>>,
-    did: String,
-    circle_id: String,
-) -> Result<Option<CircleOwnerStateDto>, String> {
-    state.labyrinth_get_circle_owner_state(did, circle_id).await
-}
-
-#[tauri::command]
-pub async fn labyrinth_put_circle_owner_state(
-    state: State<'_, Arc<DesktopEngine>>,
-    did: String,
-    state_dto: CircleOwnerStateDto,
-    swap_record_cid: Option<String>,
-) -> Result<String, String> {
-    state
-        .labyrinth_put_circle_owner_state(did, state_dto, swap_record_cid)
-        .await
-}
-
-#[tauri::command]
-pub async fn labyrinth_merge_circle_owner_state(
-    state: State<'_, Arc<DesktopEngine>>,
-    did: String,
-    update: CircleOwnerStateDto,
-) -> Result<CircleOwnerStateDto, String> {
-    state.labyrinth_merge_circle_owner_state(did, update).await
-}
-
-#[tauri::command]
-pub async fn labyrinth_clear_circle_acl_tombstone(
-    state: State<'_, Arc<DesktopEngine>>,
-    did: String,
-    circle_id: String,
-    member_did: String,
-) -> Result<Option<CircleOwnerStateDto>, String> {
-    state
-        .labyrinth_clear_circle_acl_tombstone(did, circle_id, member_did)
-        .await
-}
-
-#[tauri::command]
-pub async fn labyrinth_list_circle_owner_states(
-    state: State<'_, Arc<DesktopEngine>>,
-    did: String,
-) -> Result<Vec<CircleOwnerStateDto>, String> {
-    state.labyrinth_list_circle_owner_states(did).await
 }
 
 #[tauri::command]

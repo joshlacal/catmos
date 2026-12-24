@@ -102,7 +102,7 @@
 	let prefersReducedMotion = $derived(sharedReducedMotion);
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
-	let isSystem = $derived(message.messageType === 'system' || message.messageType === 'event');
+	let isEvent = $derived(message.messageType === 'event');
 	let isOwn = $derived(
 		Boolean(message.isOwn) || isSameAccountDid(message.senderDid, $auth.user?.did)
 	);
@@ -118,7 +118,7 @@
 	let morePlacement = $derived<PopoverPlacement>(isOwn ? 'bottom-end' : 'bottom-start');
 
 	$effect(() => {
-		if (!isSystem && senderAccountDid) {
+		if (senderAccountDid) {
 			profiles.resolveProfiles([senderAccountDid]);
 		}
 	});
@@ -461,14 +461,11 @@
 	}
 </script>
 
-{#if isSystem}
-	<div class="system-message" data-message-id={message.id}>
-		<div class="system-line" aria-hidden="true"></div>
-		<span class="system-content">
-			<Icon name="lock" size={13} />
-			<span>{message.content}</span>
-		</span>
-		<div class="system-line" aria-hidden="true"></div>
+{#if isEvent}
+	<div class="event-message" data-message-id={message.id}>
+		<div class="event-line" aria-hidden="true"></div>
+		<span class="event-content">{isOwn ? 'You' : displayName}: {message.content}</span>
+		<div class="event-line" aria-hidden="true"></div>
 	</div>
 {:else}
 	<article
@@ -772,24 +769,23 @@
 {/if}
 
 <style>
-	/* System messages */
-	.system-message {
+	/* Event lines */
+	.event-message {
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
 		padding-block: var(--space-3);
 	}
 
-	.system-line {
+	.event-line {
 		flex: 1;
 		block-size: 1px;
 		background: var(--border);
 	}
 
-	.system-content {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1);
+	.event-content {
+		overflow-wrap: anywhere;
+		text-align: center;
 		color: var(--text-muted);
 		font-size: var(--text-xs);
 		font-weight: 500;
