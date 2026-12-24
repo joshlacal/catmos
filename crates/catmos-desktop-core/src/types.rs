@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chat_payload::ReactionRef;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileView {
@@ -70,8 +72,12 @@ pub struct Message {
     /// shape `{"type": kind, "data": {...snake_case...}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<serde_json::Value>,
+    /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<ReactionRef>,
     /// Folded emoji reactions keyed by reaction string -> list of sender DIDs.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// Always serialized: an empty map tells the web UI that the last reaction was removed.
+    #[serde(default)]
     pub reactions: HashMap<String, Vec<String>>,
 }
 
@@ -204,4 +210,42 @@ pub struct QuarantineEnteredEvent {
 #[serde(rename_all = "camelCase")]
 pub struct QuarantineClearedEvent {
     pub conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousStartView {
+    pub channel_url: String,
+    pub qr_json: String,
+    pub expires_in: u64,
+    pub jkt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousPollView {
+    /// `"waiting" | "check_code" | "completed" | "oauth_required" | "expired"`
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_handoff: Option<catbird_mls::client::PartridgeAppHandoff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousScannedView {
+    pub channel_url: String,
+    pub check_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    pub requested_jkt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRendezvousConfirmView {
+    pub channel_url: String,
 }

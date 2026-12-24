@@ -10,6 +10,7 @@
 		selected = $bindable<SearchResult[]>([]),
 		mode = 'multiple',
 		inputId = 'user-search-input',
+		ariaLabel = undefined,
 		placeholder = 'Search by Bluesky name or handle...',
 		excludeDids = [],
 		followsDid = null
@@ -17,6 +18,7 @@
 		selected: SearchResult[];
 		mode?: 'single' | 'multiple';
 		inputId?: string;
+		ariaLabel?: string;
 		placeholder?: string;
 		excludeDids?: string[];
 		/** When set, an empty search box lists the followed people who are on Catbird Chat. */
@@ -196,6 +198,7 @@
 			id={inputId}
 			type="search"
 			class="search-input"
+			aria-label={ariaLabel}
 			{placeholder}
 			bind:value={query}
 			oninput={handleInput}
@@ -341,13 +344,16 @@
 		display: flex;
 		align-items: center;
 		background: var(--bg-input);
-		border: 1px solid var(--border-input);
-		border-radius: var(--radius-sm);
-		transition: border-color var(--dur-fast) var(--ease-out);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			box-shadow var(--dur-fast) var(--ease-out);
 	}
 
 	.search-input-wrap:focus-within {
 		border-color: var(--focus-ring);
+		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
 	}
 
 	.search-icon {
@@ -381,10 +387,10 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(2rem, var(--touch-min));
-		min-block-size: max(2rem, var(--touch-min));
+		min-inline-size: max(1.875rem, var(--touch-min));
+		min-block-size: max(1.875rem, var(--touch-min));
 		margin-inline-end: var(--space-1);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -431,7 +437,7 @@
 		list-style: none;
 		max-block-size: 14.5rem;
 		overflow-y: auto;
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-md);
 		border: 1px solid var(--border);
 		background: var(--bg-surface);
 	}

@@ -5,6 +5,7 @@
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { openSettings, resetUi } from '#lib/stores/ui.ts';
 	import { recoveryLabel, type RecoveryCategory } from '#lib/recovery.ts';
+	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
 
 	const visible = $derived(
 		$connection.state !== 'connected' && $connection.state !== 'connecting'
@@ -15,6 +16,9 @@
 	const isReconnecting = $derived($connection.state === 'reconnecting');
 
 	const label = $derived.by(() => {
+		if ($connection.category === 'reauthenticate') {
+			return 'Session expired';
+		}
 		if ($connection.category && $connection.category !== 'retry') {
 			return recoveryLabel($connection.category);
 		}
@@ -34,7 +38,7 @@
 		if (!raw) return null;
 		if (raw === label) return null;
 		if ($connection.category === 'retry' && isReconnecting) return null;
-		return raw;
+		return humanizeWasmError(raw);
 	});
 
 	function actionLabelFor(category: RecoveryCategory | null): string | null {
@@ -141,7 +145,7 @@
 
 	.connection-banner--error {
 		background: var(--danger-bg);
-		border-block-end-color: var(--danger-text);
+		border-block-end-color: color-mix(in oklab, var(--danger) 35%, transparent);
 		color: var(--danger-text);
 	}
 
@@ -189,7 +193,7 @@
 		flex-shrink: 0;
 		min-block-size: max(1.875rem, var(--touch-min));
 		padding: var(--space-1) var(--space-3);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		border: 1px solid var(--border-strong);
 		background: var(--bg-elevated);
 		color: var(--text-primary);

@@ -93,6 +93,7 @@ fn sample_message(id: &str, cid: &str, sender: &str, content: &str, seq: u64) ->
         audio: None,
         audio_attachment: None,
         embed: None,
+        reaction: None,
         reactions: HashMap::new(),
     }
 }

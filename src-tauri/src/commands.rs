@@ -3,13 +3,18 @@
 use std::sync::Arc;
 
 use catbird_mls::client::{
-    CircleOwnerStateDto, DeviceRevocationReport, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    RegisteredDeviceInfo,
+    CircleOwnerStateDto, CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo,
+    InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, RedeemInviteLinkResult,
+    RegisteredDeviceInfo, ResolveJoinRequestResult, WitnessCrossCheckReport,
 };
+use catbird_mls::storage::RequestRow;
 use catmos_desktop_core::{
     AuthResponse, Conversation, DesktopEngine, GroupMember, LabyrinthArchiveRestoreSummary,
-    Message, OptInStatusResult, ProfileView, QuarantineStateView, SearchHit, SearchResult,
+    Message, OptInStatusResult, ProfileView, QrRendezvousConfirmView, QrRendezvousPollView,
+    QrRendezvousScannedView, QrRendezvousStartView, QuarantineStateView, SearchHit, SearchResult,
 };
 use tauri::State;
 
@@ -153,12 +158,21 @@ pub async fn get_image_attachment(
     iv_b64: String,
     sha256: String,
     content_type: String,
+    declared_size: Option<u64>,
 ) -> Result<String, String> {
     state
-        .get_image_attachment(blob_id, key_b64, iv_b64, sha256, content_type)
+        .get_image_attachment(
+            blob_id,
+            key_b64,
+            iv_b64,
+            sha256,
+            content_type,
+            declared_size,
+        )
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn fetch_and_decrypt_blob(
     state: State<'_, Arc<DesktopEngine>>,
@@ -168,9 +182,10 @@ pub async fn fetch_and_decrypt_blob(
     key_b64: Option<String>,
     iv_b64: Option<String>,
     sha256: String,
+    declared_size: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     state
-        .fetch_and_decrypt_blob(blob_id, key, iv, key_b64, iv_b64, sha256)
+        .fetch_and_decrypt_blob(blob_id, key, iv, key_b64, iv_b64, sha256, declared_size)
         .await
 }
 
@@ -424,12 +439,9 @@ pub async fn labyrinth_probe_pds_spaces(
 pub async fn labyrinth_enable_and_enroll(
     state: State<'_, Arc<DesktopEngine>>,
     did: String,
-    pds_supports_spaces: Option<bool>,
     granted_scopes: Option<Vec<String>>,
 ) -> Result<LabyrinthBackupStatus, String> {
-    state
-        .labyrinth_enable_and_enroll(did, pds_supports_spaces, granted_scopes)
-        .await
+    state.labyrinth_enable_and_enroll(did, granted_scopes).await
 }
 
 #[tauri::command]
@@ -500,9 +512,10 @@ pub async fn labyrinth_register_passkey_prf(
     did: String,
     credential_id: Vec<u8>,
     prf_output32: Vec<u8>,
+    rp_id: Option<String>,
 ) -> Result<LabyrinthBackupStatus, String> {
     state
-        .labyrinth_register_passkey_prf(did, credential_id, prf_output32)
+        .labyrinth_register_passkey_prf(did, credential_id, prf_output32, rp_id)
         .await
 }
 
@@ -689,4 +702,280 @@ pub async fn labyrinth_list_circle_owner_states(
     did: String,
 ) -> Result<Vec<CircleOwnerStateDto>, String> {
     state.labyrinth_list_circle_owner_states(did).await
+}
+
+#[tauri::command]
+pub async fn list_direct_requests(
+    state: State<'_, Arc<DesktopEngine>>,
+    consent_filter: Option<String>,
+) -> Result<Vec<RequestRow>, String> {
+    state.list_direct_requests(consent_filter).await
+}
+
+#[tauri::command]
+pub async fn accept_direct_request(
+    state: State<'_, Arc<DesktopEngine>>,
+    request_id: String,
+) -> Result<(), String> {
+    state.accept_direct_request(request_id).await
+}
+
+#[tauri::command]
+pub async fn decline_direct_request(
+    state: State<'_, Arc<DesktopEngine>>,
+    request_id: String,
+) -> Result<(), String> {
+    state.decline_direct_request(request_id).await
+}
+
+#[tauri::command]
+pub async fn delete_block(
+    state: State<'_, Arc<DesktopEngine>>,
+    subject_did: String,
+) -> Result<usize, String> {
+    state.delete_block(subject_did).await
+}
+
+#[tauri::command]
+pub async fn list_passkey_bundles_for_rp_id(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    rp_id: String,
+) -> Result<Vec<PasskeyBundleView>, String> {
+    state.list_passkey_bundles_for_rp_id(did, rp_id).await
+}
+
+#[tauri::command]
+pub async fn get_contact_invite_policy(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+) -> Result<Option<String>, String> {
+    state.get_contact_invite_policy(did).await
+}
+
+#[tauri::command]
+pub async fn parse_invite_link_url(
+    raw_url_or_fragment: String,
+) -> Result<ParsedInviteLinkDto, String> {
+    DesktopEngine::parse_invite_link_url(raw_url_or_fragment).await
+}
+
+#[tauri::command]
+pub async fn create_invite_link(
+    state: State<'_, Arc<DesktopEngine>>,
+    input: CreateInviteLinkInput,
+) -> Result<InviteLinkInfo, String> {
+    state.create_invite_link(input).await
+}
+
+#[tauri::command]
+pub async fn revoke_invite_link(
+    state: State<'_, Arc<DesktopEngine>>,
+    conversation_id: String,
+    invite_link_id: String,
+) -> Result<(), String> {
+    state
+        .revoke_invite_link(conversation_id, invite_link_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn preview_invite_link(
+    state: State<'_, Arc<DesktopEngine>>,
+    raw_url_or_fragment: String,
+) -> Result<InviteLinkPreviewInfo, String> {
+    state.preview_invite_link(raw_url_or_fragment).await
+}
+
+#[tauri::command]
+pub async fn list_invite_links(
+    state: State<'_, Arc<DesktopEngine>>,
+    conversation_id: String,
+    include_revoked: Option<bool>,
+) -> Result<Vec<InviteLinkInfo>, String> {
+    state
+        .list_invite_links(conversation_id, include_revoked)
+        .await
+}
+
+#[tauri::command]
+pub async fn redeem_invite_link(
+    state: State<'_, Arc<DesktopEngine>>,
+    raw_url_or_fragment: String,
+) -> Result<RedeemInviteLinkResult, String> {
+    state.redeem_invite_link(raw_url_or_fragment).await
+}
+
+#[tauri::command]
+pub async fn resolve_join_request(
+    state: State<'_, Arc<DesktopEngine>>,
+    conversation_id: String,
+    join_request_id: String,
+    approve: bool,
+) -> Result<ResolveJoinRequestResult, String> {
+    state
+        .resolve_join_request(conversation_id, join_request_id, approve)
+        .await
+}
+
+#[tauri::command]
+pub async fn withdraw_join_request(
+    state: State<'_, Arc<DesktopEngine>>,
+    conversation_id: String,
+    sequencer_did: String,
+    join_request_id: String,
+) -> Result<OwnJoinRequestInfo, String> {
+    state
+        .withdraw_join_request(conversation_id, sequencer_did, join_request_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_join_requests(
+    state: State<'_, Arc<DesktopEngine>>,
+    conversation_id: String,
+) -> Result<Vec<JoinRequestInfo>, String> {
+    state.list_join_requests(conversation_id).await
+}
+
+#[tauri::command]
+pub async fn list_own_join_requests(
+    state: State<'_, Arc<DesktopEngine>>,
+    include_resolved: Option<bool>,
+) -> Result<Vec<OwnJoinRequestInfo>, String> {
+    state.list_own_join_requests(include_resolved).await
+}
+
+#[tauri::command]
+pub async fn start_otc_with_generated_code(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+) -> Result<OtcInitiatedPairing, String> {
+    state.start_otc_with_generated_code(did).await
+}
+
+#[tauri::command]
+pub async fn poll_otc(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    six_digit_code: String,
+) -> Result<OtcPairingPollOutcome, String> {
+    state.poll_otc(did, six_digit_code).await
+}
+
+#[tauri::command]
+pub async fn list_pending_otc(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+) -> Result<Vec<PendingOtcSessionInfo>, String> {
+    state.list_pending_otc(did).await
+}
+
+#[tauri::command]
+pub async fn cancel_otc(state: State<'_, Arc<DesktopEngine>>, did: String) -> Result<(), String> {
+    state.cancel_otc(did).await
+}
+
+#[tauri::command]
+pub async fn propose_peer_repin(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    peer_did: String,
+) -> Result<PeerRepinProposalInfo, String> {
+    state.propose_peer_repin(did, peer_did).await
+}
+
+#[tauri::command]
+pub async fn repin_peer(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    peer_did: String,
+    confirmed_head: Vec<u8>,
+) -> Result<(), String> {
+    state.repin_peer(did, peer_did, confirmed_head).await
+}
+
+#[tauri::command]
+pub async fn set_witness_endpoint(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    endpoint: Option<String>,
+) -> Result<(), String> {
+    state.set_witness_endpoint(did, endpoint).await
+}
+
+#[tauri::command]
+pub async fn cross_check_witness(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    target_did: Option<String>,
+) -> Result<WitnessCrossCheckReport, String> {
+    state.cross_check_witness(did, target_did).await
+}
+
+#[tauri::command]
+pub async fn store_own_admission_proof(
+    state: State<'_, Arc<DesktopEngine>>,
+    did: String,
+    proof_json: String,
+) -> Result<(), String> {
+    state.store_own_admission_proof(did, proof_json).await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_start_login(
+    state: State<'_, Arc<DesktopEngine>>,
+    relay_url: Option<String>,
+    device_label: Option<String>,
+) -> Result<QrRendezvousStartView, String> {
+    state
+        .qr_rendezvous_start_login(relay_url, device_label)
+        .await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_poll_login(
+    state: State<'_, Arc<DesktopEngine>>,
+) -> Result<QrRendezvousPollView, String> {
+    state.qr_rendezvous_poll_login().await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_cancel_login(
+    state: State<'_, Arc<DesktopEngine>>,
+) -> Result<(), String> {
+    state.qr_rendezvous_cancel_login().await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_scan_offer(
+    state: State<'_, Arc<DesktopEngine>>,
+    qr_json: String,
+) -> Result<QrRendezvousScannedView, String> {
+    state.qr_rendezvous_scan_offer(qr_json).await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_confirm_handoff(
+    state: State<'_, Arc<DesktopEngine>>,
+    entered_check_code: String,
+    partridge_epoch_root: Option<String>,
+    sibling_approve_sig: Option<String>,
+    sibling_leaf_cert_json: Option<String>,
+) -> Result<QrRendezvousConfirmView, String> {
+    state
+        .qr_rendezvous_confirm_handoff(
+            entered_check_code,
+            partridge_epoch_root,
+            sibling_approve_sig,
+            sibling_leaf_cert_json,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn qr_rendezvous_abort_responder(
+    state: State<'_, Arc<DesktopEngine>>,
+) -> Result<(), String> {
+    state.qr_rendezvous_abort_responder().await
 }

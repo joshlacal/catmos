@@ -21,14 +21,14 @@
 		class?: string;
 	} = $props();
 
-	// All 7 Catbird palette fills verified >= 4.5:1 against #FFFFFF
+	// All 7 Catbird Color.pkl accentText fills (verified >= 4.5:1 against #FFFFFF)
 	const AVATAR_TONES = [
 		'#005EFF',
-		'#4A48C4',
-		'#7B4FB5',
-		'#B84A14',
-		'#117A78',
-		'#B03A6B',
+		'#5856D6',
+		'#8553C5',
+		'#C14200',
+		'#217877',
+		'#C4326F',
 		'#3154A5'
 	] as const;
 

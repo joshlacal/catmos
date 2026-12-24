@@ -22,4 +22,4 @@ export function accentFor(mode: 'light' | 'dark', palette: keyof typeof brand.co
  * Used for app icon backgrounds, hero blocks, sent-message bubbles,
  * primary gradient buttons, and marketing surfaces.
  */
-export const brandGradient = `linear-gradient(135deg, ${brand.color.catbird.accentLight} 0%, ${brand.color.catbird.accentDark} 100%)`;
+export const brandGradient = `linear-gradient(135deg, ${brand.color.catbird.accentLight} 0%, ${brand.color.catbird.gradientPartner} 100%)`;

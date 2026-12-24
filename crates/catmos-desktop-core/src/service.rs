@@ -1,4 +1,4 @@
-//! Headless desktop core service (`DesktopEngine`) owning all 69 desktop
+//! Headless desktop core service (`DesktopEngine`) owning all desktop
 //! operations, OAuth/CAB loopback login flow, background sync/key-package
 //! monitors, and typed [`DesktopEvent`] broadcasting.
 
@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
+use crate::chat_payload::classify_control_payload;
 use crate::events::{DESKTOP_EVENT_BUS_CAPACITY, DesktopEvent};
 use crate::mls::{
     DesktopMlsManager, LabyrinthArchiveRestoreSummary, is_displayable_message_payload,
@@ -24,9 +25,14 @@ use crate::realtime::{RealtimeStreamController, TypingThrottle};
 use crate::recovery::actionable_error;
 use crate::types::{
     AudioAttachment, AuthResponse, Conversation, GroupMember, GroupResetEvent, ImageAttachment,
-    Message, OptInStatusResult, ProfileView, QuarantineClearedEvent, QuarantineStateView,
+    Message, OptInStatusResult, ProfileView, QrRendezvousConfirmView, QrRendezvousPollView,
+    QrRendezvousScannedView, QrRendezvousStartView, QuarantineClearedEvent, QuarantineStateView,
     SearchHit, SearchResult,
 };
+
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WAVEFORM_READ_SAMPLES: usize = 128;
+const MAX_WAVEFORM_SEND_SAMPLES: usize = 256;
 
 /// Result alias preserving `recovery::actionable_error()` user-facing copy and
 /// zero-boilerplate forwarding in thin adapters.
@@ -77,26 +83,118 @@ impl WsHandle {
     }
 }
 
-fn log_file_path() -> PathBuf {
+fn log_dir_path() -> std::path::PathBuf {
     let base = dirs::cache_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("catmos").join("catmos.log")
+    base.join("catmos")
+}
+
+pub(crate) fn append_log_line_at(dir: &std::path::Path, line: &str, max_bytes: u64) {
+    #[cfg(debug_assertions)]
+    eprint!("{}", line);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(dir);
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let path = dir.join("catmos.log");
+    let rotated = dir.join("catmos.log.1");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len().saturating_add(line.len() as u64) > max_bytes
+    {
+        let _ = std::fs::rename(&path, &rotated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+pub(crate) fn purge_diagnostic_logs_at(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join("catmos.log"));
+    let _ = std::fs::remove_file(dir.join("catmos.log.1"));
+}
+
+pub(crate) fn purge_diagnostic_logs() {
+    purge_diagnostic_logs_at(&log_dir_path());
 }
 
 pub(crate) fn append_log_line(line: &str) {
-    eprint!("{line}");
-    let path = log_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    append_log_line_at(&log_dir_path(), line, MAX_LOG_FILE_BYTES);
+}
+
+pub(crate) fn normalize_waveform(raw: &[f32], max_samples: usize) -> Vec<f32> {
+    if raw.is_empty() || max_samples == 0 {
+        return Vec::new();
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = f.write_all(line.as_bytes());
+    if raw.len() <= max_samples {
+        return raw
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .collect();
+    }
+    let scan_len = raw.len().min(65_536);
+    let mut out = Vec::with_capacity(max_samples);
+    for bucket in 0..max_samples {
+        let start = (bucket * scan_len) / max_samples;
+        let end = (((bucket + 1) * scan_len) / max_samples).max(start + 1);
+        let mut peak = 0.0_f32;
+        let mut any_finite = false;
+        for &sample in &raw[start..end.min(scan_len)] {
+            if sample.is_finite() {
+                any_finite = true;
+                peak = peak.max(sample.clamp(0.0, 1.0));
+            }
+        }
+        if any_finite {
+            out.push(peak);
+        }
+    }
+    out
+}
+
+fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => "image/jpeg",
     }
 }
 
@@ -118,6 +216,20 @@ async fn cleanup_ws_handle(
     if handles.get(key).is_some_and(|handle| handle.owns(owner)) {
         handles.remove(key);
     }
+}
+
+/// New-device side of a QR sign-in that is waiting for a sibling to approve it.
+struct PendingQrInitiatorState {
+    initiator: catbird_mls::client::QrRendezvousInitiator,
+    channel_url: String,
+    last_etag: String,
+    check_code: Option<String>,
+}
+
+/// Existing-device side of a QR sign-in, held between scan and approval.
+struct PendingQrResponderState {
+    responder: catbird_mls::client::QrRendezvousResponder,
+    channel_url: String,
 }
 
 /// Pure-Rust desktop engine shared between `catmos-gpui` and thin `src-tauri`.
@@ -145,6 +257,10 @@ pub struct DesktopEngine {
     /// Held by a flow from its last currency check through the token exchange
     /// and any cleanup.
     login_completion: Mutex<()>,
+    /// Active QR sign-in on this (new) device.
+    qr_initiator: Mutex<Option<PendingQrInitiatorState>>,
+    /// Active QR approval on this (existing) device.
+    qr_responder: Mutex<Option<PendingQrResponderState>>,
 }
 
 impl DesktopEngine {
@@ -173,6 +289,8 @@ impl DesktopEngine {
             login_generation: tokio::sync::watch::Sender::new(0),
             login_gate: Mutex::new(()),
             login_completion: Mutex::new(()),
+            qr_initiator: Mutex::new(None),
+            qr_responder: Mutex::new(None),
         })
     }
 
@@ -206,6 +324,8 @@ impl DesktopEngine {
             login_generation: tokio::sync::watch::Sender::new(0),
             login_gate: Mutex::new(()),
             login_completion: Mutex::new(()),
+            qr_initiator: Mutex::new(None),
+            qr_responder: Mutex::new(None),
         })
     }
 
@@ -467,9 +587,9 @@ impl DesktopEngine {
         let auth = self.auth().map_err(actionable_error)?;
         match auth.restore().await {
             Ok(Some(signed_in)) => {
-                log_catmos!("Restoring session for DID: {}", signed_in.did);
+                log_catmos!("Restoring saved desktop session");
                 let response = self.activate_session(&auth, signed_in).await;
-                log_catmos!("Session restored: handle={}", response.handle);
+                log_catmos!("Desktop session restored");
                 Ok(Some(response))
             }
             Ok(None) => Ok(None),
@@ -512,6 +632,7 @@ impl DesktopEngine {
             }
         }
         self.sign_out_locally();
+        purge_diagnostic_logs();
         Ok(())
     }
 
@@ -552,6 +673,7 @@ impl DesktopEngine {
             log_catmos!("Account deletion could not clear the saved session: {}", e);
         }
         self.sign_out_locally();
+        purge_diagnostic_logs();
         Ok(())
     }
 
@@ -583,6 +705,54 @@ impl DesktopEngine {
             .collect())
     }
 
+    pub async fn list_direct_requests(
+        &self,
+        consent_filter: Option<String>,
+    ) -> DesktopResult<Vec<catbird_mls::storage::RequestRow>> {
+        let did = self.current_did().ok_or("Not authenticated")?;
+        let manager = self.mls_manager.clone();
+        if !manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = manager.sync(&did) {
+                tracing::debug!("Could not refresh direct requests: {error}");
+            }
+            manager.list_requests(&did, consent_filter.as_deref())
+        })
+        .await
+        .map_err(|error| format!("task join error: {error}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn accept_direct_request(&self, request_id: String) -> DesktopResult<()> {
+        let did = self.current_did().ok_or("Not authenticated")?;
+        let manager = self.mls_manager.clone();
+        if !manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before responding to direct requests",
+            ));
+        }
+        tokio::task::spawn_blocking(move || manager.accept_direct_request(&did, &request_id))
+            .await
+            .map_err(|error| format!("task join error: {error}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn decline_direct_request(&self, request_id: String) -> DesktopResult<()> {
+        let did = self.current_did().ok_or("Not authenticated")?;
+        let manager = self.mls_manager.clone();
+        if !manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before responding to direct requests",
+            ));
+        }
+        tokio::task::spawn_blocking(move || manager.decline_direct_request(&did, &request_id))
+            .await
+            .map_err(|error| format!("task join error: {error}"))?
+            .map_err(actionable_error)
+    }
+
     pub async fn create_group(
         &self,
         name: String,
@@ -590,12 +760,7 @@ impl DesktopEngine {
         description: Option<String>,
     ) -> DesktopResult<Conversation> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            " create_group called: name={}, members={:?}, description={:?}",
-            name,
-            member_dids,
-            description
-        );
+        log_catmos!(" create_group called: member_count={}", member_dids.len());
 
         let mgr = self.mls_manager.clone();
         let (row, members, meta) = tokio::task::spawn_blocking(move || {
@@ -608,11 +773,7 @@ impl DesktopEngine {
             actionable_error(e)
         })?;
 
-        log_catmos!(
-            " create_group success: convo_id={} group_id={}",
-            row.conversation_id,
-            hex::encode(&row.group_id)
-        );
+        log_catmos!(" create_group success");
         Ok(ui_conversation_from_row(row, members, meta, None))
     }
 
@@ -622,7 +783,7 @@ impl DesktopEngine {
         content: String,
     ) -> DesktopResult<Message> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(" send_message: convo={}", conversation_id);
+        log_catmos!(" send_message invoked");
 
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
@@ -665,14 +826,7 @@ impl DesktopEngine {
         if data.len() > crate::media::IMAGE_PLAINTEXT_MAX_BYTES {
             return Err("Image too large (max 10 MiB ciphertext)".to_string());
         }
-        log_catmos!(
-            " send_image (Space attachment): convo={} bytes={} type={} dims={}x{}",
-            conversation_id,
-            data.len(),
-            content_type,
-            width,
-            height
-        );
+        log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
@@ -714,6 +868,7 @@ impl DesktopEngine {
                 crate::media_voice::VOICE_PLAINTEXT_MAX_BYTES
             ));
         }
+        let bounded_waveform = normalize_waveform(&waveform, MAX_WAVEFORM_SEND_SAMPLES);
         let mime = content_type
             .as_deref()
             .map(str::trim)
@@ -731,11 +886,9 @@ impl DesktopEngine {
             );
         }
         log_catmos!(
-            " send_voice (Space attachment): convo={} bytes={} duration_ms={} type={}",
-            conversation_id,
+            " send_voice (Space attachment): bytes={} duration_ms={}",
             audio_data.len(),
-            duration_ms,
-            mime
+            duration_ms
         );
 
         let mgr = self.mls_manager.clone();
@@ -746,7 +899,7 @@ impl DesktopEngine {
                 &convo_id,
                 audio_data,
                 duration_ms,
-                waveform,
+                bounded_waveform,
                 mime,
                 transcript,
             )
@@ -765,6 +918,7 @@ impl DesktopEngine {
         iv_b64: String,
         sha256: String,
         content_type: String,
+        declared_size: Option<u64>,
     ) -> DesktopResult<String> {
         let did = self.require_authenticated_did()?;
         let key = B64
@@ -775,18 +929,17 @@ impl DesktopEngine {
             .map_err(|e| format!("Invalid image IV: {e}"))?;
         let mgr = self.mls_manager.clone();
         let plaintext = tokio::task::spawn_blocking(move || {
-            mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256)
+            mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256, declared_size)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
         .map_err(actionable_error)?;
 
-        Ok(format!(
-            "data:{content_type};base64,{}",
-            B64.encode(plaintext)
-        ))
+        let safe_mime = sanitize_raster_image_mime(&content_type);
+        Ok(format!("data:{safe_mime};base64,{}", B64.encode(plaintext)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_and_decrypt_blob(
         &self,
         blob_id: String,
@@ -795,6 +948,7 @@ impl DesktopEngine {
         key_b64: Option<String>,
         iv_b64: Option<String>,
         sha256: String,
+        declared_size: Option<u64>,
     ) -> DesktopResult<Vec<u8>> {
         let did = self.require_authenticated_did()?;
         let key_bytes = match (key, key_b64) {
@@ -813,7 +967,14 @@ impl DesktopEngine {
         };
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
-            mgr.download_conversation_attachment(&did, &blob_id, &key_bytes, &iv_bytes, &sha256)
+            mgr.download_conversation_attachment(
+                &did,
+                &blob_id,
+                &key_bytes,
+                &iv_bytes,
+                &sha256,
+                declared_size,
+            )
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
@@ -876,18 +1037,7 @@ impl DesktopEngine {
         .await
         .map_err(|e| format!("task join error: {e}"))??;
 
-        Ok(members
-            .into_iter()
-            .map(|member| GroupMember {
-                did: member.did,
-                handle: String::new(),
-                display_name: None,
-                role: match member.role {
-                    catbird_mls::groups::lifecycle::MemberRole::Admin => "admin".to_string(),
-                    catbird_mls::groups::lifecycle::MemberRole::Member => "member".to_string(),
-                },
-            })
-            .collect())
+        Ok(group_members_from_roles(members))
     }
 
     pub async fn subscribe_conversation(&self, conversation_id: String) -> DesktopResult<()> {
@@ -921,17 +1071,14 @@ impl DesktopEngine {
                 .await;
             cleanup_ws_handle(&ws_handles, &convo_id, &owner).await;
         });
-        log_catmos!(
-            " subscribe_conversation (unified): convo={}",
-            conversation_id
-        );
+        log_catmos!(" subscribe_conversation (unified) opened");
         Ok(())
     }
 
     pub async fn unsubscribe_conversation(&self, conversation_id: String) -> DesktopResult<()> {
         if let Some(handle) = self.ws_handles.lock().await.remove(&conversation_id) {
             let _ = handle.shutdown.send(true);
-            log_catmos!(" unsubscribe_conversation: convo={}", conversation_id);
+            log_catmos!(" unsubscribe_conversation closed");
         }
         Ok(())
     }
@@ -1050,13 +1197,7 @@ impl DesktopEngine {
         }
         catbird_mls::chat_v2::content::reaction::require_reaction_value(&emoji)
             .map_err(|e| actionable_error(format!("Invalid reaction: {e}")))?;
-        log_catmos!(
-            " send_reaction (unified): convo={}, msg={}, emoji={}, action={}",
-            conversation_id,
-            message_id,
-            emoji,
-            action
-        );
+        log_catmos!(" send_reaction (unified): action={}", action);
         let reaction_action = if action == "remove" {
             catbird_mls::payload_types::ReactionAction::Remove
         } else {
@@ -1103,11 +1244,7 @@ impl DesktopEngine {
         if !self.mls_manager.is_opted_in(&did) {
             return Ok(());
         }
-        log_catmos!(
-            " update_cursor: convo={}, cursor={}",
-            conversation_id,
-            cursor
-        );
+        log_catmos!(" update_cursor invoked");
 
         if let Ok(seq) = cursor.parse::<i64>() {
             let mgr = self.mls_manager.clone();
@@ -1219,11 +1356,7 @@ impl DesktopEngine {
         target_did: String,
     ) -> DesktopResult<()> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            "promote_member: convo={}, target={}",
-            conversation_id,
-            target_did
-        );
+        log_catmos!("promote_member invoked");
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
             mgr.change_participant_role(
@@ -1244,11 +1377,7 @@ impl DesktopEngine {
         target_did: String,
     ) -> DesktopResult<()> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            "demote_member: convo={}, target={}",
-            conversation_id,
-            target_did
-        );
+        log_catmos!("demote_member invoked");
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
             mgr.change_participant_role(
@@ -1269,11 +1398,7 @@ impl DesktopEngine {
         target_did: String,
     ) -> DesktopResult<()> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            "remove_group_member: convo={}, target={}",
-            conversation_id,
-            target_did
-        );
+        log_catmos!("remove_group_member invoked");
 
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
@@ -1322,10 +1447,9 @@ impl DesktopEngine {
         let did = self.require_authenticated_did()?;
         let _ = (&avatar_blob_locator, &avatar_content_type);
         log_catmos!(
-            "update_group_metadata: convo={}, name={:?}, description={:?}",
-            conversation_id,
-            name,
-            description
+            "update_group_metadata: has_name={}, has_description={}",
+            name.is_some(),
+            description.is_some()
         );
 
         let mgr = self.mls_manager.clone();
@@ -1351,11 +1475,7 @@ impl DesktopEngine {
         member_dids: Vec<String>,
     ) -> DesktopResult<()> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            "add_group_members: convo={}, members={:?}",
-            conversation_id,
-            member_dids
-        );
+        log_catmos!("add_group_members: count={}", member_dids.len());
 
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
@@ -1369,7 +1489,7 @@ impl DesktopEngine {
 
     pub async fn leave_conversation(&self, conversation_id: String) -> DesktopResult<()> {
         let did = self.require_authenticated_did()?;
-        log_catmos!("leave_conversation: convo={}", conversation_id);
+        log_catmos!("leave_conversation invoked");
 
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
@@ -1381,8 +1501,6 @@ impl DesktopEngine {
     }
 
     pub async fn search_messages(&self, query: String) -> DesktopResult<Vec<SearchHit>> {
-        log_catmos!("search_messages: query={}", query);
-
         if query.trim().is_empty() {
             return Ok(vec![]);
         }
@@ -1473,11 +1591,7 @@ impl DesktopEngine {
         reason: Option<String>,
     ) -> DesktopResult<serde_json::Value> {
         let did = self.require_authenticated_did()?;
-        log_catmos!(
-            "reset_group: convo={}, reason={:?}",
-            conversation_id,
-            reason
-        );
+        log_catmos!("reset_group invoked");
 
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
@@ -1590,6 +1704,85 @@ impl DesktopEngine {
         Ok(blocked)
     }
 
+    pub async fn delete_block(&self, subject_did: String) -> DesktopResult<usize> {
+        use petrel_api::generated::com::atproto::repo::delete_record::{
+            DeleteRecord, Input as DeleteInput,
+        };
+        use petrel_api::generated::com::atproto::repo::list_records::{ListRecords, Parameters};
+
+        let target_bare = subject_did
+            .trim()
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let _ = crate::auth::parse_did(&target_bare)?;
+
+        let (auth, did) = self.require_session()?;
+        let client = auth.pds_client(&did)?;
+        let repo = petrel_core::AtIdentifier::Did(crate::auth::parse_did(&did)?);
+        let collection: petrel_core::Nsid = BLOCK_COLLECTION
+            .parse()
+            .map_err(|_| "invalid collection".to_string())?;
+
+        let mut matched_rkeys: Vec<petrel_core::RecordKey> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..1000 {
+            let mut parameters = Parameters::new(repo.clone(), collection.clone());
+            parameters.limit = 100;
+            parameters.cursor = cursor.clone();
+            let page = client
+                .send::<ListRecords>(parameters, (), &CallOptions::default())
+                .await
+                .map_err(|e| format!("deleteBlock listRecords failed: {e}"))?;
+
+            let record_count = page.records.len();
+            for record in page.records {
+                if let petrel_core::Value::Object(mut fields) = record.value
+                    && let Some(petrel_core::Value::String(subject)) = fields.remove("subject")
+                {
+                    let subj_bare = subject.trim().split('#').next().unwrap_or("").trim();
+                    if subj_bare == target_bare {
+                        matched_rkeys.push(extract_block_record_key(record.uri.as_ref())?);
+                    }
+                }
+            }
+            if page.cursor.is_none() || record_count == 0 || page.cursor == cursor {
+                break;
+            }
+            cursor = page.cursor;
+        }
+
+        if matched_rkeys.is_empty() {
+            return Ok(0);
+        }
+
+        let total = matched_rkeys.len();
+        let mut deleted = 0usize;
+        let mut last_error: Option<String> = None;
+        for rkey in matched_rkeys {
+            let input = DeleteInput::new(repo.clone(), collection.clone(), rkey);
+            match client
+                .send::<DeleteRecord>((), input, &CallOptions::default())
+                .await
+            {
+                Ok(_) => deleted += 1,
+                Err(e) => {
+                    last_error = Some(e.to_string());
+                }
+            }
+        }
+
+        if let Some(err) = last_error {
+            return Err(format!(
+                "deleteBlock removed {deleted} of {total} block records: {err}. If your session was authorized before unblock permissions were added, sign out and sign back in."
+            ));
+        }
+
+        Ok(deleted)
+    }
+
     pub async fn get_quarantine_state(
         &self,
         conversation_id: String,
@@ -1652,13 +1845,12 @@ impl DesktopEngine {
     pub async fn labyrinth_enable_and_enroll(
         &self,
         did: String,
-        pds_supports_spaces: Option<bool>,
         granted_scopes: Option<Vec<String>>,
     ) -> DesktopResult<catbird_mls::client::LabyrinthBackupStatus> {
         let mgr = self.mls_manager.clone();
         let did_for_enroll = did.clone();
         let status = tokio::task::spawn_blocking(move || {
-            mgr.enable_and_enroll(&did_for_enroll, pds_supports_spaces, granted_scopes)
+            mgr.enable_and_enroll(&did_for_enroll, granted_scopes)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))??;
@@ -1687,11 +1879,11 @@ impl DesktopEngine {
             match mgr.restore_archived_conversations(&did) {
                 Ok(summary) => {
                     log_catmos!(
-                        "labyrinth_sync_backfill: discovered={}, restored_convos={}, restored_msgs={}, errors={:?}",
+                        "labyrinth_sync_backfill: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
                         summary.conversations_discovered,
                         summary.conversations_restored,
                         summary.messages_restored,
-                        summary.errors
+                        summary.errors.len()
                     );
                 }
                 Err(e) => {
@@ -1716,11 +1908,11 @@ impl DesktopEngine {
             .await
             .map_err(|e| format!("task join error: {e}"))??;
         log_catmos!(
-            "labyrinth_restore_archived_conversations: discovered={}, restored_convos={}, restored_msgs={}, errors={:?}",
+            "labyrinth_restore_archived_conversations: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
             summary.conversations_discovered,
             summary.conversations_restored,
             summary.messages_restored,
-            summary.errors
+            summary.errors.len()
         );
         Ok(summary)
     }
@@ -1738,8 +1930,7 @@ impl DesktopEngine {
         .await
         .map_err(|e| format!("task join error: {e}"))??;
         log_catmos!(
-            "labyrinth_restore_conversation_history: convo={}, restored_msgs={}",
-            conversation_id.trim(),
+            "labyrinth_restore_conversation_history: restored_msgs={}",
             count
         );
         Ok(count)
@@ -1772,11 +1963,11 @@ impl DesktopEngine {
             match mgr.restore_archived_conversations(&did_for_restore) {
                 Ok(summary) => {
                     log_catmos!(
-                        "post-recovery-code archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={:?}",
+                        "post-recovery-code archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
                         summary.conversations_discovered,
                         summary.conversations_restored,
                         summary.messages_restored,
-                        summary.errors
+                        summary.errors.len()
                     );
                 }
                 Err(e) => {
@@ -1797,13 +1988,25 @@ impl DesktopEngine {
         did: String,
         credential_id: Vec<u8>,
         prf_output32: Vec<u8>,
+        rp_id: Option<String>,
     ) -> DesktopResult<catbird_mls::client::LabyrinthBackupStatus> {
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
-            mgr.register_passkey_prf(&did, credential_id, prf_output32)
+            mgr.register_passkey_prf(&did, credential_id, prf_output32, rp_id)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn list_passkey_bundles_for_rp_id(
+        &self,
+        did: String,
+        rp_id: String,
+    ) -> DesktopResult<Vec<catbird_mls::client::PasskeyBundleView>> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_passkey_bundles_for_rp_id(&did, rp_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
     }
 
     pub async fn labyrinth_restore_passkey_prf(
@@ -1820,11 +2023,11 @@ impl DesktopEngine {
             match mgr.restore_archived_conversations(&did_for_restore) {
                 Ok(summary) => {
                     log_catmos!(
-                        "post-passkey archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={:?}",
+                        "post-passkey archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
                         summary.conversations_discovered,
                         summary.conversations_restored,
                         summary.messages_restored,
-                        summary.errors
+                        summary.errors.len()
                     );
                 }
                 Err(e) => {
@@ -1943,11 +2146,11 @@ impl DesktopEngine {
             match mgr.restore_archived_conversations(&did_for_otc) {
                 Ok(summary) => {
                     log_catmos!(
-                        "post-otc archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={:?}",
+                        "post-otc archive restore: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
                         summary.conversations_discovered,
                         summary.conversations_restored,
                         summary.messages_restored,
-                        summary.errors
+                        summary.errors.len()
                     );
                 }
                 Err(e) => {
@@ -2068,6 +2271,677 @@ impl DesktopEngine {
             .await
             .map_err(|e| format!("task join error: {e}"))?
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Invite Links & Join Requests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    pub async fn get_contact_invite_policy(&self, did: String) -> DesktopResult<Option<String>> {
+        self.require_authenticated_did()?;
+        self.mls_manager.contact_invite_policy(&did).await
+    }
+
+    pub async fn parse_invite_link_url(
+        raw_url_or_fragment: String,
+    ) -> DesktopResult<catbird_mls::client::ParsedInviteLinkDto> {
+        DesktopMlsManager::parse_invite_link_url(&raw_url_or_fragment).map_err(actionable_error)
+    }
+
+    pub async fn create_invite_link(
+        &self,
+        input: catbird_mls::client::CreateInviteLinkInput,
+    ) -> DesktopResult<catbird_mls::client::InviteLinkInfo> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.create_invite_link(&did, input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn revoke_invite_link(
+        &self,
+        conversation_id: String,
+        invite_link_id: String,
+    ) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.revoke_invite_link(&did, &conversation_id, &invite_link_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn preview_invite_link(
+        &self,
+        raw_url_or_fragment: String,
+    ) -> DesktopResult<catbird_mls::client::InviteLinkPreviewInfo> {
+        let did = self.require_authenticated_did().ok();
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.preview_invite_link(did.as_deref(), &raw_url_or_fragment)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_invite_links(
+        &self,
+        conversation_id: String,
+        include_revoked: Option<bool>,
+    ) -> DesktopResult<Vec<catbird_mls::client::InviteLinkInfo>> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        let include = include_revoked.unwrap_or(false);
+        tokio::task::spawn_blocking(move || mgr.list_invite_links(&did, &conversation_id, include))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn redeem_invite_link(
+        &self,
+        raw_url_or_fragment: String,
+    ) -> DesktopResult<catbird_mls::client::RedeemInviteLinkResult> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.redeem_invite_link(&did, &raw_url_or_fragment))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn resolve_join_request(
+        &self,
+        conversation_id: String,
+        join_request_id: String,
+        approve: bool,
+    ) -> DesktopResult<catbird_mls::client::ResolveJoinRequestResult> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.resolve_join_request(&did, &conversation_id, &join_request_id, approve)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn withdraw_join_request(
+        &self,
+        conversation_id: String,
+        sequencer_did: String,
+        join_request_id: String,
+    ) -> DesktopResult<catbird_mls::client::OwnJoinRequestInfo> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.withdraw_join_request(&did, &conversation_id, &sequencer_did, &join_request_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_join_requests(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<Vec<catbird_mls::client::JoinRequestInfo>> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_join_requests(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn list_own_join_requests(
+        &self,
+        include_resolved: Option<bool>,
+    ) -> DesktopResult<Vec<catbird_mls::client::OwnJoinRequestInfo>> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        let include = include_resolved.unwrap_or(false);
+        tokio::task::spawn_blocking(move || mgr.list_own_join_requests(&did, include))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Partridge OTC Polling, Peer Repin, Witness & P2 QR Rendezvous
+    // ─────────────────────────────────────────────────────────────────────────
+
+    pub async fn start_otc_with_generated_code(
+        &self,
+        did: String,
+    ) -> DesktopResult<catbird_mls::client::OtcInitiatedPairing> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.start_otc_with_generated_code(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn poll_otc(
+        &self,
+        did: String,
+        six_digit_code: String,
+    ) -> DesktopResult<catbird_mls::client::OtcPairingPollOutcome> {
+        let mgr = self.mls_manager.clone();
+        let did_for_poll = did.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = mgr.poll_otc(&did_for_poll, &six_digit_code)?;
+            if matches!(
+                outcome,
+                catbird_mls::client::OtcPairingPollOutcome::Completed { .. }
+            ) {
+                let _ = mgr.set_opted_in(&did_for_poll, true);
+                let _ = mgr.restore_archived_conversations(&did_for_poll);
+            }
+            Ok::<_, String>(outcome)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))??;
+        if matches!(
+            outcome,
+            catbird_mls::client::OtcPairingPollOutcome::Completed { .. }
+        ) {
+            self.start_kp_monitor(did.clone()).await;
+            self.start_sync_loop(did).await;
+        }
+        Ok(outcome)
+    }
+
+    pub async fn list_pending_otc(
+        &self,
+        did: String,
+    ) -> DesktopResult<Vec<catbird_mls::client::PendingOtcSessionInfo>> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_pending_otc(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn cancel_otc(&self, did: String) -> DesktopResult<()> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.cancel_otc(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn propose_peer_repin(
+        &self,
+        did: String,
+        peer_did: String,
+    ) -> DesktopResult<catbird_mls::client::PeerRepinProposalInfo> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.propose_peer_repin(&did, &peer_did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn repin_peer(
+        &self,
+        did: String,
+        peer_did: String,
+        confirmed_head: Vec<u8>,
+    ) -> DesktopResult<()> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.repin_peer(&did, &peer_did, confirmed_head))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn set_witness_endpoint(
+        &self,
+        did: String,
+        endpoint: Option<String>,
+    ) -> DesktopResult<()> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.set_witness_endpoint(&did, endpoint))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn cross_check_witness(
+        &self,
+        did: String,
+        target_did: Option<String>,
+    ) -> DesktopResult<catbird_mls::client::WitnessCrossCheckReport> {
+        let mgr = self.mls_manager.clone();
+        let target = target_did.unwrap_or_else(|| did.clone());
+        tokio::task::spawn_blocking(move || mgr.cross_check_witness(&did, &target))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn store_own_admission_proof(
+        &self,
+        did: String,
+        proof_json: String,
+    ) -> DesktopResult<()> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.store_own_admission_proof(&did, &proof_json))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    pub async fn qr_rendezvous_start_login(
+        &self,
+        relay_url: Option<String>,
+        device_label: Option<String>,
+    ) -> DesktopResult<QrRendezvousStartView> {
+        // Clean up any previous abandoned QR session before starting a fresh one.
+        if let Some(prev) = self.qr_initiator.lock().await.take() {
+            let tx = self.mls_manager.transport();
+            let url = prev.channel_url;
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx.as_ref(),
+                    &url,
+                )
+            })
+            .await;
+        }
+
+        let binding_nonce = generate_rendezvous_binding_nonce()?;
+        let label = device_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_desktop_device_label);
+        let client_id = self
+            .auth()
+            .ok()
+            .map(|auth| auth.client_id().to_string())
+            .filter(|id| !id.trim().is_empty());
+        let initiator = catbird_mls::client::QrRendezvousInitiator::start(
+            &binding_nonce,
+            client_id.as_deref(),
+            Some(label.as_str()),
+        )
+        .map_err(|e| format!("Could not start QR handshake: {e}"))?;
+
+        let relay_base = relay_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(DesktopMlsManager::default_rendezvous_relay_url);
+        let offer_bytes = initiator.offer_bytes.clone();
+        let tx = self.mls_manager.transport();
+        let created = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::post_rendezvous_offer(
+                tx.as_ref(),
+                &relay_base,
+                &offer_bytes,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|err| format!("Could not open QR rendezvous relay channel: {err}"))?;
+
+        let qr_json = initiator
+            .qr_payload(&created.url)
+            .and_then(|payload| payload.to_qr_json())
+            .map_err(|e| format!("Could not encode QR payload: {e}"))?;
+
+        let view = QrRendezvousStartView {
+            channel_url: created.url.clone(),
+            qr_json,
+            expires_in: created.expires_in,
+            jkt: binding_nonce,
+        };
+
+        *self.qr_initiator.lock().await = Some(PendingQrInitiatorState {
+            initiator,
+            channel_url: created.url,
+            last_etag: created.etag,
+            check_code: None,
+        });
+
+        Ok(view)
+    }
+
+    pub async fn qr_rendezvous_poll_login(&self) -> DesktopResult<QrRendezvousPollView> {
+        let (channel_url, last_etag, current_check_code) = {
+            let guard = self.qr_initiator.lock().await;
+            let Some(active) = guard.as_ref() else {
+                return Ok(QrRendezvousPollView {
+                    stage: "expired".to_string(),
+                    check_code: None,
+                    did: None,
+                    app_handoff: None,
+                });
+            };
+            (
+                active.channel_url.clone(),
+                active.last_etag.clone(),
+                active.check_code.clone(),
+            )
+        };
+
+        let tx = self.mls_manager.transport();
+        let poll_url = channel_url.clone();
+        let etag_for_poll = last_etag.clone();
+        let polled = tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
+                tx.as_ref(),
+                &poll_url,
+                Some(etag_for_poll.as_str()),
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| format!("QR poll failed: {e}"))?;
+
+        match polled {
+            catbird_mls::client::RendezvousPollResult::NotModified { .. } => {
+                Ok(QrRendezvousPollView {
+                    stage: if current_check_code.is_some() {
+                        "check_code".to_string()
+                    } else {
+                        "waiting".to_string()
+                    },
+                    check_code: current_check_code,
+                    did: None,
+                    app_handoff: None,
+                })
+            }
+            catbird_mls::client::RendezvousPollResult::ExpiredOrNotFound => {
+                let _ = self.qr_initiator.lock().await.take();
+                Ok(QrRendezvousPollView {
+                    stage: "expired".to_string(),
+                    check_code: None,
+                    did: None,
+                    app_handoff: None,
+                })
+            }
+            catbird_mls::client::RendezvousPollResult::Payload { etag, body, .. } => {
+                if current_check_code.is_none() {
+                    // Stage 2: kem_accept -> derive 2-digit check code.
+                    let mut guard = self.qr_initiator.lock().await;
+                    let Some(active) = guard.as_mut() else {
+                        return Ok(QrRendezvousPollView {
+                            stage: "expired".to_string(),
+                            check_code: None,
+                            did: None,
+                            app_handoff: None,
+                        });
+                    };
+                    let code = active
+                        .initiator
+                        .accept_kem_reply(&body)
+                        .map_err(|e| format!("Invalid QR KEM reply: {e}"))?;
+                    active.last_etag = if etag.is_empty() {
+                        "\"2\"".to_string()
+                    } else {
+                        etag
+                    };
+                    active.check_code = Some(code.clone());
+                    return Ok(QrRendezvousPollView {
+                        stage: "check_code".to_string(),
+                        check_code: Some(code),
+                        did: None,
+                        app_handoff: None,
+                    });
+                }
+
+                // Stage 3: handoff_bundle -> decrypt, delete channel, apply Partridge handoff if
+                // already signed in for `bundle.did`, or prompt standard ATProto OAuth sign-in.
+                let active = {
+                    let mut guard = self.qr_initiator.lock().await;
+                    guard
+                        .take()
+                        .ok_or_else(|| "QR session expired".to_string())?
+                };
+                let tx_del = self.mls_manager.transport();
+                let del_url = active.channel_url.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                        tx_del.as_ref(),
+                        &del_url,
+                    )
+                })
+                .await;
+
+                let bundle = active
+                    .initiator
+                    .finish_handoff(&body)
+                    .map_err(|e| format!("Could not decrypt QR handoff bundle: {e}"))?;
+                let app_handoff = bundle.app_handoff.clone();
+
+                let already_signed_in = self
+                    .current_did()
+                    .as_deref()
+                    .is_some_and(|current| current.eq_ignore_ascii_case(&bundle.did));
+                if already_signed_in {
+                    if let Some(ref handoff) = app_handoff
+                        && !handoff.sibling_leaf_cert_json.trim().is_empty()
+                    {
+                        let mgr = self.mls_manager.clone();
+                        let did_copy = bundle.did.clone();
+                        let cert = handoff.sibling_leaf_cert_json.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = mgr.store_own_admission_proof(&did_copy, &cert);
+                        })
+                        .await;
+                    }
+                    return Ok(QrRendezvousPollView {
+                        stage: "completed".to_string(),
+                        check_code: active.check_code,
+                        did: Some(bundle.did),
+                        app_handoff,
+                    });
+                }
+
+                Ok(QrRendezvousPollView {
+                    stage: "oauth_required".to_string(),
+                    check_code: active.check_code,
+                    did: Some(bundle.did),
+                    app_handoff,
+                })
+            }
+        }
+    }
+
+    pub async fn qr_rendezvous_cancel_login(&self) -> DesktopResult<()> {
+        if let Some(prev) = self.qr_initiator.lock().await.take() {
+            let tx = self.mls_manager.transport();
+            let url = prev.channel_url;
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx.as_ref(),
+                    &url,
+                )
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    pub async fn qr_rendezvous_scan_offer(
+        &self,
+        qr_json: String,
+    ) -> DesktopResult<QrRendezvousScannedView> {
+        let (_auth, _did) = self.require_session()?;
+        let parsed_qr = catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json)
+            .map_err(|e| format!("Invalid QR code payload: {e}"))?;
+        let channel_url = parsed_qr.r.clone();
+        if parsed_qr
+            .channel_kind()
+            .map_err(|e| format!("Unsupported QR rendezvous channel: {e}"))?
+            != catbird_mls::client::QrRendezvousChannelKind::StatelessRelay
+        {
+            return Err(
+                "OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow"
+                    .to_string(),
+            );
+        }
+
+        let tx = self.mls_manager.transport();
+        let get_url = channel_url.clone();
+        let offer_bytes = match tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
+                tx.as_ref(),
+                &get_url,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| format!("Could not read QR offer from relay: {e}"))?
+        {
+            catbird_mls::client::RendezvousPollResult::Payload { body, .. } => body,
+            _ => return Err("QR code expired or was not found on the relay".to_string()),
+        };
+
+        let responder =
+            catbird_mls::client::QrRendezvousResponder::accept_offer(&parsed_qr, &offer_bytes)
+                .map_err(|e| format!("QR offer verification failed: {e}"))?;
+        let kem_accept_bytes = responder.kem_accept_bytes.clone();
+        let check_code = responder.check_code().to_string();
+        let device_label = responder.offer.device_label.clone();
+        let requested_jkt = responder.offer.jkt_new.clone();
+
+        let tx_put = self.mls_manager.transport();
+        let put_url = channel_url.clone();
+        tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::put_rendezvous_frame(
+                tx_put.as_ref(),
+                &put_url,
+                "\"1\"",
+                &kem_accept_bytes,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| format!("Could not send QR acceptance frame: {e}"))?;
+
+        *self.qr_responder.lock().await = Some(PendingQrResponderState {
+            responder,
+            channel_url: channel_url.clone(),
+        });
+
+        Ok(QrRendezvousScannedView {
+            channel_url,
+            check_code,
+            device_label,
+            requested_jkt,
+        })
+    }
+
+    pub async fn qr_rendezvous_confirm_handoff(
+        &self,
+        entered_check_code: String,
+        partridge_epoch_root: Option<String>,
+        sibling_approve_sig: Option<String>,
+        sibling_leaf_cert_json: Option<String>,
+    ) -> DesktopResult<QrRendezvousConfirmView> {
+        let (_auth, did) = self.require_session()?;
+        let active = {
+            let mut guard = self.qr_responder.lock().await;
+            guard
+                .take()
+                .ok_or_else(|| "No pending QR approval session".to_string())?
+        };
+
+        // Constant-time check-code verification BEFORE any secret release;
+        // on mismatch, destroy the relay channel immediately per draft spec §4.4.
+        if !ct_eq_code(&entered_check_code, active.responder.check_code()) {
+            let tx = self.mls_manager.transport();
+            let url = active.channel_url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx.as_ref(),
+                    &url,
+                )
+            })
+            .await;
+            return Err(
+                "The 2-digit security check code did not match. Approval aborted for your safety."
+                    .to_string(),
+            );
+        }
+
+        let app_handoff = match (
+            partridge_epoch_root,
+            sibling_approve_sig,
+            sibling_leaf_cert_json,
+        ) {
+            (Some(root), Some(sig), Some(cert))
+                if !root.trim().is_empty() && !sig.trim().is_empty() && !cert.trim().is_empty() =>
+            {
+                Some(catbird_mls::client::PartridgeAppHandoff {
+                    partridge_epoch_root: root,
+                    sibling_approve_sig: sig,
+                    sibling_leaf_cert_json: cert,
+                })
+            }
+            _ => None,
+        };
+
+        let bundle = catbird_mls::client::RendezvousHandoffBundle {
+            v: 1,
+            did,
+            issuer: None,
+            token_endpoint: None,
+            delegated_auth_code: None,
+            scope: None,
+            app_handoff,
+        };
+
+        let channel_url = active.channel_url.clone();
+        let sealed_frame = match active
+            .responder
+            .seal_confirmed_handoff(&entered_check_code, &bundle)
+        {
+            Ok(frame) => frame,
+            Err(err) => {
+                let tx = self.mls_manager.transport();
+                let url = channel_url.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                        tx.as_ref(),
+                        &url,
+                    )
+                })
+                .await;
+                return Err(format!("Could not seal QR handoff bundle: {err}"));
+            }
+        };
+
+        let tx_put = self.mls_manager.transport();
+        let put_url = channel_url.clone();
+        tokio::task::spawn_blocking(move || {
+            catbird_mls::client::qr_rendezvous::relay_http::put_rendezvous_frame(
+                tx_put.as_ref(),
+                &put_url,
+                "\"2\"",
+                &sealed_frame,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| format!("Could not deliver encrypted QR handoff: {e}"))?;
+
+        Ok(QrRendezvousConfirmView { channel_url })
+    }
+
+    pub async fn qr_rendezvous_abort_responder(&self) -> DesktopResult<()> {
+        if let Some(prev) = self.qr_responder.lock().await.take() {
+            let tx = self.mls_manager.transport();
+            let url = prev.channel_url;
+            let _ = tokio::task::spawn_blocking(move || {
+                catbird_mls::client::qr_rendezvous::relay_http::delete_rendezvous_channel(
+                    tx.as_ref(),
+                    &url,
+                )
+            })
+            .await;
+        }
+        Ok(())
+    }
 }
 
 const PUBLIC_APPVIEW: &str = "https://public.api.bsky.app";
@@ -2081,6 +2955,63 @@ const DISPLAY_EMBED_KINDS: [&str; 3] = ["post", "link", "gif"];
 
 const CALLBACK_PAGE_SIGNED_IN: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Almost there</h1><p>You can close this tab and return to Catbird Chat.</p></div></body></html>"#;
 const CALLBACK_PAGE_CANCELLED: &str = r#"<!DOCTYPE html><html><body style="font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0"><div style="text-align:center"><h1>Sign-in cancelled</h1><p>You can close this tab and return to Catbird Chat.</p></div></body></html>"#;
+
+fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> {
+    members
+        .into_iter()
+        .map(|(member_did, role)| GroupMember {
+            did: member_did,
+            handle: String::new(),
+            display_name: None,
+            role,
+        })
+        .collect()
+}
+
+fn extract_block_record_key(uri: &str) -> Result<petrel_core::RecordKey, String> {
+    let trimmed = uri.trim();
+    let (prefix, rkey_raw) = trimmed
+        .rsplit_once('/')
+        .ok_or_else(|| format!("invalid block record URI: {trimmed}"))?;
+    let expected_suffix = format!("/{BLOCK_COLLECTION}");
+    if !prefix.starts_with("at://") || !prefix.ends_with(&expected_suffix) || rkey_raw.is_empty() {
+        return Err(format!("invalid block record URI: {trimmed}"));
+    }
+    rkey_raw
+        .parse::<petrel_core::RecordKey>()
+        .map_err(|e| format!("invalid block record key `{rkey_raw}`: {e}"))
+}
+
+fn generate_rendezvous_binding_nonce() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("Could not generate QR rendezvous binding nonce: {e}"))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn default_desktop_device_label() -> String {
+    let os = std::env::consts::OS;
+    let pretty = match os {
+        "macos" => "macOS Desktop",
+        "linux" => "Linux Desktop",
+        "windows" => "Windows Desktop",
+        other => other,
+    };
+    format!("Catbird Chat ({pretty})")
+}
+
+fn ct_eq_code(a: &str, b: &str) -> bool {
+    let ab = a.trim().as_bytes();
+    let bb = b.trim().as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 fn spawn_unified_kp_monitor(
     mgr: Arc<DesktopMlsManager>,
@@ -2131,6 +3062,9 @@ fn clear_saved_session_credentials() {
 }
 
 fn extract_message_text_and_type(plaintext_json: &str) -> (String, String) {
+    if let Some(control) = classify_control_payload(plaintext_json) {
+        return (control.message_type.to_string(), control.content);
+    }
     if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
         if payload.message_type == MLSMessageType::System {
             let display_text = match payload.text.as_deref() {
@@ -2190,6 +3124,16 @@ fn display_embed_json(
 }
 
 pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Message {
+    if let Some(control) = classify_control_payload(&row.plaintext_json) {
+        // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
+        // `reaction` onto its target and hides the row (`foldReactionRows`).
+        return Message {
+            content: control.content,
+            message_type: control.message_type.to_string(),
+            reaction: control.reaction,
+            ..ui_message_shell(row)
+        };
+    }
     let mut image: Option<ImageAttachment> = None;
     let mut audio: Option<AudioAttachment> = None;
     let mut display_embed: Option<serde_json::Value> = None;
@@ -2238,7 +3182,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
                     content_type: aud.content_type,
                     size: aud.size,
                     duration_ms: aud.duration_ms,
-                    waveform: aud.waveform,
+                    waveform: normalize_waveform(&aud.waveform, MAX_WAVEFORM_READ_SAMPLES),
                     transcript: aud.transcript,
                 });
             } else {
@@ -2274,6 +3218,32 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio,
         audio_attachment,
         embed: display_embed,
+        reaction: None,
+        reactions: HashMap::new(),
+    }
+}
+
+fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
+    Message {
+        id: row.message_id,
+        conversation_id: row.conversation_id,
+        sender_did: row.sender_did,
+        sender_handle: String::new(),
+        content: String::new(),
+        timestamp: rfc3339_from_ms(row.created_at_ms),
+        sequence_number: row.seq.max(0) as u64,
+        status: if row.is_own {
+            "sent".to_string()
+        } else {
+            "delivered".to_string()
+        },
+        is_own: Some(row.is_own),
+        message_type: "text".to_string(),
+        image: None,
+        audio: None,
+        audio_attachment: None,
+        embed: None,
+        reaction: None,
         reactions: HashMap::new(),
     }
 }
@@ -2307,7 +3277,7 @@ fn ui_conversation_from_row(
         }
         None => (None, None),
     };
-    let is_group = members.len() > 2 || meta.is_some();
+    let is_group = members.len() > 2 || members.len() <= 1 || meta.is_some();
     Conversation {
         id: row.conversation_id,
         group_id: hex::encode(&row.group_id),
@@ -2828,6 +3798,207 @@ mod tests {
         assert!(!classify_pds_spaces_probe_response(500, b""));
     }
 
+    #[test]
+    fn ui_message_from_row_projects_reactions_and_control_payloads() {
+        let add = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"reaction","reaction":{"action":"add","emoji":"👍","messageId":"Target-1"}}"#
+                .to_string(),
+        ));
+        assert_eq!(add.message_type, "reaction");
+        assert_eq!(add.content, "Reacted 👍 to a message");
+        let wire = serde_json::to_value(&add).unwrap();
+        assert_eq!(wire["messageType"], "reaction");
+        assert_eq!(wire["reaction"]["messageId"], "target-1");
+        assert_eq!(wire["reaction"]["emoji"], "👍");
+        assert_eq!(wire["reaction"]["action"], "add");
+        assert_eq!(wire["senderDid"], "did:plc:bob");
+
+        let remove = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"reaction","reaction":{"action":"remove","emoji":"👍","messageId":"t"}}"#
+                .to_string(),
+        ));
+        assert_eq!(remove.content, "");
+        assert_eq!(remove.reaction.unwrap().action, "remove");
+
+        let receipt = ui_message_from_row(row_with_payload(
+            r#"{"version":1,"messageType":"readReceipt"}"#.to_string(),
+        ));
+        assert_eq!(receipt.message_type, "control");
+        assert!(receipt.content.is_empty());
+
+        let text = ui_message_from_row(row_with_payload(
+            serde_json::to_string(&MLSMessagePayload::text("hi")).unwrap(),
+        ));
+        assert_eq!(text.message_type, "text");
+        assert!(text.reaction.is_none());
+        assert!(
+            serde_json::to_value(&text)
+                .unwrap()
+                .get("reaction")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn waveform_normalizer_caps_and_clamps_untrusted_samples() {
+        let oversized: Vec<f32> = (0..10_000)
+            .map(|i| {
+                if i % 7 == 0 {
+                    f32::NAN
+                } else {
+                    (i as f32 / 10_000.0) * 2.5 - 0.5
+                }
+            })
+            .collect();
+        let read_bounded = super::normalize_waveform(&oversized, super::MAX_WAVEFORM_READ_SAMPLES);
+        assert_eq!(read_bounded.len(), super::MAX_WAVEFORM_READ_SAMPLES);
+        assert!(
+            read_bounded
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+
+        let send_bounded = super::normalize_waveform(&oversized, super::MAX_WAVEFORM_SEND_SAMPLES);
+        assert_eq!(send_bounded.len(), super::MAX_WAVEFORM_SEND_SAMPLES);
+    }
+
+    #[test]
+    fn raster_mime_allowlist_blocks_svg_and_active_content() {
+        assert_eq!(super::sanitize_raster_image_mime("image/png"), "image/png");
+        assert_eq!(
+            super::sanitize_raster_image_mime("image/webp; charset=binary"),
+            "image/webp"
+        );
+        assert_eq!(
+            super::sanitize_raster_image_mime("image/svg+xml"),
+            "image/jpeg"
+        );
+        assert_eq!(super::sanitize_raster_image_mime("text/html"), "image/jpeg");
+    }
+
+    #[test]
+    fn diagnostic_log_enforces_private_perms_rotates_and_purges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_dir = tmp.path().join("catmos-logs");
+        super::append_log_line_at(&log_dir, "line-one\n", 32);
+        let main_log = log_dir.join("catmos.log");
+        assert!(main_log.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&main_log).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Exceed 32-byte cap to trigger rotation into `catmos.log.1`.
+        super::append_log_line_at(&log_dir, "0123456789abcdef0123456789abcdef\n", 32);
+        let rotated_log = log_dir.join("catmos.log.1");
+        assert!(rotated_log.exists());
+
+        super::purge_diagnostic_logs_at(&log_dir);
+        assert!(!main_log.exists());
+        assert!(!rotated_log.exists());
+    }
+
+    #[test]
+    fn group_members_from_roles_preserves_verified_admin_and_member_roles() {
+        let rows = super::group_members_from_roles(vec![
+            ("did:plc:alice".to_string(), "admin".to_string()),
+            ("did:plc:bob".to_string(), "member".to_string()),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].did, "did:plc:alice");
+        assert_eq!(rows[0].role, "admin");
+        assert_eq!(rows[1].did, "did:plc:bob");
+        assert_eq!(rows[1].role, "member");
+    }
+
+    #[test]
+    fn qr_check_code_ct_eq_rejects_mismatches_and_wrong_lengths() {
+        assert!(super::ct_eq_code("42", "42"));
+        assert!(!super::ct_eq_code("42", "43"));
+        assert!(!super::ct_eq_code("42", "420"));
+        assert!(!super::ct_eq_code("", "42"));
+    }
+
+    #[test]
+    fn qr_rendezvous_initiator_responder_roundtrip_derives_matching_check_code_and_envelope() {
+        let binding_nonce = super::generate_rendezvous_binding_nonce().expect("binding nonce");
+        assert_eq!(binding_nonce.len(), 43);
+        let channel_url = "https://chat.catbird.blue/rendezvous/test-channel-1";
+        let mut initiator = catbird_mls::client::QrRendezvousInitiator::start(
+            &binding_nonce,
+            Some("https://catmos.catbird.blue/oauth/client-metadata.json"),
+            Some("Test MacBook"),
+        )
+        .expect("start initiator");
+        let qr_payload = initiator.qr_payload(channel_url).expect("qr payload");
+        let qr_json = qr_payload.to_qr_json().expect("qr json");
+        let parsed =
+            catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json).expect("parse qr");
+        assert_eq!(parsed.r, channel_url);
+
+        let responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
+            &parsed,
+            &initiator.offer_bytes,
+        )
+        .expect("accept offer");
+        assert_eq!(responder.offer.jkt_new, binding_nonce);
+        let initiator_code = initiator
+            .accept_kem_reply(&responder.kem_accept_bytes)
+            .expect("accept kem reply");
+        assert_eq!(initiator_code, responder.check_code());
+        assert_eq!(initiator_code.len(), 2);
+
+        let bundle = catbird_mls::client::RendezvousHandoffBundle {
+            v: 1,
+            did: "did:plc:alice0001".to_string(),
+            issuer: None,
+            token_endpoint: None,
+            delegated_auth_code: None,
+            scope: None,
+            app_handoff: Some(catbird_mls::client::PartridgeAppHandoff {
+                partridge_epoch_root: "root-b64".to_string(),
+                sibling_approve_sig: "sig-b64".to_string(),
+                sibling_leaf_cert_json: "{\"v\":1}".to_string(),
+            }),
+        };
+
+        // Wrong check code must fail closed before sealing (consumes responder state).
+        let responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
+            &parsed,
+            &initiator.offer_bytes,
+        )
+        .expect("accept offer (negative case)");
+        let wrong_code = if responder_bad.check_code() == "00" {
+            "01"
+        } else {
+            "00"
+        };
+        assert!(
+            responder_bad
+                .seal_confirmed_handoff(wrong_code, &bundle)
+                .is_err()
+        );
+
+        let sealed = responder
+            .seal_confirmed_handoff(&initiator_code, &bundle)
+            .expect("seal handoff");
+        let opened = initiator.finish_handoff(&sealed).expect("finish handoff");
+        assert_eq!(opened.did, bundle.did);
+        assert!(opened.delegated_auth_code.is_none());
+        assert_eq!(
+            opened
+                .app_handoff
+                .as_ref()
+                .map(|h| h.partridge_epoch_root.as_str()),
+            Some("root-b64")
+        );
+    }
+
     #[tokio::test]
     async fn reaction_fold_across_pages_respects_remove_after_add() {
         use crate::mls::DesktopMlsManager;
@@ -2851,7 +4022,7 @@ mod tests {
             tmp.path().to_path_buf(),
             true,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
+        mgr.enable_and_enroll(did, None)
             .expect("enroll test account");
         let client = mgr.open_or_get_client(did).expect("open client");
 
@@ -3046,8 +4217,7 @@ mod tests {
             tmp.path().to_path_buf(),
             true,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
-            .expect("enroll");
+        mgr.enable_and_enroll(did, None).expect("enroll");
         let client = mgr.open_or_get_client(did).expect("open client");
 
         let fork_ts = 1_763_120_999_000i64;
@@ -3163,8 +4333,7 @@ mod tests {
             tmp.path().to_path_buf(),
             true,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
-            .expect("enroll");
+        mgr.enable_and_enroll(did, None).expect("enroll");
         let client = mgr.open_or_get_client(did).expect("open client");
 
         client
@@ -3231,8 +4400,7 @@ mod tests {
             tmp.path().to_path_buf(),
             true,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
-            .expect("enroll");
+        mgr.enable_and_enroll(did, None).expect("enroll");
         let engine = DesktopEngine::new_with_manager_for_testing(
             tmp.path().to_path_buf(),
             Arc::new(NoopBrowser),
@@ -3293,8 +4461,7 @@ mod tests {
             tmp.path().to_path_buf(),
             true,
         ));
-        mgr.enable_and_enroll(did, Some(true), None)
-            .expect("enroll");
+        mgr.enable_and_enroll(did, None).expect("enroll");
         let client = mgr.open_or_get_client(did).expect("open client");
         client
             .db()

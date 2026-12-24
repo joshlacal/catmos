@@ -2,6 +2,7 @@
 name = "catmos"
 version.workspace = true
 edition = "2021"
+license.workspace = true
 description = "Catmos - Encrypted group chat on AT Protocol (thin Tauri adapter)"
 
 [lib]

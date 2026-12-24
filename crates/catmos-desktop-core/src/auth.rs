@@ -44,14 +44,14 @@ const PDS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Permissions beyond the set Encrypted Chat itself checks for
 /// (`catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES`).
-const EXTRA_SCOPES: [&str; 2] = [
+const EXTRA_SCOPES: [&str; 3] = [
     "repo:blue.catbird.chat.declaration?action=create&action=update",
     "repo:app.bsky.graph.block?action=create",
+    "repo:app.bsky.graph.block?action=delete",
 ];
 
 /// The whole scope Catmos asks for at sign-in. `static/oauth/client-metadata.json`
-/// must declare every token requested here (plus legacy `blue.catbird.labyrinth.*`
-/// tokens for the untouched web client); a test holds the two together.
+/// declares these exact scopes.
 pub(crate) fn oauth_scope(delivery_service_did: &str) -> String {
     let mut scopes: Vec<String> = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
@@ -165,6 +165,7 @@ pub(crate) struct DesktopAuth {
     transport: SharedTransport,
     client: Arc<OAuthClient>,
     store: SessionStore,
+    client_id: String,
     redirect_uri: Url,
     loopback_port: Option<u16>,
     /// Lets calls reach a loopback server. Set only by tests that run the
@@ -197,6 +198,7 @@ impl DesktopAuth {
         let dns = HickoryResolver::system().map_err(|e| format!("Could not start DNS: {e}"))?;
         let resolver =
             IdentityResolver::new(Arc::clone(&transport), dns, IdentityOptions::default());
+        let client_id = settings.client_id.clone();
         let config = settings
             .config()
             .map_err(|e| format!("Invalid OAuth client configuration: {e}"))?;
@@ -205,6 +207,7 @@ impl DesktopAuth {
             Arc::new(OAuthIdentityAdapter::new(resolver)),
             store,
             config,
+            client_id,
             settings.redirect_uri,
             settings.loopback_port,
             false,
@@ -213,11 +216,13 @@ impl DesktopAuth {
 
     /// Builds the client from its parts. `open` supplies the real network,
     /// keyring and configuration; tests supply local servers.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         transport: SharedTransport,
         identity: Arc<dyn OAuthIdentityResolver>,
         store: SessionStore,
         config: OAuthConfig,
+        client_id: String,
         redirect_uri: Url,
         loopback_port: Option<u16>,
         allow_loopback: bool,
@@ -228,6 +233,7 @@ impl DesktopAuth {
             transport,
             client: Arc::new(client),
             store,
+            client_id,
             redirect_uri,
             loopback_port,
             allow_loopback,
@@ -239,6 +245,10 @@ impl DesktopAuth {
     /// local-development loopback client. `None` lets the OS pick.
     pub(crate) fn fixed_callback_port(&self) -> Option<u16> {
         self.loopback_port
+    }
+
+    pub(crate) fn client_id(&self) -> &str {
+        &self.client_id
     }
 
     /// Starts an authorization for a handle, DID or server URL. `port` is the
@@ -552,37 +562,15 @@ mod tests {
         let metadata: serde_json::Value =
             serde_json::from_str(include_str!("../../../static/oauth/client-metadata.json"))
                 .unwrap();
-        let declared_raw = metadata["scope"]
+        let declared: std::collections::BTreeSet<_> = metadata["scope"]
             .as_str()
-            .expect("client-metadata.json scope string");
-        let declared: Vec<&str> = declared_raw.split_ascii_whitespace().collect();
-        let declared_set: std::collections::HashSet<&str> = declared.iter().copied().collect();
-        assert_eq!(
-            declared.len(),
-            declared_set.len(),
-            "client-metadata.json scope must not contain duplicate tokens"
-        );
-        assert_eq!(declared.first().copied(), Some("atproto"));
-        assert!(!declared_set.contains("transition:generic"));
-
+            .unwrap()
+            .split_whitespace()
+            .collect();
         let requested = oauth_scope(HOME_DS);
-        let requested_set: std::collections::HashSet<&str> =
-            requested.split_ascii_whitespace().collect();
-        for scope in &requested_set {
-            assert!(
-                declared_set.contains(scope),
-                "client-metadata.json is missing required desktop scope `{scope}`"
-            );
-        }
-        // Any extra declared tokens beyond the desktop set must only be the legacy
-        // `blue.catbird.labyrinth.*` tokens kept for the untouched web client.
-        for extra in declared_set.difference(&requested_set) {
-            assert!(
-                extra.contains("blue.catbird.labyrinth."),
-                "unexpected undeclared extra scope in client-metadata.json: `{extra}`"
-            );
-        }
-
+        let expected: std::collections::BTreeSet<_> = requested.split_whitespace().collect();
+        assert!(expected.contains("repo:app.bsky.graph.block?action=delete"));
+        assert_eq!(declared, expected);
         assert_eq!(metadata["client_id"], DEFAULT_CLIENT_ID);
         assert!(
             metadata["redirect_uris"]

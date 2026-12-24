@@ -13,6 +13,7 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
+		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
 		reportSpam,
@@ -34,7 +35,8 @@
 	import {
 		affectedConversationsFor,
 		blockAndLeave,
-		conversations
+		conversations,
+		unblockUser
 	} from '#lib/stores/conversations.ts';
 	import { quarantine, quarantineReasonCopy } from '#lib/stores/quarantine.ts';
 	import { preferences, toggleMute, togglePin } from '#lib/stores/preferences.ts';
@@ -47,6 +49,7 @@
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import GroupInviteSettings from './GroupInviteSettings.svelte';
 	import Icon from './Icon.svelte';
 	import UserSearch from './UserSearch.svelte';
 
@@ -54,14 +57,20 @@
 		conversation,
 		open = false,
 		quarantineState = null,
+		focusSection = null,
 		onClose,
-		onLeftConversation
+		onLeftConversation,
+		onStartGroupWith,
+		onInviteAdminChange
 	}: {
 		conversation: Conversation;
 		open?: boolean;
 		quarantineState?: QuarantineState | null;
+		focusSection?: 'join-requests' | 'invite-links' | null;
 		onClose: () => void;
 		onLeftConversation?: (convoId: string) => void;
+		onStartGroupWith?: (peer: SearchResult) => void;
+		onInviteAdminChange?: (id: string | null) => void;
 	} = $props();
 
 	type ConfirmKind =
@@ -69,6 +78,7 @@
 		| 'demote'
 		| 'remove'
 		| 'block'
+		| 'unblock'
 		| 'leave'
 		| 'reset-encryption';
 
@@ -97,6 +107,24 @@
 	let membersError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let processingDid = $state<string | null>(null);
+	let blockedSet = $state<Set<string>>(new Set());
+	let loadBlocksSeq = 0;
+
+	async function refreshBlockedSet() {
+		const seq = ++loadBlocksSeq;
+		try {
+			const raw = await listOwnBlocks();
+			if (seq !== loadBlocksSeq) return;
+			const normalized = new Set<string>();
+			for (const did of raw) {
+				const bare = stripDidFragment(did) || did.trim();
+				if (bare) normalized.add(bare);
+			}
+			blockedSet = normalized;
+		} catch {
+			// Best-effort block status indicator; actions still execute directly against PDS.
+		}
+	}
 
 	// Group metadata inline editing state
 	let editingMetadata = $state(false);
@@ -231,9 +259,14 @@
 		return shortDid(otherDmDid);
 	});
 
+	let membersForConversation = $state<string | null>(null);
 	const isCurrentUserAdmin = $derived.by(() => {
-		if (!conversation.isGroup || !myDid) return false;
+		if (!conversation.isGroup || !myDid || membersForConversation !== conversation.id) return false;
 		return members.some((m) => isSameAccountDid(m.did, myDid) && isAdminRole(m.role));
+	});
+
+	$effect(() => {
+		onInviteAdminChange?.(isCurrentUserAdmin ? conversation.id : null);
 	});
 
 	const activeQuarantine = $derived(quarantineState ?? $quarantine[conversation.id] ?? null);
@@ -268,6 +301,7 @@
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
 			const folded = foldGroupMembersByAccount(fetched);
 			members = folded;
+			membersForConversation = targetConvoId;
 			const dids = folded.map((m) => m.did).filter(Boolean);
 			if (dids.length > 0) {
 				profiles.resolveProfiles(dids);
@@ -303,7 +337,11 @@
 			closeWithReset(addMembersDialog);
 		}
 
-		if (isGroup && convoId) {
+		if (open) {
+			void refreshBlockedSet();
+		}
+
+		if (isGroup && convoId && !conversation.awaitingLeaf) {
 			void loadMembers(convoId);
 		} else {
 			loadMembersSeq += 1;
@@ -390,6 +428,20 @@
 	}
 
 	// Preference switches
+	function handleStartGroupWithPeer() {
+		if (conversation.isGroup || !otherDmDid || !onStartGroupWith) return;
+		const bare = stripDidFragment(otherDmDid) || otherDmDid;
+		const profile = $profiles.cache.get(bare);
+		const rawHandle = profile?.handle?.trim();
+		const normalizedHandle = rawHandle ? rawHandle.replace(/^@/, '') : bare;
+		onStartGroupWith({
+			did: bare,
+			handle: normalizedHandle,
+			displayName: profile?.displayName ?? (resolvedTitle !== dmHandle ? resolvedTitle : undefined),
+			avatar: profile?.avatar ?? undefined
+		});
+	}
+
 	function handleTogglePin() {
 		const pinnedNow = togglePin(conversation.id);
 		showToast({
@@ -525,6 +577,13 @@
 					danger: true
 				};
 			}
+			case 'unblock':
+				return {
+					title: `Unblock ${item.name}?`,
+					description: `Removes your Bluesky block record for ${item.name}. Conversations you previously left will not rejoin automatically.`,
+					actionLabel: 'Unblock user',
+					danger: false
+				};
 			case 'leave':
 				return {
 					title: conversation.isGroup ? 'Leave this group?' : 'Leave this conversation?',
@@ -576,6 +635,9 @@
 				showToast({ message: `${name} was removed from the group.`, tone: 'info' });
 			} else if (kind === 'block' && targetDid) {
 				const leftIds = await blockAndLeave(targetDid);
+				const nextBlocked = new Set(blockedSet);
+				nextBlocked.add(targetDid);
+				blockedSet = nextBlocked;
 				closeWithReset(confirmDialog, 'confirmed');
 				showToast({ message: `Blocked ${name}.`, tone: 'info' });
 				if (leftIds.includes(targetConvoId)) {
@@ -584,6 +646,13 @@
 				} else if (conversation.isGroup) {
 					await loadMembers(targetConvoId);
 				}
+			} else if (kind === 'unblock' && targetDid) {
+				await unblockUser(targetDid);
+				const nextBlocked = new Set(blockedSet);
+				nextBlocked.delete(targetDid);
+				blockedSet = nextBlocked;
+				closeWithReset(confirmDialog, 'confirmed');
+				showToast({ message: `Unblocked ${name}.`, tone: 'info' });
 			} else if (kind === 'leave') {
 				await conversations.leaveConversation(targetConvoId);
 				closeWithReset(confirmDialog, 'confirmed');
@@ -886,8 +955,31 @@
 						onchange={handleToggleMute}
 					/>
 				</label>
+
+				{#if !conversation.isGroup && otherDmDid && onStartGroupWith}
+					<button
+						type="button"
+						class="start-group-btn"
+						data-testid="start-group-with-peer-btn"
+						onclick={handleStartGroupWithPeer}
+					>
+						<Icon name="users" size={16} />
+						<span>Start group with {dmHandle ?? resolvedTitle}...</span>
+					</button>
+				{/if}
 			</div>
 		</section>
+
+		<!-- Group Invite Links & Join Requests (Group admins only, Spec §7.4) -->
+		{#if conversation.isGroup && isCurrentUserAdmin}
+			<GroupInviteSettings
+				{conversation}
+				{isModal}
+				isAdmin={isCurrentUserAdmin}
+				{focusSection}
+				onMembersChanged={() => loadMembers(conversation.id)}
+			/>
+		{/if}
 
 		<!-- Encryption and security section -->
 		<section class="inspector-section" aria-label="Encryption and security">
@@ -899,7 +991,7 @@
 
 			<div class="encryption-status">
 				<span class="shield-icon" aria-hidden="true">
-					<Icon name="shield" size={16} />
+					<Icon name="shield-filled" size={16} />
 				</span>
 				<span>End-to-end encrypted with MLS</span>
 			</div>
@@ -919,7 +1011,10 @@
 			{/if}
 
 			<details class="security-details">
-				<summary class="security-summary">Security details</summary>
+				<summary class="security-summary">
+					<Icon name="chevron-right" size={14} class="details-chevron" />
+					<span>Security details</span>
+				</summary>
 				<div class="security-details-body">
 					<dl class="security-dl">
 						<dt>Group ID</dt>
@@ -1035,6 +1130,7 @@
 							{@const subtitle = memberSubtitle(member)}
 							{@const memberIsAdmin = isAdminRole(member.role)}
 							{@const isSelf = isSameAccountDid(member.did, myDid)}
+							{@const memberBlocked = blockedSet.has(accountDid || member.did)}
 							{@const popoverId = `inspector-member-menu-${isModal ? 'modal' : 'aside'}-${idx}`}
 							{@const anchorName = `--inspector-member-${isModal ? 'modal' : 'aside'}-${idx}`}
 							<li class="member-row">
@@ -1130,11 +1226,12 @@
 										{/if}
 										<button
 											type="button"
-											class="menu-item menu-item--danger"
+											class="menu-item"
+											class:menu-item--danger={!memberBlocked}
 											onclick={() =>
 												openConfirm(
 													{
-														kind: 'block',
+														kind: memberBlocked ? 'unblock' : 'block',
 														did: member.did,
 														name: displayName
 													},
@@ -1142,7 +1239,7 @@
 												)}
 										>
 											<Icon name="ban" size={16} />
-											<span>Block user</span>
+											<span>{memberBlocked ? 'Unblock user' : 'Block user'}</span>
 										</button>
 										<button
 											type="button"
@@ -1188,18 +1285,21 @@
 
 			<div class="danger-actions">
 				{#if !conversation.isGroup && otherDmDid}
+					{@const dmPeerBlocked = blockedSet.has(stripDidFragment(otherDmDid) || otherDmDid)}
 					<button
 						type="button"
 						class="danger-row-btn"
 						onclick={() =>
 							openConfirm({
-								kind: 'block',
+								kind: dmPeerBlocked ? 'unblock' : 'block',
 								did: otherDmDid,
 								name: resolvedTitle
 							})}
 					>
 						<Icon name="ban" size={16} />
-						<span class="danger-row-label">Block {resolvedTitle}</span>
+						<span class="danger-row-label"
+							>{dmPeerBlocked ? `Unblock ${resolvedTitle}` : `Block ${resolvedTitle}`}</span
+						>
 					</button>
 
 					<button
@@ -1241,6 +1341,7 @@
 	<dialog
 		bind:this={drawerDialog}
 		class="catmos-dialog catmos-dialog--drawer inspector-drawer"
+		aria-label="Conversation details"
 		closedby="any"
 		use:useDialogLightDismiss
 		onclose={handleDrawerClose}
@@ -1253,12 +1354,13 @@
 <dialog
 	bind:this={confirmDialog}
 	class="catmos-dialog modal-dialog"
+	aria-labelledby="inspector-confirm-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleConfirmDialogClose}
 >
 	<div class="modal-inner">
-		<h1 class="modal-title">{confirmCopy.title}</h1>
+		<h1 id="inspector-confirm-title" class="modal-title">{confirmCopy.title}</h1>
 		<p class="modal-description">{confirmCopy.description}</p>
 
 		{#if confirmBusy}
@@ -1301,12 +1403,13 @@
 <dialog
 	bind:this={reportDialog}
 	class="catmos-dialog modal-dialog"
+	aria-labelledby="inspector-report-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleReportDialogClose}
 >
 	<form class="modal-inner" onsubmit={submitReportSpam}>
-		<h1 class="modal-title">Report spam</h1>
+		<h1 id="inspector-report-title" class="modal-title">Report spam</h1>
 		<p class="modal-description">
 			Report <strong>{reportTarget?.name ?? 'this account'}</strong> for spam in this
 			conversation.
@@ -1353,13 +1456,14 @@
 <dialog
 	bind:this={addMembersDialog}
 	class="catmos-dialog modal-dialog add-members-dialog"
+	aria-labelledby="inspector-add-members-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleAddMembersClose}
 >
 	<form class="modal-inner" onsubmit={handleAddMembersSubmit}>
 		<div class="modal-header">
-			<h1 class="modal-title">Add members</h1>
+			<h1 id="inspector-add-members-title" class="modal-title">Add members</h1>
 			<button
 				type="button"
 				class="close-btn"
@@ -1375,11 +1479,14 @@
 			Search Bluesky accounts to add to this encrypted group.
 		</p>
 
-		<UserSearch
-			bind:selected={addMemberSelection}
-			inputId="inspector-add-members-search"
-			excludeDids={existingMemberDids}
-		/>
+		<div class="field-group">
+			<label class="field-label" for="inspector-add-members-search">Members to add</label>
+			<UserSearch
+				bind:selected={addMemberSelection}
+				inputId="inspector-add-members-search"
+				excludeDids={existingMemberDids}
+			/>
+		</div>
 
 		{#if addMembersError}
 			<div class="modal-error" role="alert">
@@ -1444,7 +1551,7 @@
 		justify-content: center;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -1534,8 +1641,8 @@
 		min-block-size: max(2rem, var(--touch-min));
 		padding-inline: var(--space-3);
 		padding-block: var(--space-1);
-		border-radius: var(--radius-sm);
-		border: 1px solid var(--border-strong);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
@@ -1546,7 +1653,8 @@
 	}
 
 	.edit-toggle-btn:hover {
-		background: var(--bg-active);
+		background: var(--bg-hover);
+		border-color: var(--border-strong);
 	}
 
 	.metadata-form {
@@ -1651,6 +1759,27 @@
 		min-inline-size: 0;
 	}
 
+	.start-group-btn {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		inline-size: 100%;
+		min-block-size: max(2.5rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		padding-block: var(--space-1);
+		margin-block-start: var(--space-1);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-link);
+		text-align: start;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.start-group-btn:hover {
+		background: var(--bg-hover);
+	}
+
 	/* Encryption & security */
 	.encryption-status {
 		display: flex;
@@ -1717,11 +1846,19 @@
 		font-weight: 600;
 		color: var(--text-link);
 		cursor: pointer;
-		list-style: disclosure-closed;
+		list-style: none;
 	}
 
-	.security-details[open] > .security-summary {
-		list-style: disclosure-open;
+	.security-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.security-summary :global(.details-chevron) {
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.security-details[open] > .security-summary :global(.details-chevron) {
+		transform: rotate(90deg);
 	}
 
 	.security-summary:hover {
@@ -1774,18 +1911,21 @@
 		gap: var(--space-1);
 		flex-shrink: 0;
 		min-block-size: max(1.875rem, var(--touch-min));
-		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
-		border: 1px solid var(--border-strong);
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		color: var(--text-primary);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.copy-btn:hover {
-		background: var(--bg-active);
+		background: var(--bg-hover);
+		border-color: var(--border-strong);
 	}
 
 	.muted-note {
@@ -1810,7 +1950,7 @@
 		gap: var(--space-1);
 		min-block-size: max(2rem, var(--touch-min));
 		padding-inline: var(--space-2);
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-full);
 		color: var(--text-link);
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -1894,11 +2034,24 @@
 		flex-shrink: 0;
 		min-inline-size: max(2rem, var(--touch-min));
 		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out),
+			opacity var(--dur-fast) var(--ease-out);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.member-more-btn {
+			opacity: 0;
+		}
+
+		.member-row:hover .member-more-btn,
+		.member-row:focus-within .member-more-btn,
+		.member-row:has(:popover-open) .member-more-btn {
+			opacity: 1;
+		}
 	}
 
 	.member-more-btn:hover {

@@ -4,7 +4,7 @@
 
 	// The backup settings moved to /settings/backup.
 	onMount(() => {
-		void goto('/settings/backup', { replaceState: true });
+		void goto('/settings/backup', { replace: true });
 	});
 </script>
 

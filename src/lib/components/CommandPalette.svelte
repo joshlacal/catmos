@@ -458,11 +458,12 @@
 <dialog
 	bind:this={dialogEl}
 	class="catmos-dialog command-palette"
+	aria-labelledby="command-palette-title"
 	closedby="any"
 	use:useDialogLightDismiss
 	onclose={handleDialogClose}
 >
-	<h1 class="visually-hidden">Quick switcher and message search</h1>
+	<h1 id="command-palette-title" class="visually-hidden">Quick switcher and message search</h1>
 
 	<search class="palette-search">
 		<span class="palette-search-icon" aria-hidden="true">
@@ -495,16 +496,16 @@
 				}}
 				aria-label="Clear search"
 			>
-				<Icon name="x" size={16} />
+				<Icon name="x" size={15} />
 			</button>
 		{/if}
 		<button
 			type="button"
-			class="palette-icon-btn"
+			class="palette-esc-btn"
 			onclick={() => closeWithReset(dialogEl, 'cancel')}
 			aria-label="Close quick switcher"
 		>
-			<Icon name="x" size={18} />
+			Esc
 		</button>
 	</search>
 
@@ -704,9 +705,9 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-inline-size: max(2rem, var(--touch-min));
-		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-sm);
+		min-inline-size: max(1.875rem, var(--touch-min));
+		min-block-size: max(1.875rem, var(--touch-min));
+		border-radius: var(--radius-full);
 		color: var(--text-secondary);
 		flex-shrink: 0;
 		transition:
@@ -719,11 +720,37 @@
 		color: var(--text-primary);
 	}
 
+	.palette-esc-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-block-size: max(1.625rem, var(--touch-min));
+		padding-inline: 8px;
+		border-radius: 6px;
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		font-family: var(--font-sans);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-secondary);
+		flex-shrink: 0;
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
+	}
+
+	.palette-esc-btn:hover {
+		background: var(--bg-hover);
+		border-color: var(--border-strong);
+		color: var(--text-primary);
+	}
+
 	.palette-results {
 		flex: 1;
 		min-block-size: 0;
 		overflow-y: auto;
-		padding: var(--space-2);
+		padding: var(--space-2) var(--space-2) var(--space-3);
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
@@ -736,9 +763,9 @@
 	}
 
 	.section-heading {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
-		color: var(--text-secondary);
+		color: var(--text-muted);
 		padding-inline: var(--space-3);
 		padding-block: var(--space-1);
 	}
@@ -803,7 +830,7 @@
 	}
 
 	.item-time {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-muted);
 		flex-shrink: 0;
 	}
@@ -814,7 +841,7 @@
 		justify-content: center;
 		inline-size: 2rem;
 		block-size: 2rem;
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-sm);
 		background: var(--bg-surface);
 		color: var(--text-secondary);
 		flex-shrink: 0;
@@ -873,12 +900,12 @@
 
 	.shortcut-kbd {
 		font-family: var(--font-sans);
-		font-size: var(--text-sm);
-		font-weight: 500;
+		font-size: var(--text-xs);
+		font-weight: 600;
 		color: var(--text-secondary);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-xs);
+		border-radius: 6px;
 		padding: 2px 7px;
 		flex-shrink: 0;
 	}
@@ -923,18 +950,19 @@
 		gap: var(--space-4);
 		padding: var(--space-2) var(--space-4);
 		border-block-start: 1px solid var(--border);
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-muted);
 		flex-shrink: 0;
 	}
 
 	.palette-footer kbd {
 		font-family: var(--font-sans);
-		font-size: var(--text-sm);
+		font-size: 0.6875rem;
+		font-weight: 600;
 		color: var(--text-secondary);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: 4px;
+		border-radius: 5px;
 		padding: 1px 5px;
 		margin-inline-end: 3px;
 	}

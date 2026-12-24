@@ -189,6 +189,10 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
         ev @ (DesktopEvent::OAuthSignedIn(_) | DesktopEvent::OAuthError(_)) => {
             auth::handle_oauth_event(ev, cx);
         }
+        // Reactions reach their target through `DesktopEvent::Reaction`, and control
+        // payloads (receipts, typing) are never bubbles or notifications.
+        DesktopEvent::IncomingMessage(message)
+            if matches!(message.message_type.as_str(), "reaction" | "control") => {}
         DesktopEvent::IncomingMessage(message) => {
             let own_did = stores.auth.read(cx).current_did().map(ToOwned::to_owned);
             let is_own = message.is_own.unwrap_or_else(|| {
@@ -408,6 +412,7 @@ mod tests {
                     audio: None,
                     audio_attachment: None,
                     embed: None,
+                    reaction: None,
                     reactions: HashMap::new(),
                 }),
                 cx,

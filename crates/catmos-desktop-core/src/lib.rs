@@ -5,6 +5,7 @@
 //! a typed [`DesktopEvent`] broadcast bus with zero Tauri or GPUI dependencies.
 
 pub mod auth;
+pub mod chat_payload;
 pub mod events;
 pub mod media;
 pub mod media_gif;
@@ -23,6 +24,7 @@ pub mod service;
 pub mod types;
 
 pub use catbird_mls;
+pub use chat_payload::ReactionRef;
 pub use events::{DesktopEvent, platform_change_kind};
 pub use media::{
     BgraFrame, IMAGE_DECODE_MAX_PIXELS, IMAGE_MAX_DIMENSION, IMAGE_PLAINTEXT_MAX_BYTES, MediaError,

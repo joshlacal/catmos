@@ -209,9 +209,10 @@
 			{/if}
 		</div>
 	{:else if !loading && !loadError}
-		<div class="actions">
-			<button type="button" class="catmos-btn-ghost" onclick={() => void invite()}>
-				Invite friends from Bluesky
+		<div class="actions actions-picker">
+			<button type="button" class="invite-inline-btn" onclick={() => void invite()}>
+				<Icon name="user-plus" size={15} />
+				<span>Invite friends from Bluesky</span>
 			</button>
 			{#if inviteError}
 				<p class="invite-error" role="alert">{inviteError}</p>
@@ -235,9 +236,10 @@
 	}
 
 	.picker-title {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		font-weight: 600;
 		color: var(--text-secondary);
+		padding-inline: var(--space-2);
 	}
 
 	.sr-only {
@@ -335,12 +337,34 @@
 	}
 
 	.row-handle {
-		font-size: var(--text-sm);
+		font-size: var(--text-xs);
 		color: var(--text-secondary);
 	}
 
 	.row-check {
 		color: var(--accent);
+	}
+
+	.actions-picker {
+		padding-block-start: var(--space-1);
+		border-block-start: 1px solid var(--border);
+	}
+
+	.invite-inline-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-block-size: max(2.25rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+		font-weight: 500;
+		color: var(--text-link);
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.invite-inline-btn:hover {
+		background: var(--bg-hover);
 	}
 
 	.empty,

@@ -12,6 +12,8 @@ import { connection } from './connection.ts';
 import { drafts } from './drafts.ts';
 import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
 import { resetChatEnrollment } from './enrollment.ts';
+import { inviteLinksUi } from './invite-links.ts';
+import { securityAlerts } from './security-alerts.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -79,6 +81,12 @@ export function validateLoginIdentifier(raw: string): LoginIdentifierValidation 
 	return { ok: true, identifier: withoutLeadingAt.toLowerCase() };
 }
 
+/**
+ * Becomes true once the first session restore attempt has finished (success, no session, or
+ * error). Signed-in-only pages wait for it before deciding the visitor is signed out.
+ */
+export const authRestoreSettled = writable(false);
+
 const initialState: AuthStore = {
 	user: null,
 	loading: false,
@@ -97,14 +105,16 @@ function startChatEnrollment(user: AuthState) {
 	void api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
 }
 
-function resetClientStores() {
+function resetClientStores(purgedDid?: string | null) {
 	resetChatEnrollment();
+	drafts.purgeAccount(purgedDid);
 	conversations.reset();
 	messages.setAccount(undefined);
 	profiles.reset();
 	quarantine.reset();
 	connection.reset();
-	drafts.reset();
+	inviteLinksUi.reset();
+	securityAlerts.reset();
 	setPreferencesActiveDid(null);
 	void api.unsubscribeAllEvents().catch(() => {});
 }
@@ -216,19 +226,22 @@ function createAuthStore() {
 			await api.cancelLogin().catch(() => undefined);
 		},
 		async logout() {
+			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
+			drafts.purgeAccount(prevDid);
 			try {
 				await api.logout();
 			} finally {
-				resetClientStores();
+				resetClientStores(prevDid);
 				set(initialState);
 			}
 		},
 		async deleteAccountData(did?: string) {
+			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
 			await api.deleteAccountData(did);
-			resetClientStores();
+			resetClientStores(prevDid);
 			set(initialState);
 		},
 		async tryRestore() {
@@ -254,6 +267,8 @@ function createAuthStore() {
 					error: e instanceof Error ? e.message : String(e),
 					waitingForOAuth: false
 				});
+			} finally {
+				authRestoreSettled.set(true);
 			}
 		},
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */

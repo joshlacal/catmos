@@ -2,6 +2,11 @@
 // ../../../../docs/brand/tokens/Catbird.pkl. Kept in sync by convention;
 // the drift-check CI workflow catches value drift, not shape drift.
 
+export interface OnAccent {
+  light: string;
+  dark: string;
+}
+
 export interface Palette {
   accentLight: string;
   accentDark: string;
@@ -10,6 +15,7 @@ export interface Palette {
   /** Text-safe accent for dark mode. */
   accentTextDark: string;
   gradientPartner: string;
+  onAccent?: OnAccent;
 }
 
 export interface Semantic {

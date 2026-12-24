@@ -24,9 +24,7 @@ export function normalizeWasmValue<T = any>(value: T): T {
 	if (kind === 'string' || kind === 'number' || kind === 'boolean') return value;
 	if (kind === 'bigint') return Number(value) as unknown as T;
 	if (value instanceof Uint8Array) {
-		const copy = new Array<number>(value.length);
-		for (let i = 0; i < value.length; i += 1) copy[i] = value[i];
-		return copy as unknown as T;
+		return value as unknown as T;
 	}
 	if (Array.isArray(value)) {
 		const out = new Array(value.length);

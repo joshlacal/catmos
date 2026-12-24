@@ -1997,6 +1997,7 @@ mod tests {
                         audio: None,
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                     cx,

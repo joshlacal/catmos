@@ -49,6 +49,9 @@ function createMessagesStore() {
 
 	const { subscribe, update } = store;
 	const latest = new Map<string, symbol>();
+	const inFlightLocal = new Map<string, Promise<void>>();
+	const inFlightLocalSameTick = new Set<string>();
+	const pendingLocalRerun = new Map<string, Promise<void>>();
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
@@ -114,49 +117,105 @@ function createMessagesStore() {
 		return reconciled;
 	}
 
-	async function refresh(conversationId: string, source: 'local' | 'open' | 'server') {
-		const owner = session;
-		const request = Symbol();
-		latest.set(conversationId, request);
-		const previous = get(store).byConversation.get(conversationId) ?? [];
-		if (source === 'open') update((s) => (s.loading ? s : { ...s, loading: true }));
-		try {
-			const page =
-				source === 'server'
-					? await api.fetchNewMessages(conversationId)
-					: await api.getMessages(conversationId, undefined, source === 'open');
-			const stored = await readMessageWindow(previous, page, (before) =>
-				api.getMessages(conversationId, before, false)
-			);
-			if (latest.get(conversationId) !== request) {
-				// A parallel local read may have completed before the server sync committed.
-				if (owner === session && source === 'server') await refresh(conversationId, 'local');
-				return;
+	function refresh(
+		conversationId: string,
+		source: 'local' | 'open' | 'server',
+		bypassLocalCoalesce = false
+	): Promise<void> {
+		if (
+			source === 'local' &&
+			!bypassLocalCoalesce &&
+			!settledByRoom.get(conversationId)?.size
+		) {
+			const existing = inFlightLocal.get(conversationId);
+			if (existing) {
+				// Coalesce synchronous same-turn bursts (e.g. onMessage + messagesChanged from the
+				// same storage commit) onto the single RPC. For a later-turn arrival while a read
+				// is already in flight, queue one trailing read so a newer SQLite commit is never
+				// dropped behind a stale snapshot.
+				if (inFlightLocalSameTick.has(conversationId)) {
+					return existing;
+				}
+				const queued = pendingLocalRerun.get(conversationId);
+				if (queued) return queued;
+				const owner = session;
+				const rerun = existing
+					.catch(() => {})
+					.then(() => {
+						if (pendingLocalRerun.get(conversationId) === rerun) {
+							pendingLocalRerun.delete(conversationId);
+						}
+						if (owner !== session) return;
+						return refresh(conversationId, 'local', true);
+					});
+				pendingLocalRerun.set(conversationId, rerun);
+				return rerun;
 			}
-			const hasMore = page.length >= DEFAULT_PAGE_SIZE;
-			updateRoom(
-				conversationId,
-				(rows) => reconcileRoom(conversationId, rows, stored),
-				{
-					loading: false,
-					error: null,
-					hasMore: source === 'open' ? hasMore : undefined
-				}
-			);
-		} catch (error) {
-			if (latest.get(conversationId) !== request) return;
-			console.warn('[catmos] Could not refresh room messages', error);
-			const errMsg = error instanceof Error ? error.message : 'Could not load messages.';
-			// A failed read cannot vouch for previously displayed plaintext.
-			updateRoom(
-				conversationId,
-				(rows) => reconcileRoom(conversationId, rows, []),
-				{
-					loading: false,
-					error: errMsg
-				}
-			);
 		}
+		let run!: Promise<void>;
+		run = (async () => {
+			const owner = session;
+			const request = Symbol();
+			latest.set(conversationId, request);
+			const previous = get(store).byConversation.get(conversationId) ?? [];
+			if (source === 'open') update((s) => (s.loading ? s : { ...s, loading: true }));
+			try {
+				const page =
+					source === 'server'
+						? await api.fetchNewMessages(conversationId)
+						: await api.getMessages(conversationId, undefined, source === 'open');
+				if (source === 'local' && inFlightLocal.get(conversationId) === run) {
+					inFlightLocal.delete(conversationId);
+					inFlightLocalSameTick.delete(conversationId);
+				}
+				const stored = await readMessageWindow(previous, page, (before) =>
+					api.getMessages(conversationId, before, false)
+				);
+				if (latest.get(conversationId) !== request) {
+					// A parallel local read may have completed before the server sync committed.
+					if (owner === session && source === 'server') await refresh(conversationId, 'local', true);
+					return;
+				}
+				const hasMore = page.length >= DEFAULT_PAGE_SIZE;
+				updateRoom(
+					conversationId,
+					(rows) => reconcileRoom(conversationId, rows, stored),
+					{
+						loading: false,
+						error: null,
+						hasMore: source === 'open' ? hasMore : undefined
+					}
+				);
+			} catch (error) {
+				if (latest.get(conversationId) !== request) return;
+				console.warn('[catmos] Could not refresh room messages', error);
+				const errMsg = error instanceof Error ? error.message : 'Could not load messages.';
+				// A failed read cannot vouch for previously displayed plaintext.
+				updateRoom(
+					conversationId,
+					(rows) => reconcileRoom(conversationId, rows, []),
+					{
+						loading: false,
+						error: errMsg
+					}
+				);
+			} finally {
+				if (source === 'local' && inFlightLocal.get(conversationId) === run) {
+					inFlightLocal.delete(conversationId);
+					inFlightLocalSameTick.delete(conversationId);
+				}
+			}
+		})();
+		if (source === 'local' && !bypassLocalCoalesce) {
+			inFlightLocal.set(conversationId, run);
+			inFlightLocalSameTick.add(conversationId);
+			queueMicrotask(() => {
+				if (inFlightLocal.get(conversationId) === run) {
+					inFlightLocalSameTick.delete(conversationId);
+				}
+			});
+		}
+		return run;
 	}
 
 	async function submit(
@@ -213,7 +272,7 @@ function createMessagesStore() {
 		const settled = settledByRoom.get(cid) ?? new Set<string>();
 		settled.add(optimistic.id);
 		settledByRoom.set(cid, settled);
-		await refresh(cid, 'local');
+		await refresh(cid, 'local', true);
 	}
 
 	return {
@@ -223,6 +282,9 @@ function createMessagesStore() {
 			accountDid = did;
 			session = Symbol();
 			latest.clear();
+			inFlightLocal.clear();
+			inFlightLocalSameTick.clear();
+			pendingLocalRerun.clear();
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
@@ -285,7 +347,7 @@ function createMessagesStore() {
 		async refreshCached(active?: string) {
 			const rooms = new Set(get(store).byConversation.keys());
 			if (active) rooms.add(active);
-			await Promise.all(Array.from(rooms, (cid) => refresh(cid, 'local')));
+			await Promise.all(Array.from(rooms, (cid) => refresh(cid, 'local', true)));
 		},
 		async send(conversationId: string, content: string) {
 			const optimistic: Message = {
@@ -471,6 +533,9 @@ function createMessagesStore() {
 		reset() {
 			session = Symbol();
 			latest.clear();
+			inFlightLocal.clear();
+			inFlightLocalSameTick.clear();
+			pendingLocalRerun.clear();
 			retryPayloads.clear();
 			store.set(createInitialState());
 		}

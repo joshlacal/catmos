@@ -5,8 +5,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { wasmPkgEntry } from '../scripts/wasm-package.ts';
 import { describe, it } from 'node:test';
 
-const { initSync, verifyGoldenManifest, verifyGoldenTranscriptJson }: typeof import('catbird-mls-web') =
-	await import(pathToFileURL(wasmPkgEntry).href);
+let initSync: typeof import('catbird-mls-web').initSync;
+let verifyGoldenManifest: typeof import('catbird-mls-web').verifyGoldenManifest;
+let verifyGoldenTranscriptJson: typeof import('catbird-mls-web').verifyGoldenTranscriptJson;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WASM_BINARY_PATH = path.join(path.dirname(wasmPkgEntry), 'catbird_mls_web_bg.wasm');
@@ -14,18 +15,29 @@ const GOLDEN_DIR = process.env.T7_GOLDEN_CORPUS_DIR
 	? path.resolve(process.env.T7_GOLDEN_CORPUS_DIR)
 	: path.resolve(__dirname, '../../catbird-sim/fixtures/golden_50');
 
+const GOLDEN_MANIFEST = path.join(GOLDEN_DIR, 'MANIFEST.sha256');
+// The corpus lives in the sibling catbird-sim checkout; skip loudly instead of failing when it is absent.
+const GOLDEN_SKIP = fs.existsSync(GOLDEN_MANIFEST)
+	? false
+	: `golden_50 fixtures not found at ${GOLDEN_DIR} (check out catbird-sim beside catmos or set T7_GOLDEN_CORPUS_DIR)`;
+if (GOLDEN_SKIP) console.warn(`[golden-50] skipping: ${GOLDEN_SKIP}`);
+
 let wasmInitialized = false;
-function ensureRealWasmLoaded(): void {
+async function ensureRealWasmLoaded(): Promise<void> {
 	if (!wasmInitialized) {
+		const mod: typeof import('catbird-mls-web') = await import(pathToFileURL(wasmPkgEntry).href);
+		initSync = mod.initSync;
+		verifyGoldenManifest = mod.verifyGoldenManifest;
+		verifyGoldenTranscriptJson = mod.verifyGoldenTranscriptJson;
 		const wasmBytes = fs.readFileSync(WASM_BINARY_PATH);
 		initSync({ module: wasmBytes });
 		wasmInitialized = true;
 	}
 }
 
-describe('T7-GOLDEN-50 real compiled catbird-mls-web WASM conformance (C5)', () => {
-	it('checks manifest bytes and the recorded wire and state digests for all 50 transcripts in compiled WASM', () => {
-		ensureRealWasmLoaded();
+describe('T7-GOLDEN-50 real compiled catbird-mls-web WASM conformance (C5)', { skip: GOLDEN_SKIP }, () => {
+	it('checks manifest bytes and the recorded wire and state digests for all 50 transcripts in compiled WASM', async () => {
+		await ensureRealWasmLoaded();
 
 		const manifestPath = path.join(GOLDEN_DIR, 'MANIFEST.sha256');
 		assert.equal(fs.existsSync(manifestPath), true, `missing ${manifestPath}`);
@@ -90,8 +102,8 @@ describe('T7-GOLDEN-50 real compiled catbird-mls-web WASM conformance (C5)', () 
 		assert.ok(totalOpenDevices >= 40);
 	});
 
-	it('fails closed inside WASM on tampered MANIFEST.sha256, wire_digest_blake3, post_state_blake3, or SpaceUri', () => {
-		ensureRealWasmLoaded();
+	it('fails closed inside WASM on tampered MANIFEST.sha256, wire_digest_blake3, post_state_blake3, or SpaceUri', async () => {
+		await ensureRealWasmLoaded();
 
 		const samplePath = path.join(
 			GOLDEN_DIR,

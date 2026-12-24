@@ -1,8 +1,11 @@
 import { writable, derived, get } from 'svelte/store';
 import type { Conversation } from '#lib/tauri.ts';
 import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
-import { createBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { userFacingError } from '#lib/scope-refusal.ts';
+import { inviteLinksUi } from './invite-links.ts';
 
 export interface ConversationsStore {
 	items: Conversation[];
@@ -35,6 +38,8 @@ export function extractMessagePreview(content: string | undefined | null): strin
 			if (typeof parsed.content === 'string' && parsed.content.trim()) {
 				return parsed.content.trim();
 			}
+			const control = controlPayloadPreview(trimmed);
+			if (control !== undefined) return control ?? '';
 			const embed = parsed.embed as { type?: string } | undefined;
 			if (embed && typeof embed.type === 'string') {
 				switch (embed.type) {
@@ -75,6 +80,8 @@ function createConversationsStore() {
 		error: null
 	});
 
+	let loadRevision = 0;
+	let requestRevision = 0;
 	let currentState: ConversationsStore = {
 		items: [],
 		selectedId: null,
@@ -98,11 +105,13 @@ function createConversationsStore() {
 			return match?.id ?? null;
 		},
 		async load() {
+			const revision = ++loadRevision;
 			update((s) => ({ ...s, loading: true, error: null }));
 			try {
 				const raw = await api.getConversations();
+				if (revision !== loadRevision) return;
 				const seen = new Set<string>();
-				const items = raw
+				const items: Conversation[] = raw
 					.filter((c) => {
 						if (seen.has(c.id)) return false;
 						seen.add(c.id);
@@ -112,11 +121,42 @@ function createConversationsStore() {
 						...c,
 						lastMessage: c.lastMessage ? extractMessagePreview(c.lastMessage) : c.lastMessage
 					}));
+				const awaitingMap = get(inviteLinksUi).awaitingWelcome;
+				for (const item of items) {
+					if (!item.awaitingLeaf && item.id in awaitingMap) {
+						inviteLinksUi.clearAwaitingWelcome(item.id);
+					}
+				}
+				for (const entry of Object.values(get(inviteLinksUi).awaitingWelcome)) {
+					if (!seen.has(entry.conversationId)) {
+						seen.add(entry.conversationId);
+						items.unshift({
+							id: entry.conversationId,
+							displayName: entry.title,
+							description: entry.description,
+							members: [],
+							lastMessage: 'Waiting for encryption setup…',
+							lastMessageAt: new Date(entry.joinedAtMs).toISOString(),
+							unreadCount: 0,
+							isGroup: true,
+							awaitingLeaf: true
+						});
+					}
+				}
 				update((s) => ({ ...s, items, loading: false, error: null }));
 			} catch (err) {
-				const message = err instanceof Error ? err.message : 'Unable to load conversations.';
+				if (revision !== loadRevision) return;
+				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
+				const message = userFacingError(err, 'Unable to load conversations.');
 				update((s) => ({ ...s, loading: false, error: message }));
 			}
+		},
+		async refreshDirectRequests() {
+			const revision = ++requestRevision;
+			const accountRevision = loadRevision;
+			const rows = await api.listDirectRequests();
+			if (revision !== requestRevision || accountRevision !== loadRevision) return;
+			update(s => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
 		},
 		select(id: string | null) {
 			update((s) => ({ ...s, selectedId: id }));
@@ -147,6 +187,31 @@ function createConversationsStore() {
 				...s,
 				items: s.items.map((c) => (c.id === conversation.id ? conversation : c))
 			}));
+		},
+		upsertAwaitingConversation(conversationId: string, title: string, description?: string) {
+			inviteLinksUi.markAwaitingWelcome(conversationId, title, description);
+			update((s) => {
+				const exists = s.items.some((c) => c.id === conversationId);
+				if (exists) {
+					return { ...s, selectedId: conversationId };
+				}
+				const placeholder: Conversation = {
+					id: conversationId,
+					displayName: title.trim() || 'Encrypted Group',
+					description,
+					members: [],
+					lastMessage: 'Waiting for encryption setup…',
+					lastMessageAt: new Date().toISOString(),
+					unreadCount: 0,
+					isGroup: true,
+					awaitingLeaf: true
+				};
+				return {
+					...s,
+					items: [placeholder, ...s.items],
+					selectedId: conversationId
+				};
+			});
 		},
 		applyMessageActivity(conversationId: string, activity: MessageActivityUpdate) {
 			const preview = extractMessagePreview(activity.text);
@@ -183,12 +248,16 @@ function createConversationsStore() {
 			}));
 		},
 		reset() {
+			loadRevision += 1;
 			set({ items: [], selectedId: null, loading: false, error: null });
 		}
 	};
 }
 
 export const conversations = createConversationsStore();
+
+// A row update (including consent reconciliation) does not change which room is open.
+export const selectedConversationId = derived(conversations, ($state) => $state.selectedId);
 
 export const selectedConversation = derived(
 	conversations,
@@ -216,6 +285,14 @@ export async function blockAndLeave(targetDid: string): Promise<string[]> {
 		}
 	}
 	return leftIds;
+}
+
+export async function unblockUser(targetDid: string): Promise<number> {
+	const bare = stripDidFragment(targetDid) || targetDid.trim();
+	if (!bare) {
+		throw new Error('Invalid target DID');
+	}
+	return deleteBlock(bare);
 }
 
 export async function reconcileBlockedConversations(): Promise<number> {

@@ -1,9 +1,12 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import {
-		startDevicePairing,
+		cancelDevicePairing,
 		completeDevicePairing,
 		plainBackupMessage,
+		pollDevicePairing,
+		startDevicePairing,
 		type DevicePairingOffer
 	} from '#lib/backup-actions.ts';
 	import { formatPairingCode } from './welcome-flow.ts';
@@ -18,23 +21,55 @@
 	let error = $state('');
 	let waiting = $state(false);
 	let copied = $state('');
+	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let destroyed = false;
 
-	async function copySession() {
-		if (!offer?.sessionIdHex) return;
+	function stopPolling() {
+		if (pollTimer !== null) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
+	}
+
+	async function copyText(text: string, label: string) {
+		if (!text) return;
 		try {
-			await navigator.clipboard.writeText(offer.sessionIdHex);
-			copied = 'Copied to your clipboard.';
+			await navigator.clipboard.writeText(text);
+			copied = `${label} copied to your clipboard.`;
 		} catch {
-			copied = 'Copy did not work here. Select the ID and copy it by hand.';
+			copied = `Copy did not work here. Select the ${label.toLowerCase()} and copy it by hand.`;
+		}
+	}
+
+	async function pollOnce() {
+		if (!offer || waiting || destroyed) return;
+		try {
+			const res = await pollDevicePairing(did, offer.code);
+			if (destroyed) return;
+			if (res.status === 'completed') {
+				stopPolling();
+				onDone();
+			} else if (res.status === 'expired') {
+				stopPolling();
+				error = 'That pairing code expired. Start again to get a new one.';
+			}
+		} catch {
+			// Ignore transient poll errors; next interval retries.
 		}
 	}
 
 	async function begin() {
+		stopPolling();
 		error = '';
 		offer = null;
 		copied = '';
 		try {
 			offer = await startDevicePairing(did);
+			if (offer.sessionIdHex && !destroyed) {
+				pollTimer = setInterval(() => {
+					void pollOnce();
+				}, 2500);
+			}
 		} catch (e) {
 			error = plainBackupMessage(e);
 		}
@@ -46,6 +81,7 @@
 		error = '';
 		try {
 			await completeDevicePairing(did, offer.code);
+			stopPolling();
 			onDone();
 		} catch (e) {
 			error = plainBackupMessage(e);
@@ -54,41 +90,61 @@
 		}
 	}
 
+	function handleCancel() {
+		stopPolling();
+		void cancelDevicePairing(did);
+		onCancel();
+	}
+
 	onMount(() => {
 		void begin();
+	});
+
+	onDestroy(() => {
+		destroyed = true;
+		stopPolling();
 	});
 </script>
 
 <div class="pair">
 	{#if offer}
+		{#if offer.pairingUri}
+			<div class="pair-qr">
+				<QrCodeSvg value={offer.pairingUri} size={196} label="Scan with your existing Catbird device to link" />
+			</div>
+		{/if}
 		<p class="pair-code" aria-label="Your pairing code: {offer.code.split('').join(' ')}">
 			{formatPairingCode(offer.code)}
 		</p>
 		{#if offer.sessionIdHex}
 			<div class="pair-session">
-				<span class="wl-note" id="pair-session-label">Session ID</span>
-				<code class="pair-session-id" aria-labelledby="pair-session-label">{offer.sessionIdHex}</code>
-				<button type="button" class="catmos-btn-secondary" onclick={copySession}>Copy</button>
+				<span class="wl-note" id="pair-session-label">Pairing link</span>
+				<code class="pair-session-id" aria-labelledby="pair-session-label">
+					{offer.pairingUri || offer.sessionIdHex}
+				</code>
+				<button
+					type="button"
+					class="catmos-btn-secondary"
+					onclick={() => copyText(offer!.pairingUri || offer!.sessionIdHex, 'Pairing link')}
+				>
+					Copy
+				</button>
 			</div>
 			<div role="status" aria-live="polite">
 				{#if copied}<p class="wl-note">{copied}</p>{/if}
 			</div>
 			<p class="wl-lede">
-				On your other device open Settings → Encrypted backup → Link a device. Under "Approve a
-				new device", paste this session ID, enter the 6-digit code, and choose Send code. Then
-				come back here.
+				Scan this QR code from Settings → Encrypted backup → Link a device on a device you already
+				use, or enter the 6-digit code above. This screen finishes automatically once approved.
 			</p>
 		{:else}
 			<p class="wl-lede">
 				On your other device open Settings → Encrypted backup → Link a device and enter this code.
 			</p>
 		{/if}
-		<p class="wl-note">
-			Using the Catbird iPhone app? Approve this device from the notice it shows you.
-		</p>
 		<div class="wl-actions">
 			<button type="button" class="catmos-btn-primary" disabled={waiting} onclick={finish}>
-				{waiting ? 'Waiting for your other device…' : 'I entered the code'}
+				{waiting ? 'Checking for approval…' : 'Check now'}
 			</button>
 		</div>
 	{:else if !error}
@@ -98,10 +154,10 @@
 		{#if error}<p class="wl-error"><span>{error}</span></p>{/if}
 	</div>
 	<div class="wl-actions">
-		{#if error && !offer}
+		{#if error}
 			<button type="button" class="catmos-btn-secondary" onclick={begin}>Try again</button>
 		{/if}
-		<button type="button" class="catmos-btn-ghost" onclick={onCancel}>Back</button>
+		<button type="button" class="catmos-btn-ghost" onclick={handleCancel}>Back</button>
 	</div>
 </div>
 
@@ -110,6 +166,10 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
+	}
+	.pair-qr {
+		display: flex;
+		justify-content: center;
 	}
 	.pair-session {
 		display: flex;
@@ -128,13 +188,13 @@
 		margin: 0;
 		padding: var(--space-4);
 		text-align: center;
-		font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-		font-size: 2.5rem;
+		font-family: var(--font-mono);
+		font-size: 2.25rem;
 		font-weight: 700;
 		letter-spacing: 0.12em;
 		color: var(--text-primary);
 		background: var(--bg-app);
-		border: 1px solid var(--border-strong);
-		border-radius: var(--radius-lg);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
 	}
 </style>

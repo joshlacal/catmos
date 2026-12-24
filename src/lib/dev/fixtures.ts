@@ -942,7 +942,7 @@ export function createDemoWorkerFactory(
 
 	const buildLabyrinthStatus = (): LabyrinthBackupStatusView => ({
 		backup_enabled: true,
-		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.labyrinth.mailbox/self`,
+		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.partridge.mailbox/self`,
 		has_recovery_code: true,
 		has_passkey_prf: false,
 		epoch_seq: 42,
@@ -996,6 +996,8 @@ export function createDemoWorkerFactory(
 				payload = { records: [] };
 			} else if (path.includes('com.atproto.repo.createRecord')) {
 				payload = { uri: `at://${dataset.user.did}/app.bsky.graph.block/demo` };
+			} else if (path.includes('com.atproto.repo.deleteRecord')) {
+				payload = {};
 			}
 			return {
 				status: 200,
@@ -1046,6 +1048,7 @@ export function createDemoWorkerFactory(
 		setupRecoveryCode: async () => 'DEMO-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-1234',
 		restoreWithRecoveryCode: async () => buildLabyrinthStatus(),
 		registerPasskeyPrf: async () => buildLabyrinthStatus(),
+		listPasskeyBundlesForRpId: async () => [],
 		restoreWithPasskeyPrf: async () => buildLabyrinthStatus(),
 		approveSiblingDevice: async () => buildLabyrinthStatus(),
 		listRegisteredDevices: async () => buildLabyrinthStatus().devices ?? [],
@@ -1068,6 +1071,16 @@ export function createDemoWorkerFactory(
 			formatted_code: `${sixDigitCode.slice(0, 3)}-${sixDigitCode.slice(3, 6)}`,
 			six_digit_code: sixDigitCode
 		}),
+		startOtcPairingWithGeneratedCode: async () => ({
+			session_id_hex: 'aa'.repeat(16),
+			six_digit_code: '654321',
+			formatted_code: '654-321',
+			expires_at_ms: Date.now() + 600_000,
+			initiator_mlkem768_ek_len: 1184
+		}),
+		pollOtcPairing: async () => 'WaitingForApproval',
+		listPendingOtcSessions: async () => [],
+		cancelOtcPairing: async () => {},
 		respondLiveOtcPairing: async () => {},
 		completeLiveOtcPairing: async () => ({
 			session_id: Array.from({ length: 16 }, () => 0xaa),
@@ -1075,12 +1088,35 @@ export function createDemoWorkerFactory(
 			responder_mlkem768_ct_len: 1088,
 			new_epoch_seq: 43
 		}),
-		completeOtcPairing: async () => ({
-			session_id: Array.from({ length: 16 }, () => 0xaa),
-			initiator_mlkem768_ek_len: 1184,
-			responder_mlkem768_ct_len: 1088,
-			new_epoch_seq: 43
+		proposePeerRepin: async (peerDid: string) => ({
+			did: peerDid,
+			previous_seq: 1,
+			old_safety_number: '11111 22222 33333 44444',
+			offered_seq: 2,
+			offered_head_hex: 'bb'.repeat(32),
+			safety_number: '55555 66666 77777 88888',
+			eligible_at_ms: Date.now(),
+			hold_remaining_ms: 0
 		}),
+		repinPeer: async () => {},
+		signSiblingLeafApproval: async () => '{}',
+		issuedSiblingLeafApproval: async () => null,
+		storeOwnAdmissionProof: async () => {},
+		parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
+		qrRendezvousStart: async () => new Uint8Array([1]),
+		qrRendezvousQrPayloadJson: async (url: string) =>
+			JSON.stringify({ v: 1, r: url, k: 'A'.repeat(43) }),
+		qrRendezvousAcceptKemReply: async () => '42',
+		qrRendezvousFinishHandoff: async () => ({ v: 1, did: dataset.user.did }),
+		qrRendezvousCancelInitiator: async () => {},
+		qrRendezvousScanOffer: async () => ({
+			kemAcceptBytes: new Uint8Array([1]),
+			checkCode: '42',
+			requestedJkt: 'A'.repeat(43),
+			deviceLabel: 'Demo Device'
+		}),
+		qrRendezvousSealHandoff: async () => new Uint8Array([1]),
+		qrRendezvousCancelResponder: async () => {},
 		verifyAndReindexHistory: async () => 12,
 		getReadState: async (convoId: string) => readStates.get(convoId) ?? null,
 		advanceReadState: async (convoId: string, candidateSeq: number) => {

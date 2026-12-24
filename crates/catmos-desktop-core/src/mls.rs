@@ -18,13 +18,17 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use catbird_mls::MLSError;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport,
-    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
-    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
-    RegisteredDeviceInfo, UploadedConversationAttachment, account_did_hash_hex,
-    normalize_account_did,
+    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, CreateInviteLinkInput,
+    DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo,
+    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
+    PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
+    PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES, RedeemInviteLinkResult,
+    RegisteredDeviceInfo, ResolveJoinRequestResult, UploadedConversationAttachment,
+    WitnessCrossCheckReport, account_did_hash_hex, invite_link, normalize_account_did,
+    parse_invite_link_url,
 };
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
 use petrel::identity::{DidDocument, ServiceKind};
@@ -288,8 +292,10 @@ impl PlatformKeyStore for DesktopKeyStore {
     }
 }
 
+#[cfg(test)]
 type SpaceRecordKey = (String, String, String);
 
+#[cfg(test)]
 fn percent_decode_query_param(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -335,6 +341,7 @@ fn extract_xrpc_nsid(url_str: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn store_seq_hash(space: &str, col: &str, rkey: &str, val: Option<&serde_json::Value>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -593,7 +600,9 @@ pub struct DesktopTransport {
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
+    #[cfg(test)]
     offline_pds_spaces_override: RwLock<Option<bool>>,
+    #[cfg(test)]
     offline_space_records: Mutex<std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>>,
     warm_send_auth: Arc<Mutex<Option<WarmSendServiceAuth>>>,
     warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
@@ -601,7 +610,8 @@ pub struct DesktopTransport {
 }
 
 impl DesktopTransport {
-    pub fn new(offline_pds_spaces_override: Option<bool>) -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new(#[cfg(test)] offline_pds_spaces_override: Option<bool>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(60))
@@ -622,7 +632,9 @@ impl DesktopTransport {
             pds_endpoint: RwLock::new(String::new()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
+            #[cfg(test)]
             offline_pds_spaces_override: RwLock::new(offline_pds_spaces_override),
+            #[cfg(test)]
             offline_space_records: Mutex::new(std::collections::BTreeMap::new()),
             warm_send_auth: Arc::new(Mutex::new(None)),
             warming_send_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -656,6 +668,7 @@ impl DesktopTransport {
     /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token (`WP-4`).
     pub async fn warm_send_service_auth_async(&self) -> Result<bool, String> {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
         if self
             .offline_pds_spaces_override
             .read()
@@ -786,12 +799,14 @@ impl DesktopTransport {
         }
     }
 
+    #[cfg(test)]
     pub fn set_offline_pds_spaces_override(&self, value: Option<bool>) {
         if let Ok(mut guard) = self.offline_pds_spaces_override.write() {
             *guard = value;
         }
     }
 
+    #[cfg(test)]
     fn handle_offline_xrpc(
         &self,
         supports: bool,
@@ -1005,7 +1020,6 @@ impl DesktopTransport {
             "com.atproto.space.deleteSpace"
             | "com.atproto.space.deleteRecord"
             | "blue.catbird.partridge.deleteAccountData"
-            | "blue.catbird.labyrinth.deleteAccountData"
             | "blue.catbird.chat.deleteChatDevice"
             | "com.atproto.repo.deleteRecord" => {
                 if nsid == "com.atproto.space.deleteSpace" {
@@ -1062,6 +1076,7 @@ impl DesktopTransport {
 
 impl PlatformTransport for DesktopTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        #[cfg(test)]
         if let Ok(guard) = self.offline_pds_spaces_override.read()
             && let Some(supports) = *guard
         {
@@ -1151,8 +1166,7 @@ impl PlatformTransport for DesktopTransport {
                         req_origin.is_some()
                             && req_origin == origin_key(&home_ds_endpoint)
                             && (nsid.starts_with("blue.catbird.chat.")
-                                || nsid.starts_with("blue.catbird.partridge.")
-                                || nsid.starts_with("blue.catbird.labyrinth."))
+                                || nsid.starts_with("blue.catbird.partridge."))
                     });
                     let account_auth = account_auth.filter(|_| !has_auth);
 
@@ -1374,12 +1388,93 @@ pub struct DesktopMlsManager {
     live_test_transport: Option<LiveTestTransportOverride>,
 }
 
+fn derive_caller_member_role_from_metadata_json(
+    metadata_json: &str,
+    normalized_self_did: &str,
+) -> catbird_mls::groups::lifecycle::MemberRole {
+    use catbird_mls::groups::lifecycle::MemberRole;
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
+        return MemberRole::Member;
+    };
+    if let Some(roster) = parsed.get("roster").and_then(|v| v.as_object()) {
+        for (member_did, entry) in roster {
+            if member_did.trim().eq_ignore_ascii_case(normalized_self_did) {
+                let status = entry
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active");
+                let role = entry.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if status.eq_ignore_ascii_case("active")
+                    && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
+                {
+                    return MemberRole::Admin;
+                }
+                return MemberRole::Member;
+            }
+        }
+    }
+    for key in ["admin_dids", "admins"] {
+        if let Some(arr) = parsed.get(key).and_then(|v| v.as_array())
+            && arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(normalized_self_did))
+            })
+        {
+            return MemberRole::Admin;
+        }
+    }
+    if parsed
+        .get("creator_did")
+        .or_else(|| parsed.get("creatorDid"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(normalized_self_did))
+    {
+        return MemberRole::Admin;
+    }
+    MemberRole::Member
+}
+
+pub(crate) fn derive_member_roles_from_verified_roster_json(
+    roster_json: &str,
+) -> HashMap<String, String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(roster_json) else {
+        return HashMap::new();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (did, entry) in obj {
+        let status = entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        let role = entry
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("member");
+        let normalized_role = if status.eq_ignore_ascii_case("active")
+            && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
+        {
+            "admin"
+        } else {
+            "member"
+        };
+        out.insert(did.trim().to_ascii_lowercase(), normalized_role.to_string());
+    }
+    out
+}
+
 impl DesktopMlsManager {
     pub fn new(data_dir: PathBuf, event_tx: broadcast::Sender<DesktopEvent>) -> Self {
+        #[cfg(test)]
+        let transport = Arc::new(DesktopTransport::new(None));
+        #[cfg(not(test))]
+        let transport = Arc::new(DesktopTransport::new());
         Self {
             data_dir,
             keystore: Arc::new(DesktopKeyStore::new_os_keyring()),
-            transport: Arc::new(DesktopTransport::new(None)),
+            transport,
             observer: Arc::new(DesktopChangeObserver::with_sender(event_tx)),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
@@ -1734,17 +1829,8 @@ impl DesktopMlsManager {
     pub fn enable_and_enroll(
         &self,
         did: &str,
-        pds_supports_spaces: Option<bool>,
         granted_scopes: Option<Vec<String>>,
     ) -> Result<LabyrinthBackupStatus, String> {
-        #[cfg(test)]
-        let use_offline_override = self.live_test_transport.is_none();
-        #[cfg(not(test))]
-        let use_offline_override = true;
-        if use_offline_override && let Some(supports) = pds_supports_spaces {
-            self.transport
-                .set_offline_pds_spaces_override(Some(supports));
-        }
         let scopes = granted_scopes.unwrap_or_else(|| {
             REQUIRED_LABYRINTH_OAUTH_SCOPES
                 .iter()
@@ -1761,6 +1847,22 @@ impl DesktopMlsManager {
         }
         self.set_opted_in(did, true)?;
         client.labyrinth_status().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn enable_and_enroll_for_test(
+        &self,
+        did: &str,
+        pds_supports_spaces: Option<bool>,
+        granted_scopes: Option<Vec<String>>,
+    ) -> Result<LabyrinthBackupStatus, String> {
+        if self.live_test_transport.is_none()
+            && let Some(supports) = pds_supports_spaces
+        {
+            self.transport
+                .set_offline_pds_spaces_override(Some(supports));
+        }
+        self.enable_and_enroll(did, granted_scopes)
     }
 
     pub fn status(&self, did: &str) -> Result<Option<LabyrinthBackupStatus>, String> {
@@ -1795,10 +1897,22 @@ impl DesktopMlsManager {
         did: &str,
         credential_id: Vec<u8>,
         prf_output32: Vec<u8>,
+        rp_id: Option<String>,
     ) -> Result<LabyrinthBackupStatus, String> {
         let client = self.open_or_get_client(did)?;
         client
-            .register_passkey_prf(credential_id, prf_output32)
+            .register_passkey_prf_with_rp_id(credential_id, prf_output32, rp_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_passkey_bundles_for_rp_id(
+        &self,
+        did: &str,
+        rp_id: String,
+    ) -> Result<Vec<PasskeyBundleView>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_passkey_bundles_for_rp_id(rp_id)
             .map_err(|e| e.to_string())
     }
 
@@ -1852,6 +1966,18 @@ impl DesktopMlsManager {
     pub fn home_ds_endpoint() -> String {
         std::env::var("CATMOS_MLS_DS_URL")
             .unwrap_or_else(|_| "https://chat.catbird.blue".to_string())
+    }
+
+    pub fn default_rendezvous_relay_url() -> String {
+        std::env::var("CATMOS_RENDEZVOUS_RELAY_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(Self::home_ds_endpoint)
+    }
+
+    pub fn transport(&self) -> Arc<DesktopTransport> {
+        Arc::clone(&self.transport)
     }
 
     /// If this device is still locally marked `pending_approval`, re-run idempotent
@@ -2011,6 +2137,133 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    pub fn start_otc_with_generated_code(&self, did: &str) -> Result<OtcInitiatedPairing, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .start_otc_pairing_with_generated_code()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn poll_otc(
+        &self,
+        did: &str,
+        six_digit_code: &str,
+    ) -> Result<OtcPairingPollOutcome, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .poll_otc_pairing(six_digit_code)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_pending_otc(&self, did: &str) -> Result<Vec<PendingOtcSessionInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_pending_otc_sessions()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cancel_otc(&self, did: &str) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client.cancel_otc_pairing().map_err(|e| e.to_string())
+    }
+
+    pub fn propose_peer_repin(
+        &self,
+        did: &str,
+        peer_did: &str,
+    ) -> Result<PeerRepinProposalInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .propose_peer_repin(peer_did)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn repin_peer(
+        &self,
+        did: &str,
+        peer_did: &str,
+        confirmed_head: Vec<u8>,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .repin_peer(peer_did, confirmed_head)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_witness_endpoint(&self, did: &str, endpoint: Option<String>) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .set_witness_endpoint(endpoint)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cross_check_witness(
+        &self,
+        did: &str,
+        target_did: &str,
+    ) -> Result<WitnessCrossCheckReport, String> {
+        let client = self.open_or_get_client(did)?;
+        let normalized_target = normalize_account_did(target_did).map_err(|e| e.to_string())?;
+        let mut pds_devices = std::collections::BTreeMap::new();
+        if let Ok(Some(raw)) = client.db().read_tx(|tx| {
+            tx.get_account_meta(&format!("authorized_device_keys:{normalized_target}"))
+        }) && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+        {
+            for entry in entries {
+                let Some(dev_id) = entry.get("device_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Some(arr) = entry.get("signature_public_key").and_then(|v| v.as_array()) {
+                    let bytes: Vec<u8> = arr
+                        .iter()
+                        .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect();
+                    if bytes.len() == 32 {
+                        pds_devices.insert(dev_id.to_owned(), bytes);
+                    }
+                }
+            }
+        }
+        client
+            .cross_check_witness_for_did(&normalized_target, &pds_devices)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn store_own_admission_proof(&self, did: &str, proof_json: &str) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .store_own_admission_proof(proof_json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn sign_sibling_leaf_approval(
+        &self,
+        did: &str,
+        target_device_id: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> Result<String, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .sign_sibling_leaf_approval(
+                target_device_id,
+                target_signature_public_key,
+                target_auth_generation,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn issued_sibling_leaf_approval(
+        &self,
+        did: &str,
+        target_device_id: &str,
+    ) -> Result<Option<String>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .issued_sibling_leaf_approval(target_device_id)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn verify_and_reindex_history(
         &self,
         did: &str,
@@ -2151,7 +2404,17 @@ impl DesktopMlsManager {
         key: &[u8],
         iv: &[u8],
         expected_sha256_hex: &str,
+        declared_size: Option<u64>,
     ) -> Result<Vec<u8>, String> {
+        const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+        const AEAD_OVERHEAD_BYTES: usize = 64;
+        if let Some(sz) = declared_size.filter(|s| *s > 0)
+            && sz > (MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES) as u64
+        {
+            return Err(format!(
+                "attachment declared size ({sz} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)"
+            ));
+        }
         let (space_raw, repo_did, cid) = split_attachment_locator(locator).ok_or_else(|| {
             format!(
                 "invalid Space attachment locator `{locator}`: expected \"{{spaceURI}}|{{repoDID}}|{{cid}}\" or \"{{spaceURI}}/{{repoDID}}#{{cid}}\""
@@ -2162,10 +2425,7 @@ impl DesktopMlsManager {
         }
         let space = attachment_space(space_raw)
             .map_err(|e| format!("invalid Space attachment URI `{space_raw}`: {e}"))?;
-        if !matches!(
-            space.space_type().as_str(),
-            "blue.catbird.partridge.conversation" | "blue.catbird.labyrinth.conversation"
-        ) {
+        if space.space_type().as_str() != "blue.catbird.partridge.conversation" {
             return Err(format!(
                 "unsupported attachment Space type: {}",
                 space.space_type()
@@ -2290,8 +2550,38 @@ impl DesktopMlsManager {
             ));
         }
 
-        decrypt_blob(&blob_resp.body, key, iv, expected_sha256_hex)
-            .map_err(|e| format!("decrypt Space attachment failed: {e}"))
+        if blob_resp.body.len() > MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES {
+            return Err(format!(
+                "attachment ciphertext ({} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)",
+                blob_resp.body.len()
+            ));
+        }
+        if let Some(sz) = declared_size.filter(|s| *s > 0)
+            && blob_resp.body.len() as u64 > sz.saturating_add(AEAD_OVERHEAD_BYTES as u64)
+        {
+            return Err(format!(
+                "attachment ciphertext ({} bytes) exceeds declared size ({sz} bytes)",
+                blob_resp.body.len()
+            ));
+        }
+
+        let plaintext = decrypt_blob(&blob_resp.body, key, iv, expected_sha256_hex)
+            .map_err(|e| format!("decrypt Space attachment failed: {e}"))?;
+        if plaintext.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "decrypted attachment ({} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)",
+                plaintext.len()
+            ));
+        }
+        if let Some(sz) = declared_size.filter(|s| *s > 0)
+            && plaintext.len() as u64 > sz
+        {
+            return Err(format!(
+                "decrypted attachment ({} bytes) exceeds declared size ({sz} bytes)",
+                plaintext.len()
+            ));
+        }
+        Ok(plaintext)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2668,8 +2958,7 @@ impl DesktopMlsManager {
     }
 
     /// Queries up to `limit` **displayable** messages (excluding `Reaction`, `Edit`,
-    /// `ReadReceipt`, `Typing`, `DeliveryAck`, `AdminRoster`, `AdminAction`,
-    /// `RecoveryRequest`, and `Unknown`) plus ALL reactions for `conversation_id`
+    /// `ReadReceipt`, `Typing`, `DeliveryAck`, `RecoveryRequest`, and `Unknown`) plus ALL reactions for `conversation_id`
     /// folded deterministically in ascending `(seq, message_id)` order across pages.
     #[allow(clippy::type_complexity)]
     pub fn list_displayable_messages_and_reactions(
@@ -2860,15 +3149,42 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    fn load_verified_roster_roles(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+    ) -> HashMap<String, String> {
+        let trimmed = conversation_id.trim();
+        let canonical = uuid::Uuid::parse_str(trimmed)
+            .map(|u| u.hyphenated().to_string())
+            .unwrap_or_else(|_| trimmed.to_string());
+        let roster_json = client
+            .db()
+            .read_tx(|tx| {
+                let key = catbird_mls::client::chat_wire::conversation_roster_key(&canonical);
+                if let Some(raw) = tx.get_account_meta(&key)? {
+                    return Ok(Some(raw));
+                }
+                if canonical != trimmed {
+                    let raw_key = catbird_mls::client::chat_wire::conversation_roster_key(trimmed);
+                    return tx.get_account_meta(&raw_key);
+                }
+                Ok(None)
+            })
+            .ok()
+            .flatten();
+        roster_json
+            .as_deref()
+            .map(derive_member_roles_from_verified_roster_json)
+            .unwrap_or_default()
+    }
+
     pub fn list_members_with_roles(
         &self,
         did: &str,
         conversation_id: &str,
-    ) -> Result<Vec<catbird_mls::client::ConversationMemberInfo>, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .list_members_with_roles(conversation_id)
-            .map_err(|e| e.to_string())
+    ) -> Result<Vec<(String, String)>, String> {
+        let members = self.list_members(did, conversation_id)?;
+        self.attach_verified_member_roles(did, conversation_id, members)
     }
 
     pub fn change_participant_role(
@@ -2884,27 +3200,51 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    /// The caller's own role from the verified roster, falling back to the group's
+    /// stored metadata while no roster row exists yet.
     fn verified_caller_role(
         &self,
         client: &CatbirdMlsClient,
         did: &str,
         conversation_id: &str,
     ) -> Result<catbird_mls::groups::lifecycle::MemberRole, String> {
-        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
-        let key = catbird_mls::client::chat_wire::conversation_roster_key(conversation_id);
-        let stored = client
-            .db()
-            .read_tx(|tx| tx.get_account_meta(&key))
-            .map_err(|e| e.to_string())?;
-        if let Some(raw) = stored
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(row) = val.get(&normalized)
-            && row.get("status").and_then(|v| v.as_str()) == Some("active")
-            && row.get("role").and_then(|v| v.as_str()) == Some("admin")
-        {
-            return Ok(catbird_mls::groups::lifecycle::MemberRole::Admin);
+        use catbird_mls::groups::lifecycle::MemberRole;
+        let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let verified_roles = Self::load_verified_roster_roles(client, conversation_id);
+        if let Some(role) = verified_roles.get(&normalized_self.trim().to_ascii_lowercase()) {
+            return Ok(if role == "admin" {
+                MemberRole::Admin
+            } else {
+                MemberRole::Member
+            });
         }
-        Ok(catbird_mls::groups::lifecycle::MemberRole::Member)
+        Ok(match client.get_group_metadata(conversation_id) {
+            Ok(Some(meta_row)) => derive_caller_member_role_from_metadata_json(
+                &meta_row.metadata_json,
+                &normalized_self,
+            ),
+            _ => MemberRole::Member,
+        })
+    }
+
+    pub(crate) fn attach_verified_member_roles(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        member_dids: Vec<String>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let client = self.open_or_get_client(did)?;
+        let roles = Self::load_verified_roster_roles(&client, conversation_id);
+        Ok(member_dids
+            .into_iter()
+            .map(|member_did| {
+                let role = roles
+                    .get(&member_did.trim().to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| "member".to_string());
+                (member_did, role)
+            })
+            .collect())
     }
 
     pub fn add_group_members(
@@ -3113,21 +3453,307 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn contact_invite_policy(&self, did: &str) -> Result<Option<String>, String> {
+        let client = &self.transport.direct_client;
+        let pds = resolve_did_pds_endpoint(client, did)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut response = client
+            .get(format!(
+                "{}/xrpc/com.atproto.repo.getRecord",
+                pds.trim_end_matches('/')
+            ))
+            .query(&[
+                ("repo", did),
+                ("collection", "blue.catbird.chat.declaration"),
+                ("rkey", "self"),
+            ])
+            .send()
+            .await
+            .map_err(|_| "Could not read the contact's invite settings.")?;
+        if matches!(response.status().as_u16(), 400 | 404) {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err("Could not read the contact's invite settings.".into());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Could not read the contact's invite settings.")?
+        {
+            if body.len() + chunk.len() > 16 * 1024 {
+                return Err("Contact invite settings exceeded the response limit.".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let record: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| "Could not parse the contact's invite settings.")?;
+        Ok(record["value"]["allowIncoming"]
+            .as_str()
+            .filter(|value| matches!(*value, "all" | "none" | "following"))
+            .map(str::to_owned))
+    }
+
+    pub fn parse_invite_link_url(raw_url_or_fragment: &str) -> Result<ParsedInviteLinkDto, String> {
+        parse_invite_link_url(raw_url_or_fragment).map_err(|e| e.to_string())
+    }
+
+    pub fn create_invite_link(
+        &self,
+        did: &str,
+        input: CreateInviteLinkInput,
+    ) -> Result<InviteLinkInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client.create_invite_link(input).map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_invite_link(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        invite_link_id: &str,
+    ) -> Result<(), String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .revoke_invite_link(conversation_id, invite_link_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn preview_invite_link(
+        &self,
+        did: Option<&str>,
+        raw_url_or_fragment: &str,
+    ) -> Result<InviteLinkPreviewInfo, String> {
+        if let Some(account_did) = did
+            && self.is_opted_in(account_did)
+            && let Ok(client) = self.open_or_get_client(account_did)
+        {
+            return client
+                .preview_invite_link(raw_url_or_fragment)
+                .map_err(|e| e.to_string());
+        }
+        Self::preview_invite_link_public(&self.transport, raw_url_or_fragment)
+    }
+
+    fn preview_invite_link_public(
+        transport: &DesktopTransport,
+        raw_url_or_fragment: &str,
+    ) -> Result<InviteLinkPreviewInfo, String> {
+        let trimmed = raw_url_or_fragment.trim();
+        let parsed = if trimmed.contains("://") {
+            invite_link::decode_invite_link_url(trimmed)
+        } else {
+            invite_link::decode_invite_link_fragment(trimmed)
+        }
+        .map_err(|e| e.to_string())?;
+        let keys = invite_link::derive_invite_link_keys(&parsed.invite_secret);
+        let url = if let Some(host) = parsed.sequencer_did.strip_prefix("did:web:") {
+            let host_decoded = host.replace("%3A", ":").replace("%3a", ":");
+            format!(
+                "https://{host_decoded}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
+                urlencoding::encode(&parsed.invite_link_id)
+            )
+        } else {
+            let base = Self::home_ds_endpoint();
+            format!(
+                "{}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}&sequencerDid={}",
+                base.trim_end_matches('/'),
+                urlencoding::encode(&parsed.invite_link_id),
+                urlencoding::encode(&parsed.sequencer_did)
+            )
+        };
+        let client = transport.client.clone();
+        let (status, bytes) = desktop_http_runtime().block_on(async move {
+            let resp = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("GET getInviteLinkPreview failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read getInviteLinkPreview body: {e}"))?
+                .to_vec();
+            Ok::<_, String>((status, body))
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "GET blue.catbird.chat.getInviteLinkPreview returned HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse getInviteLinkPreview response: {e}"))?;
+        let active = val["active"]
+            .as_bool()
+            .ok_or_else(|| "getInviteLinkPreview missing active boolean".to_string())?;
+        if !active {
+            return Ok(InviteLinkPreviewInfo {
+                invite_link_id: parsed.invite_link_id,
+                sequencer_did: parsed.sequencer_did,
+                active: false,
+                inactive_reason: val
+                    .get("inactiveReason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                mode: None,
+                conversation_id: None,
+                title: None,
+                description: None,
+                inviter_handle: None,
+                member_count: None,
+                expires_at: None,
+                restricted_by_allowlist: false,
+            });
+        }
+        let decode_json_bytes =
+            |v: Option<&serde_json::Value>, field: &str| -> Result<Vec<u8>, String> {
+                let v = v.ok_or_else(|| format!("active preview missing {field}"))?;
+                let b64 = v
+                    .as_str()
+                    .or_else(|| v.get("$bytes").and_then(serde_json::Value::as_str))
+                    .ok_or_else(|| format!("active preview invalid {field}"))?;
+                BASE64_STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode {field} base64: {e}"))
+            };
+        let ct = decode_json_bytes(val.get("encryptedPreview"), "encryptedPreview")?;
+        let nonce = decode_json_bytes(val.get("previewNonce"), "previewNonce")?;
+        let decrypted = invite_link::decrypt_invite_preview(
+            &keys.preview_key,
+            &nonce,
+            &parsed.invite_link_id,
+            &parsed.sequencer_did,
+            &ct,
+        )
+        .map_err(|e| e.to_string())?;
+        let mode = val
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .map(invite_link::InviteLinkMode::from_wire_str)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .map(InviteLinkModeDto::from);
+        let member_count = val
+            .get("memberCount")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let expires_at = val
+            .get("expiresAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let restricted_by_allowlist = val
+            .get("restrictedByAllowlist")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        Ok(InviteLinkPreviewInfo {
+            invite_link_id: parsed.invite_link_id,
+            sequencer_did: parsed.sequencer_did,
+            active: true,
+            inactive_reason: None,
+            mode,
+            conversation_id: Some(decrypted.conversation_id),
+            title: Some(decrypted.title),
+            description: decrypted.description,
+            inviter_handle: decrypted.inviter_handle,
+            member_count,
+            expires_at,
+            restricted_by_allowlist,
+        })
+    }
+
+    pub fn list_invite_links(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<InviteLinkInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_invite_links(conversation_id, include_revoked)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn redeem_invite_link(
+        &self,
+        did: &str,
+        raw_url_or_fragment: &str,
+    ) -> Result<RedeemInviteLinkResult, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .redeem_invite_link(raw_url_or_fragment)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_join_request(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        join_request_id: &str,
+        approve: bool,
+    ) -> Result<ResolveJoinRequestResult, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .resolve_join_request(conversation_id, join_request_id, approve)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn withdraw_join_request(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        sequencer_did: &str,
+        join_request_id: &str,
+    ) -> Result<OwnJoinRequestInfo, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .withdraw_join_request(conversation_id, sequencer_did, join_request_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_join_requests(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<JoinRequestInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_join_requests(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_own_join_requests(
+        &self,
+        did: &str,
+        include_resolved: bool,
+    ) -> Result<Vec<OwnJoinRequestInfo>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_own_join_requests(include_resolved)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 }
 
 /// Returns `true` iff `plaintext_json` represents a user-displayable message
-/// bubble (`Text` or `System`), filtering out `Reaction`, `Edit`, `ReadReceipt`,
-/// `Typing`, `DeliveryAck`, `AdminRoster`, `AdminAction`, `RecoveryRequest`, and
-/// `Unknown` control payloads from message lists, `last_message`, and search.
+/// bubble or system line (`Text`, `System`, and the settings-change notices for
+/// `AdminRoster` / `AdminAction`), filtering out `Reaction`, `Edit`, `ReadReceipt`,
+/// `Typing`, `DeliveryAck`, `RecoveryRequest`, and `Unknown` control payloads from message lists, `last_message`, and search.
 pub(crate) fn is_displayable_message_payload(plaintext_json: &str) -> bool {
     if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
         return matches!(
             payload.message_type,
             catbird_mls::payload_types::MLSMessageType::Text
                 | catbird_mls::payload_types::MLSMessageType::System
+                | catbird_mls::payload_types::MLSMessageType::AdminRoster
+                | catbird_mls::payload_types::MLSMessageType::AdminAction
         );
     }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(plaintext_json)
@@ -3136,7 +3762,10 @@ pub(crate) fn is_displayable_message_payload(plaintext_json: &str) -> bool {
             .or_else(|| val.get("type"))
             .and_then(|v| v.as_str())
     {
-        return matches!(mt, "text" | "system" | "image" | "voice");
+        return matches!(
+            mt,
+            "text" | "system" | "image" | "voice" | "event" | "adminRoster" | "adminAction"
+        );
     }
     true
 }
@@ -3337,27 +3966,27 @@ mod tests {
         }
     }
 
-    fn serve_once(listener: std::net::TcpListener) -> std::thread::JoinHandle<(String, String)> {
+    fn serve_once(
+        listener: std::net::TcpListener,
+    ) -> std::thread::JoinHandle<(String, HashMap<String, String>)> {
         use std::io::{BufRead, BufReader, Write};
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&socket);
             let mut start = String::new();
             reader.read_line(&mut start).unwrap();
-            let mut authorization = String::new();
+            let mut headers = HashMap::new();
             for line in reader.lines() {
                 let line = line.unwrap();
                 if line.is_empty() {
                     break;
                 }
-                if let Some((key, value)) = line.split_once(':')
-                    && key.eq_ignore_ascii_case("authorization")
-                {
-                    authorization = value.trim().to_owned();
+                if let Some((key, value)) = line.split_once(':') {
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
                 }
             }
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
-            (start, authorization)
+            (start, headers)
         })
     }
 
@@ -3383,11 +4012,56 @@ mod tests {
             })
             .unwrap();
         assert_eq!(response.status, 200);
-        let (start, authorization) = mock.join().unwrap();
+        let (start, headers) = mock.join().unwrap();
         assert!(start.starts_with(&format!("GET /xrpc/{method} ")));
-        assert_eq!(authorization, "Bearer fixture-service-token");
+        assert_eq!(headers["authorization"], "Bearer fixture-service-token");
         // The audience names the delivery service's entry in its DID document,
         // which is what an `rpc:` permission and the service both match on.
+        assert_eq!(
+            *auth.seen.lock().unwrap(),
+            [(format!("{LIVE_DS_DID}#atproto_mls"), method.to_owned())]
+        );
+    }
+
+    #[test]
+    fn signed_inventory_read_forwards_device_proof_with_method_bound_service_token() {
+        let method = "blue.catbird.chat.getOwnDevices";
+        let query = "actorDeviceId=11111111-1111-4111-8111-111111111111&limit=100";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let mock = serve_once(listener);
+        let auth = Arc::new(FixtureAuth {
+            seen: Mutex::new(Vec::new()),
+        });
+        let transport = DesktopTransport::new(None);
+        transport.configure_endpoints(LIVE_PDS_URL, &endpoint, LIVE_DS_DID);
+        transport.set_account_auth(Some(auth.clone()));
+        let response = transport
+            .execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{endpoint}/xrpc/{method}?{query}"),
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "catbird-chat-read".into(),
+                        value: "fixture-claim".into(),
+                    },
+                    PlatformHttpHeader {
+                        name: "catbird-chat-read-signature".into(),
+                        value: "fixture-signature".into(),
+                    },
+                ],
+                body: None,
+            })
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let (start, headers) = mock.join().unwrap();
+        assert_eq!(
+            start.trim_end(),
+            format!("GET /xrpc/{method}?{query} HTTP/1.1")
+        );
+        assert_eq!(headers["catbird-chat-read"], "fixture-claim");
+        assert_eq!(headers["catbird-chat-read-signature"], "fixture-signature");
+        assert_eq!(headers["authorization"], "Bearer fixture-service-token");
         assert_eq!(
             *auth.seen.lock().unwrap(),
             [(format!("{LIVE_DS_DID}#atproto_mls"), method.to_owned())]
@@ -3431,7 +4105,7 @@ mod tests {
                 body: None,
             })
             .unwrap();
-        assert_eq!(mock.join().unwrap().1, "");
+        assert!(!mock.join().unwrap().1.contains_key("authorization"));
     }
 
     #[test]
@@ -3531,7 +4205,7 @@ mod tests {
     fn personal_space_read_rejects_mismatched_audience() {
         let req = PlatformHttpRequest {
             method: "GET".into(),
-            url: "https://api.catbird.blue/xrpc/com.atproto.space.getRecord?space=at%3A%2F%2Fdid%3Aplc%3Aalice%2Fspace%2Fblue.catbird.labyrinth.mailbox%2Fself".into(),
+            url: "https://api.catbird.blue/xrpc/com.atproto.space.getRecord?space=at%3A%2F%2Fdid%3Aplc%3Aalice%2Fspace%2Fblue.catbird.partridge.mailbox%2Fself".into(),
             headers: vec![
                 PlatformHttpHeader {
                     name: "Authorization".into(),
@@ -3558,7 +4232,7 @@ mod tests {
     struct LiveMockState {
         repo: BTreeMap<(String, String, String), serde_json::Value>,
         heads: HashMap<String, Vec<serde_json::Value>>,
-        chat_keys: HashMap<String, Vec<serde_json::Value>>,
+        chat_keys: HashMap<String, Vec<(String, serde_json::Value)>>,
     }
 
     struct FaultableLiveTransport {
@@ -3701,8 +4375,8 @@ mod tests {
                             b["signaturePublicKey"].clone()
                         };
                         let keys = st.chat_keys.entry(self.did.clone()).or_default();
-                        if !keys.contains(&pk) {
-                            keys.push(pk.clone());
+                        if !keys.iter().any(|(_, existing)| existing == &pk) {
+                            keys.push((dev.clone(), pk.clone()));
                         }
                         Self::ok_json(serde_json::json!({
                             "device": {
@@ -3724,8 +4398,7 @@ mod tests {
                     "blue.catbird.chat.replenishKeyPackages" => {
                         Self::ok_json(serde_json::json!({ "acceptedCount": 4 }))
                     }
-                    "blue.catbird.partridge.publishEpochHead"
-                    | "blue.catbird.labyrinth.publishEpochHead" => {
+                    "blue.catbird.partridge.publishEpochHead" => {
                         let epoch = body["epoch"].clone();
                         let n = epoch["epochNumber"].as_u64();
                         let list = st.heads.entry(self.did.clone()).or_default();
@@ -3734,8 +4407,7 @@ mod tests {
                         list.sort_by_key(|e| e["epochNumber"].as_u64());
                         Self::ok_json(serde_json::json!({}))
                     }
-                    "blue.catbird.partridge.getEpochHead"
-                    | "blue.catbird.labyrinth.getEpochHead" => {
+                    "blue.catbird.partridge.getEpochHead" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let seq = q.get("epochNumber").and_then(|s| s.parse::<u64>().ok());
                         let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -3768,8 +4440,7 @@ mod tests {
                             None => Self::err_json(404, "EpochNotFound"),
                         }
                     }
-                    "blue.catbird.partridge.deleteAccountData"
-                    | "blue.catbird.labyrinth.deleteAccountData" => {
+                    "blue.catbird.partridge.deleteAccountData" => {
                         if self.delete_fault.load(Ordering::SeqCst) {
                             return Self::err_json(500, "InternalServerError");
                         }
@@ -3778,9 +4449,7 @@ mod tests {
                         Self::ok_json(serde_json::json!({}))
                     }
                     "blue.catbird.partridge.getChatDeviceKeys"
-                    | "blue.catbird.partridge.getMemberDevices"
-                    | "blue.catbird.labyrinth.getChatDeviceKeys"
-                    | "blue.catbird.labyrinth.getMemberDevices" => {
+                    | "blue.catbird.partridge.getMemberDevices" => {
                         let did = q.get("did").cloned().unwrap_or_default();
                         let items: Vec<serde_json::Value> = st
                             .chat_keys
@@ -3788,7 +4457,14 @@ mod tests {
                             .cloned()
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|k| serde_json::json!({ "signingPublicKey": k, "joinedSeq": 0 }))
+                            .map(|(dev_id, k)| {
+                                serde_json::json!({
+                                    "deviceId": dev_id,
+                                    "signingPublicKey": k,
+                                    "joinedSeq": 0,
+                                    "status": "active",
+                                })
+                            })
                             .collect();
                         Self::ok_json(serde_json::json!({ "items": items }))
                     }
@@ -3837,7 +4513,7 @@ mod tests {
         .expect("seed legacy device file");
 
         let status = mgr
-            .enable_and_enroll(did, Some(true), None)
+            .enable_and_enroll_for_test(did, Some(true), None)
             .expect("enroll should succeed when Spaces + scopes are available");
         assert!(mgr.is_opted_in(did));
         assert!(status.backup_enabled);
@@ -3902,7 +4578,7 @@ mod tests {
         let did = "did:plc:catmosnospacesuser001";
 
         let err = mgr
-            .enable_and_enroll(did, Some(false), None)
+            .enable_and_enroll_for_test(did, Some(false), None)
             .expect_err("PDS without Spaces must reject enrollment");
         assert!(err.contains("Spaces"));
         assert!(!mgr.is_opted_in(did));
@@ -3922,7 +4598,7 @@ mod tests {
             LIVE_DS_DID,
         );
 
-        mgr.enable_and_enroll(did, None, None)
+        mgr.enable_and_enroll(did, None)
             .expect("enroll should succeed");
         assert!(mgr.is_opted_in(did));
         let db_path = tmp
@@ -3965,7 +4641,7 @@ mod tests {
             LIVE_DS_DID,
         );
 
-        mgr.enable_and_enroll(did, None, None)
+        mgr.enable_and_enroll(did, None)
             .expect("enroll should succeed");
 
         let convo_id = "01900000-0000-7000-8000-0000000000aa";
@@ -4641,11 +5317,11 @@ mod attachment_locator_tests {
     use super::split_attachment_locator;
 
     const SPACE: &str =
-        "at://did:web:chat.catbird.blue/space/blue.catbird.labyrinth.conversation/abc";
+        "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
 
     #[test]
     fn legacy_and_current_attachment_spaces_use_the_same_wire_value() {
-        let current = "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/abc";
+        let current = "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/abc";
         assert_eq!(super::attachment_space(SPACE).unwrap().as_str(), current);
         assert_eq!(super::attachment_space(current).unwrap().as_str(), current);
         assert!(super::attachment_space(&format!("{SPACE}/unexpected")).is_err());
@@ -4676,6 +5352,89 @@ mod attachment_locator_tests {
         assert_eq!(
             split_attachment_locator(&format!("{SPACE}/did:plc:writer#")),
             None
+        );
+    }
+
+    #[test]
+    fn derives_caller_role_from_stored_roster_and_rejects_oversized_declared_attachment() {
+        use catbird_mls::groups::lifecycle::MemberRole;
+        let roster_json = r#"{"roster":{"did:plc:alice":{"status":"active","role":"admin"},"did:plc:bob":{"status":"active","role":"member"}}}"#;
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json(roster_json, "did:plc:alice"),
+            MemberRole::Admin
+        );
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json(roster_json, "did:plc:bob"),
+            MemberRole::Member
+        );
+        assert_eq!(
+            super::derive_caller_member_role_from_metadata_json("{}", "did:plc:alice"),
+            MemberRole::Member
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (event_tx, _) = tokio::sync::broadcast::channel(16);
+        let mgr = super::DesktopMlsManager::new(tmp.path().to_path_buf(), event_tx);
+        let err = mgr
+            .download_conversation_attachment(
+                "did:plc:alice",
+                &format!(
+                    "{}|did:plc:writer|bafkreicid",
+                    "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/abc"
+                ),
+                &[0x11; 32],
+                &[0x22; 12],
+                &"aa".repeat(32),
+                Some(20 * 1024 * 1024),
+            )
+            .expect_err("declared size above 15 MiB must fail before network I/O");
+        assert!(err.contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn desktop_member_roles_read_verified_stored_roster_not_hardcoded_member() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let alice = "did:plc:catmosrolealice000001";
+        let bob = "did:plc:catmosrolebob00000002";
+        let carol = "did:plc:catmosrolecarol000003";
+        mgr.enable_and_enroll_for_test(alice, Some(true), None)
+            .expect("enroll alice");
+
+        let cid = "6b84df18-d3cc-4e62-9e95-ac6b11798810";
+        let client = mgr.open_or_get_client(alice).expect("open alice client");
+        let verified_roster = serde_json::json!({
+            alice: { "role": "admin", "status": "active" },
+            bob: { "role": "member", "status": "active" },
+            carol: { "role": "admin", "status": "pending" },
+        });
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls::client::chat_wire::conversation_roster_key(cid),
+                    &verified_roster.to_string(),
+                    1_700_000_000_000,
+                )
+            })
+            .expect("write verified roster");
+
+        let members_with_roles = mgr
+            .attach_verified_member_roles(
+                alice,
+                &cid.to_uppercase(),
+                vec![alice.to_string(), bob.to_string(), carol.to_string()],
+            )
+            .expect("attach verified roles");
+
+        assert_eq!(
+            members_with_roles,
+            vec![
+                (alice.to_string(), "admin".to_string()),
+                (bob.to_string(), "member".to_string()),
+                (carol.to_string(), "member".to_string()),
+            ],
+            "active admin must be reported as admin; active member and pending admin must fail closed to member"
         );
     }
 }

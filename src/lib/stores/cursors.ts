@@ -12,7 +12,7 @@ import { auth } from './auth';
  */
 
 const CURSOR_PREFIX = 'catbird_ws_cursor';
-const CLEAN_STORAGE_SUFFIX = '-clean-v2-openmls-v09';
+const CLEAN_STORAGE_SUFFIX = '-clean-v3-pq0010';
 const SS_ACTIVE_DID = 'catbird_mls_active_did';
 
 /** True when running inside Tauri desktop shell. */

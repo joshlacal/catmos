@@ -95,6 +95,7 @@ fn demo_text(
         audio: None,
         audio_attachment: None,
         embed: None,
+        reaction: None,
         reactions: HashMap::new(),
     }
 }
@@ -540,6 +541,7 @@ impl DemoConfig {
                         audio: None,
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                     Message {
@@ -558,6 +560,7 @@ impl DemoConfig {
                         audio: None,
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                     Message {
@@ -582,6 +585,7 @@ impl DemoConfig {
                                 "description": "End-to-end encrypted group messaging built on AT Protocol and MLS."
                             }
                         })),
+                        reaction: None,
                         reactions,
                     },
                     Message {
@@ -599,6 +603,7 @@ impl DemoConfig {
                         audio: None,
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                     Message {
@@ -616,6 +621,7 @@ impl DemoConfig {
                         audio: None,
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                     Message {
@@ -647,6 +653,7 @@ impl DemoConfig {
                         }),
                         audio_attachment: None,
                         embed: None,
+                        reaction: None,
                         reactions: HashMap::new(),
                     },
                 ],
