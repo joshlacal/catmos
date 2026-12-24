@@ -19,22 +19,17 @@ import {
 	__setWorkerFactoryForTests,
 	advanceReadState,
 	approveLabyrinthSiblingDevice,
-	clearCircleAclTombstone,
 	completeLabyrinthOtcPairing,
 	fetchAndDecryptBlob,
-	getCircleOwnerState,
 	getConversations,
 	getOrCreateBrowserDeviceId,
 	getOrCreateMlsDbKey,
 	getReadState,
 	initWasm,
 	isLabyrinthDevicePendingApproval,
-	listCircleOwnerStates,
 	listReadStates,
 	listRegisteredLabyrinthDevices,
-	mergeCircleOwnerState,
 	persistBrowserAuth,
-	putCircleOwnerState,
 	readBrowserAuth,
 	readBrowserDeviceId,
 	respondLiveLabyrinthOtcPairing,
@@ -141,7 +136,7 @@ function createFakeOpfsPool(initialSlots: Record<string, string>) {
 	return { rootDir, sahPoolSlots };
 }
 
-describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachments, leave error surfacing, live OTC/backfill, readState & circleOwnerState', () => {
+describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachments, leave error surfacing, live OTC/backfill & readState', () => {
 	let fakeLocalStorage: MemoryStorage;
 	let fakeSessionStorage: MemoryStorage;
 
@@ -537,7 +532,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		);
 	});
 
-	it('wires live Labyrinth pending_approval, sibling approval, 2-device D-4 OTC ceremony, history re-index, readState, and circleOwnerState', async () => {
+	it('wires live Labyrinth pending_approval, sibling approval, 2-device D-4 OTC ceremony, history re-index, and readState', async () => {
 		const did = 'did:plc:labyrinthstage2';
 		const didHash = await accountDidHashHex(did);
 		setMlsOptedInForDid(did, true, fakeLocalStorage);
@@ -547,14 +542,6 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		await getOrCreateMlsDbKey(did);
 
 		let readSeq = 0;
-		const circles = new Map<string, {
-			circle_id: string;
-			name: string;
-			description?: string | null;
-			member_dids: string[];
-			acl_tombstone_dids?: string[];
-			updated_at: string;
-		}>();
 		const callLog: string[] = [];
 
 		__setWorkerFactoryForTests(() => ({
@@ -616,61 +603,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 					return { conversation_id: convoId, last_read_seq: readSeq };
 				},
 				listReadStates: async () =>
-					readSeq > 0 ? [{ conversation_id: 'convo-1', last_read_seq: readSeq }] : [],
-				getCircleOwnerState: async (circleId: string) => circles.get(circleId) ?? null,
-				putCircleOwnerState: async (state: {
-					circle_id: string;
-					name: string;
-					description?: string | null;
-					member_dids: string[];
-					acl_tombstone_dids?: string[];
-					updated_at: string;
-				}) => {
-					circles.set(state.circle_id, { ...state });
-					return 'bafyreicircle001';
-				},
-				mergeCircleOwnerState: async (update: {
-					circle_id: string;
-					name?: string | null;
-					add_member_dids?: string[];
-					remove_member_dids?: string[];
-				}) => {
-					const existing = circles.get(update.circle_id) ?? {
-						circle_id: update.circle_id,
-						name: update.name ?? 'Untitled',
-						member_dids: [],
-						acl_tombstone_dids: [],
-						updated_at: '2026-11-14T12:00:00Z'
-					};
-					const members = new Set(existing.member_dids);
-					const tombstones = new Set(existing.acl_tombstone_dids ?? []);
-					for (const addDid of update.add_member_dids ?? []) {
-						if (!tombstones.has(addDid)) members.add(addDid);
-					}
-					for (const remDid of update.remove_member_dids ?? []) {
-						members.delete(remDid);
-						tombstones.add(remDid);
-					}
-					const next = {
-						...existing,
-						name: update.name ?? existing.name,
-						member_dids: Array.from(members),
-						acl_tombstone_dids: Array.from(tombstones),
-						updated_at: '2026-11-14T12:05:00Z'
-					};
-					circles.set(update.circle_id, next);
-					return next;
-				},
-				clearCircleAclTombstone: async (circleId: string, memberDid: string) => {
-					const cur = circles.get(circleId)!;
-					const next = {
-						...cur,
-						acl_tombstone_dids: (cur.acl_tombstone_dids ?? []).filter((d) => d !== memberDid)
-					};
-					circles.set(circleId, next);
-					return next;
-				},
-				listCircleOwnerStates: async () => Array.from(circles.values())
+					readSeq > 0 ? [{ conversation_id: 'convo-1', last_read_seq: readSeq }] : []
 			} as unknown as Remote<WorkerApi>,
 			rawWorker: { terminate() {} }
 		}));
@@ -706,25 +639,6 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		assert.equal((await advanceReadState(did, 'convo-1', 5)).last_read_seq, 12);
 		assert.equal((await listReadStates(did)).length, 1);
 
-		const cid = await putCircleOwnerState(did, {
-			circle_id: 'circle-friends',
-			name: 'Close Friends',
-			member_dids: ['did:plc:bob'],
-			acl_tombstone_dids: [],
-			updated_at: '2026-11-14T12:00:00Z'
-		});
-		assert.equal(cid, 'bafyreicircle001');
-		const merged = await mergeCircleOwnerState(did, {
-			circle_id: 'circle-friends',
-			add_member_dids: ['did:plc:carol'],
-			remove_member_dids: ['did:plc:bob']
-		});
-		assert.deepEqual(merged.member_dids, ['did:plc:carol']);
-		assert.deepEqual(merged.acl_tombstone_dids, ['did:plc:bob']);
-		const cleared = await clearCircleAclTombstone(did, 'circle-friends', 'did:plc:bob');
-		assert.deepEqual(cleared.acl_tombstone_dids, []);
-		assert.equal((await getCircleOwnerState(did, 'circle-friends'))?.name, 'Close Friends');
-		assert.equal((await listCircleOwnerStates(did)).length, 1);
 		assert.deepEqual(callLog, [
 			`approve:${siblingDeviceId}`,
 			'startOtc:654321',

@@ -2074,26 +2074,6 @@ const api = {
 		await wasmReady;
 		return plain(await requireUnified().listReadStates());
 	},
-	getCircleOwnerState: async (circleId: string) => {
-		await wasmReady;
-		return plain(await requireUnified().getCircleOwnerState(circleId));
-	},
-	putCircleOwnerState: async (stateDto: unknown, swapRecordCid?: string | null) => {
-		await wasmReady;
-		return requireUnified().putCircleOwnerState(stateDto, swapRecordCid ?? null);
-	},
-	mergeCircleOwnerState: async (update: unknown) => {
-		await wasmReady;
-		return plain(await requireUnified().mergeCircleOwnerState(update));
-	},
-	clearCircleAclTombstone: async (circleId: string, memberDid: string) => {
-		await wasmReady;
-		return plain(await requireUnified().clearCircleAclTombstone(circleId, memberDid));
-	},
-	listCircleOwnerStates: async () => {
-		await wasmReady;
-		return plain(await requireUnified().listCircleOwnerStates());
-	},
 	listDirectRequests: async (consentFilter?: string | null) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
