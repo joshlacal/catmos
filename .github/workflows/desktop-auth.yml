@@ -4,11 +4,18 @@ name: Desktop sign-in
 # auth module in against Petrel's Swift OAuth example server and client
 # assertion backend (CAB), run locally in the job. The sign-in test fails
 # rather than skips here (PETREL_E2E_REQUIRED=1).
+#
+# The job runs twice. The `pinned` leg uses the sibling commits recorded in
+# scripts/qualified-inputs.json and is the merge gate. The `heads` leg uses each
+# sibling's current `main`, so a sibling change that breaks this backend shows up
+# before the pins move. The `heads` leg also runs every day.
 
 'on':
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '37 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -19,18 +26,19 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Sibling checkouts the backend builds against (src-tauri/Cargo.toml path
-  # dependencies). Move these together when a dependency changes.
-  PETREL_REF: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
-  PETREL_CATBIRD_REF: e329c626f176a58935f67c559a2718c13e9e3de2
-  CATBIRD_MLS_REF: 1e20815ea71e93a08d5787083e06a941cb63af9c
-  CATBIRD_ATPROTO_REF: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
-  LABYRINTH_REF: 156e1a4de47a4d12f72436f71abb08dc8cb76061
+  # The sibling commits (PETREL_REF and the rest) are not written here. The
+  # `Resolve sibling commits` step loads them from scripts/qualified-inputs.json.
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
   rust:
-    name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers
+    # The pinned leg keeps the name it had before the matrix existed.
+    name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers${{ matrix.siblings == 'heads' && ' (sibling main heads)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # A scheduled run exists for the heads leg only.
+        siblings: ${{ fromJSON(github.event_name == 'schedule' && '["heads"]' || '["pinned", "heads"]') }}
     runs-on: ubuntu-24.04
     container: swift:6.4.2-jammy@sha256:c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4
     timeout-minutes: 90
@@ -71,6 +79,10 @@ jobs:
         with:
           path: catmos
           persist-credentials: false
+      - name: Resolve sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh '${{ matrix.siblings }}' >> "$GITHUB_ENV"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
@@ -117,21 +129,33 @@ jobs:
             catmos/src-tauri/target
           key: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
           restore-keys: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
+      - name: Decide whether Cargo.lock is enforced
+        # The pinned leg always builds with --locked. Cargo.lock is resolved
+        # against the pinned siblings, so the heads leg drops --locked, with a
+        # warning, when a sibling's dependencies have moved since the pins.
+        working-directory: catmos/src-tauri
+        run: |
+          if [ '${{ matrix.siblings }}' = pinned ] || cargo metadata --locked --format-version 1 > /dev/null; then
+            echo 'CARGO_LOCKED=--locked' >> "$GITHUB_ENV"
+          else
+            echo '::warning::src-tauri/Cargo.lock no longer matches the sibling main heads; this leg resolves dependencies afresh.'
+            echo 'CARGO_LOCKED=' >> "$GITHUB_ENV"
+          fi
       - name: Check formatting
         working-directory: catmos/src-tauri
         run: cargo fmt --check
       - name: Check clippy lints
         working-directory: catmos/src-tauri
-        run: cargo clippy --locked --lib --tests -- -D warnings
+        run: cargo clippy $CARGO_LOCKED --all-targets -- -D warnings
       - name: Run the backend tests, including desktop sign-in
         working-directory: catmos/src-tauri
-        run: cargo test --locked --lib
+        run: cargo test $CARGO_LOCKED --all-targets
       - name: Confirm the sign-in test ran
         # The test reports "skipped" instead of failing when the servers are
         # missing; PETREL_E2E_REQUIRED turns that into a failure, and this
         # step checks the test name ran at all.
         working-directory: catmos/src-tauri
         run: |
-          cargo test --locked --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
+          cargo test $CARGO_LOCKED --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
           grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' sign-in.log
           ! grep -q '^skipped' sign-in.log
