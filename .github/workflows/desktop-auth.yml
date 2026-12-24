@@ -48,12 +48,13 @@ jobs:
       GIT_HTTP_LOW_SPEED_TIME: '60'
     steps:
       - name: Install system dependencies
-        # Pure-Rust catmos-desktop-core needs zero WebKitGTK / GTK3 / libsoup /
-        # appindicator / libsecret headers; only C/CMake/OpenSSL + Python 3.
+        # catmos-desktop-core itself needs only C/CMake/OpenSSL + Python 3;
+        # libsecret and GLib headers are for Petrel's Swift test servers.
         run: |
           for attempt in 1 2 3 4 5 6; do
             if apt-get update && apt-get install -y --no-install-recommends \
-                build-essential cmake curl git pkg-config libssl-dev python3; then
+                build-essential cmake curl git pkg-config libssl-dev python3 \
+                libsecret-1-dev libglib2.0-dev; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 15))s"
