@@ -5,6 +5,7 @@ pub mod chat_header;
 pub use chat_header as header;
 pub mod composer;
 pub mod media_cache;
+pub mod mentions;
 pub mod message_bubble;
 pub mod message_list;
 pub mod sidebar;
@@ -16,6 +17,10 @@ pub use media_cache::{
     format_date_separator, format_date_separator_iso, format_duration_ms, format_sidebar_time,
     open_https_url, parse_bluesky_post_ref, render_avatar_badge, validate_avatar_url,
     validate_https_url,
+};
+pub use mentions::{
+    ActiveMention, MentionCandidate, apply_mention_replacement, build_local_mention_candidates,
+    detect_active_mention, filter_and_rank_mentions, format_mention_insertion,
 };
 pub use message_bubble::{
     ClusterPosition, LightboxImage, LinkEmbedData, MessageBubble, MessageBubbleView,

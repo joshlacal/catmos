@@ -4,6 +4,7 @@
 //! alt-text (file picker / drag-and-drop / clipboard paste), and inline `VoiceRecorder`
 //! bar with live 50 ms RMS waveform + elapsed timer + raw Ogg/Opus `send_voice`.
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,12 +14,13 @@ use catmos_desktop_core::media::{
     IMAGE_PLAINTEXT_MAX_BYTES, PreparedImage, decode_image_to_bgra, prepare_outbound_image,
 };
 use gpui::{
-    App, AppContext, BoxShadow, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, PathPromptOptions, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, point,
+    AnyElement, App, AppContext, BoxShadow, Context, Entity, ExternalPaths, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement,
+    PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, Task, Window, deferred, div, img, point,
     prelude::FluentBuilder as _, px,
 };
-use gpui_kit::base::input::InputEvent;
+use gpui_kit::base::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 
 use crate::assets::{CatmosIcon, catmos_icon};
@@ -28,12 +30,21 @@ use crate::runtime;
 use crate::state::conversations::extract_message_preview;
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
-use crate::views::chat::media_cache::{bgra_frame_to_render_image, format_duration_ms, with_alpha};
+use crate::views::chat::media_cache::{
+    ChatImageCache, bgra_frame_to_render_image, format_duration_ms, render_avatar_badge,
+    validate_avatar_url, with_alpha,
+};
+use crate::views::chat::mentions::{
+    MentionCandidate, build_local_mention_candidates, detect_active_mention,
+    filter_and_rank_mentions, format_mention_insertion,
+};
 use crate::views::chat::message_bubble::format_reply_payload;
 
 const TYPING_PULSE_INTERVAL: Duration = Duration::from_millis(3_500);
 const TYPING_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RMS_HISTORY_BARS: usize = 48;
+/// Maximum visible height of the floating `@mention` list (~5 compact rows, scrollable).
+const MENTION_POPUP_MAX_HEIGHT_PX: f32 = 236.0;
 
 /// Staged outbound image ready for encrypted upload via `DesktopEngine::send_image`.
 #[derive(Clone)]
@@ -66,6 +77,14 @@ pub struct ComposerView {
     voice_elapsed_ms: u64,
     voice_encoding: bool,
     _voice_poll_task: Option<Task<()>>,
+    mention_span: Option<Range<usize>>,
+    mention_query: String,
+    mention_suggestions: Vec<MentionCandidate>,
+    mention_selected_index: usize,
+    mention_dismissed_token: Option<(usize, String)>,
+    mention_scroll_handle: ScrollHandle,
+    last_observed_cursor: usize,
+    last_observed_selection: Range<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -82,17 +101,37 @@ impl ComposerView {
 
         let stores = AppStores::global(cx).clone();
         let convos_sub = cx.observe_in(&stores.conversations, window, |this, _, window, cx| {
+            let prev = this.active_conversation_id.clone();
             this.sync_active_conversation(window, cx);
+            if this.active_conversation_id == prev {
+                this.refresh_mention_suggestions(cx);
+            }
         });
         let msgs_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
         let quarantine_sub = cx.observe(&stores.quarantine, |this, _, cx| {
             if this.is_disabled(cx) {
                 this.stop_typing_immediately(cx);
                 this.cancel_voice_recording(cx);
+                this.clear_mention_state(true);
             }
             cx.notify();
         });
-        let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let profiles_sub = cx.observe(&stores.profiles, |this, _, cx| {
+            this.refresh_mention_suggestions(cx);
+            cx.notify();
+        });
+        let auth_sub = cx.observe(&stores.auth, |this, _, cx| {
+            this.refresh_mention_suggestions(cx);
+            cx.notify();
+        });
+        let input_observe_sub = cx.observe(&input_state, |this, state, cx| {
+            let s = state.read(cx);
+            let cursor = s.cursor();
+            let selection = s.selected_range();
+            if cursor != this.last_observed_cursor || selection != this.last_observed_selection {
+                this.refresh_mention_suggestions(cx);
+            }
+        });
 
         let input_sub = cx.subscribe_in(
             &input_state,
@@ -101,7 +140,20 @@ impl ComposerView {
                 InputEvent::Change => {
                     this.handle_text_changed(cx);
                 }
-                InputEvent::PressEnter { shift: false, .. } => {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: false,
+                } => {
+                    if this.is_mention_popup_open() {
+                        this.accept_selected_mention(window, cx);
+                    } else {
+                        this.send_current(window, cx);
+                    }
+                }
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: true,
+                } => {
                     this.send_current(window, cx);
                 }
                 InputEvent::PressEnter { shift: true, .. } => {}
@@ -110,6 +162,9 @@ impl ComposerView {
                 }
                 InputEvent::Blur => {
                     this.stop_typing_immediately(cx);
+                    if this.clear_mention_state(false) {
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -148,11 +203,21 @@ impl ComposerView {
             voice_elapsed_ms: 0,
             voice_encoding: false,
             _voice_poll_task: None,
+            mention_span: None,
+            mention_query: String::new(),
+            mention_suggestions: Vec::new(),
+            mention_selected_index: 0,
+            mention_dismissed_token: None,
+            mention_scroll_handle: ScrollHandle::new(),
+            last_observed_cursor: 0,
+            last_observed_selection: 0..0,
             _subscriptions: vec![
                 convos_sub,
                 msgs_sub,
                 quarantine_sub,
                 profiles_sub,
+                auth_sub,
+                input_observe_sub,
                 input_sub,
                 release_in_sub,
                 release_app_sub,
@@ -166,11 +231,387 @@ impl ComposerView {
         self.input_state.read(cx).value().to_string()
     }
 
+    pub fn cursor_offset(&self, cx: &App) -> usize {
+        self.input_state.read(cx).cursor()
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input_state.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
     pub fn set_text(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input_state.update(cx, |state, cx| {
             state.set_value(value, window, cx);
         });
         self.handle_text_changed(cx);
+    }
+
+    /// Sets composer text and positions the collapsed cursor at `cursor_byte` (UTF-8 byte offset),
+    /// refreshing draft persistence, typing signals, and local `@mention` suggestions.
+    pub fn set_text_and_cursor(
+        &mut self,
+        value: &str,
+        cursor_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = cursor_byte.min(value.len());
+        self.input_state.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.set_selected_range(clamped..clamped, cx);
+        });
+        self.handle_text_changed(cx);
+    }
+
+    pub fn is_mention_popup_open(&self) -> bool {
+        self.mention_span.is_some() && !self.mention_suggestions.is_empty()
+    }
+
+    pub fn mention_suggestions(&self) -> &[MentionCandidate] {
+        &self.mention_suggestions
+    }
+
+    pub fn mention_selected_index(&self) -> usize {
+        self.mention_selected_index
+    }
+
+    pub fn mention_span(&self) -> Option<Range<usize>> {
+        self.mention_span.clone()
+    }
+
+    fn clear_mention_state(&mut self, reset_dismissal: bool) -> bool {
+        let was_open = self.is_mention_popup_open() || self.mention_span.is_some();
+        self.mention_span = None;
+        self.mention_query.clear();
+        self.mention_suggestions.clear();
+        self.mention_selected_index = 0;
+        if reset_dismissal {
+            self.mention_dismissed_token = None;
+        }
+        was_open
+    }
+
+    /// Recomputes local `@mention` suggestions from the active conversation's
+    /// local member roster and cached profiles (STRICT PRIVACY: 100% local, zero network calls).
+    fn refresh_mention_suggestions(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor, selection) = {
+            let input = self.input_state.read(cx);
+            (input.value(), input.cursor(), input.selected_range())
+        };
+        self.last_observed_cursor = cursor;
+        self.last_observed_selection = selection.clone();
+
+        if self.is_disabled(cx) || self.voice_recorder.is_some() || self.voice_encoding {
+            if self.clear_mention_state(true) {
+                cx.notify();
+            }
+            return;
+        }
+
+        // Only show type-ahead suggestions for a collapsed caret (not a non-empty text selection).
+        if selection.start != selection.end {
+            if self.clear_mention_state(true) {
+                cx.notify();
+            }
+            return;
+        }
+
+        let Some(active) = detect_active_mention(text.as_ref(), cursor) else {
+            if self.clear_mention_state(true) {
+                cx.notify();
+            }
+            return;
+        };
+
+        if self
+            .mention_dismissed_token
+            .as_ref()
+            .is_some_and(|(start, query)| *start == active.range.start && *query == active.query)
+        {
+            if self.clear_mention_state(false) {
+                cx.notify();
+            }
+            return;
+        }
+        self.mention_dismissed_token = None;
+
+        let stores = AppStores::global(cx).clone();
+        let convos = stores.conversations.read(cx);
+        let Some(convo) = convos
+            .selected()
+            .filter(|c| self.active_conversation_id.as_deref() == Some(c.id.as_str()))
+        else {
+            if self.clear_mention_state(true) {
+                cx.notify();
+            }
+            return;
+        };
+
+        let own_did = stores.auth.read(cx).current_did();
+        let profiles = stores.profiles.read(cx);
+        let candidates = build_local_mention_candidates(&convo.members, own_did, profiles);
+        let suggestions = filter_and_rank_mentions(&candidates, &active.query);
+
+        if suggestions.is_empty() {
+            if self.clear_mention_state(false) {
+                cx.notify();
+            }
+            return;
+        }
+
+        let query_changed =
+            self.mention_query != active.query || self.mention_span.as_ref() != Some(&active.range);
+        self.mention_span = Some(active.range);
+        self.mention_query = active.query;
+        self.mention_suggestions = suggestions;
+        if query_changed || self.mention_selected_index >= self.mention_suggestions.len() {
+            self.mention_selected_index = 0;
+        }
+        self.mention_scroll_handle
+            .scroll_to_item(self.mention_selected_index);
+        cx.notify();
+    }
+
+    pub fn move_mention_selection_up(&mut self, cx: &mut Context<Self>) {
+        let len = self.mention_suggestions.len();
+        if len == 0 {
+            return;
+        }
+        self.mention_selected_index = (self.mention_selected_index + len - 1) % len;
+        self.mention_scroll_handle
+            .scroll_to_item(self.mention_selected_index);
+        cx.notify();
+    }
+
+    pub fn move_mention_selection_down(&mut self, cx: &mut Context<Self>) {
+        let len = self.mention_suggestions.len();
+        if len == 0 {
+            return;
+        }
+        self.mention_selected_index = (self.mention_selected_index + 1) % len;
+        self.mention_scroll_handle
+            .scroll_to_item(self.mention_selected_index);
+        cx.notify();
+    }
+
+    pub fn dismiss_mentions(&mut self, cx: &mut Context<Self>) {
+        if let Some(span) = self.mention_span.as_ref() {
+            self.mention_dismissed_token = Some((span.start, self.mention_query.clone()));
+        }
+        if self.clear_mention_state(false) {
+            cx.notify();
+        }
+    }
+
+    pub fn accept_selected_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.accept_mention_at(self.mention_selected_index, window, cx)
+    }
+
+    /// Replaces the active `@query` span with `@<handle> `, preserves trailing text,
+    /// keeps focus in the textarea with the cursor right after the inserted space,
+    /// and dismisses the mention popup.
+    pub fn accept_mention_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(span) = self.mention_span.clone() else {
+            return false;
+        };
+        let Some(candidate) = self.mention_suggestions.get(index).cloned() else {
+            return false;
+        };
+
+        let inserted = format_mention_insertion(&candidate.handle);
+        self.clear_mention_state(true);
+
+        self.input_state.update(cx, |state, cx| {
+            state.set_selected_range(span.start..span.end, cx);
+            state.replace(inserted, window, cx);
+            state.focus(window, cx);
+        });
+        self.handle_text_changed(cx);
+        true
+    }
+
+    fn handle_mention_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_mention_popup_open() {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if mods.control || mods.platform || mods.alt {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "up" if !mods.shift => {
+                cx.stop_propagation();
+                self.move_mention_selection_up(cx);
+            }
+            "down" if !mods.shift => {
+                cx.stop_propagation();
+                self.move_mention_selection_down(cx);
+            }
+            "enter" if !mods.shift => {
+                cx.stop_propagation();
+                self.accept_selected_mention(window, cx);
+            }
+            "tab" if !mods.shift => {
+                cx.stop_propagation();
+                self.accept_selected_mention(window, cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.dismiss_mentions(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_mention_popup(
+        &self,
+        theme: &CatbirdTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.is_mention_popup_open() {
+            return None;
+        }
+        let c = theme.colors;
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let active_bg = theme.active_row_glass();
+        let selected_idx = self
+            .mention_selected_index
+            .min(self.mention_suggestions.len().saturating_sub(1));
+        let avatar_cache = ChatImageCache::try_global(cx).cloned();
+
+        let mut list = div()
+            .id("composer-mention-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(theme.space_1())
+            .max_h(px(MENTION_POPUP_MAX_HEIGHT_PX))
+            .overflow_y_scroll()
+            .track_scroll(&self.mention_scroll_handle);
+
+        for (idx, candidate) in self.mention_suggestions.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let primary_label = candidate.primary_label();
+            let handle_label = format!("@{}", candidate.handle);
+            let avatar_img = avatar_cache.as_ref().and_then(|cache| {
+                candidate.avatar_url.as_deref().and_then(|raw| {
+                    cache
+                        .get_avatar(raw)
+                        .or_else(|| validate_avatar_url(raw).and_then(|k| cache.get_avatar(&k)))
+                })
+            });
+
+            let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0));
+            if let Some(display_name) = candidate.display_name.as_ref() {
+                text_col = text_col
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(theme.font_size_body())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child(display_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(theme.font_size_caption())
+                            .text_color(if is_selected {
+                                c.accent_text
+                            } else {
+                                c.text_secondary
+                            })
+                            .child(handle_label),
+                    );
+            } else {
+                text_col = text_col.child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(theme.font_size_body())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.text_primary)
+                        .child(handle_label),
+                );
+            }
+
+            let row = div()
+                .id(SharedString::from(format!("composer-mention-row-{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(theme.space_2())
+                .px(theme.space_2())
+                .py(px(6.0))
+                .rounded_xl()
+                .cursor_pointer()
+                .when(is_selected, |el| el.bg(active_bg))
+                .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.accept_mention_at(idx, window, cx);
+                    }),
+                )
+                .child(render_avatar_badge(
+                    avatar_img,
+                    &primary_label,
+                    &candidate.did,
+                    28.0,
+                    theme,
+                ))
+                .child(text_col);
+
+            list = list.child(row);
+        }
+
+        Some(
+            deferred(
+                div()
+                    .id("composer-mention-popup")
+                    .absolute()
+                    .left(theme.space_4())
+                    .right(theme.space_4())
+                    .bottom_full()
+                    .mb(theme.space_1())
+                    .max_w(px(380.0))
+                    .rounded_2xl()
+                    .overflow_hidden()
+                    .bg(theme.modal_surface_bg())
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
+                    .child(list),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     pub fn set_alt_text(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,6 +685,7 @@ impl ComposerView {
 
         self.clear_staged_image(window, cx);
         self.cancel_voice_recording(cx);
+        self.clear_mention_state(true);
         self.error = None;
         self.active_conversation_id = next_cid.clone();
 
@@ -263,6 +705,11 @@ impl ComposerView {
             state.set_placeholder(placeholder, window, cx);
             state.set_value(restored, window, cx);
         });
+        {
+            let input = self.input_state.read(cx);
+            self.last_observed_cursor = input.cursor();
+            self.last_observed_selection = input.selected_range();
+        }
         cx.notify();
     }
 
@@ -294,6 +741,7 @@ impl ComposerView {
         prefs.update(cx, |p, cx| p.save_draft(&cid, draft_val, cx));
 
         if self.is_disabled(cx) {
+            self.clear_mention_state(true);
             return;
         }
 
@@ -303,6 +751,7 @@ impl ComposerView {
             self.emit_typing_throttled(&cid, cx);
             self.schedule_typing_idle_stop(cid, cx);
         }
+        self.refresh_mention_suggestions(cx);
         cx.notify();
     }
 
@@ -526,6 +975,7 @@ impl ComposerView {
         }
 
         self.error = None;
+        self.clear_mention_state(true);
         self.stop_typing_immediately(cx);
 
         let stores = AppStores::global(cx).clone();
@@ -668,6 +1118,7 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) {
         self.clear_staged_image(window, cx);
+        self.clear_mention_state(true);
         self.stop_typing_immediately(cx);
         self.error = None;
         self.voice_rms_bars.clear();
@@ -807,7 +1258,7 @@ impl Render for ComposerView {
         let hover_bg = theme.hover_surface();
         let pill_bg = theme.floating_pill_bg();
 
-        let stores = AppStores::global(cx);
+        let stores = AppStores::global(cx).clone();
         let disabled = self.is_disabled(cx);
         let quarantined = self.is_quarantined(cx);
         let reply_target = self
@@ -823,16 +1274,57 @@ impl Render for ComposerView {
 
         let mut root = div()
             .id("composer-root")
+            .relative()
             .flex()
             .flex_col()
             .gap(theme.space_2())
             .w_full()
             .bg(theme.chat_canvas_bg())
             .font_family(theme.primary_font_family())
+            .capture_action(cx.listener(|this, _: &MoveUp, _window, cx| {
+                if this.is_mention_popup_open() {
+                    this.move_mention_selection_up(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _window, cx| {
+                if this.is_mention_popup_open() {
+                    this.move_mention_selection_down(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if this.is_mention_popup_open() && !action.shift && !action.secondary {
+                    this.accept_selected_mention(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.is_mention_popup_open() {
+                    this.accept_selected_mention(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _window, cx| {
+                if this.is_mention_popup_open() {
+                    this.dismiss_mentions(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(Self::handle_mention_key_down))
             .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| style.bg(c.accent_soft))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_drop(paths, window, cx);
             }));
+
+        if !disabled
+            && !quarantined
+            && self.voice_recorder.is_none()
+            && !self.voice_encoding
+            && let Some(popup) = self.render_mention_popup(&theme, cx)
+        {
+            root = root.child(popup);
+        }
 
         // Inline error notice
         if let Some(err) = self.error.clone() {
@@ -1579,5 +2071,270 @@ mod tests {
             assert!(composer.read(cx).is_disabled(cx));
         });
         visual_cx.refresh().unwrap();
+    }
+
+    fn test_profile(
+        did: &str,
+        handle: &str,
+        display_name: Option<&str>,
+    ) -> catmos_desktop_core::ProfileView {
+        catmos_desktop_core::ProfileView {
+            did: did.to_string(),
+            handle: handle.to_string(),
+            display_name: display_name.map(ToOwned::to_owned),
+            avatar: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn composer_local_mentions_keyboard_navigation_acceptance_and_privacy(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::theme::{AccentPalette, ThemeScheme};
+
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let self_did = "did:plc:self00000000000000000000";
+        let alice_did = "did:plc:alice0000000000000000000";
+        let malice_did = "did:plc:malice000000000000000000";
+        let bob_did = "did:plc:bob000000000000000000000";
+        let carol_did = "did:plc:carol0000000000000000000";
+        let dave_did = "did:plc:dave00000000000000000000";
+        let erin_did = "did:plc:erin00000000000000000000";
+        let empty_did = "did:plc:empty0000000000000000000";
+        let raw_did = "did:plc:rawdid000000000000000000";
+        let uncached_did = "did:plc:uncached0000000000000000";
+        let outsider_did = "did:plc:outsider0000000000000000";
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.auth.update(cx, |a, cx| {
+                a.set_user(
+                    AuthResponse {
+                        did: self_did.to_string(),
+                        handle: "self.bsky.social".to_string(),
+                        display_name: Some("Self".to_string()),
+                        avatar: None,
+                        granted_scopes: vec![],
+                    },
+                    cx,
+                );
+            });
+            stores.prefs.update(cx, |p, cx| {
+                p.set_active_did(Some(self_did.to_string()), cx);
+            });
+            stores.profiles.update(cx, |p, cx| {
+                p.upsert_many(
+                    vec![
+                        test_profile(self_did, "self.bsky.social", Some("Self")),
+                        test_profile(alice_did, "alice.bsky.social", Some("Alice")),
+                        test_profile(malice_did, "malice.bsky.social", Some("Malice")),
+                        test_profile(bob_did, "bob.bsky.social", Some("Bob")),
+                        test_profile(carol_did, "carol.bsky.social", Some("Carol")),
+                        test_profile(dave_did, "dave.bsky.social", Some("Dave")),
+                        test_profile(erin_did, "erin.bsky.social", None),
+                        test_profile(empty_did, "", Some("Empty Handle")),
+                        test_profile(raw_did, raw_did, Some("Unresolved")),
+                        test_profile(outsider_did, "outsider.bsky.social", Some("Outsider")),
+                    ],
+                    cx,
+                );
+            });
+
+            let mut c1 = convo("c1", "Encrypted Group");
+            c1.is_group = true;
+            c1.members = vec![
+                self_did.to_string(),
+                alice_did.to_string(),
+                malice_did.to_string(),
+                bob_did.to_string(),
+                carol_did.to_string(),
+                dave_did.to_string(),
+                erin_did.to_string(),
+                empty_did.to_string(),
+                raw_did.to_string(),
+                uncached_did.to_string(),
+            ];
+            let mut c2 = convo("c2", "Other DM");
+            c2.members = vec![self_did.to_string(), outsider_did.to_string()];
+
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(vec![c1, c2], cx);
+                c.select(Some("c1".to_string()), cx);
+            });
+            stores
+        });
+
+        let (composer, visual_cx) = cx.add_window_view(ComposerView::new);
+        visual_cx.refresh().unwrap();
+
+        // 1. Bare `@` shows all 6 eligible local members (never self, outsider, empty/raw/uncached).
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("@", 1, window, cx);
+            });
+            let view = composer.read(cx);
+            assert!(view.is_mention_popup_open());
+            let handles: Vec<&str> = view
+                .mention_suggestions()
+                .iter()
+                .map(|m| m.handle.as_str())
+                .collect();
+            assert_eq!(handles.len(), 6);
+            assert!(!handles.contains(&"self.bsky.social"));
+            assert!(!handles.contains(&"outsider.bsky.social"));
+            assert!(handles.contains(&"alice.bsky.social"));
+            assert!(handles.contains(&"erin.bsky.social"));
+        });
+        // Render scrollable popup (>5 rows) across all 3 theme schemes.
+        for (scheme, accent) in [
+            (ThemeScheme::Light, AccentPalette::Catbird),
+            (ThemeScheme::Dim, AccentPalette::Aurora),
+            (ThemeScheme::TrueBlack, AccentPalette::Twilight),
+        ] {
+            visual_cx.update(|_, cx| {
+                CatbirdTheme::set_scheme(cx, scheme);
+                CatbirdTheme::set_accent(cx, accent);
+            });
+            visual_cx.refresh().unwrap();
+        }
+
+        // 2. Mid-word / email does NOT trigger popup.
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.set_text_and_cursor("email alice@bsky.social", 23, window, cx);
+            });
+            assert!(!composer.read(cx).is_mention_popup_open());
+        });
+
+        // 3. Query `@ali` ranks prefix (`alice.bsky.social`) before substring (`malice.bsky.social`).
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("Hi @ali", 7, window, cx);
+            });
+            let view = composer.read(cx);
+            assert!(view.is_mention_popup_open());
+            let handles: Vec<&str> = view
+                .mention_suggestions()
+                .iter()
+                .map(|m| m.handle.as_str())
+                .collect();
+            assert_eq!(handles, vec!["alice.bsky.social", "malice.bsky.social"]);
+            assert_eq!(view.mention_selected_index(), 0);
+        });
+        visual_cx.refresh().unwrap();
+
+        // 4. Real GPUI keyboard dispatch: Down moves highlight to index 1, Enter accepts WITHOUT sending!
+        visual_cx.simulate_keystrokes("down");
+        visual_cx.update(|_, cx| {
+            assert_eq!(composer.read(cx).mention_selected_index(), 1);
+            assert!(composer.read(cx).is_mention_popup_open());
+        });
+        visual_cx.simulate_keystrokes("up");
+        visual_cx.update(|_, cx| {
+            assert_eq!(composer.read(cx).mention_selected_index(), 0);
+        });
+        visual_cx.simulate_keystrokes("down");
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(
+                !view.is_mention_popup_open(),
+                "popup must close after Enter accepts mention"
+            );
+            assert!(
+                !view.sending,
+                "Enter must accept mention rather than sending the message"
+            );
+            assert_eq!(view.text(cx), "Hi @malice.bsky.social ");
+            assert_eq!(view.cursor_offset(cx), "Hi @malice.bsky.social ".len());
+            assert!(
+                view.is_input_focused(window, cx),
+                "textarea must keep focus after accepting mention"
+            );
+        });
+
+        // 5. Tab accepts mid-string UTF-8 mention while preserving trailing text & cursor offset.
+        let mid_utf8 = "🎉 Hey @ali check this";
+        let cursor_after_ali = mid_utf8.find(" check").unwrap();
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor(mid_utf8, cursor_after_ali, window, cx);
+            });
+            assert!(composer.read(cx).is_mention_popup_open());
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(!view.is_mention_popup_open());
+            assert_eq!(view.text(cx), "🎉 Hey @alice.bsky.social  check this");
+            assert_eq!(view.cursor_offset(cx), "🎉 Hey @alice.bsky.social ".len());
+            assert!(view.is_input_focused(window, cx));
+        });
+
+        // 6. Escape dismisses popup without altering `@query` text, and editing reopens it.
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("@bob", 4, window, cx);
+            });
+            assert!(composer.read(cx).is_mention_popup_open());
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.simulate_keystrokes("escape");
+        visual_cx.update(|_, cx| {
+            let view = composer.read(cx);
+            assert!(!view.is_mention_popup_open());
+            assert_eq!(view.text(cx), "@bob");
+        });
+
+        // 7. Clicking / accepting an explicit row index inserts `@<handle> ` and closes popup.
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("(@car", 5, window, cx);
+            });
+            assert!(composer.read(cx).is_mention_popup_open());
+            let accepted = composer.update(cx, |view, cx| view.accept_mention_at(0, window, cx));
+            assert!(accepted);
+            let view = composer.read(cx);
+            assert!(!view.is_mention_popup_open());
+            assert_eq!(view.text(cx), "(@carol.bsky.social ");
+            assert_eq!(view.cursor_offset(cx), "(@carol.bsky.social ".len());
+        });
+
+        // 8. Switching conversations resets popup and scopes local suggestions to the new conversation.
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.set_text_and_cursor("@", 1, window, cx);
+            });
+            assert!(composer.read(cx).is_mention_popup_open());
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c2".to_string()), cx));
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.update(|window, cx| {
+            assert!(!composer.read(cx).is_mention_popup_open());
+            composer.update(cx, |view, cx| {
+                view.set_text_and_cursor("@", 1, window, cx);
+            });
+            let handles: Vec<&str> = composer
+                .read(cx)
+                .mention_suggestions()
+                .iter()
+                .map(|m| m.handle.as_str())
+                .collect();
+            assert_eq!(handles, vec!["outsider.bsky.social"]);
+        });
     }
 }
