@@ -12,8 +12,8 @@ homepage = "https://catbird.blue"
 publisher = "Catbird"
 category = "SocialNetworking"
 out-dir = "../../target/packager"
-binaries-dir = "."
-binaries = [{ path = "../../target/release/catmos-gpui", main = true }]
+binaries-dir = "../../target/release"
+binaries = [{ path = "catmos-gpui", main = true }]
 icons = [
   "assets/icons/32x32.png",
   "assets/icons/128x128.png",
