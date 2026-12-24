@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[1]
-pins = json.loads((root / "scripts/qualified-inputs.json").read_text())
+pins = json.loads((root / "scripts/qualified-inputs.json").read_text(encoding="utf-8"))
 
 DESKTOP_EXPECTED_MANIFESTS = {
     "catbird_mls": "catbird-mls/Cargo.toml",
@@ -24,7 +24,8 @@ DESKTOP_EXPECTED_MANIFESTS = {
 
 
 def run(repo, *args):
-    return subprocess.check_output(args, cwd=repo, text=True).strip()
+    # Windows defaults to a legacy code page; git, jj and cargo all write UTF-8.
+    return subprocess.check_output(args, cwd=repo, encoding="utf-8").strip()
 
 
 def check_sources(name, revision):
