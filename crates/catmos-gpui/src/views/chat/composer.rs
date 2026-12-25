@@ -104,7 +104,7 @@ impl ComposerView {
             let prev = this.active_conversation_id.clone();
             this.sync_active_conversation(window, cx);
             if this.active_conversation_id == prev {
-                this.refresh_mention_suggestions(cx);
+                this.refresh_mention_suggestions(window, cx);
             }
         });
         let msgs_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
@@ -116,20 +116,20 @@ impl ComposerView {
             }
             cx.notify();
         });
-        let profiles_sub = cx.observe(&stores.profiles, |this, _, cx| {
-            this.refresh_mention_suggestions(cx);
+        let profiles_sub = cx.observe_in(&stores.profiles, window, |this, _, window, cx| {
+            this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
-        let auth_sub = cx.observe(&stores.auth, |this, _, cx| {
-            this.refresh_mention_suggestions(cx);
+        let auth_sub = cx.observe_in(&stores.auth, window, |this, _, window, cx| {
+            this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
-        let input_observe_sub = cx.observe(&input_state, |this, state, cx| {
+        let input_observe_sub = cx.observe_in(&input_state, window, |this, state, window, cx| {
             let s = state.read(cx);
             let cursor = s.cursor();
             let selection = s.selected_range();
             if cursor != this.last_observed_cursor || selection != this.last_observed_selection {
-                this.refresh_mention_suggestions(cx);
+                this.refresh_mention_suggestions(window, cx);
             }
         });
 
@@ -138,7 +138,7 @@ impl ComposerView {
             window,
             |this, _state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.handle_text_changed(cx);
+                    this.handle_text_changed(window, cx);
                 }
                 InputEvent::PressEnter {
                     shift: false,
@@ -159,6 +159,7 @@ impl ComposerView {
                 InputEvent::PressEnter { shift: true, .. } => {}
                 InputEvent::Focus => {
                     this.handle_focus(cx);
+                    this.refresh_mention_suggestions(window, cx);
                 }
                 InputEvent::Blur => {
                     this.stop_typing_immediately(cx);
@@ -252,7 +253,7 @@ impl ComposerView {
         self.input_state.update(cx, |state, cx| {
             state.set_value(value, window, cx);
         });
-        self.handle_text_changed(cx);
+        self.handle_text_changed(window, cx);
     }
 
     /// Sets composer text and positions the collapsed cursor at `cursor_byte` (UTF-8 byte offset),
@@ -269,11 +270,17 @@ impl ComposerView {
             state.set_value(value, window, cx);
             state.set_selected_range(clamped..clamped, cx);
         });
-        self.handle_text_changed(cx);
+        self.handle_text_changed(window, cx);
     }
 
     pub fn is_mention_popup_open(&self) -> bool {
         self.mention_span.is_some() && !self.mention_suggestions.is_empty()
+    }
+
+    /// Whether the popup owns navigation keys. The composer root captures them for every child,
+    /// so they must pass through when another input (e.g. alt text) has focus.
+    fn mention_popup_takes_keys(&self, window: &Window, cx: &App) -> bool {
+        self.is_mention_popup_open() && self.is_input_focused(window, cx)
     }
 
     pub fn mention_suggestions(&self) -> &[MentionCandidate] {
@@ -302,13 +309,22 @@ impl ComposerView {
 
     /// Recomputes local `@mention` suggestions from the active conversation's
     /// local member roster and cached profiles (STRICT PRIVACY: 100% local, zero network calls).
-    fn refresh_mention_suggestions(&mut self, cx: &mut Context<Self>) {
+    fn refresh_mention_suggestions(&mut self, window: &Window, cx: &mut Context<Self>) {
         let (text, cursor, selection) = {
             let input = self.input_state.read(cx);
             (input.value(), input.cursor(), input.selected_range())
         };
         self.last_observed_cursor = cursor;
         self.last_observed_selection = selection.clone();
+
+        // Store updates (an incoming message, a loaded profile) land here while the user may be
+        // typing somewhere else, like the alt-text input. `InputEvent::Focus` refreshes again.
+        if !self.is_input_focused(window, cx) {
+            if self.clear_mention_state(false) {
+                cx.notify();
+            }
+            return;
+        }
 
         if self.is_disabled(cx) || self.voice_recorder.is_some() || self.voice_encoding {
             if self.clear_mention_state(true) {
@@ -440,7 +456,7 @@ impl ComposerView {
             state.replace(inserted, window, cx);
             state.focus(window, cx);
         });
-        self.handle_text_changed(cx);
+        self.handle_text_changed(window, cx);
         true
     }
 
@@ -450,7 +466,7 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_mention_popup_open() {
+        if !self.mention_popup_takes_keys(window, cx) {
             return;
         }
         let mods = event.keystroke.modifiers;
@@ -727,7 +743,7 @@ impl ComposerView {
         .detach();
     }
 
-    fn handle_text_changed(&mut self, cx: &mut Context<Self>) {
+    fn handle_text_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(cid) = self.active_conversation_id.clone() else {
             return;
         };
@@ -751,7 +767,7 @@ impl ComposerView {
             self.emit_typing_throttled(&cid, cx);
             self.schedule_typing_idle_stop(cid, cx);
         }
-        self.refresh_mention_suggestions(cx);
+        self.refresh_mention_suggestions(window, cx);
         cx.notify();
     }
 
@@ -1281,32 +1297,32 @@ impl Render for ComposerView {
             .w_full()
             .bg(theme.chat_canvas_bg())
             .font_family(theme.primary_font_family())
-            .capture_action(cx.listener(|this, _: &MoveUp, _window, cx| {
-                if this.is_mention_popup_open() {
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if this.mention_popup_takes_keys(window, cx) {
                     this.move_mention_selection_up(cx);
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _window, cx| {
-                if this.is_mention_popup_open() {
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if this.mention_popup_takes_keys(window, cx) {
                     this.move_mention_selection_down(cx);
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                if this.is_mention_popup_open() && !action.shift && !action.secondary {
+                if this.mention_popup_takes_keys(window, cx) && !action.shift && !action.secondary {
                     this.accept_selected_mention(window, cx);
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.is_mention_popup_open() {
+                if this.mention_popup_takes_keys(window, cx) {
                     this.accept_selected_mention(window, cx);
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Escape, _window, cx| {
-                if this.is_mention_popup_open() {
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.mention_popup_takes_keys(window, cx) {
                     this.dismiss_mentions(cx);
                     cx.stop_propagation();
                 }
@@ -2336,6 +2352,123 @@ mod tests {
                 .map(|m| m.handle.as_str())
                 .collect();
             assert_eq!(handles, vec!["outsider.bsky.social"]);
+        });
+    }
+
+    #[gpui::test]
+    async fn mention_popup_stays_closed_and_ignores_keys_while_alt_text_input_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let self_did = "did:plc:self00000000000000000000";
+        let alice_did = "did:plc:alice0000000000000000000";
+        let own_user = AuthResponse {
+            did: self_did.to_string(),
+            handle: "self.bsky.social".to_string(),
+            display_name: Some("Self".to_string()),
+            avatar: None,
+            granted_scopes: vec![],
+        };
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores
+                .auth
+                .update(cx, |a, cx| a.set_user(own_user.clone(), cx));
+            stores.prefs.update(cx, |p, cx| {
+                p.set_active_did(Some(self_did.to_string()), cx);
+            });
+            stores.profiles.update(cx, |p, cx| {
+                p.upsert_many(
+                    vec![test_profile(alice_did, "alice.bsky.social", Some("Alice"))],
+                    cx,
+                );
+            });
+            let mut c1 = convo("c1", "Group");
+            c1.members = vec![self_did.to_string(), alice_did.to_string()];
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(vec![c1], cx);
+                c.select(Some("c1".to_string()), cx);
+            });
+            stores
+        });
+
+        let (composer, visual_cx) = cx.add_window_view(ComposerView::new);
+        visual_cx.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.stage_image_bytes(sample_png(), "photo.png".to_string(), window, cx)
+                    .expect("stage image");
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("Hi @ali", 7, window, cx);
+            });
+            assert!(composer.read(cx).is_mention_popup_open());
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.run_until_parked();
+
+        let alt_focused = |window: &Window, cx: &App| {
+            let alt_text_input = composer.read(cx).alt_text_input.clone();
+            alt_text_input.read(cx).focus_handle(cx).is_focused(window)
+        };
+
+        // 1. A key that arrives before the textarea's blur is handled belongs to the alt-text input.
+        visual_cx.update(|window, cx| {
+            let alt_text_input = composer.read(cx).alt_text_input.clone();
+            alt_text_input.update(cx, |state, cx| state.focus(window, cx));
+            assert!(composer.read(cx).is_mention_popup_open());
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+            assert_eq!(composer.read(cx).text(cx), "Hi @ali");
+            assert!(alt_focused(window, cx));
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert!(!composer.read(cx).is_mention_popup_open()));
+
+        // 2. Conversation, profile, and auth updates must not reopen the popup.
+        visual_cx.update(|_, cx| stores.conversations.update(cx, |_, cx| cx.notify()));
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert!(!composer.read(cx).is_mention_popup_open()));
+        visual_cx.update(|_, cx| stores.profiles.update(cx, |_, cx| cx.notify()));
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert!(!composer.read(cx).is_mention_popup_open()));
+        visual_cx.update(|_, cx| {
+            stores
+                .auth
+                .update(cx, |a, cx| a.set_user(own_user.clone(), cx));
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert!(!composer.read(cx).is_mention_popup_open()));
+
+        // 3. Navigation keys leave the draft and the alt-text focus alone.
+        for key in ["down", "up", "enter"] {
+            visual_cx.simulate_keystrokes(key);
+            visual_cx.update(|window, cx| {
+                assert_eq!(
+                    composer.read(cx).text(cx),
+                    "Hi @ali",
+                    "{key} changed the draft"
+                );
+                assert!(alt_focused(window, cx), "{key} moved focus");
+            });
+        }
+
+        // 4. Returning to the textarea brings the suggestions back, and Tab accepts again.
+        visual_cx.update(|window, cx| {
+            composer.update(cx, |view, cx| view.focus_input(window, cx));
+        });
+        visual_cx.refresh().unwrap();
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert!(composer.read(cx).is_mention_popup_open()));
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.update(|_, cx| {
+            assert_eq!(composer.read(cx).text(cx), "Hi @alice.bsky.social ");
         });
     }
 }
