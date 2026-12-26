@@ -1006,6 +1006,13 @@ impl Render for ChatHeaderView {
                             .child(
                                 div()
                                     .id("chat-find")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Find in loaded messages")
+                                    .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                        "Meta+Alt+F"
+                                    } else {
+                                        "Control+Alt+F"
+                                    })
                                     .debug_selector(|| "chat-find".into())
                                     .flex()
                                     .items_center()

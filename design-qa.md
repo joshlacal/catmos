@@ -81,3 +81,9 @@ Choose the magnifying glass in the conversation header or press **⌥⌘F** on m
 In the offline Catbird Lounge demo, type “voice” to find three messages. Starting at the end of the chat should highlight the voice transcript, the most recent match. Press **Enter** for the next result and **Shift+Enter** to go back. The arrows beside the count do the same thing. Press **Enter** to wrap to Bob’s earlier question. Click **×** or press **Shift+Escape** to stay there, or press **Escape** to return to your original reading position. Repeat with a draft in the composer and confirm the draft still has focus afterward.
 
 Open Details at 720 × 520 pt and repeat the search. The finder should fit beside Details and leave the sidebar hidden. Type “vioce” to check the empty result, then reopen the finder to replace the selected text. Switch chats and verify that the finder closes.
+
+## Reading image descriptions · 26 December 2026
+
+A photo’s description appears in the conversation above the image. The sender’s text stays visible while the image loads or if it cannot be opened. A blank description leaves the photo on its own.
+
+In the offline demo, open Details at 720 × 520 pt. Press **⌘F** or **Ctrl+F**, type “Walks” and press **Enter**. Check that the composer has focus in Weekend Walks. Press **⌘I** or **Ctrl+I** to reopen Details, then **⌥⌘F** or **Ctrl+Alt+F** and type “lamppost”. This word appears only in the photo description. Check for one match and verify that the description wraps inside the chat, above the photo. **Escape** should return focus to the composer.
