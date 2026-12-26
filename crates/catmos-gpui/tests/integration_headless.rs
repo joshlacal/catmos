@@ -1021,3 +1021,33 @@ async fn sidebar_keys_find_open_and_reset_on_account_change(cx: &mut TestAppCont
         )
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn opening_a_paused_chat_at_minimum_width_keeps_the_notice_in_the_chat(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(520.)));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-f"
+    } else {
+        "ctrl-shift-f"
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("down enter");
+    cx.refresh().unwrap();
+    let notice = cx.debug_bounds("composer-quarantined-notice").unwrap();
+    let text = cx.debug_bounds("composer-quarantined-text").unwrap();
+    assert!(notice.left() > cx.debug_bounds("sidebar-search-pill").unwrap().right());
+    assert!(text.left() >= notice.left() && text.right() <= notice.right());
+    // The search box must give up focus even though this chat has no editor.
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-ops"));
+        assert_eq!(conversations.total_unread(), 2);
+    });
+}
