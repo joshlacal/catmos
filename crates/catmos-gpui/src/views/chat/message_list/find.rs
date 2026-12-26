@@ -85,7 +85,7 @@ impl MessageListView {
 
     fn close_find(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.find.take() else { return };
-        if !restore && find.current_id().is_some() {
+        if !restore {
             // Programmatic jumps don't emit a wheel event. Offer Jump to Latest
             // when staying in older history, even if the finder opened at the end.
             self.is_near_bottom = self.list_state.is_following_tail();

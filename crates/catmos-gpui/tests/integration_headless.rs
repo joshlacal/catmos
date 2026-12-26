@@ -1219,6 +1219,9 @@ async fn chat_find_returns_to_same_row_after_older_messages_arrive(cx: &mut Test
     cx.simulate_click(point, gpui::Modifiers::none());
     cx.simulate_input("number 30");
     cx.refresh().unwrap();
+    cx.simulate_input("no hits");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-no-results").is_some());
     let close = cx.debug_bounds("chat-find-close").unwrap().center();
     cx.simulate_click(close, gpui::Modifiers::none());
     cx.refresh().unwrap();
