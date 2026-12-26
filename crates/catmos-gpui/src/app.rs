@@ -18,9 +18,10 @@ use crate::platform::APP_NAME;
 use crate::platform::lifecycle::install_window_close_policy_with_hide;
 use crate::platform::{
     AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation, NotificationRouter,
-    OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar, TrayAvailability,
-    TrayController, hide_all_windows_to_tray, hide_window_to_tray, install_app_identity,
-    install_menus, restore_or_focus_window, should_hide_on_close, sync_lifecycle_with_preferences,
+    OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar, ToggleUnreadChats,
+    TrayAvailability, TrayController, hide_all_windows_to_tray, hide_window_to_tray,
+    install_app_identity, install_menus, restore_or_focus_window, should_hide_on_close,
+    sync_lifecycle_with_preferences,
 };
 use crate::state::auth::try_restore_session_flow;
 use crate::state::{ActiveModal, AppRoute, AppStores, SettingsTab, ToastKind, spawn_event_pump};
@@ -123,6 +124,9 @@ pub fn install_global_actions(cx: &mut App) {
             });
         }
     });
+    // Menu actions also work before a child view has taken keyboard focus.
+    cx.on_action(|_: &gpui_kit::base::input::Search, cx| sidebar_command(SidebarCommand::Find, cx));
+    cx.on_action(|_: &ToggleUnreadChats, cx| sidebar_command(SidebarCommand::ToggleUnread, cx));
     cx.on_action(|_: &OpenCommandPalette, cx| {
         toggle_workspace_modal(ActiveModal::CommandPalette, cx)
     });
@@ -140,6 +144,19 @@ pub fn install_global_actions(cx: &mut App) {
             stores.ui.update(cx, |ui, cx| ui.toggle_inspector(cx));
         }
     });
+}
+
+enum SidebarCommand {
+    Find,
+    ToggleUnread,
+}
+
+impl gpui::EventEmitter<SidebarCommand> for crate::state::UiState {}
+
+fn sidebar_command(command: SidebarCommand, cx: &mut App) {
+    if let Some(stores) = AppStores::try_global(cx).cloned() {
+        stores.ui.update(cx, |_, cx| cx.emit(command));
+    }
 }
 
 fn open_workspace_modal(modal: ActiveModal, cx: &mut App) {
@@ -314,6 +331,31 @@ impl CatmosApp {
 
         let stores = AppStores::global(cx).clone();
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
+        let sidebar_sub = cx.subscribe_in(
+            &stores.ui,
+            window,
+            |this, ui, command: &SidebarCommand, window, cx| {
+                if this.resolved_route(cx) != AppRoute::Workspace
+                    || ui.read(cx).active_modal != ActiveModal::None
+                {
+                    return;
+                }
+                let width = window.viewport_size().width.into();
+                let selected = AppStores::global(cx)
+                    .conversations
+                    .read(cx)
+                    .selected_id
+                    .is_some();
+                if ui.read(cx).chat_layout(width, selected).sidebar == 0. {
+                    ui.update(cx, |ui, cx| ui.toggle_chat_sidebar(width, cx));
+                }
+                let sidebar = this.workspace_view.read(cx).sidebar().clone();
+                sidebar.update(cx, |view, cx| match command {
+                    SidebarCommand::Find => view.focus_search(window, cx),
+                    SidebarCommand::ToggleUnread => view.toggle_unread(window, cx),
+                });
+            },
+        );
         let auth_sub = cx.observe(&stores.auth, |_, _, cx| cx.notify());
         let enrollment_sub = cx.observe(&stores.enrollment, |_, _, cx| cx.notify());
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
@@ -343,6 +385,7 @@ impl CatmosApp {
             last_window_background: initial_bg,
             _subscriptions: vec![
                 ui_sub,
+                sidebar_sub,
                 auth_sub,
                 enrollment_sub,
                 prefs_sub,

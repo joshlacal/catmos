@@ -23,8 +23,8 @@ pub use lifecycle::{
 };
 pub use menus::{
     AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation, OpenCommandPalette,
-    OpenSettings, QuitApp, ShortcutEntry, ToggleInspector, ToggleSidebar, build_app_menus,
-    build_key_bindings_for_os, install_menus, shortcut_cheatsheet,
+    OpenSettings, QuitApp, ShortcutEntry, ToggleInspector, ToggleSidebar, ToggleUnreadChats,
+    build_app_menus, build_key_bindings_for_os, install_menus, shortcut_cheatsheet,
 };
 pub use notifications::{
     DEFAULT_OPEN_ACTION_ID, HIDDEN_PREVIEW_BODY, NotificationRouter, OptionalWindow,

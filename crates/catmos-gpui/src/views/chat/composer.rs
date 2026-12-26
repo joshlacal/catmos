@@ -1721,6 +1721,7 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-quarantined-notice")
+                    .debug_selector(|| "composer-quarantined-notice".to_owned())
                     .mx_4()
                     .mb_4()
                     .mt_2()
@@ -1739,7 +1740,12 @@ impl Render for ComposerView {
                     .text_color(c.text_primary)
                     .child(catmos_icon(CatmosIcon::ShieldAlert, 15.0, c.warning))
                     .child(
-                        "Conversation paused — reset encryption above before sending new messages.",
+                        div()
+                            .id("composer-quarantined-text")
+                            .debug_selector(|| "composer-quarantined-text".to_owned())
+                            .min_w_0()
+                            .text_center()
+                            .child("Sending paused. See Details above."),
                     ),
             );
         } else {

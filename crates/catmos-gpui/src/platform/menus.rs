@@ -3,7 +3,7 @@
 //! `Cmd/Ctrl+I`, `Cmd/Ctrl+Q`).
 
 use gpui::{App, KeyBinding, Menu, MenuItem, OperatingSystem, OsAction, SystemMenuType, actions};
-use gpui_kit::base::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::base::input::{Copy, Cut, Paste, Redo, Search, SelectAll, Undo};
 
 use crate::platform::lifecycle::{APP_NAME, DesktopOs};
 
@@ -14,6 +14,7 @@ actions!(
         NewConversation,
         OpenSettings,
         ToggleSidebar,
+        ToggleUnreadChats,
         ToggleInspector,
         QuitApp,
         CloseWindow,
@@ -35,6 +36,8 @@ pub struct ShortcutEntry {
 pub fn build_key_bindings_for_os(os: DesktopOs) -> Vec<KeyBinding> {
     match os {
         OperatingSystem::Mac => vec![
+            KeyBinding::new("cmd-f", Search, None),
+            KeyBinding::new("cmd-shift-f", ToggleUnreadChats, None),
             KeyBinding::new("cmd-k", OpenCommandPalette, None),
             KeyBinding::new("cmd-n", NewConversation, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
@@ -46,6 +49,8 @@ pub fn build_key_bindings_for_os(os: DesktopOs) -> Vec<KeyBinding> {
             KeyBinding::new("cmd-h", HideApp, None),
         ],
         _ => vec![
+            KeyBinding::new("ctrl-f", Search, None),
+            KeyBinding::new("ctrl-shift-f", ToggleUnreadChats, None),
             KeyBinding::new("ctrl-k", OpenCommandPalette, None),
             KeyBinding::new("ctrl-n", NewConversation, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
@@ -96,6 +101,9 @@ pub fn build_app_menus(os: DesktopOs) -> Vec<Menu> {
     ]);
 
     let view_menu = Menu::new("View").items([
+        MenuItem::action("Find Chats", Search),
+        MenuItem::action("Toggle Unread Chats", ToggleUnreadChats),
+        MenuItem::separator(),
         MenuItem::action("Toggle Sidebar", ToggleSidebar),
         MenuItem::action("Toggle Inspector", ToggleInspector),
         MenuItem::separator(),
@@ -114,6 +122,14 @@ pub fn build_app_menus(os: DesktopOs) -> Vec<Menu> {
 pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
     if os == OperatingSystem::Mac {
         vec![
+            ShortcutEntry {
+                label: "Find Chats",
+                shortcut: "⌘F",
+            },
+            ShortcutEntry {
+                label: "Toggle Unread Chats",
+                shortcut: "⇧⌘F",
+            },
             ShortcutEntry {
                 label: "Command Palette",
                 shortcut: "⌘K",
@@ -145,6 +161,14 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
         ]
     } else {
         vec![
+            ShortcutEntry {
+                label: "Find Chats",
+                shortcut: "Ctrl+F",
+            },
+            ShortcutEntry {
+                label: "Toggle Unread Chats",
+                shortcut: "Ctrl+Shift+F",
+            },
             ShortcutEntry {
                 label: "Command Palette",
                 shortcut: "Ctrl+K",
@@ -288,7 +312,12 @@ mod tests {
 
         let mac_sheet = shortcut_cheatsheet(OperatingSystem::Mac);
         let linux_sheet = shortcut_cheatsheet(OperatingSystem::Linux);
-        assert!(mac_sheet.iter().any(|e| e.shortcut == "⌘K"));
+        for shortcut in ["⌘F", "⇧⌘F", "⌘K"] {
+            assert!(mac_sheet.iter().any(|e| e.shortcut == shortcut));
+        }
+        for shortcut in ["Ctrl+F", "Ctrl+Shift+F"] {
+            assert!(linux_sheet.iter().any(|e| e.shortcut == shortcut));
+        }
         assert!(linux_sheet.iter().any(|e| e.shortcut == "Ctrl+K"));
 
         // macOS app menu includes Services submenu; Linux/Windows omit it.
