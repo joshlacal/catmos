@@ -73,3 +73,11 @@ To reproduce in the offline workspace demo, start in **All chats** and check tha
 Press **⌘F** on macOS or **Ctrl+F** on Windows and Linux to find chats. Add **Shift** to toggle Unread. Use the arrow keys to highlight Alice or Release Ops without clearing either badge, then press **Enter** to open the highlighted chat. Press **Escape** in the search field to clear a query. In a 720 × 520 pt window with Details open, Find should reveal the sidebar. Open Release Ops and confirm that its paused notice stays inside the chat pane. Pressing Enter again should leave Alice unread.
 
 The native macOS captures are in the local review workspace under `artifacts/polish/`. Compare `all.png` and `unread.png` in Dim, then `empty.png` in Light. Check the control at 720 × 520 pt in True Black in `small.png`. These checks use seeded data and do not exercise live delivery or read receipts.
+
+## Finding messages in the current chat · 26 December 2026
+
+Choose the magnifying glass in the conversation header or press **⌥⌘F** on macOS or **Ctrl+Alt+F** on Windows and Linux. This searches the messages already loaded in the current chat, including voice transcripts, image descriptions and link previews. To look across chats, use the command palette with **⌘K** or **Ctrl+K**.
+
+In the offline Catbird Lounge demo, type “voice” to find three messages. Starting at the end of the chat should highlight the voice transcript, the most recent match. Press **Enter** for the next result and **Shift+Enter** to go back. The arrows beside the count do the same thing. Press **Enter** to wrap to Bob’s earlier question. Click **×** or press **Shift+Escape** to stay there, or press **Escape** to return to your original reading position. Repeat with a draft in the composer and confirm the draft still has focus afterward.
+
+Open Details at 720 × 520 pt and repeat the search. The finder should fit beside Details and leave the sidebar hidden. Type “vioce” to check the empty result, then reopen the finder to replace the selected text. Switch chats and verify that the finder closes.
