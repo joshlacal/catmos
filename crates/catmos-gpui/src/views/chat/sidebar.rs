@@ -96,6 +96,7 @@ pub fn resolve_conversation_title(convo: &Conversation, cx: &App) -> String {
 /// Conversation sidebar view hosted in the left pane of the Catmos workspace.
 pub struct SidebarView {
     search_input: Entity<InputState>,
+    unread_only: bool,
     media_cache: ChatImageCache,
     follows_on_chat: Vec<FollowProfile>,
     follows_loading: bool,
@@ -138,6 +139,7 @@ impl SidebarView {
 
         let mut view = Self {
             search_input,
+            unread_only: false,
             media_cache,
             follows_on_chat: Vec::new(),
             follows_loading: false,
@@ -202,14 +204,26 @@ impl SidebarView {
         &self.follows_on_chat
     }
 
-    /// Returns `(pinned, unpinned)` conversations after applying the active search filter.
+    /// Returns `(pinned, unpinned)` after applying search and the selected scope.
     pub fn visible_conversations(&self, cx: &App) -> (Vec<Conversation>, Vec<Conversation>) {
+        let (pinned, unpinned, _) = self.conversation_sections(cx);
+        (pinned, unpinned)
+    }
+
+    fn set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        self.unread_only = unread_only;
+        self.context_menu_convo_id = None;
+        cx.notify();
+    }
+
+    fn conversation_sections(&self, cx: &App) -> (Vec<Conversation>, Vec<Conversation>, usize) {
         let stores = AppStores::global(cx);
         let convos = stores.conversations.read(cx);
         let prefs = stores.prefs.read(cx);
         let profiles = stores.profiles.read(cx);
         let query = convos.filter_query.trim().to_ascii_lowercase();
 
+        let mut unread_chats = 0;
         let mut pinned = Vec::new();
         let mut unpinned = Vec::new();
 
@@ -244,6 +258,14 @@ impl SidebarView {
                 }
             }
 
+            // Count matching conversations, including muted ones. The row badge
+            // still reports individual messages.
+            if convo.unread_count > 0 {
+                unread_chats += 1;
+            } else if self.unread_only {
+                continue;
+            }
+
             if prefs.is_pinned(&convo.id) {
                 pinned.push(convo.clone());
             } else {
@@ -251,12 +273,15 @@ impl SidebarView {
             }
         }
 
-        (pinned, unpinned)
+        (pinned, unpinned, unread_chats)
     }
 
     /// Quick-start follows filtered by the current query and excluding users who already
     /// have an active 1:1 DM with the current account.
     pub fn quick_start_follows(&self, cx: &App) -> Vec<FollowProfile> {
+        if self.unread_only {
+            return Vec::new();
+        }
         let stores = AppStores::global(cx);
         let convos = stores.conversations.read(cx);
         let own_did = stores.auth.read(cx).current_did();
@@ -952,6 +977,72 @@ impl SidebarView {
             })
     }
 
+    fn render_scope(&self, unread_chats: usize, cx: &Context<Self>) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx);
+        let c = theme.colors;
+        let hover = theme.hover_surface();
+        let button = |id: &'static str, label: &'static str, unread: bool| {
+            let selected = self.unread_only == unread;
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(theme.space_1())
+                .h(px(28.0))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(theme.font_size_caption())
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    c.text_primary
+                } else {
+                    c.text_secondary
+                })
+                .when(selected, |el| el.bg(theme.active_row_glass()))
+                .when(!selected, |el| el.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_unread_only(unread, cx)))
+                .child(label)
+                .when(unread && unread_chats > 0, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_w(px(17.0))
+                            .h(px(17.0))
+                            .px(px(5.0))
+                            .rounded_full()
+                            .bg(c.accent)
+                            .text_color(c.on_accent)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if unread_chats > 99 {
+                                "99+".to_owned()
+                            } else {
+                                unread_chats.to_string()
+                            }),
+                    )
+                })
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .mx(px(14.0))
+            .mt(theme.space_1())
+            .p(px(2.0))
+            .rounded_full()
+            .bg(theme.floating_pill_bg())
+            .child(button("sidebar-all", "All chats", false))
+            .child(button("sidebar-unread", "Unread", true))
+    }
+
     fn render_connection_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx);
         let c = theme.colors;
@@ -1047,7 +1138,7 @@ impl Render for SidebarView {
         let loading = stores.conversations.read(cx).loading;
         let error = stores.conversations.read(cx).error.clone();
         let filter_active = !stores.conversations.read(cx).filter_query.trim().is_empty();
-        let (pinned, unpinned) = self.visible_conversations(cx);
+        let (pinned, unpinned, unread_chats) = self.conversation_sections(cx);
         let quick_follows = self.quick_start_follows(cx);
         let shortcut_hint = if cfg!(target_os = "macos") {
             "⌘K"
@@ -1066,7 +1157,7 @@ impl Render for SidebarView {
             .px(px(10.0))
             .py(theme.space_2());
 
-        if let Some(err) = error {
+        if let Some(err) = error.as_ref() {
             list_content = list_content.child(
                 div()
                     .flex()
@@ -1079,7 +1170,7 @@ impl Render for SidebarView {
                     .text_size(theme.font_size_caption())
                     .text_color(c.danger)
                     .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
-                    .child(div().flex_1().child(err)),
+                    .child(div().flex_1().child(err.clone())),
             );
         }
 
@@ -1133,23 +1224,66 @@ impl Render for SidebarView {
                     cx,
                 ));
             }
-        } else if pinned.is_empty() && !loading {
+        } else if pinned.is_empty() && !loading && error.is_none() {
             list_content = list_content.child(
                 div()
                     .px(theme.space_3())
                     .py(theme.space_6())
                     .text_size(theme.font_size_caption())
                     .text_color(c.text_secondary)
-                    .child(if filter_active {
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2())
+                    .items_center()
+                    .text_center()
+                    .when(self.unread_only && !filter_active, |el| {
+                        el.child(catmos_icon(CatmosIcon::CheckCheck, 24.0, c.text_secondary))
+                    })
+                    .child(if self.unread_only && filter_active {
+                        "No unread chats match your search."
+                    } else if self.unread_only {
+                        "You’re all caught up."
+                    } else if filter_active {
                         "No conversations match your search."
                     } else {
                         "No encrypted conversations yet. Start a new chat above."
+                    })
+                    .when(self.unread_only || filter_active, |el| {
+                        el.child(
+                            div()
+                                .id("sidebar-reset")
+                                .debug_selector(|| "sidebar-reset".to_string())
+                                .flex()
+                                .items_center()
+                                .h(px(30.0))
+                                .px(theme.space_3())
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .text_color(c.text_primary)
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if filter_active {
+                                        this.clear_filter(window, cx);
+                                    } else {
+                                        this.set_unread_only(false, cx);
+                                    }
+                                }))
+                                .child(if filter_active {
+                                    "Clear search"
+                                } else {
+                                    "Show all chats"
+                                }),
+                        )
                     }),
             );
         }
 
         // FollowsOnChat quick-start section
-        if !quick_follows.is_empty() || self.follows_loading || self.follows_error.is_some() {
+        if !self.unread_only
+            && (!quick_follows.is_empty() || self.follows_loading || self.follows_error.is_some())
+        {
             list_content = list_content.child(
                 div()
                     .px(theme.space_2())
@@ -1465,6 +1599,7 @@ impl Render for SidebarView {
                         }),
                 ),
             )
+            .child(self.render_scope(unread_chats, cx))
             // Conversation list + FollowsOnChat
             .child(list_content)
             // Minimal translucent live connection status footer
@@ -1630,6 +1765,23 @@ mod tests {
             let quick = sidebar.read(cx).quick_start_follows(cx);
             assert_eq!(quick.len(), 1);
             assert_eq!(quick[0].handle, "dave.bsky.social");
+
+            sidebar.update(cx, |view, cx| {
+                view.toggle_pin("c3", cx);
+                view.set_unread_only(true, cx);
+                assert!(view.quick_start_follows(cx).is_empty());
+                let (pinned, unpinned, count) = view.conversation_sections(cx);
+                assert_eq!(count, 2);
+                assert_eq!(pinned.len(), 1);
+                assert_eq!(pinned[0].id, "c3");
+                assert_eq!(unpinned.len(), 1);
+                assert_eq!(unpinned[0].id, "c2"); // muted
+                view.set_filter_query("crew", window, cx);
+                assert_eq!(view.conversation_sections(cx).2, 1);
+                view.set_unread_only(false, cx);
+                assert_eq!(view.conversation_sections(cx).2, 1);
+                view.toggle_pin("c3", cx);
+            });
 
             // Search filter matches resolved profile display name ("Alice Rivers").
             sidebar.update(cx, |view, cx| view.set_filter_query("rivers", window, cx));

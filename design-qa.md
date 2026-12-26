@@ -63,3 +63,11 @@ The format check and workspace Clippy passed. All 51 desktop-core tests, 78 GPUI
 The existing Apple debug linker warning about the size of `__eh_frame` appeared on both builds. This review covers the offline macOS demo. Live profile downloads, signed-in messaging, installers and other operating systems were outside the review.
 
 final result: passed
+
+## Unread conversations · 26 December 2026
+
+Select **Unread** under the sidebar search field to catch up without closing the current thread. The number beside Unread counts chats that match the search, including muted chats. The badge beside each row counts individual messages. Opening a chat clears its unread count through the existing selection behavior, leaving the thread open while its row leaves the filtered list.
+
+To reproduce in the offline workspace demo, start in **All chats** and check that Catbird Lounge stays pinned. Select **Unread** and check that Alice and the muted Release Ops room appear, with badges of 2 and 5. Searching for “Lounge” should offer **Clear search**. Clearing the search should return to those two unread chats. Open both chats and use **Show all chats** to restore the sidebar without switching away from the last room. Release Ops deliberately shows the demo’s paused conversation banner.
+
+The native macOS captures are in the local review workspace under `artifacts/polish/`. Compare `all.png` and `unread.png` in Dim, then `empty.png` in Light. Check the control at 720 × 520 pt in True Black in `small.png`. These checks use seeded data and do not exercise live delivery or read receipts.

@@ -567,6 +567,50 @@ fn show_demo(cx: &mut VisualTestContext, screen: DemoScreen, width: f32) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+async fn unread_sidebar_filters_search_and_recovers_after_the_last_chat(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 960.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let sidebar = workspace.read_with(cx, |ws, _| ws.sidebar().clone());
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.refresh().unwrap();
+    };
+
+    click(cx, "sidebar-unread");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_none());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    assert!(cx.debug_bounds("msg-bubble-demo-m1").is_some());
+    cx.update(|window, cx| {
+        sidebar.update(cx, |view, cx| view.set_filter_query("Lounge", window, cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_none());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-reset");
+    click(cx, "sidebar-convo-demo-alice");
+    assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_none());
+    assert!(cx.debug_bounds("msg-bubble-demo-alice-text-1").is_some());
+    click(cx, "sidebar-convo-demo-ops");
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-reset");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_some());
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.total_unread(), 0);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-ops"));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 async fn group_labels_render_above_the_first_bubble_and_stay_out_of_dms(cx: &mut TestAppContext) {
     use gpui::{Modifiers, px, size};
 
