@@ -1051,3 +1051,181 @@ async fn opening_a_paused_chat_at_minimum_width_keeps_the_notice_in_the_chat(
         assert_eq!(conversations.total_unread(), 2);
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn chat_find_navigates_loaded_messages_and_restores_draft(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(520.)));
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let list = workspace.read_with(cx, |ws, _| ws.message_list().clone());
+    let find = if cfg!(target_os = "macos") {
+        "cmd-alt-f"
+    } else {
+        "ctrl-alt-f"
+    };
+    cx.update(|window, cx| composer.update(cx, |v, cx| v.focus_input(window, cx)));
+    cx.simulate_input("draft");
+    cx.simulate_keystrokes(find);
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-search-pill").is_none());
+    assert!(cx.debug_bounds("chat-find-bar").unwrap().right() <= gpui::px(400.));
+    cx.simulate_input(" VoIcE ");
+    cx.refresh().unwrap();
+    // Open on the most recent hit, the audio transcript.
+    assert!(cx.debug_bounds("chat-find-3-of-3").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-1-of-3").is_some());
+    assert!(cx.debug_bounds("msg-bubble-demo-lounge-text-1").is_some());
+    cx.simulate_keystrokes("shift-enter");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-3-of-3").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-1-of-3").is_some());
+    let point = cx.debug_bounds("chat-find-next").unwrap().center();
+    cx.simulate_click(point, gpui::Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-2-of-3").is_some());
+    cx.update(|_, cx| {
+        let messages = AppStores::global(cx).messages.clone();
+        let mut older = messages.read(cx).messages_for("demo-lounge")[0].clone();
+        older.sequence_number = 0;
+        older.id = "earlier".into();
+        messages.update(cx, |m, cx| {
+            m.prepend_older_messages("demo-lounge", vec![older], true, cx)
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-3-of-4").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-bar").is_none());
+    cx.update(|window, cx| {
+        assert!(composer.read(cx).is_input_focused(window, cx));
+        assert_eq!(composer.read(cx).text(cx), "draft");
+        assert!(list.read(cx).is_following_tail());
+        assert!(!list.read(cx).is_loading_older());
+        assert!(
+            AppStores::global(cx)
+                .messages
+                .read(cx)
+                .highlight_message_id
+                .is_none()
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn chat_find_recovers_from_no_hits_and_drops_query_on_switch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 1200.);
+    let open = |cx: &mut VisualTestContext| {
+        let point = cx.debug_bounds("chat-find").unwrap().center();
+        cx.simulate_click(point, gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-find-bar").is_some());
+    };
+    open(cx);
+    cx.simulate_input("senderDid");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-no-results").is_some());
+    open(cx);
+    cx.simulate_input("Native Bluesky");
+    cx.refresh().unwrap();
+    // The phrase appears in a local link preview, not the message body.
+    assert!(cx.debug_bounds("chat-find-1-of-1").is_some());
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.clone();
+        conversations.update(cx, |c, cx| c.select(Some("demo-alice".into()), cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-bar").is_none());
+    open(cx);
+    assert!(cx.debug_bounds("chat-find-no-results").is_none());
+    cx.simulate_input("GPUI");
+    cx.update(|_, cx| {
+        let auth = AppStores::global(cx).auth.clone();
+        auth.update(cx, |a, cx| a.set_user(sample_user(), cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-bar").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn chat_find_returns_to_same_row_after_older_messages_arrive(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 960.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let list = workspace.read_with(cx, |ws, _| ws.message_list().clone());
+    let mut first = cx.update(|_, cx| {
+        let messages = AppStores::global(cx).messages.clone();
+        let template = messages.read(cx).messages_for("demo-lounge")[0].clone();
+        let thread = (1..=60)
+            .map(|seq| {
+                let mut row = template.clone();
+                row.id = format!("row-{seq}");
+                row.content = format!("Conversation message number {seq}");
+                row.sequence_number = seq;
+                row
+            })
+            .collect();
+        messages.update(cx, |m, cx| {
+            m.set_messages("demo-lounge".to_owned(), thread, true, cx)
+        });
+        template
+    });
+    cx.refresh().unwrap();
+    cx.update(|_, cx| {
+        list.update(cx, |view, cx| assert!(view.scroll_to_message("row-12", cx)));
+    });
+    cx.refresh().unwrap();
+    let start = list.read_with(cx, |view, _| view.logical_scroll_top());
+    let point = cx.debug_bounds("chat-find").unwrap().center();
+    cx.simulate_click(point, gpui::Modifiers::none());
+    cx.simulate_input("number 30");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("msg-bubble-row-30").is_some());
+    assert!(
+        list.read_with(cx, |view, _| view.logical_scroll_top().item_ix
+            > start.item_ix)
+    );
+    cx.update(|_, cx| {
+        let messages = AppStores::global(cx).messages.clone();
+        first.sequence_number = 0;
+        messages.update(cx, |m, cx| {
+            m.prepend_older_messages("demo-lounge", vec![first], true, cx)
+        });
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    list.read_with(cx, |view, _| {
+        let restored = view.logical_scroll_top();
+        assert_eq!(restored.item_ix, start.item_ix + 1);
+        assert_eq!(restored.offset_in_item, start.offset_in_item);
+        assert!(!view.is_following_tail());
+    });
+
+    // Close with the button to remain at the result and read on.
+    cx.simulate_click(point, gpui::Modifiers::none());
+    cx.simulate_input("number 30");
+    cx.refresh().unwrap();
+    cx.simulate_input("no hits");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-no-results").is_some());
+    let close = cx.debug_bounds("chat-find-close").unwrap().center();
+    cx.simulate_click(close, gpui::Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-bar").is_none());
+    assert!(cx.debug_bounds("msg-bubble-row-30").is_some());
+    assert!(!list.read_with(cx, |view, _| view.is_near_bottom()));
+}

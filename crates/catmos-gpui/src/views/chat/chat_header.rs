@@ -924,13 +924,15 @@ impl Render for ChatHeaderView {
                             .items_center()
                             .gap(if compact_header { px(6.0) } else { px(10.0) })
                             .min_w_0()
-                            .child(render_avatar_badge(
-                                avatar_img,
-                                &title,
-                                seed,
-                                if compact_header { 30.0 } else { 36.0 },
-                                &theme,
-                            ))
+                            .when(!compact_header || sidebar_open, |el| {
+                                el.child(render_avatar_badge(
+                                    avatar_img,
+                                    &title,
+                                    seed,
+                                    if compact_header { 30.0 } else { 36.0 },
+                                    &theme,
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -974,7 +976,11 @@ impl Render for ChatHeaderView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(theme.space_2())
+                            .gap(if compact_header {
+                                px(0.)
+                            } else {
+                                theme.space_2()
+                            })
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -983,7 +989,7 @@ impl Render for ChatHeaderView {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .px(px(10.0))
+                                    .px(if compact_header { px(6.) } else { px(10.) })
                                     .py(px(4.0))
                                     .rounded_full()
                                     .bg(shield_bg)
@@ -996,6 +1002,30 @@ impl Render for ChatHeaderView {
                                         c.encryption_shield,
                                     ))
                                     .when(!compact_header, |el| el.child("Encrypted")),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-find")
+                                    .debug_selector(|| "chat-find".into())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(min_h)
+                                    .h(min_h)
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "Find in loaded messages",
+                                        )
+                                        .action(&crate::platform::FindInChat, None)
+                                        .build(window, cx)
+                                    })
+                                    .on_click(|_, _, cx| {
+                                        cx.dispatch_action(&crate::platform::FindInChat)
+                                    })
+                                    .child(catmos_icon(CatmosIcon::Search, 17.0, c.text_secondary)),
                             )
                             .child(
                                 div()

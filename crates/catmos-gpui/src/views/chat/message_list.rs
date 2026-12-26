@@ -41,6 +41,8 @@ use crate::views::chat::message_bubble::{
     render_message_bubble_row,
 };
 
+mod find;
+
 const CLUSTER_GAP_SECS: i64 = 300;
 const PAGINATION_TRIGGER_INDEX: usize = 2;
 const HIGHLIGHT_CLEAR_DURATION: Duration = Duration::from_secs(3);
@@ -111,7 +113,8 @@ impl MessageRowItem {
                     || a.status != b.status
                     || a.timestamp != b.timestamp
                     || a.reactions != b.reactions
-                    || a.image.is_some() != b.image.is_some()
+                    || a.image.as_ref().map(|image| &image.alt_text)
+                        != b.image.as_ref().map(|image| &image.alt_text)
                     || a.audio
                         .as_ref()
                         .or(a.audio_attachment.as_ref())
@@ -213,6 +216,7 @@ fn cluster_positions_with_divider(
 /// Virtualized reverse-chronological message timeline view.
 pub struct MessageListView {
     list_state: ListState,
+    find: Option<find::FindSession>,
     rows: Vec<MessageRowItem>,
     active_conversation_id: Option<String>,
     unread_divider_before_id: HashMap<String, String>,
@@ -263,7 +267,15 @@ impl MessageListView {
             cx.notify();
         });
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
-        let auth_sub = cx.observe(&stores.auth, |_, _, cx| cx.notify());
+        let mut account = stores.auth.read(cx).current_did().map(str::to_owned);
+        let auth_sub = cx.observe(&stores.auth, move |this, auth, cx| {
+            let current = auth.read(cx).current_did();
+            if current != account.as_deref() {
+                account = current.map(str::to_owned);
+                this.find = None;
+            }
+            cx.notify();
+        });
         let release_in_sub = cx.on_release_in(window, |this, window, _cx| {
             this.gif_views.clear();
             if let Some(lb) = this.active_lightbox.take() {
@@ -278,6 +290,7 @@ impl MessageListView {
 
         let mut view = Self {
             list_state,
+            find: None,
             rows: Vec::new(),
             active_conversation_id: None,
             unread_divider_before_id: HashMap::new(),
@@ -382,6 +395,8 @@ impl MessageListView {
 
     /// Highlights `message_id` and scrolls the virtualized list to reveal it.
     pub fn scroll_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) -> bool {
+        // A reply jump or archive result supersedes the local finder.
+        self.find = None;
         let Some(row_idx) = self.rows.iter().position(|row| {
             matches!(row, MessageRowItem::Message { message, .. } if message.id == message_id)
         }) else {
@@ -812,7 +827,10 @@ impl MessageListView {
         }
 
         // Infinite scroll-up pagination when scrolled near the top of the list.
-        if event.is_scrolled && event.visible_range.start <= PAGINATION_TRIGGER_INDEX {
+        if self.find.is_none()
+            && event.is_scrolled
+            && event.visible_range.start <= PAGINATION_TRIGGER_INDEX
+        {
             self.load_older_messages(cx);
         }
     }
@@ -823,6 +841,7 @@ impl MessageListView {
         let conversation_switched = selected_id != self.active_conversation_id;
 
         if conversation_switched {
+            self.find = None;
             self.active_conversation_id = selected_id.clone();
             self.is_near_bottom = true;
             self.new_messages_while_scrolled = 0;
@@ -938,9 +957,10 @@ impl MessageListView {
         // only call `ListState::reset` on conversation switch or empty <-> non-empty transitions.
         let prev_empty = self.rows.is_empty();
         let next_empty = next_rows.is_empty();
-        if conversation_switched || prev_empty != next_empty {
+        let rows_changed = if conversation_switched || prev_empty != next_empty {
             self.rows = next_rows;
             self.list_state.reset(self.rows.len());
+            true
         } else if let Some((old_range, new_count)) = compute_row_splice_diff(&self.rows, &next_rows)
         {
             // A prepend can turn the old first bubble into a continuation.
@@ -957,6 +977,7 @@ impl MessageListView {
                 self.list_state
                     .remeasure_items(first_retained..first_retained + 1);
             }
+            true
         } else {
             let changed_indices: Vec<usize> = self
                 .rows
@@ -966,9 +987,13 @@ impl MessageListView {
                 .filter_map(|(i, (old, new))| old.layout_fingerprint_changed(new).then_some(i))
                 .collect();
             self.rows = next_rows;
-            for idx in changed_indices {
+            for &idx in &changed_indices {
                 self.list_state.remeasure_items(idx..idx + 1);
             }
+            !changed_indices.is_empty()
+        };
+        if rows_changed {
+            self.refresh_find(false, cx);
         }
         if conversation_switched {
             self.ensure_typing_prune_task(cx);
@@ -982,7 +1007,8 @@ impl MessageListView {
             .read(cx)
             .highlight_message_id
             .clone();
-        if let Some(msg_id) = target
+        if self.find.is_none()
+            && let Some(msg_id) = target
             && let Some(idx) = self.rows.iter().position(|row| {
                 matches!(row, MessageRowItem::Message { message, .. } if message.id == msg_id)
             })
@@ -1232,8 +1258,10 @@ impl MessageListView {
                     .read(cx)
                     .selected()
                     .is_some_and(|convo| convo.is_group);
-                let highlighted = stores.messages.read(cx).highlight_message_id.as_deref()
-                    == Some(message.id.as_str());
+                let highlighted = match &self.find {
+                    Some(find) => find.current_id(),
+                    None => stores.messages.read(cx).highlight_message_id.as_deref(),
+                } == Some(message.id.as_str());
 
                 let compact_actions = stores
                     .ui
@@ -1597,7 +1625,7 @@ impl MessageListView {
 }
 
 impl Render for MessageListView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -1679,6 +1707,9 @@ impl Render for MessageListView {
             .bg(theme.chat_canvas_bg())
             .text_color(c.text_primary)
             .font_family(theme.primary_font_family())
+            .when_some(self.find.as_ref(), |el, find| {
+                el.child(find.render_bar(window, cx))
+            })
             .when_some(error, |el, err| {
                 el.child(
                     div()
@@ -1751,59 +1782,62 @@ impl Render for MessageListView {
                 )
             })
             // Jump-to-latest floating glass pill with ArrowDown SVG icon
-            .when(!self.is_near_bottom && !self.rows.is_empty(), |el| {
-                el.child(
-                    div()
-                        .id("message-list-jump-bottom")
-                        .absolute()
-                        .bottom(theme.space_4())
-                        .right(theme.space_4())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .min_w(min_h)
-                        .min_h(min_h)
-                        .px(if unread_while_scrolled > 0 {
-                            px(12.0)
-                        } else {
-                            px(0.0)
-                        })
-                        .rounded_full()
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(hairline)
-                        .shadow(theme.floating_shadow())
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.jump_to_bottom(cx);
-                        }))
-                        .when(unread_while_scrolled > 0, |d| {
-                            d.child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(c.accent)
-                                    .text_color(c.on_accent)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{unread_while_scrolled}")),
-                            )
-                        })
-                        .child(catmos_icon(
-                            CatmosIcon::ArrowDown,
-                            16.0,
-                            if unread_while_scrolled > 0 {
-                                c.accent_text
+            .when(
+                self.find.is_none() && !self.is_near_bottom && !self.rows.is_empty(),
+                |el| {
+                    el.child(
+                        div()
+                            .id("message-list-jump-bottom")
+                            .absolute()
+                            .bottom(theme.space_4())
+                            .right(theme.space_4())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .min_w(min_h)
+                            .min_h(min_h)
+                            .px(if unread_while_scrolled > 0 {
+                                px(12.0)
                             } else {
-                                c.text_primary
-                            },
-                        )),
-                )
-            })
+                                px(0.0)
+                            })
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(hairline)
+                            .shadow(theme.floating_shadow())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.jump_to_bottom(cx);
+                            }))
+                            .when(unread_while_scrolled > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(c.accent)
+                                        .text_color(c.on_accent)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{unread_while_scrolled}")),
+                                )
+                            })
+                            .child(catmos_icon(
+                                CatmosIcon::ArrowDown,
+                                16.0,
+                                if unread_while_scrolled > 0 {
+                                    c.accent_text
+                                } else {
+                                    c.text_primary
+                                },
+                            )),
+                    )
+                },
+            )
             // Lightbox modal overlay
             .when_some(self.active_lightbox.clone(), |el, lb| {
                 el.child(self.render_lightbox_overlay(&lb, cx))

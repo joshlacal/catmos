@@ -478,6 +478,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             || label.to_ascii_lowercase().contains("mls");
         return div()
             .id(SharedString::from(format!("msg-system-{}", message.id)))
+            .when(props.highlighted, |el| el.bg(theme.active_row_glass()))
             .flex()
             .flex_row()
             .justify_center()

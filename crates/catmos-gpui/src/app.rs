@@ -125,8 +125,13 @@ pub fn install_global_actions(cx: &mut App) {
         }
     });
     // Menu actions also work before a child view has taken keyboard focus.
-    cx.on_action(|_: &gpui_kit::base::input::Search, cx| sidebar_command(SidebarCommand::Find, cx));
-    cx.on_action(|_: &ToggleUnreadChats, cx| sidebar_command(SidebarCommand::ToggleUnread, cx));
+    cx.on_action(|_: &gpui_kit::base::input::Search, cx| {
+        workspace_command(WorkspaceCommand::FindChats, cx)
+    });
+    cx.on_action(|_: &crate::platform::FindInChat, cx| {
+        workspace_command(WorkspaceCommand::FindInChat, cx)
+    });
+    cx.on_action(|_: &ToggleUnreadChats, cx| workspace_command(WorkspaceCommand::ToggleUnread, cx));
     cx.on_action(|_: &OpenCommandPalette, cx| {
         toggle_workspace_modal(ActiveModal::CommandPalette, cx)
     });
@@ -146,14 +151,15 @@ pub fn install_global_actions(cx: &mut App) {
     });
 }
 
-enum SidebarCommand {
-    Find,
+enum WorkspaceCommand {
+    FindChats,
+    FindInChat,
     ToggleUnread,
 }
 
-impl gpui::EventEmitter<SidebarCommand> for crate::state::UiState {}
+impl gpui::EventEmitter<WorkspaceCommand> for crate::state::UiState {}
 
-fn sidebar_command(command: SidebarCommand, cx: &mut App) {
+fn workspace_command(command: WorkspaceCommand, cx: &mut App) {
     if let Some(stores) = AppStores::try_global(cx).cloned() {
         stores.ui.update(cx, |_, cx| cx.emit(command));
     }
@@ -331,15 +337,24 @@ impl CatmosApp {
 
         let stores = AppStores::global(cx).clone();
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
-        let sidebar_sub = cx.subscribe_in(
+        let workspace_sub = cx.subscribe_in(
             &stores.ui,
             window,
-            |this, ui, command: &SidebarCommand, window, cx| {
+            |this, ui, command: &WorkspaceCommand, window, cx| {
                 if this.resolved_route(cx) != AppRoute::Workspace
                     || ui.read(cx).active_modal != ActiveModal::None
                 {
                     return;
                 }
+                let focus_search = match command {
+                    WorkspaceCommand::FindInChat => {
+                        let list = this.workspace_view.read(cx).message_list().clone();
+                        list.update(cx, |view, cx| view.open_find(window, cx));
+                        return;
+                    }
+                    WorkspaceCommand::FindChats => true,
+                    WorkspaceCommand::ToggleUnread => false,
+                };
                 let width = window.viewport_size().width.into();
                 let selected = AppStores::global(cx)
                     .conversations
@@ -350,9 +365,12 @@ impl CatmosApp {
                     ui.update(cx, |ui, cx| ui.toggle_chat_sidebar(width, cx));
                 }
                 let sidebar = this.workspace_view.read(cx).sidebar().clone();
-                sidebar.update(cx, |view, cx| match command {
-                    SidebarCommand::Find => view.focus_search(window, cx),
-                    SidebarCommand::ToggleUnread => view.toggle_unread(window, cx),
+                sidebar.update(cx, |view, cx| {
+                    if focus_search {
+                        view.focus_search(window, cx)
+                    } else {
+                        view.toggle_unread(window, cx)
+                    }
                 });
             },
         );
@@ -385,7 +403,7 @@ impl CatmosApp {
             last_window_background: initial_bg,
             _subscriptions: vec![
                 ui_sub,
-                sidebar_sub,
+                workspace_sub,
                 auth_sub,
                 enrollment_sub,
                 prefs_sub,
