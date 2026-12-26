@@ -70,10 +70,25 @@ pub struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stores = AppStores::global(cx).clone();
-        let sidebar = cx.new(|cx| SidebarView::new(window, cx));
         let chat_header = cx.new(|cx| ChatHeaderView::new(window, cx));
         let message_list = cx.new(|cx| MessageListView::new(window, cx));
         let composer = cx.new(|cx| ComposerView::new(window, cx));
+        let sidebar = cx.new(|cx| {
+            let composer = composer.clone();
+            SidebarView::new(window, cx).on_select_conversation(move |_, window, cx| {
+                let composer = composer.clone();
+                // Wait until the composer has switched its draft and availability.
+                window.defer(cx, move |window, cx| {
+                    composer.update(cx, |view, cx| {
+                        if view.is_disabled(cx) {
+                            window.blur(cx);
+                        } else {
+                            view.focus_input(window, cx);
+                        }
+                    });
+                });
+            })
+        });
         let is_demo = DemoMode::is_active(cx);
         let inspector = cx.new(|cx| {
             let mut view = ConversationInspectorView::new_with_auto_load(window, cx, !is_demo);

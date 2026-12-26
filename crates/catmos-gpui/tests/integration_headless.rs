@@ -593,13 +593,17 @@ async fn unread_sidebar_filters_search_and_recovers_after_the_last_chat(cx: &mut
     cx.refresh().unwrap();
     assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_none());
     assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
-    click(cx, "sidebar-reset");
+    click(cx, "sidebar-show-all");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-unread");
+    click(cx, "sidebar-clear-search");
     click(cx, "sidebar-convo-demo-alice");
     assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_none());
     assert!(cx.debug_bounds("msg-bubble-demo-alice-text-1").is_some());
     click(cx, "sidebar-convo-demo-ops");
     assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
-    click(cx, "sidebar-reset");
+    click(cx, "sidebar-show-all");
     assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
     assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_some());
     cx.update(|_, cx| {
@@ -950,4 +954,70 @@ async fn workspace_split_pane_widths_clamp_and_render_with_vibrancy(cx: &mut Tes
         stores.conversations.update(cx, |c, cx| c.select(None, cx));
     });
     visual_cx.refresh().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn sidebar_keys_find_open_and_reset_on_account_change(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let (find, toggle) = if cfg!(target_os = "macos") {
+        ("cmd-f", "cmd-shift-f")
+    } else {
+        ("ctrl-f", "ctrl-shift-f")
+    };
+
+    assert!(cx.debug_bounds("sidebar-search-pill").is_none());
+    cx.simulate_keystrokes(find);
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-search-pill").is_some());
+    cx.simulate_input("Lounge");
+    cx.simulate_keystrokes(toggle);
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-show-all").is_some());
+    assert!(cx.debug_bounds("sidebar-clear-search").is_some());
+    cx.simulate_keystrokes("escape down");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-lounge"));
+        assert_eq!(conversations.total_unread(), 7);
+    });
+    cx.simulate_keystrokes("up enter");
+    cx.refresh().unwrap();
+    cx.update(|window, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-alice"));
+        assert_eq!(conversations.total_unread(), 5);
+        assert!(composer.read(cx).is_input_focused(window, cx));
+    });
+
+    cx.simulate_keystrokes(find);
+    cx.simulate_input("Lounge");
+    cx.update(|_, cx| {
+        let auth = AppStores::global(cx).auth.clone();
+        auth.update(cx, |a, cx| a.set_waiting_for_oauth(false, cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-clear-search").is_some());
+    cx.update(|_, cx| {
+        let auth = AppStores::global(cx).auth.clone();
+        auth.update(cx, |a, cx| a.set_user(sample_user(), cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    cx.update(|_, cx| {
+        assert!(
+            AppStores::global(cx)
+                .conversations
+                .read(cx)
+                .filter_query
+                .is_empty()
+        )
+    });
 }
