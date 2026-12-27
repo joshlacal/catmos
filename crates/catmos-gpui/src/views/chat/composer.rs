@@ -93,6 +93,7 @@ pub struct ComposerView {
     // Invalidate outstanding file dialogs even on a round trip back to the same chat.
     attachment_revision: u64,
     attachment_account: Option<String>,
+    account_revision: u64,
     active_conversation_id: Option<String>,
     sending: bool,
     error: Option<String>,
@@ -150,13 +151,13 @@ impl ComposerView {
             this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
-        let auth_sub = cx.observe_in(&stores.auth, window, |this, auth, window, cx| {
-            let did = auth.read(cx).current_did();
-            if did != this.attachment_account.as_deref() {
-                this.attachment_account = did.map(str::to_owned);
-                this.photo_drafts.clear();
-                this.clear_staged_image(window, cx);
+        let prefs_sub = cx.observe_in(&stores.prefs, window, |this, _, window, cx| {
+            if this.attachment_account.as_deref() != Self::draft_account(cx) {
+                this.sync_active_conversation(window, cx);
             }
+        });
+        let auth_sub = cx.observe_in(&stores.auth, window, |this, _, window, cx| {
+            this.sync_active_conversation(window, cx);
             this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
@@ -236,7 +237,8 @@ impl ComposerView {
             removed_photo: None,
             picker: None,
             attachment_revision: 0,
-            attachment_account: stores.auth.read(cx).current_did().map(str::to_owned),
+            attachment_account: None,
+            account_revision: 0,
             active_conversation_id: None,
             sending: false,
             error: None,
@@ -263,6 +265,7 @@ impl ComposerView {
                 quarantine_sub,
                 profiles_sub,
                 auth_sub,
+                prefs_sub,
                 input_observe_sub,
                 input_sub,
                 release_in_sub,
@@ -717,17 +720,34 @@ impl ComposerView {
         AppStores::global(cx).quarantine.read(cx).get(cid).is_some()
     }
 
+    // Auth and preferences can transition in separate updates. Never load or
+    // flush a caption until both stores agree on its owner.
+    fn draft_account(cx: &App) -> Option<&str> {
+        let stores = AppStores::global(cx);
+        let did = stores.auth.read(cx).current_did()?;
+        let owner = stores.prefs.read(cx).active_did()?;
+        (did == owner || normalize_account_did(did).as_deref().ok() == Some(owner)).then_some(did)
+    }
+
+    fn current_draft(&self, cx: &App) -> bool {
+        self.attachment_account.is_some()
+            && self.attachment_account.as_deref() == Self::draft_account(cx)
+            && self.active_conversation_id.is_some()
+            && self.active_conversation_id
+                == AppStores::global(cx).conversations.read(cx).selected_id
+    }
+
     pub fn is_disabled(&self, cx: &App) -> bool {
-        self.active_conversation_id.is_none() || self.is_quarantined(cx)
+        !self.current_draft(cx) || self.is_quarantined(cx)
     }
 
     fn sync_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stores = AppStores::global(cx);
         let conversations = stores.conversations.read(cx);
-        let next_cid = conversations.selected_id.clone();
+        let owner = Self::draft_account(cx);
+        let same_account = self.attachment_account.as_deref() == owner;
+        let next_cid = owner.and(conversations.selected_id.as_ref()).cloned();
         let still_joined = |cid: &str| conversations.items.iter().any(|room| room.id == cid);
-        let same_account = self.attachment_account.is_some()
-            && self.attachment_account.as_deref() == stores.auth.read(cx).current_did();
         self.photo_drafts
             .retain(|cid, _| same_account && still_joined(cid));
         let keep_photo = same_account
@@ -735,12 +755,21 @@ impl ComposerView {
                 .active_conversation_id
                 .as_deref()
                 .is_some_and(still_joined);
-        if next_cid == self.active_conversation_id {
+        if same_account && next_cid == self.active_conversation_id {
             return;
         }
 
-        // Flush previous conversation's draft and typing indicator.
-        if let Some(prev_cid) = self.active_conversation_id.clone() {
+        if !same_account {
+            // Each edit is already saved with its author. A final flush here
+            // would overwrite the incoming account's draft for a shared room.
+            self.attachment_account = owner.map(str::to_owned);
+            self.account_revision += 1;
+            self.sending = false;
+            self.voice_encoding = false;
+            self._typing_idle_task = None;
+            self.is_typing_active = false;
+            self.last_typing_sent_at = None;
+        } else if let Some(prev_cid) = self.active_conversation_id.clone() {
             let current_text = self.input_state.read(cx).value().to_string();
             let draft_val = if current_text.trim().is_empty() {
                 None
@@ -819,6 +848,9 @@ impl ComposerView {
     }
 
     fn handle_text_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.current_draft(cx) {
+            return;
+        }
         // Once the caption changes, Undo belongs to the text editor again.
         self.removed_photo = None;
         let Some(cid) = self.active_conversation_id.clone() else {
@@ -1109,12 +1141,7 @@ impl ComposerView {
     }
 
     fn accepts_picker_result(&self, revision: u64, cx: &App) -> bool {
-        let stores = AppStores::global(cx);
-        revision == self.attachment_revision
-            && !self.sending
-            && !self.is_disabled(cx)
-            && self.attachment_account.as_deref() == stores.auth.read(cx).current_did()
-            && self.active_conversation_id == stores.conversations.read(cx).selected_id
+        revision == self.attachment_revision && !self.sending && !self.is_disabled(cx)
     }
 
     pub fn open_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1233,6 +1260,14 @@ impl ComposerView {
         }
     }
 
+    // A send can finish after a round trip to a different account. It must
+    // never update a new session's messages, errors or pending-send state.
+    fn accepts_send_result(&self, revision: u64, cx: &App) -> bool {
+        revision == self.account_revision
+            && self.attachment_account.is_some()
+            && self.attachment_account.as_deref() == Self::draft_account(cx)
+    }
+
     pub fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disabled(cx) || self.sending || self.picker.is_some() {
             return;
@@ -1247,6 +1282,7 @@ impl ComposerView {
             return;
         }
 
+        let account_revision = self.account_revision;
         let raw_text = self.input_state.read(cx).value().to_string();
         let trimmed = raw_text.trim().to_string();
         let staged = self.staged_image.take();
@@ -1316,6 +1352,9 @@ impl ComposerView {
             cx.spawn(async move |this, cx| {
                 let outcome = task.await;
                 let _ = this.update(cx, |view, cx| {
+                    if !view.accepts_send_result(account_revision, cx) {
+                        return;
+                    }
                     view.sending = false;
                     match outcome {
                         Ok(Ok(msg)) => {
@@ -1357,6 +1396,9 @@ impl ComposerView {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.accepts_send_result(account_revision, cx) {
+                    return;
+                }
                 view.sending = false;
                 match outcome {
                     Ok(Ok(msg)) => {
@@ -1482,6 +1524,11 @@ impl ComposerView {
             return;
         };
 
+        if self.is_disabled(cx) {
+            recorder.cancel();
+            return;
+        }
+        let account_revision = self.account_revision;
         self.voice_encoding = true;
         self.error = None;
         cx.notify();
@@ -1514,6 +1561,9 @@ impl ComposerView {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.accepts_send_result(account_revision, cx) {
+                    return;
+                }
                 view.voice_encoding = false;
                 view.voice_rms_bars.clear();
                 view.voice_elapsed_ms = 0;
@@ -2828,6 +2878,98 @@ mod tests {
                 assert_eq!(view.photo_drafts.len(), PHOTO_DRAFT_LIMIT);
             });
         });
+    }
+
+    #[gpui::test]
+    async fn account_switch_keeps_each_caption_with_its_owner_in_the_same_room(
+        cx: &mut TestAppContext,
+    ) {
+        let (tmp, stores) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        let path = tmp.path().join("late.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let original = visual.update(|_, cx| stores.auth.read(cx).user.clone().unwrap());
+        let mut other = original.clone();
+        other.did = "did:plc:other0000000000000000000".to_string();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.set_text("First caption", window, cx);
+                view.stage_image_bytes(sample_png(), "first.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("First description", window, cx);
+                view.open_image_picker(window, cx);
+            });
+        });
+
+        // Authentication can change before preferences or the room list catch up.
+        let first_session = visual.update(|_, cx| {
+            let revision = composer.read(cx).account_revision;
+            assert!(composer.read(cx).accepts_send_result(revision, cx));
+            stores
+                .auth
+                .update(cx, |auth, cx| auth.set_user(other.clone(), cx));
+            // Even before the observers run, send and import must be disabled.
+            assert!(composer.read(cx).is_disabled(cx));
+            assert!(!composer.read(cx).accepts_send_result(revision, cx));
+            revision
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                assert_eq!(view.text(cx), "");
+                assert!(view.alt_text(cx).is_empty() && view.staged_image().is_none());
+                assert!(view.is_disabled(cx));
+                assert!(
+                    view.stage_image_bytes(sample_png(), "stale.png".into(), window, cx)
+                        .is_err()
+                );
+            });
+            stores.prefs.update(cx, |prefs, cx| {
+                prefs.set_active_did(Some(other.did.clone()), cx);
+                prefs.save_draft("c1", Some("Second caption"), cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_path_prompt_response(|_| Some(vec![path]));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                assert_eq!(view.text(cx), "Second caption");
+                assert!(view.staged_image().is_none());
+                assert!(!view.is_disabled(cx));
+                view.set_text("Edited second caption", window, cx);
+            });
+            stores
+                .auth
+                .update(cx, |auth, cx| auth.set_user(original.clone(), cx));
+            stores.prefs.update(cx, |prefs, cx| {
+                prefs.set_active_did(Some(original.did.clone()), cx)
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "First caption");
+            assert!(!view.accepts_send_result(first_session, cx));
+            assert!(view.staged_image().is_none());
+            assert_eq!(
+                stores.prefs.read(cx).draft_for("c1").as_deref(),
+                Some("First caption")
+            );
+            stores.auth.update(cx, |auth, cx| auth.reset(cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(composer.read(cx).text(cx).is_empty());
+            stores.prefs.update(cx, |prefs, cx| {
+                prefs.set_active_did(Some(other.did.clone()), cx)
+            });
+            stores
+                .auth
+                .update(cx, |auth, cx| auth.set_user(other.clone(), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| assert_eq!(composer.read(cx).text(cx), "Edited second caption"));
     }
 
     #[gpui::test]
