@@ -29,7 +29,10 @@ import {
 	persistBrowserAuth,
 	tryRestoreSession
 } from '../src/lib/wasm.ts';
-import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -196,7 +199,10 @@ describe('Device record retry after the chat service enrolled the device', () =>
 		await until(() => !worker.pending, 'the resumed retry to save the record');
 		assert.equal(worker.enrollCalls, 2, 'retried at once, then again after the backoff');
 		assert.equal(isMlsOptedInForDid(DID), true);
-		await until(() => getChatEnrollment().state === 'active', 'the saved record to mark chat active');
+		await until(
+			() => getChatEnrollment().state === 'active',
+			'the saved record to mark chat active'
+		);
 	});
 
 	it('does not resume when nothing is owed', async () => {
@@ -210,8 +216,15 @@ describe('Device record retry after the chat service enrolled the device', () =>
 	});
 
 	it('still drops the opt-in when enrollment fails with no record owed', async () => {
-		const worker = installWorker({ failures: 0, pending: false, terminal: 'EnrollmentPdsRecordConflict' });
-		await assert.rejects(() => enableMlsAndEnroll(DID, true, SCOPES), /EnrollmentPdsRecordConflict/);
+		const worker = installWorker({
+			failures: 0,
+			pending: false,
+			terminal: 'EnrollmentPdsRecordConflict'
+		});
+		await assert.rejects(
+			() => enableMlsAndEnroll(DID, true, SCOPES),
+			/EnrollmentPdsRecordConflict/
+		);
 		assert.equal(isMlsOptedInForDid(DID), false);
 		await new Promise((resolve) => setTimeout(resolve, 40));
 		assert.equal(worker.enrollCalls, 1, 'a refusal is not retried');

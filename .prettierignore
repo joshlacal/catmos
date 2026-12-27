@@ -1,0 +1,11 @@
+build/
+.svelte-kit/
+dist/
+node_modules/
+src-tauri/
+src/lib/wasm-pkg/
+src/lib/brand/tokens.json
+package-lock.json
+static/
+docs/
+*.md

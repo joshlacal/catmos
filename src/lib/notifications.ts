@@ -18,7 +18,9 @@ export function setNotificationSelectHandler(fn: ((convoId: string) => void) | n
 	selectConversationHandler = fn;
 }
 
-export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+export async function requestNotificationPermission(): Promise<
+	NotificationPermission | 'unsupported'
+> {
 	if (isTauri() || typeof window === 'undefined' || !('Notification' in window)) {
 		return 'unsupported';
 	}
@@ -55,7 +57,11 @@ export async function notifyIncomingMessage(
 ): Promise<void> {
 	if (isTauri() || typeof document === 'undefined') return;
 	if (!document.hidden) return;
-	if (options?.senderDid && options?.currentUserDid && isSameAccountDid(options.senderDid, options.currentUserDid)) {
+	if (
+		options?.senderDid &&
+		options?.currentUserDid &&
+		isSameAccountDid(options.senderDid, options.currentUserDid)
+	) {
 		return;
 	}
 	if (isMuted(convoId)) return;

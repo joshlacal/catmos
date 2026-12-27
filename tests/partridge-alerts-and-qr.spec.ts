@@ -5,14 +5,8 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { get } from 'svelte/store';
 
-import {
-	buildPairingUri,
-	parsePairingUri
-} from '../src/lib/backup-actions.ts';
-import {
-	getSecurityAlertDevices,
-	normalizeLabyrinthDeviceList
-} from '../src/lib/labyrinth-ui.ts';
+import { buildPairingUri, parsePairingUri } from '../src/lib/backup-actions.ts';
+import { getSecurityAlertDevices, normalizeLabyrinthDeviceList } from '../src/lib/labyrinth-ui.ts';
 import { buildQrSvgDocument, generateQrMatrix } from '../src/lib/qr.ts';
 import { securityAlerts } from '../src/lib/stores/security-alerts.ts';
 
@@ -83,7 +77,10 @@ describe('Partridge P0 S4 alerting, Passkey rpId, and P2 QR login/linking', () =
 		assert.deepEqual(alertIds, [pdsOnlyId, unrecId, pendingId]);
 		assert.ok(!alertIds.includes(selfId), 'current device must never be flagged for self-revoke');
 		assert.ok(!alertIds.includes(revokedId), 'revoked devices must not trigger active alerts');
-		assert.ok(!alertIds.includes(dsUnavailableId), 'ds_unavailable without unrecognized is not a revoke alert');
+		assert.ok(
+			!alertIds.includes(dsUnavailableId),
+			'ds_unavailable without unrecognized is not a revoke alert'
+		);
 	});
 
 	it('updates securityAlerts store for all 4 S4 PlatformChangeEvent variants without blocking messaging', () => {
@@ -172,9 +169,18 @@ describe('Partridge P0 S4 alerting, Passkey rpId, and P2 QR login/linking', () =
 
 	it('wires persistent DeviceSecurityBanner, peer repin banner, rpId filter, and P2 QR check-code confirmation in Svelte UI', () => {
 		const mainPage = fs.readFileSync(path.join(CATMOS_ROOT, 'src/routes/+page.svelte'), 'utf8');
-		assert.ok(mainPage.includes('<DeviceSecurityBanner'), 'main view must mount DeviceSecurityBanner');
-		assert.ok(mainPage.includes('UnrecognizedOwnDeviceDetected'), 'main view must listen for S4 UnrecognizedOwnDeviceDetected');
-		assert.ok(mainPage.includes('PeerIdentityKeyChanged'), 'main view must listen for S4 PeerIdentityKeyChanged');
+		assert.ok(
+			mainPage.includes('<DeviceSecurityBanner'),
+			'main view must mount DeviceSecurityBanner'
+		);
+		assert.ok(
+			mainPage.includes('UnrecognizedOwnDeviceDetected'),
+			'main view must listen for S4 UnrecognizedOwnDeviceDetected'
+		);
+		assert.ok(
+			mainPage.includes('PeerIdentityKeyChanged'),
+			'main view must listen for S4 PeerIdentityKeyChanged'
+		);
 
 		const banner = fs.readFileSync(
 			path.join(CATMOS_ROOT, 'src/lib/components/DeviceSecurityBanner.svelte'),
@@ -187,7 +193,10 @@ describe('Partridge P0 S4 alerting, Passkey rpId, and P2 QR login/linking', () =
 			path.join(CATMOS_ROOT, 'src/lib/components/GroupThreadBanners.svelte'),
 			'utf8'
 		);
-		assert.ok(threadBanners.includes('proposePeerRepin'), 'GroupThreadBanners must call proposePeerRepin');
+		assert.ok(
+			threadBanners.includes('proposePeerRepin'),
+			'GroupThreadBanners must call proposePeerRepin'
+		);
 		assert.ok(threadBanners.includes('repinPeer'), 'GroupThreadBanners must call repinPeer');
 
 		const stepRestore = fs.readFileSync(
@@ -211,14 +220,23 @@ describe('Partridge P0 S4 alerting, Passkey rpId, and P2 QR login/linking', () =
 			path.join(CATMOS_ROOT, 'src/lib/components/QrApprovalSheet.svelte'),
 			'utf8'
 		);
-		assert.ok(approvalSheet.includes('2-digit check code'), 'QrApprovalSheet must prompt for 2-digit check code');
-		assert.ok(approvalSheet.includes('qrRendezvousConfirmHandoff'), 'QrApprovalSheet must confirm via qrRendezvousConfirmHandoff');
+		assert.ok(
+			approvalSheet.includes('2-digit check code'),
+			'QrApprovalSheet must prompt for 2-digit check code'
+		);
+		assert.ok(
+			approvalSheet.includes('qrRendezvousConfirmHandoff'),
+			'QrApprovalSheet must confirm via qrRendezvousConfirmHandoff'
+		);
 
 		const pairingPanel = fs.readFileSync(
 			path.join(CATMOS_ROOT, 'src/lib/components/welcome/PairingPanel.svelte'),
 			'utf8'
 		);
 		assert.ok(pairingPanel.includes('QrCodeSvg'), 'PairingPanel must render scannable QR code');
-		assert.ok(pairingPanel.includes('pollDevicePairing'), 'PairingPanel must auto-poll OTC completion');
+		assert.ok(
+			pairingPanel.includes('pollDevicePairing'),
+			'PairingPanel must auto-poll OTC completion'
+		);
 	});
 });

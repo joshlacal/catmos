@@ -7,9 +7,7 @@
 	import { recoveryLabel, type RecoveryCategory } from '#lib/recovery.ts';
 	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
 
-	const visible = $derived(
-		$connection.state !== 'connected' && $connection.state !== 'connecting'
-	);
+	const visible = $derived($connection.state !== 'connected' && $connection.state !== 'connecting');
 
 	const isError = $derived($connection.state === 'error');
 	const isOffline = $derived($connection.state === 'offline');

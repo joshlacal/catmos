@@ -74,13 +74,7 @@
 	} = $props();
 
 	type ConfirmKind =
-		| 'promote'
-		| 'demote'
-		| 'remove'
-		| 'block'
-		| 'unblock'
-		| 'leave'
-		| 'reset-encryption';
+		'promote' | 'demote' | 'remove' | 'block' | 'unblock' | 'leave' | 'reset-encryption';
 
 	interface PendingConfirm {
 		kind: ConfirmKind;
@@ -846,11 +840,7 @@
 					</div>
 
 					{#if conversation.isGroup && isCurrentUserAdmin}
-						<button
-							type="button"
-							class="edit-toggle-btn"
-							onclick={startEditMetadata}
-						>
+						<button type="button" class="edit-toggle-btn" onclick={startEditMetadata}>
 							<Icon name="edit" size={15} />
 							<span>Edit</span>
 						</button>
@@ -876,9 +866,7 @@
 					</div>
 
 					<div class="field-group">
-						<label class="field-label" for="inspector-group-desc">
-							Description (optional)
-						</label>
+						<label class="field-label" for="inspector-group-desc"> Description (optional) </label>
 						<textarea
 							id="inspector-group-desc"
 							class="field-textarea"
@@ -886,8 +874,7 @@
 							maxlength="300"
 							placeholder="What is this group about?"
 							bind:value={editDescription}
-							disabled={savingMetadata}
-						></textarea>
+							disabled={savingMetadata}></textarea>
 					</div>
 
 					{#if metadataError}
@@ -903,11 +890,7 @@
 						>
 							Cancel
 						</button>
-						<button
-							type="submit"
-							class="catmos-btn-primary btn-compact"
-							disabled={savingMetadata}
-						>
+						<button type="submit" class="catmos-btn-primary btn-compact" disabled={savingMetadata}>
 							{savingMetadata ? 'Saving...' : 'Save'}
 						</button>
 					</div>
@@ -1049,9 +1032,7 @@
 							<dt>Suspected devices</dt>
 							<dd>
 								{#if activeQuarantine.suspectedDids.length === 0}
-									<span class="muted-note">
-										None identified. Likely a framing failure burst.
-									</span>
+									<span class="muted-note"> None identified. Likely a framing failure burst. </span>
 								{:else}
 									<ul class="suspected-dids" role="list">
 										{#each activeQuarantine.suspectedDids as did (did)}
@@ -1094,11 +1075,7 @@
 					{/if}
 
 					{#if isCurrentUserAdmin}
-						<button
-							type="button"
-							class="add-members-btn"
-							onclick={openAddMembersDialog}
-						>
+						<button type="button" class="add-members-btn" onclick={openAddMembersDialog}>
 							<Icon name="user-plus" size={15} />
 							<span>Add members</span>
 						</button>
@@ -1244,8 +1221,7 @@
 										<button
 											type="button"
 											class="menu-item menu-item--danger"
-											onclick={() =>
-												openReportSpam(member.did, displayName, popoverId)}
+											onclick={() => openReportSpam(member.did, displayName, popoverId)}
 										>
 											<Icon name="flag" size={16} />
 											<span>Report spam</span>
@@ -1297,9 +1273,9 @@
 							})}
 					>
 						<Icon name="ban" size={16} />
-						<span class="danger-row-label"
-							>{dmPeerBlocked ? `Unblock ${resolvedTitle}` : `Block ${resolvedTitle}`}</span
-						>
+						<span class="danger-row-label">
+							{dmPeerBlocked ? `Unblock ${resolvedTitle}` : `Block ${resolvedTitle}`}
+						</span>
 					</button>
 
 					<button
@@ -1411,8 +1387,7 @@
 	<form class="modal-inner" onsubmit={submitReportSpam}>
 		<h1 id="inspector-report-title" class="modal-title">Report spam</h1>
 		<p class="modal-description">
-			Report <strong>{reportTarget?.name ?? 'this account'}</strong> for spam in this
-			conversation.
+			Report <strong>{reportTarget?.name ?? 'this account'}</strong> for spam in this conversation.
 		</p>
 
 		<div class="field-group">
@@ -1424,8 +1399,7 @@
 				maxlength="1000"
 				placeholder="Describe why you are reporting this account..."
 				bind:value={reportReason}
-				disabled={reportBusy}
-			></textarea>
+				disabled={reportBusy}></textarea>
 		</div>
 
 		{#if reportError}
@@ -1475,9 +1449,7 @@
 			</button>
 		</div>
 
-		<p class="modal-description">
-			Search Bluesky accounts to add to this encrypted group.
-		</p>
+		<p class="modal-description">Search Bluesky accounts to add to this encrypted group.</p>
 
 		<div class="field-group">
 			<label class="field-label" for="inspector-add-members-search">Members to add</label>

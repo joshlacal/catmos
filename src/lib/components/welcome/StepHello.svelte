@@ -1,11 +1,7 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
 
-	let {
-		name,
-		busy,
-		onNext
-	}: { name: string; busy: boolean; onNext: () => void } = $props();
+	let { name, busy, onNext }: { name: string; busy: boolean; onNext: () => void } = $props();
 </script>
 
 <div class="wl-step wl-rise">

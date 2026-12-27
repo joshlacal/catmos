@@ -120,6 +120,14 @@ jobs:
         working-directory: catmos
         run: npm ci
 
+      - name: Run ESLint
+        working-directory: catmos
+        run: npm run lint
+
+      - name: Check formatting with Prettier
+        working-directory: catmos
+        run: npm run format:check
+
       - name: Run Svelte and TypeScript checks
         working-directory: catmos
         run: npm run check

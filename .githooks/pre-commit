@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+mapfile -t STAGED_FILES < <(git diff --cached --name-only --diff-filter=ACMR)
+if [[ ${#STAGED_FILES[@]} -eq 0 ]]; then
+    exit 0
+fi
+
+FRONTEND_LINT_FILES=()
+FRONTEND_FMT_FILES=()
+RUST_CHANGED=0
+
+for file in "${STAGED_FILES[@]}"; do
+    case "$file" in
+        *.ts|*.js|*.mjs|*.cjs|*.svelte)
+            FRONTEND_LINT_FILES+=("$file")
+            FRONTEND_FMT_FILES+=("$file")
+            ;;
+        *.css|*.json)
+            FRONTEND_FMT_FILES+=("$file")
+            ;;
+    esac
+
+    case "$file" in
+        src-tauri/*.rs|src-tauri/**/*.rs|src-tauri/Cargo.toml|*.rs|Cargo.toml)
+            RUST_CHANGED=1
+            ;;
+    esac
+done
+
+if [[ ${#FRONTEND_LINT_FILES[@]} -gt 0 ]]; then
+    echo "[pre-commit] Running ESLint on staged frontend files..."
+    if ! npx --no-install eslint --no-warn-ignored -- "${FRONTEND_LINT_FILES[@]}"; then
+        echo "[pre-commit] ESLint check failed." >&2
+        echo "[pre-commit] Remediation: run 'npm run lint:fix' (or 'npm run lint') and restage your changes." >&2
+        exit 1
+    fi
+fi
+
+if [[ ${#FRONTEND_FMT_FILES[@]} -gt 0 ]]; then
+    echo "[pre-commit] Running Prettier check on staged frontend files..."
+    if ! npx --no-install prettier --check --ignore-unknown -- "${FRONTEND_FMT_FILES[@]}"; then
+        echo "[pre-commit] Prettier formatting check failed." >&2
+        echo "[pre-commit] Remediation: run 'npx prettier --write <files>' (or 'npm run format:check') and restage your changes." >&2
+        exit 1
+    fi
+fi
+
+if [[ "$RUST_CHANGED" -eq 1 ]]; then
+    echo "[pre-commit] Checking Rust formatting in src-tauri/..."
+    if ! (cd src-tauri && cargo fmt --check); then
+        echo "[pre-commit] Rust formatting check failed." >&2
+        echo "[pre-commit] Remediation: run 'cd src-tauri && cargo fmt' and restage your changes." >&2
+        exit 1
+    fi
+
+    echo "[pre-commit] Running Clippy lints in src-tauri/..."
+    if ! (cd src-tauri && CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}" cargo clippy --locked --all-targets -- -D warnings); then
+        echo "[pre-commit] Clippy check failed." >&2
+        echo "[pre-commit] Remediation: fix the Clippy warnings above (rerun 'cd src-tauri && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo clippy --locked --all-targets -- -D warnings')." >&2
+        exit 1
+    fi
+fi

@@ -141,11 +141,7 @@ function installDemoFetchInterceptor(
 
 	window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 		const rawUrl =
-			typeof input === 'string'
-				? input
-				: input instanceof URL
-					? input.toString()
-					: input.url;
+			typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
 		let parsed: URL;
 		try {
@@ -203,9 +199,7 @@ function installDemoFetchInterceptor(
 
 			if (parsed.pathname.endsWith('/app.bsky.actor.getProfiles')) {
 				const actors = parsed.searchParams.getAll('actors');
-				const list = actors
-					.map((a) => dataset.profiles.get(a))
-					.filter(Boolean);
+				const list = actors.map((a) => dataset.profiles.get(a)).filter(Boolean);
 				return jsonResponse({ profiles: list });
 			}
 

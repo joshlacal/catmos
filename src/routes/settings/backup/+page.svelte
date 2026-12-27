@@ -33,7 +33,6 @@
 		completeLabyrinthOtcPairing,
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
-		DeviceRecordPendingError,
 		ensureChatEnrolled,
 		getConfiguredWitnessEndpoint,
 		getCurrentLabyrinthDeviceId,
@@ -108,7 +107,9 @@
 	let status = $state<LabyrinthBackupStatusView | null>(null);
 	let currentDeviceId = $state<string | null>(null);
 	let displayedCode = $state<{ did: string; code: string } | null>(null);
-	const generatedRecoveryCode = $derived(displayedCode?.did === activeDid ? displayedCode?.code : null);
+	const generatedRecoveryCode = $derived(
+		displayedCode?.did === activeDid ? displayedCode?.code : null
+	);
 	let restoreCodeInput = $state('');
 	let otcOffer = $state<OtcPairingOfferView | null>(null);
 	let liveOtcSession = $state<LiveOtcInitiationView | null>(null);
@@ -127,7 +128,9 @@
 	let canRegisterPasskeyPrf = $state(false);
 	let passkeyReason = $state<string | null>(null);
 	let storagePersistence = $state<StoragePersistence | null>(null);
-	const preferPasskey = $derived(canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1));
+	const preferPasskey = $derived(
+		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
+	);
 	let statusBanner = $state<string | null>(null);
 	let errorBanner = $state<string | null>(null);
 	let busy = $state(false);
@@ -151,7 +154,11 @@
 		return normalizeAccountDid(activeDid);
 	}
 
-	async function applyAccountStatus(did: string, session: number, next: LabyrinthBackupStatusView | null) {
+	async function applyAccountStatus(
+		did: string,
+		session: number,
+		next: LabyrinthBackupStatusView | null
+	) {
 		if (activeDid !== did || session !== accountSession) return false;
 		const device = await getCurrentLabyrinthDeviceId(did);
 		if (activeDid !== did || session !== accountSession) return false;
@@ -388,8 +395,7 @@
 	async function handleSyncBackfillNow() {
 		const session = accountSession;
 		busy = true;
-		busyLabel =
-			'Syncing your history. The first sync can take a minute or two…';
+		busyLabel = 'Syncing your history. The first sync can take a minute or two…';
 		errorBanner = null;
 		statusBanner = null;
 		try {
@@ -397,7 +403,7 @@
 			if (isTauri) {
 				const summary = await restoreArchivedLabyrinthConversations(did);
 				const nextStatus = await getLabyrinthStatus(did);
-				if (!await applyAccountStatus(did, session, nextStatus)) return;
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
 				await refreshDeviceIdentityAndStatus(did);
 				await conversations.load();
 				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
@@ -406,7 +412,7 @@
 				}
 			} else {
 				const nextStatus = await syncLabyrinthBackfill(did);
-				if (!await applyAccountStatus(did, session, nextStatus)) return;
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
 				await conversations.load();
 				statusBanner = 'History synced.';
 			}
@@ -424,7 +430,11 @@
 			errorBanner = PROTECTION_UNAVAILABLE_COPY;
 			return;
 		}
-		if (isProtected && typeof window !== 'undefined' && !window.confirm(REPLACE_RECOVERY_CODE_CONFIRM)) {
+		if (
+			isProtected &&
+			typeof window !== 'undefined' &&
+			!window.confirm(REPLACE_RECOVERY_CODE_CONFIRM)
+		) {
 			return;
 		}
 		busy = true;
@@ -456,7 +466,7 @@
 		try {
 			const did = requireAuthenticatedDid();
 			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, restoreCodeInput.trim());
-			if (!await applyAccountStatus(did, session, nextStatus)) return;
+			if (!(await applyAccountStatus(did, session, nextStatus))) return;
 			await refreshDeviceIdentityAndStatus(did);
 			await conversations.load();
 			restoreCodeInput = '';
@@ -520,22 +530,20 @@
 			})) as PublicKeyCredential | null;
 
 			if (!cred) {
-				throw new Error('The passkey didn\'t finish saving. Try again.');
+				throw new Error("The passkey didn't finish saving. Try again.");
 			}
 
 			await requireBackupEligiblePasskey(
-				(cred.response as AuthenticatorAttestationResponse).getAuthenticatorData?.(), rpId, 'registration'
+				(cred.response as AuthenticatorAttestationResponse).getAuthenticatorData?.(),
+				rpId,
+				'registration'
 			);
 			const ext = cred.getClientExtensionResults() as {
 				prf?: { results?: { first?: ArrayBuffer } };
 			};
-			const prfBytes = ext.prf?.results?.first
-				? new Uint8Array(ext.prf.results.first)
-				: null;
+			const prfBytes = ext.prf?.results?.first ? new Uint8Array(ext.prf.results.first) : null;
 			if (!prfBytes || prfBytes.byteLength !== 32) {
-				throw new Error(
-					'This passkey can\'t unlock your backup. Use a recovery code instead.'
-				);
+				throw new Error("This passkey can't unlock your backup. Use a recovery code instead.");
 			}
 
 			if (activeDid !== canonicalDid || session !== accountSession) return;
@@ -545,7 +553,7 @@
 				prfBytes,
 				rpId
 			);
-			if (!await applyAccountStatus(canonicalDid, session, nextStatus)) return;
+			if (!(await applyAccountStatus(canonicalDid, session, nextStatus))) return;
 			statusBanner = 'Passkey added. It can now unlock your backup.';
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -565,8 +573,12 @@
 				did: canonicalDid
 			});
 			if (activeDid !== canonicalDid || session !== accountSession) return;
-			const nextStatus = await restoreWithLabyrinthPasskeyPrf(canonicalDid, credentialId, prfOutput32);
-			if (!await applyAccountStatus(canonicalDid, session, nextStatus)) return;
+			const nextStatus = await restoreWithLabyrinthPasskeyPrf(
+				canonicalDid,
+				credentialId,
+				prfOutput32
+			);
+			if (!(await applyAccountStatus(canonicalDid, session, nextStatus))) return;
 			await refreshDeviceIdentityAndStatus(canonicalDid);
 			await conversations.load();
 			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
@@ -807,7 +819,7 @@
 		errorBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			const res = await completeLabyrinthOtcPairing(did, otcInput.trim());
+			await completeLabyrinthOtcPairing(did, otcInput.trim());
 			await refreshDeviceIdentityAndStatus(did);
 			await conversations.load();
 			otcInput = '';
@@ -826,7 +838,7 @@
 		try {
 			const did = requireAuthenticatedDid();
 			const nextStatus = await approveLabyrinthSiblingDevice(did, deviceId);
-			if (!await applyAccountStatus(did, session, nextStatus)) return;
+			if (!(await applyAccountStatus(did, session, nextStatus))) return;
 			statusBanner = 'Device approved.';
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -914,7 +926,9 @@
 	<section class="labyrinth-settings" aria-labelledby="labyrinth-page-title">
 		<header class="page-header">
 			<h1 id="labyrinth-page-title">Encrypted backup</h1>
-			<p class="subtitle">Encrypted backups on ATProto Spaces. Only your devices can unlock them.</p>
+			<p class="subtitle">
+				Encrypted backups on ATProto Spaces. Only your devices can unlock them.
+			</p>
 		</header>
 
 		{#if authGate === 'restoring'}
@@ -1085,7 +1099,8 @@
 
 				{#if !isTauri && canRegisterPasskeyPrf && !hasMatchingRpPasskey && status?.has_passkey_prf}
 					<p class="hint">
-						Your existing passkey was created under another app's domain. Use QR linking or your recovery code to restore here.
+						Your existing passkey was created under another app's domain. Use QR linking or your
+						recovery code to restore here.
 					</p>
 				{/if}
 
@@ -1130,7 +1145,8 @@
 				<div class="card-intro">
 					<h2 id="otc-heading">Link a device</h2>
 					<p class="card-desc">
-						Scan a QR code from a new device (with 2-digit check-code verification) or use a 6-digit code fallback.
+						Scan a QR code from a new device (with 2-digit check-code verification) or use a 6-digit
+						code fallback.
 					</p>
 				</div>
 
@@ -1149,7 +1165,7 @@
 						<QrScannerPanel
 							disabled={!optedIn || busy}
 							onPayload={handleScannedQrPayload}
-							placeholder="Paste QR payload ({'{\"v\":1,...}'}) or catbird-pair://v1?s=...&c=..."
+							placeholder="Paste QR payload ({'{"v":1,...}'}) or catbird-pair://v1?s=...&c=..."
 						/>
 					</div>
 				{/if}
@@ -1223,7 +1239,9 @@
 				</form>
 
 				<form class="inline-form" onsubmit={handleRespondLiveOtc}>
-					<label for="otc-session-id-input">Approve a new device (session ID and 6-digit code)</label>
+					<label for="otc-session-id-input">
+						Approve a new device (session ID and 6-digit code)
+					</label>
 					<div class="input-row">
 						<input
 							id="otc-session-id-input"
@@ -1234,7 +1252,9 @@
 							bind:value={otcResponderSessionId}
 							disabled={!optedIn || busy}
 						/>
-						<label class="visually-hidden" for="otc-responder-code-input">6-digit approval code</label>
+						<label class="visually-hidden" for="otc-responder-code-input">
+							6-digit approval code
+						</label>
 						<input
 							id="otc-responder-code-input"
 							type="text"
@@ -1345,10 +1365,13 @@
 						</dl>
 					{/if}
 					<p class="hint">
-						Crypto: MLS_128_MLKEM768X25519_AES128GCM (0x0010) messages, Partridge encrypted history, CPace + ML-KEM-768 device linking.
+						Crypto: MLS_128_MLKEM768X25519_AES128GCM (0x0010) messages, Partridge encrypted history,
+						CPace + ML-KEM-768 device linking.
 					</p>
 					<form class="inline-form form-divider" onsubmit={handleSaveWitnessEndpoint}>
-						<label for="witness-endpoint-input">Firehose witness endpoint (optional read-only cross-check)</label>
+						<label for="witness-endpoint-input">
+							Firehose witness endpoint (optional read-only cross-check)
+						</label>
 						<div class="input-row">
 							<input
 								id="witness-endpoint-input"
@@ -1451,8 +1474,8 @@
 				<form method="dialog" class="revoke-dialog-form">
 					<h3 id="delete-account-dialog-title" class="dialog-title">Delete encrypted data?</h3>
 					<p class="dialog-copy">
-						This erases your encrypted messages and keys on this device and asks the server to delete
-						your encrypted chat account. You can't undo this.
+						This erases your encrypted messages and keys on this device and asks the server to
+						delete your encrypted chat account. You can't undo this.
 					</p>
 					<div class="dialog-actions">
 						<button type="submit" value="cancel" class="catmos-btn-secondary">Cancel</button>

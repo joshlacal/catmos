@@ -323,8 +323,7 @@
 			showToast({ message: 'Encrypted account data deleted', tone: 'info' });
 		} catch (err) {
 			resetting = false;
-			resetError =
-				err instanceof Error ? err.message : 'Could not delete encrypted account data.';
+			resetError = err instanceof Error ? err.message : 'Could not delete encrypted account data.';
 		}
 	}
 </script>
@@ -555,11 +554,7 @@
 							<dd class="did-row">
 								<code class="mono did-value">{accountDid || 'Not signed in'}</code>
 								{#if accountDid}
-									<button
-										type="button"
-										class="catmos-btn-ghost copy-btn"
-										onclick={handleCopyDid}
-									>
+									<button type="button" class="catmos-btn-ghost copy-btn" onclick={handleCopyDid}>
 										<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
 										<span>{copiedDid ? 'Copied' : 'Copy'}</span>
 									</button>
@@ -591,11 +586,7 @@
 							</span>
 						</div>
 						<div class="account-actions">
-							<a
-								href="/settings/backup"
-								class="catmos-btn-secondary"
-								onclick={() => onClose()}
-							>
+							<a href="/settings/backup" class="catmos-btn-secondary" onclick={() => onClose()}>
 								<Icon name="shield-filled" size={15} />
 								<span>Backup and devices</span>
 							</a>
@@ -607,7 +598,8 @@
 							<div class="danger-text-block">
 								<span class="setting-title">Blocked accounts</span>
 								<span class="setting-desc">
-									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record without rejoining left conversations.
+									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record
+									without rejoining left conversations.
 								</span>
 							</div>
 							<button
@@ -639,12 +631,7 @@
 											: shortDid(did)}
 									<li class="blocked-row">
 										<div class="blocked-identity">
-											<Avatar
-												src={profile?.avatar ?? null}
-												name={name}
-												id={did}
-												size={32}
-											/>
+											<Avatar src={profile?.avatar ?? null} {name} id={did} size={32} />
 											<div class="blocked-meta">
 												<span class="blocked-name">{name}</span>
 												<span class="blocked-handle">{handle}</span>
@@ -682,11 +669,7 @@
 							>
 								Delete all encrypted account data
 							</button>
-							<button
-								type="button"
-								class="catmos-btn-secondary"
-								onclick={onRequestSignOut}
-							>
+							<button type="button" class="catmos-btn-secondary" onclick={onRequestSignOut}>
 								<Icon name="log-out" size={16} />
 								<span>Sign out</span>
 							</button>
@@ -722,8 +705,8 @@
 	<div class="confirm-body">
 		<h1 id="settings-reset-confirm-title">Delete all encrypted account data?</h1>
 		<p class="confirm-copy">
-			This permanently removes your encrypted backup, its keys, and your chats on this
-			device, and signs you out. Your Bluesky account stays intact.
+			This permanently removes your encrypted backup, its keys, and your chats on this device, and
+			signs you out. Your Bluesky account stays intact.
 		</p>
 		{#if resetError}
 			<p class="confirm-error" role="alert">{resetError}</p>
@@ -748,7 +731,8 @@
 				onclick={handleConfirmResetStorage}
 			>
 				{#if resetting}
-					<progress class="catmos-progress btn-progress" aria-label="Deleting account data"></progress>
+					<progress class="catmos-progress btn-progress" aria-label="Deleting account data"
+					></progress>
 					<span>Deleting...</span>
 				{:else}
 					<span>Delete all encrypted account data</span>

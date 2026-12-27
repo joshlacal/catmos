@@ -203,9 +203,7 @@
 					const handle = profile?.handle?.toLowerCase() ?? '';
 					const desc = convo.description?.toLowerCase() ?? '';
 					return (
-						title.includes(lowerQuery) ||
-						handle.includes(lowerQuery) ||
-						desc.includes(lowerQuery)
+						title.includes(lowerQuery) || handle.includes(lowerQuery) || desc.includes(lowerQuery)
 					);
 				})
 			: sorted.slice(0, 6);
@@ -238,9 +236,7 @@
 	const actionItems = $derived.by<Extract<PaletteItem, { kind: 'action' }>[]>(() => {
 		const filtered = lowerQuery
 			? quickActions.filter(
-					(a) =>
-						a.label.toLowerCase().includes(lowerQuery) ||
-						a.keywords.includes(lowerQuery)
+					(a) => a.label.toLowerCase().includes(lowerQuery) || a.keywords.includes(lowerQuery)
 				)
 			: quickActions;
 		return filtered.map((a) => ({
@@ -271,11 +267,7 @@
 		});
 	});
 
-	const allItems = $derived<PaletteItem[]>([
-		...conversationItems,
-		...messageItems,
-		...actionItems
-	]);
+	const allItems = $derived<PaletteItem[]>([...conversationItems, ...messageItems, ...actionItems]);
 
 	// Keep activeIndex in bounds as results update
 	$effect(() => {
@@ -511,7 +503,10 @@
 
 	<div bind:this={resultsEl} id="palette-results-list" class="palette-results">
 		{#if conversationItems.length > 0}
-			<section class="palette-section" aria-label={trimmedQuery ? 'Conversations' : 'Recent conversations'}>
+			<section
+				class="palette-section"
+				aria-label={trimmedQuery ? 'Conversations' : 'Recent conversations'}
+			>
 				<h2 class="section-heading">{trimmedQuery ? 'Conversations' : 'Recent conversations'}</h2>
 				<ul role="list" class="palette-list">
 					{#each conversationItems as item (item.id)}
@@ -537,7 +532,7 @@
 								/>
 								<span class="item-main">
 									<span class="item-title">
-										{#each highlightSegments(item.title, trimmedQuery) as seg}
+										{#each highlightSegments(item.title, trimmedQuery) as seg, segIdx (segIdx)}
 											{#if seg.match}
 												<mark>{seg.text}</mark>
 											{:else}
@@ -562,7 +557,8 @@
 				<h2 class="section-heading">Messages</h2>
 				{#if loadingMessages}
 					<div class="palette-inline-state">
-						<progress class="catmos-progress palette-progress" aria-label="Searching messages"></progress>
+						<progress class="catmos-progress palette-progress" aria-label="Searching messages"
+						></progress>
 						<span>Searching encrypted messages...</span>
 					</div>
 				{:else if searchError}
@@ -596,7 +592,7 @@
 										{/if}
 									</span>
 									<span class="msg-snippet">
-										{#each highlightSegments(item.previewText, trimmedQuery) as seg}
+										{#each highlightSegments(item.previewText, trimmedQuery) as seg, segIdx (segIdx)}
 											{#if seg.match}
 												<mark>{seg.text}</mark>
 											{:else}

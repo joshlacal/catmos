@@ -247,10 +247,7 @@ export async function sendTyping(conversationId: string, isTyping: boolean): Pro
 	return invoke('send_typing', { conversationId, isTyping });
 }
 
-export async function updateCursor(
-	conversationId: string,
-	cursor: string
-): Promise<void> {
+export async function updateCursor(conversationId: string, cursor: string): Promise<void> {
 	return invoke('update_cursor', { conversationId, cursor });
 }
 
@@ -301,9 +298,7 @@ export interface GroupMetadataView {
 	avatarHash?: string;
 }
 
-export async function getGroupMetadata(
-	conversationId: string
-): Promise<GroupMetadataView | null> {
+export async function getGroupMetadata(conversationId: string): Promise<GroupMetadataView | null> {
 	return invoke('get_group_metadata', { conversationId });
 }
 
@@ -337,14 +332,9 @@ export async function reportSpam(
 // `commands::QuarantineStateView`.
 
 export type QuarantineReasonTag =
-	| 'peer_bad_commit'
-	| 'multi_peer_bad_commits'
-	| 'repeated_framing_failures';
+	'peer_bad_commit' | 'multi_peer_bad_commits' | 'repeated_framing_failures';
 
-export type QuarantineExitTag =
-	| 'peer_commit_succeeded'
-	| 'server_reset'
-	| 'user_confirmed_reset';
+export type QuarantineExitTag = 'peer_commit_succeeded' | 'server_reset' | 'user_confirmed_reset';
 
 export interface QuarantineEnteredEvent {
 	convoId: string;
@@ -363,9 +353,7 @@ export interface QuarantineState {
 	suspectedDids: string[];
 }
 
-export async function getQuarantineState(
-	conversationId: string
-): Promise<QuarantineState | null> {
+export async function getQuarantineState(conversationId: string): Promise<QuarantineState | null> {
 	return invoke('get_quarantine_state', { conversationId });
 }
 
@@ -432,10 +420,7 @@ export interface InviteLinkPreviewInfo {
 	restrictedByAllowlist: boolean;
 }
 
-export type RedeemInviteLinkOutcome =
-	| 'joinedAwaitingLeaf'
-	| 'joinRequested'
-	| 'alreadyParticipant';
+export type RedeemInviteLinkOutcome = 'joinedAwaitingLeaf' | 'joinRequested' | 'alreadyParticipant';
 
 export interface JoinRequestInfo {
 	joinRequestId: string;
@@ -514,9 +499,7 @@ export async function listInviteLinks(
 	return invoke('list_invite_links', { conversationId, includeRevoked });
 }
 
-export async function redeemInviteLink(
-	rawUrlOrFragment: string
-): Promise<RedeemInviteLinkResult> {
+export async function redeemInviteLink(rawUrlOrFragment: string): Promise<RedeemInviteLinkResult> {
 	return invoke('redeem_invite_link', { rawUrlOrFragment });
 }
 
@@ -540,9 +523,7 @@ export async function listJoinRequests(conversationId: string): Promise<JoinRequ
 	return invoke('list_join_requests', { conversationId });
 }
 
-export async function listOwnJoinRequests(
-	includeResolved = false
-): Promise<OwnJoinRequestInfo[]> {
+export async function listOwnJoinRequests(includeResolved = false): Promise<OwnJoinRequestInfo[]> {
 	return invoke('list_own_join_requests', { includeResolved });
 }
 

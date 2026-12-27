@@ -3,7 +3,12 @@
 	import { goto } from '$app/navigation';
 	import { auth } from '#lib/stores/auth.ts';
 	import { chatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
-	import { ensureChatEnrolled, isTauri, readBrowserAuth, refreshChatEnrollment } from '#lib/wasm.ts';
+	import {
+		ensureChatEnrolled,
+		isTauri,
+		readBrowserAuth,
+		refreshChatEnrollment
+	} from '#lib/wasm.ts';
 	import {
 		detectPasskeyPrfCapability,
 		REQUIRED_LABYRINTH_OAUTH_SCOPES
@@ -95,7 +100,9 @@
 		blockedError = '';
 		try {
 			await auth.upgradeScopes(
-				enrollment.missingScopes?.length ? enrollment.missingScopes : REQUIRED_LABYRINTH_OAUTH_SCOPES,
+				enrollment.missingScopes?.length
+					? enrollment.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES,
 				'/welcome'
 			);
 		} catch (e) {
@@ -131,10 +138,7 @@
 		if (user || $auth.loading || $auth.waitingForOAuth) return;
 		const demo = import.meta.env.DEV && new URLSearchParams(location.search).has('demo');
 		const noSession = !isTauri && !readBrowserAuth()?.did;
-		guardTimer = setTimeout(
-			() => void goto('/'),
-			demo ? 4000 : noSession ? 0 : 2500
-		);
+		guardTimer = setTimeout(() => void goto('/'), demo ? 4000 : noSession ? 0 : 2500);
 		return () => clearTimeout(guardTimer);
 	});
 
@@ -191,11 +195,7 @@
 	{:else}
 		<WelcomeShell {plan} current={step}>
 			{#if step === 'hello'}
-				<StepHello
-					name={displayName}
-					busy={!classified}
-					onNext={advanceFromHello}
-				/>
+				<StepHello name={displayName} busy={!classified} onNext={advanceFromHello} />
 			{:else if step === 'people'}
 				<StepPeople did={user.did} onNext={advance} />
 			{:else if step === 'protect'}

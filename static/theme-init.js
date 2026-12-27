@@ -39,7 +39,7 @@
 			var bg = effective === 'light' ? '#ffffff' : effective === 'black' ? '#000000' : '#111318';
 			tcMeta.setAttribute('content', bg);
 		}
-	} catch (e) {
+	} catch (_e) {
 		document.documentElement.setAttribute('data-theme', 'dim');
 	}
 })();

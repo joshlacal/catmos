@@ -115,7 +115,8 @@
 				</button>
 			{:else if passkeyOffered && passkeyRpChecked}
 				<p class="wl-note" data-testid="passkey-rpid-mismatch-note">
-					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing from another device or your 40-character recovery code.
+					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing
+					from another device or your 40-character recovery code.
 				</p>
 			{/if}
 			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
@@ -131,9 +132,9 @@
 				{:else}
 					<button type="button" class="wl-choice" disabled={busy} onclick={onSignOut}>
 						<Icon name="refresh" size={18} />
-						<span
-							>Start fresh<small>Never set up a backup? Sign out, then sign back in</small></span
-						>
+						<span>
+							Start fresh<small>Never set up a backup? Sign out, then sign back in</small>
+						</span>
 						<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 					</button>
 				{/if}
@@ -163,7 +164,12 @@
 				<button type="submit" class="catmos-btn-primary" disabled={busy || !code.trim()}>
 					Restore
 				</button>
-				<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={() => goto('choose')}>
+				<button
+					type="button"
+					class="catmos-btn-ghost"
+					disabled={busy}
+					onclick={() => goto('choose')}
+				>
 					Back
 				</button>
 			</div>

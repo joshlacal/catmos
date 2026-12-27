@@ -34,7 +34,8 @@
 
 	const cameraSupported = $derived.by(() => {
 		if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-		const hasDetector = typeof (window as unknown as { BarcodeDetector?: unknown }).BarcodeDetector === 'function';
+		const hasDetector =
+			typeof (window as unknown as { BarcodeDetector?: unknown }).BarcodeDetector === 'function';
 		return hasDetector && Boolean(navigator.mediaDevices?.getUserMedia);
 	});
 
@@ -58,7 +59,8 @@
 	async function startCamera() {
 		cameraError = null;
 		if (!cameraSupported) {
-			cameraError = 'Camera QR scanning is not available in this browser. Paste the QR payload below instead.';
+			cameraError =
+				'Camera QR scanning is not available in this browser. Paste the QR payload below instead.';
 			return;
 		}
 		try {
@@ -111,19 +113,11 @@
 <div class="qr-scanner" data-testid="qr-scanner-panel">
 	{#if cameraActive}
 		<div class="camera-box">
-			<!-- svelte-ignore a11y_media_has_caption -->
 			<video bind:this={videoEl} class="camera-video" playsinline muted></video>
-			<button type="button" class="catmos-btn-secondary" onclick={stopCamera}>
-				Stop camera
-			</button>
+			<button type="button" class="catmos-btn-secondary" onclick={stopCamera}> Stop camera </button>
 		</div>
 	{:else if cameraSupported}
-		<button
-			type="button"
-			class="catmos-btn-secondary scan-btn"
-			{disabled}
-			onclick={startCamera}
-		>
+		<button type="button" class="catmos-btn-secondary scan-btn" {disabled} onclick={startCamera}>
 			<Icon name="qr-code" size={16} />
 			<span>Scan QR with camera</span>
 		</button>
@@ -144,11 +138,7 @@
 			bind:value={manualInput}
 			{disabled}
 		/>
-		<button
-			type="submit"
-			class="catmos-btn-primary"
-			disabled={disabled || !manualInput.trim()}
-		>
+		<button type="submit" class="catmos-btn-primary" disabled={disabled || !manualInput.trim()}>
 			Continue
 		</button>
 	</form>

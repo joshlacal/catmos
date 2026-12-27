@@ -116,12 +116,7 @@
 					A participant's device sent messages that could not be verified.
 				</p>
 			</div>
-			<button
-				type="button"
-				class="reset-trigger"
-				onclick={openResetDialog}
-				disabled={resetting}
-			>
+			<button type="button" class="reset-trigger" onclick={openResetDialog} disabled={resetting}>
 				Reset conversation
 			</button>
 		</div>
@@ -143,9 +138,7 @@
 					<dt>Suspected devices</dt>
 					<dd>
 						{#if quarantineState.suspectedDids.length === 0}
-							<span class="details-muted">
-								None identified. Likely a framing failure burst.
-							</span>
+							<span class="details-muted"> None identified. Likely a framing failure burst. </span>
 						{:else}
 							<ul class="suspected-list" role="list">
 								{#each quarantineState.suspectedDids as did (did)}
@@ -204,12 +197,7 @@
 			>
 				Cancel
 			</button>
-			<button
-				type="button"
-				class="catmos-btn-primary"
-				disabled={resetting}
-				onclick={confirmReset}
-			>
+			<button type="button" class="catmos-btn-primary" disabled={resetting} onclick={confirmReset}>
 				{resetting ? 'Resetting...' : 'Reset conversation'}
 			</button>
 		</div>

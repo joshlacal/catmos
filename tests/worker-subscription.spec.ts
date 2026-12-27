@@ -20,17 +20,21 @@ test('subscriptions observe changes committed by full sync, including partial fa
 			return applied;
 		}
 	};
-	const capture = (worker: WorkerApi) => { api = worker; };
+	const capture = (worker: WorkerApi) => {
+		api = worker;
+	};
 	const bindings = { capture, client };
 	Object.assign(globalThis, { catmosTestBindings: bindings });
 	const modules: Record<string, string> = {
 		comlink: 'export const expose = globalThis.catmosTestBindings.capture;',
-		'catbird-mls-web': 'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosTestBindings.client };'
+		'catbird-mls-web':
+			'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosTestBindings.client };'
 	};
 	const hooks = registerHooks({
 		resolve(specifier, context, nextResolve) {
 			const source = modules[specifier];
-			return source ? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
 				: nextResolve(specifier, context);
 		}
 	});
@@ -40,12 +44,22 @@ test('subscriptions observe changes committed by full sync, including partial fa
 	});
 	await import('../src/lib/mls-worker.ts');
 	await api.openUnifiedClient({
-		accountDid: client.accountDid(), deviceId: 'device', homeDsDid: '', homeDsEndpoint: '',
-		pdsEndpoint: '', dbKeyHex: '', authToken: 'test'
+		accountDid: client.accountDid(),
+		deviceId: 'device',
+		homeDsDid: '',
+		homeDsEndpoint: '',
+		pdsEndpoint: '',
+		dbKeyHex: '',
+		authToken: 'test'
 	});
 	const seen: string[] = [];
 	const events: unknown[] = [];
-	await api.subscribe('room', (m) => seen.push((m as { id: string }).id), (e) => events.push(e), () => {});
+	await api.subscribe(
+		'room',
+		(m) => seen.push((m as { id: string }).id),
+		(e) => events.push(e),
+		() => {}
+	);
 	t.after(() => api.unsubscribe('room'));
 
 	await api.syncUnified();

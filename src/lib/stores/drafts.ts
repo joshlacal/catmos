@@ -1,9 +1,6 @@
 import { writable } from 'svelte/store';
 import { stripDidFragment } from '#lib/did.ts';
-import {
-	decryptAccountDraftsJson,
-	encryptAccountDraftsJson
-} from '#lib/webcrypto-keystore.ts';
+import { decryptAccountDraftsJson, encryptAccountDraftsJson } from '#lib/webcrypto-keystore.ts';
 
 const STORAGE_PREFIX = 'catmos-drafts';
 const DEBOUNCE_MS = 500;
@@ -127,7 +124,11 @@ function createDraftsStore() {
 		set(cloneMap(map));
 	}
 
-	function enqueuePersist(bareDid: string | null, storageKey: string, currentMap: Map<string, string>) {
+	function enqueuePersist(
+		bareDid: string | null,
+		storageKey: string,
+		currentMap: Map<string, string>
+	) {
 		if (!bareDid) return;
 		const snapshot = Array.from(currentMap.entries());
 		const task = persistDraftsEncrypted(bareDid, storageKey, snapshot).finally(() => {

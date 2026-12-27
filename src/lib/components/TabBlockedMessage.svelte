@@ -4,7 +4,12 @@
 </script>
 
 <main id="main-thread" tabindex="-1" class="tab-blocked-shell">
-	<section class="tab-blocked-panel" role="status" aria-live="polite" aria-labelledby="tab-blocked-heading">
+	<section
+		class="tab-blocked-panel"
+		role="status"
+		aria-live="polite"
+		aria-labelledby="tab-blocked-heading"
+	>
 		<span class="tab-blocked-icon squircle" aria-hidden="true">
 			<Icon name="lock" size={26} />
 		</span>
@@ -12,15 +17,11 @@
 		<h1 id="tab-blocked-heading" class="tab-blocked-heading">{TAB_WAITING_MESSAGE}</h1>
 
 		<p class="tab-blocked-body">
-			Catbird Chat can only be open in one tab at a time. Close the other Catbird Chat tab and
-			this one will pick up where you left off.
+			Catbird Chat can only be open in one tab at a time. Close the other Catbird Chat tab and this
+			one will pick up where you left off.
 		</p>
 
-		<button
-			type="button"
-			class="catmos-btn-secondary close-tab-btn"
-			onclick={() => window.close()}
-		>
+		<button type="button" class="catmos-btn-secondary close-tab-btn" onclick={() => window.close()}>
 			Close this tab
 		</button>
 	</section>

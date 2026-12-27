@@ -53,9 +53,6 @@ import { createReplenishGate } from './key-package-replenish.ts';
 import type {
 	Conversation,
 	Message,
-	ImageAttachment,
-	AudioAttachment,
-	PreparedImageUpload,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -131,8 +128,7 @@ declare global {
  * True when running inside Tauri desktop shell.
  * Evaluated once at module load — safe because SSR is disabled (`ssr = false`).
  */
-export const isTauri: boolean =
-	typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 // ---------------------------------------------------------------------------
 // Backend loaders (lazy, cached)
@@ -152,7 +148,8 @@ let _worker: Remote<WorkerApi> | null = null;
 let _rawWorker: { terminate(): void } | null = null;
 let _workerDid: string | null = null;
 let _wasmReady: Promise<void> | null = null;
-let _workerFactory: (() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(): void } }) | null = null;
+let _workerFactory:
+	(() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(): void } }) | null = null;
 
 /** Test-only hook allowing Node lifecycle tests to supply a Worker harness. */
 export function __setWorkerFactoryForTests(
@@ -338,9 +335,9 @@ async function loadOrCreateContentRootKey(userDid: string): Promise<Uint8Array> 
 async function installContentRootKey(did: string): Promise<void> {
 	const key = await loadOrCreateContentRootKey(did);
 	const w = getWorker();
-	await (
-		w as unknown as { setContentRootKey: (k: Uint8Array) => Promise<void> }
-	).setContentRootKey(key);
+	await (w as unknown as { setContentRootKey: (k: Uint8Array) => Promise<void> }).setContentRootKey(
+		key
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -365,8 +362,7 @@ export function getBrowserOAuthConfig(): BrowserOAuthConfig {
 		deliveryServiceDid: HOME_DS_DID
 	};
 }
-const UUID_V4_LOWER_RE =
-	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID_V4_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export const BROWSER_DEVICE_ID_PREFIX = 'catmos.mls.deviceId.';
 const LEGACY_BROWSER_DEVICE_ID_PREFIX = 'catmos_mls_device_id_';
@@ -428,13 +424,18 @@ export function getOrCreateBrowserDeviceId(didHash: string): string {
 interface OpfsFileHandleLike {
 	kind?: string;
 	name?: string;
-	getFile?: () => Promise<{ slice: (start?: number, end?: number) => { arrayBuffer: () => Promise<ArrayBuffer> } }>;
+	getFile?: () => Promise<{
+		slice: (start?: number, end?: number) => { arrayBuffer: () => Promise<ArrayBuffer> };
+	}>;
 }
 
 interface OpfsDirectoryHandleLike {
 	kind?: string;
 	name?: string;
-	getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsDirectoryHandleLike>;
+	getDirectoryHandle(
+		name: string,
+		options?: { create?: boolean }
+	): Promise<OpfsDirectoryHandleLike>;
 	removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
 	entries?: () => AsyncIterable<[string, OpfsFileHandleLike | OpfsDirectoryHandleLike]>;
 	values?: () => AsyncIterable<OpfsFileHandleLike | OpfsDirectoryHandleLike>;
@@ -749,10 +750,7 @@ export function generateBrowserNonce(): string {
 	for (let i = 0; i < bytes.length; i++) {
 		binary += String.fromCharCode(bytes[i]);
 	}
-	return btoa(binary)
-		.replace(/\+/g, '-')
-		.replace(/\//g, '_')
-		.replace(/=+$/, '');
+	return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 /** Clear any legacy pending browser OAuth nonce left from prior Nest builds. */
@@ -846,7 +844,9 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 		try {
 			// The backend reports false for both "unsupported" and "could not ask"; only a thrown
 			// error is distinguishable as unknown.
-			return (await tauriInvoke<boolean>('labyrinth_probe_pds_spaces')) ? 'supported' : 'unsupported';
+			return (await tauriInvoke<boolean>('labyrinth_probe_pds_spaces'))
+				? 'supported'
+				: 'unsupported';
 		} catch {
 			return 'unknown';
 		}
@@ -1088,10 +1088,9 @@ export async function submitPreparedRequest(
 	}
 
 	const pathWithoutQuery = prepared.path.split('?')[0] ?? '';
-	const nsid = pathWithoutQuery.startsWith('/xrpc/')
-		? pathWithoutQuery.slice('/xrpc/'.length)
-		: '';
-	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
+	const nsid = pathWithoutQuery.startsWith('/xrpc/') ? pathWithoutQuery.slice('/xrpc/'.length) : '';
+	const isDirectChatDs =
+		nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
 
 	if (!isDirectChatDs) {
 		const w = getWorker();
@@ -1159,9 +1158,7 @@ export async function clearAuth(): Promise<void> {
 	// localStorage entry is intentionally preserved so re-login from the
 	// same browser profile resumes the same HMAC chain seed.
 	try {
-		await (
-			w as unknown as { clearContentRootKey: () => Promise<void> }
-		).clearContentRootKey();
+		await (w as unknown as { clearContentRootKey: () => Promise<void> }).clearContentRootKey();
 	} catch (e) {
 		console.warn('[catmos] clearContentRootKey failed:', e);
 	}
@@ -1402,11 +1399,7 @@ export async function deleteAccountData(
 	}
 	if (_worker) {
 		const w = _worker;
-		await withRequiredTimeout(
-			w.deleteAccountData(),
-			timeoutMs,
-			'deleteAccountData(remoteDelete)'
-		);
+		await withRequiredTimeout(w.deleteAccountData(), timeoutMs, 'deleteAccountData(remoteDelete)');
 		try {
 			await w.clearContentRootKey?.();
 		} catch {
@@ -1480,9 +1473,12 @@ export async function replenishKeyPackages(): Promise<void> {
 /** Start periodic key package replenishment (every 5 minutes). */
 function startKeyPackageReplenishment(): void {
 	if (_replenishInterval) return;
-	_replenishInterval = setInterval(() => {
-		replenishKeyPackages();
-	}, 5 * 60 * 1000);
+	_replenishInterval = setInterval(
+		() => {
+			replenishKeyPackages();
+		},
+		5 * 60 * 1000
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,28 +1497,42 @@ interface DirectRequestRow {
 export async function listDirectRequests(): Promise<DirectRequestRow[]> {
 	return isTauri
 		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
-		: await getWorker().listDirectRequests() as DirectRequestRow[];
+		: ((await getWorker().listDirectRequests()) as DirectRequestRow[]);
 }
 
-export function projectDirectRequests(items: Conversation[], rows: DirectRequestRow[]): Conversation[] {
+export function projectDirectRequests(
+	items: Conversation[],
+	rows: DirectRequestRow[]
+): Conversation[] {
 	// The SDK orders request snapshots newest first. A completed older request
 	// must not override the current request for the same conversation.
 	const seen = new Set<string>();
-	const conversations = new Map<string, Conversation>(items.map(item => {
-		if (!item.directRequest) return [item.id, item] as const;
-		const { directRequest: _previous, ...conversation } = item;
-		return [item.id, conversation] as const;
-	}));
+	const conversations = new Map<string, Conversation>(
+		items.map((item) => {
+			if (!item.directRequest) return [item.id, item] as const;
+			const { directRequest: _previous, ...conversation } = item;
+			return [item.id, conversation] as const;
+		})
+	);
 	for (const row of rows) {
 		if (seen.has(row.conversation_id)) continue;
 		seen.add(row.conversation_id);
-		const consent = row.consent === 'incoming_pending' ? 'incomingPending'
-			: row.consent === 'outgoing_pending' ? 'outgoingPending' : row.consent;
+		const consent =
+			row.consent === 'incoming_pending'
+				? 'incomingPending'
+				: row.consent === 'outgoing_pending'
+					? 'outgoingPending'
+					: row.consent;
 		if (['declined', 'closed', 'expired'].includes(consent)) {
 			conversations.delete(row.conversation_id);
 			continue;
 		}
-		if (consent !== 'incomingPending' && consent !== 'outgoingPending' && consent !== 'openingUnavailable') continue;
+		if (
+			consent !== 'incomingPending' &&
+			consent !== 'outgoingPending' &&
+			consent !== 'openingUnavailable'
+		)
+			continue;
 		const outgoing = consent === 'outgoingPending';
 		const conversation = conversations.get(row.conversation_id) ?? {
 			id: row.conversation_id,
@@ -1538,9 +1548,15 @@ export function projectDirectRequests(items: Conversation[], rows: DirectRequest
 		} catch {
 			// The opening may be unavailable on this device.
 		}
-		conversations.set(conversation.id, { ...conversation, directRequest: {
-			id: row.request_id, consent, senderDid: row.sender_did, preview
-		} });
+		conversations.set(conversation.id, {
+			...conversation,
+			directRequest: {
+				id: row.request_id,
+				consent,
+				senderDid: row.sender_did,
+				preview
+			}
+		});
 	}
 	return [...conversations.values()];
 }
@@ -1574,11 +1590,11 @@ export async function createGroup(
 		item = await tauriInvoke<Conversation>('create_group', { name, memberDids, description });
 	} else {
 		await replenishKeyPackages();
-		item = await getWorker().createConversation(name, memberDids, description) as Conversation;
+		item = (await getWorker().createConversation(name, memberDids, description)) as Conversation;
 	}
 	if (name.trim() || memberDids.length !== 1) return item;
 	const items = projectDirectRequests([item], await listDirectRequests());
-	return items.find(conversation => conversation.id === item.id) ?? item;
+	return items.find((conversation) => conversation.id === item.id) ?? item;
 }
 
 export async function subscribeConversation(
@@ -1693,10 +1709,22 @@ export async function sendImage(
 		});
 	}
 	const w = getWorker();
-	return w.sendImage(conversationId, content, data, contentType, width, height, altText) as Promise<Message>;
+	return w.sendImage(
+		conversationId,
+		content,
+		data,
+		contentType,
+		width,
+		height,
+		altText
+	) as Promise<Message>;
 }
 
-export async function getMessages(conversationId: string, before?: string, markRead = true): Promise<Message[]> {
+export async function getMessages(
+	conversationId: string,
+	before?: string,
+	markRead = true
+): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
@@ -1714,7 +1742,10 @@ const _attachmentWaiters: Array<{
 
 function releaseAttachmentSlot(): void {
 	_activeAttachmentFetches = Math.max(0, _activeAttachmentFetches - 1);
-	while (_attachmentWaiters.length > 0 && _activeAttachmentFetches < MAX_CONCURRENT_ATTACHMENT_FETCHES) {
+	while (
+		_attachmentWaiters.length > 0 &&
+		_activeAttachmentFetches < MAX_CONCURRENT_ATTACHMENT_FETCHES
+	) {
 		const next = _attachmentWaiters.shift()!;
 		next.cleanupAbort?.();
 		_activeAttachmentFetches += 1;
@@ -1875,10 +1906,7 @@ export async function demoteMember(conversationId: string, targetDid: string): P
 	return w.demoteMember(conversationId, targetDid) as Promise<void>;
 }
 
-export async function removeGroupMember(
-	conversationId: string,
-	targetDid: string
-): Promise<void> {
+export async function removeGroupMember(conversationId: string, targetDid: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('remove_group_member', { conversationId, targetDid });
 	}
@@ -1936,9 +1964,7 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 		}
 	}
 
-	return hits.sort(
-		(a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-	);
+	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
@@ -1959,9 +1985,7 @@ export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
 // Group Metadata
 // ---------------------------------------------------------------------------
 
-export async function getGroupMetadata(
-	conversationId: string
-): Promise<GroupMetadataView | null> {
+export async function getGroupMetadata(conversationId: string): Promise<GroupMetadataView | null> {
 	if (isTauri) {
 		return tauriInvoke('get_group_metadata', { conversationId });
 	}
@@ -1990,17 +2014,24 @@ export async function getGroupMetadata(
  * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
  * `null` if there's no metadata yet for the group.
  */
-export async function bootstrapGroupMetadata(
-	groupIdHex: string
-): Promise<{ title: string; description: string; avatarBytesBase64: string | null; avatarContentType: string | null; metadataVersion: number; epoch: number } | null> {
+export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
+	title: string;
+	description: string;
+	avatarBytesBase64: string | null;
+	avatarContentType: string | null;
+	metadataVersion: number;
+	epoch: number;
+} | null> {
 	if (isTauri) {
 		// Desktop already bootstraps inline via Rust. JS no-op.
 		return null;
 	}
 	const w = getWorker();
-	const result = await (w as unknown as {
-		bootstrapGroupMetadata: (g: string) => Promise<unknown>;
-	}).bootstrapGroupMetadata(groupIdHex);
+	const result = await (
+		w as unknown as {
+			bootstrapGroupMetadata: (g: string) => Promise<unknown>;
+		}
+	).bootstrapGroupMetadata(groupIdHex);
 	return result as never;
 }
 
@@ -2016,9 +2047,11 @@ export async function republishMetadataAfterReset(
 		return null;
 	}
 	const w = getWorker();
-	return (w as unknown as {
-		republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-	}).republishMetadataAfterReset(newGroupIdHex, resetGeneration);
+	return (
+		w as unknown as {
+			republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
+		}
+	).republishMetadataAfterReset(newGroupIdHex, resetGeneration);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
@@ -2061,23 +2094,18 @@ export async function updateGroupMetadata(
 	// bytes directly via the worker `updateGroupMetadata` method.
 	const w = getWorker();
 	void avatarHash;
-	await (w as unknown as {
-		updateGroupMetadata: (
-			c: string,
-			t: string | null,
-			d: string | null,
-			al: string | null,
-			act: string | null,
-			ab: Uint8Array | null
-		) => Promise<unknown>;
-	}).updateGroupMetadata(
-		conversationId,
-		name ?? null,
-		description ?? null,
-		null,
-		null,
-		null
-	);
+	await (
+		w as unknown as {
+			updateGroupMetadata: (
+				c: string,
+				t: string | null,
+				d: string | null,
+				al: string | null,
+				act: string | null,
+				ab: Uint8Array | null
+			) => Promise<unknown>;
+		}
+	).updateGroupMetadata(conversationId, name ?? null, description ?? null, null, null, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -2124,10 +2152,7 @@ export async function reportSpam(
 	if (!saved) throw new Error('Not authenticated');
 	const body: Record<string, string> = { convoId: conversationId, reportedDid };
 	if (reason) body.reason = reason;
-	const serviceJwt = await mintChatServiceAuthToken(
-		saved.did,
-		'blue.catbird.chat.reportSpam'
-	);
+	const serviceJwt = await mintChatServiceAuthToken(saved.did, 'blue.catbird.chat.reportSpam');
 	const resp = await fetch(`${HOME_DS_URL}/xrpc/blue.catbird.chat.reportSpam`, {
 		method: 'POST',
 		headers: {
@@ -2254,11 +2279,8 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	if (!saved) throw new Error('Not authenticated');
 	const w = getWorker();
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(
-		saved.did,
-		cleanTarget,
-		(method, path, body, contentType) =>
-			w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg)
+	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
+		w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg)
 	);
 }
 
@@ -2266,7 +2288,10 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 // Voice Messages
 // ---------------------------------------------------------------------------
 
-export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: number): Promise<any> {
+export async function catbird_mls_prepare_voice(
+	pcmPath: string,
+	sampleRate: number
+): Promise<unknown> {
 	if (isTauri) {
 		return tauriInvoke('prepare_voice_message', { pcmPath, sampleRate });
 	}
@@ -2379,9 +2404,7 @@ import type { QuarantineState } from './tauri';
  * surface — quarantine cascades cannot harm a browser tab today since the
  * WASM client doesn't run the orchestrator (catmos web uses a thinner facade).
  */
-export async function getQuarantineState(
-	conversationId: string
-): Promise<QuarantineState | null> {
+export async function getQuarantineState(conversationId: string): Promise<QuarantineState | null> {
 	if (isTauri) {
 		return tauriInvoke('get_quarantine_state', { conversationId });
 	}
@@ -3347,7 +3370,9 @@ export async function approveLabyrinthSiblingDevice(
 	return (await w.approveSiblingDevice(targetDeviceId)) as LabyrinthBackupStatusView;
 }
 
-export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackupStatusView | null> {
+export async function syncLabyrinthBackfill(
+	did: string
+): Promise<LabyrinthBackupStatusView | null> {
 	if (isTauri) {
 		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
 	}
@@ -3492,7 +3517,12 @@ export async function crossCheckWitness(
 		}
 		const snapshot = (await resp.json()) as {
 			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
-			devices?: Array<{ rkey?: string; deviceId?: string; revoked?: boolean; revokedAt?: string | null }>;
+			devices?: Array<{
+				rkey?: string;
+				deviceId?: string;
+				revoked?: boolean;
+				revokedAt?: string | null;
+			}>;
 		};
 		const recorded = (snapshot.anomalies ?? [])
 			.map((a) => String(a.kind ?? a.anomalyKind ?? '').trim())
@@ -3584,7 +3614,8 @@ export async function qrRendezvousStartLogin(
 	const w = getWorker();
 	const jkt = randomBase64Url32();
 	const label = deviceLabel?.trim() || defaultWebDeviceLabel();
-	const clientId = getBrowserOAuthConfig().clientId ?? 'https://catmos.catbird.blue/oauth/client-metadata.json';
+	const clientId =
+		getBrowserOAuthConfig().clientId ?? 'https://catmos.catbird.blue/oauth/client-metadata.json';
 	const offerBytes = await w.qrRendezvousStart(jkt, clientId, label);
 	const relayBase = (relayUrl?.trim() || HOME_DS_URL).replace(/\/+$/, '');
 	const resp = await fetch(`${relayBase}/rendezvous`, {
@@ -3599,7 +3630,12 @@ export async function qrRendezvousStartLogin(
 		await w.qrRendezvousCancelInitiator();
 		throw new Error(`Could not open QR rendezvous channel (HTTP ${resp.status}).`);
 	}
-	const created = (await resp.json()) as { id: string; url: string; expires_in: number; etag: string };
+	const created = (await resp.json()) as {
+		id: string;
+		url: string;
+		expires_in: number;
+		etag: string;
+	};
 	const qrJson = await w.qrRendezvousQrPayloadJson(created.url);
 	_webQrInitiator = {
 		channelUrl: created.url,
@@ -3657,7 +3693,9 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 	const signedInDid = readBrowserAuth()?.did;
 	if (signedInDid && normalizeAccountDid(signedInDid) === normalizeAccountDid(bundle.did)) {
 		if (bundle.app_handoff?.sibling_leaf_cert_json?.trim()) {
-			await storeOwnAdmissionProof(bundle.did, bundle.app_handoff.sibling_leaf_cert_json).catch(() => {});
+			await storeOwnAdmissionProof(bundle.did, bundle.app_handoff.sibling_leaf_cert_json).catch(
+				() => {}
+			);
 		}
 		return {
 			stage: 'completed',
@@ -3696,7 +3734,9 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 	const w = getWorker();
 	const parsed = (await w.parseQrRendezvousPayload(qrJson)) as { v: number; r: string; k: string };
 	if (parsed.r.startsWith('at:space/')) {
-		throw new Error('OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.');
+		throw new Error(
+			'OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.'
+		);
 	}
 	const getResp = await fetch(parsed.r, { method: 'GET' });
 	if (!getResp.ok) {
@@ -3751,7 +3791,9 @@ export async function qrRendezvousConfirmHandoff(
 	if (!ctEqCheckCode(enteredCheckCode, active.checkCode)) {
 		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
 		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
-		throw new Error('The 2-digit security check code did not match. Approval aborted for your safety.');
+		throw new Error(
+			'The 2-digit security check code did not match. Approval aborted for your safety.'
+		);
 	}
 	const w = getWorker();
 	const bundle = {
@@ -3762,7 +3804,9 @@ export async function qrRendezvousConfirmHandoff(
 		delegated_auth_code: null,
 		scope: null,
 		app_handoff:
-			handoff?.partridge_epoch_root && handoff?.sibling_approve_sig && handoff?.sibling_leaf_cert_json
+			handoff?.partridge_epoch_root &&
+			handoff?.sibling_approve_sig &&
+			handoff?.sibling_leaf_cert_json
 				? handoff
 				: null
 	};
@@ -4084,14 +4128,12 @@ export async function listInviteLinks(
 	return (await w.listInviteLinks(conversationId, includeRevoked)) as InviteLinkInfo[];
 }
 
-export async function redeemInviteLink(
-	rawUrlOrFragment: string
-): Promise<RedeemInviteLinkResult> {
+export async function redeemInviteLink(rawUrlOrFragment: string): Promise<RedeemInviteLinkResult> {
 	const result = isTauri
 		? await tauriInvoke<RedeemInviteLinkResult>('redeem_invite_link', { rawUrlOrFragment })
-		: ((await (await ensureActiveWorkerForInviteOps()).redeemInviteLink(
-				rawUrlOrFragment
-			)) as RedeemInviteLinkResult);
+		: ((await (
+				await ensureActiveWorkerForInviteOps()
+			).redeemInviteLink(rawUrlOrFragment)) as RedeemInviteLinkResult);
 	if (result.outcome === 'joinRequested' && result.joinRequest) {
 		emitJoinRequestsUpdated({
 			conversationId: result.conversationId,
@@ -4113,11 +4155,9 @@ export async function resolveJoinRequest(
 				joinRequestId,
 				approve
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).resolveJoinRequest(
-				conversationId,
-				joinRequestId,
-				approve
-			)) as ResolveJoinRequestResult);
+		: ((await (
+				await ensureActiveWorkerForInviteOps()
+			).resolveJoinRequest(conversationId, joinRequestId, approve)) as ResolveJoinRequestResult);
 	emitJoinRequestsUpdated({
 		conversationId,
 		kind: approve ? 'approved' : 'rejected',
@@ -4140,11 +4180,9 @@ export async function withdrawJoinRequest(
 				sequencerDid,
 				joinRequestId
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).withdrawJoinRequest(
-				conversationId,
-				sequencerDid,
-				joinRequestId
-			)) as OwnJoinRequestInfo);
+		: ((await (
+				await ensureActiveWorkerForInviteOps()
+			).withdrawJoinRequest(conversationId, sequencerDid, joinRequestId)) as OwnJoinRequestInfo);
 	emitJoinRequestsUpdated({
 		conversationId,
 		kind: 'withdrawn',
@@ -4161,9 +4199,7 @@ export async function listJoinRequests(conversationId: string): Promise<JoinRequ
 	return (await w.listJoinRequests(conversationId)) as JoinRequestInfo[];
 }
 
-export async function listOwnJoinRequests(
-	includeResolved = false
-): Promise<OwnJoinRequestInfo[]> {
+export async function listOwnJoinRequests(includeResolved = false): Promise<OwnJoinRequestInfo[]> {
 	if (isTauri) {
 		return tauriInvoke('list_own_join_requests', { includeResolved });
 	}

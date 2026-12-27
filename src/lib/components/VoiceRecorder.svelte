@@ -170,7 +170,9 @@
 
 			const mimeType = pickSupportedMimeType();
 			selectedMimeType = mimeType ?? 'audio/webm;codecs=opus';
-			mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+			mediaRecorder = mimeType
+				? new MediaRecorder(stream, { mimeType })
+				: new MediaRecorder(stream);
 			if (mediaRecorder.mimeType) {
 				selectedMimeType = mediaRecorder.mimeType;
 			}
@@ -185,7 +187,8 @@
 
 			mediaRecorder.onstop = async () => {
 				const finalDuration = Math.max(100, durationMs, Date.now() - startTime);
-				const resolvedType = selectedMimeType || mediaRecorder?.mimeType || 'audio/webm;codecs=opus';
+				const resolvedType =
+					selectedMimeType || mediaRecorder?.mimeType || 'audio/webm;codecs=opus';
 				const blob = new Blob(chunks, { type: resolvedType });
 				const waveform = buildWaveform(sampledLevels);
 				mediaRecorder = null;

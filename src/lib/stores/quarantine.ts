@@ -11,7 +11,7 @@
  * Consumers: the `+page.svelte` conversation view (banner + composer gate)
  * and the member info panel (paused-since / suspected DIDs surface).
  */
-import { writable, derived } from 'svelte/store';
+import { writable } from 'svelte/store';
 import type {
 	QuarantineState,
 	QuarantineEnteredEvent,

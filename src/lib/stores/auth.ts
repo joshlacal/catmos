@@ -23,14 +23,12 @@ export interface AuthStore {
 }
 
 export type LoginIdentifierValidation =
-	| { ok: true; identifier: string }
-	| { ok: false; error: string };
+	{ ok: true; identifier: string } | { ok: false; error: string };
 
 const HANDLE_RE =
 	/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 const DID_PLC_RE = /^did:plc:[a-z2-7]{24}$/i;
-const DID_WEB_RE =
-	/^did:web:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[a-zA-Z0-9._%-]+)*$/;
+const DID_WEB_RE = /^did:web:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[a-zA-Z0-9._%-]+)*$/;
 
 export function validateLoginIdentifier(raw: string): LoginIdentifierValidation {
 	const trimmed = raw.trim();
@@ -196,7 +194,11 @@ function createAuthStore() {
 					unlistenOAuthError = await listenForEvent<string>('oauth-error', (rawErr) => {
 						const safeMessage =
 							typeof rawErr === 'string'
-								? rawErr.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 256)
+								? rawErr
+										// eslint-disable-next-line no-control-regex
+										.replace(/[\u0000-\u001f\u007f]/g, ' ')
+										.trim()
+										.slice(0, 256)
 								: 'OAuth authentication failed';
 						set({
 							user: null,

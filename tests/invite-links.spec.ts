@@ -22,12 +22,14 @@ import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 const inviteLinkId = '6b84df18-d3cc-4e62-9e95-ac6b11798810';
 const sequencerDid = 'did:web:chat.catbird.blue';
 const fragment = Buffer.from(
-	encodeCanonicalDagCbor(new Map<string, string | number | Uint8Array>([
-		['i', canonicalUuidToBytes(inviteLinkId)],
-		['k', new Uint8Array(32).fill(7)],
-		['s', sequencerDid],
-		['v', 1]
-	]))
+	encodeCanonicalDagCbor(
+		new Map<string, string | number | Uint8Array>([
+			['i', canonicalUuidToBytes(inviteLinkId)],
+			['k', new Uint8Array(32).fill(7)],
+			['s', sequencerDid],
+			['v', 1]
+		])
+	)
 ).toString('base64url');
 const inviteUrl = CANONICAL_INVITE_URL_PREFIX + fragment;
 
@@ -35,8 +37,12 @@ function memoryStorage(): StorageLike {
 	const values = new Map<string, string>();
 	return {
 		getItem: (key) => values.get(key) ?? null,
-		setItem: (key, value) => { values.set(key, value); },
-		removeItem: (key) => { values.delete(key); }
+		setItem: (key, value) => {
+			values.set(key, value);
+		},
+		removeItem: (key) => {
+			values.delete(key);
+		}
 	};
 }
 
@@ -97,7 +103,11 @@ it('keeps the solo group banner on the replacement link and removes it on revoca
 		createdAt: '2026-12-02T12:00:00Z',
 		inviteUrl
 	};
-	const replacement = { ...link, inviteLinkId: conversationId, inviteUrl: inviteUrl + '-replacement' };
+	const replacement = {
+		...link,
+		inviteLinkId: conversationId,
+		inviteUrl: inviteUrl + '-replacement'
+	};
 
 	inviteLinksUi.setSoloBanner(conversationId, 'Trail Planning', link);
 	try {
@@ -123,21 +133,37 @@ describe('smart split', () => {
 
 	it('honors the known opt-out even when the capability signal is unavailable', () => {
 		const result = classifySmartSplitCandidate({
-			...candidate, capable: false, allowIncoming: 'none'
+			...candidate,
+			capable: false,
+			allowIncoming: 'none'
 		});
 		assert.equal(result.bucket, 'excludedNotAccepting');
 	});
 
 	it('honors blocks before routing and only directly adds followers under the following policy', () => {
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, blocked: true, allowIncoming: 'all'
-		}).bucket, 'excludedBlocked');
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, followedByViewerTarget: false, allowIncoming: 'following'
-		}).bucket, 'scopedLink');
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, allowIncoming: 'following'
-		}).bucket, 'direct');
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				blocked: true,
+				allowIncoming: 'all'
+			}).bucket,
+			'excludedBlocked'
+		);
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				followedByViewerTarget: false,
+				allowIncoming: 'following'
+			}).bucket,
+			'scopedLink'
+		);
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				allowIncoming: 'following'
+			}).bucket,
+			'direct'
+		);
 	});
 });
 
@@ -176,18 +202,38 @@ describe('QR code ISO/IEC 18004 Fig. 25 format placement', () => {
 	it('places identical MSB-first BCH(15,5) format strings in both copies without overwriting the dark module across v1..v14', () => {
 		for (const [expectedVersion, payload] of payloadsByVersion) {
 			const matrix = generateQrMatrix(payload);
-			assert.equal(matrix.version, expectedVersion, `payload length ${payload.length} should select v${expectedVersion}`);
+			assert.equal(
+				matrix.version,
+				expectedVersion,
+				`payload length ${payload.length} should select v${expectedVersion}`
+			);
 			const { size, modules } = matrix;
 
 			// Fixed dark module at (size - 8, 8)
-			assert.equal(modules[size - 8][8], true, `v${expectedVersion}: dark module at (size-8, 8) must be dark`);
+			assert.equal(
+				modules[size - 8][8],
+				true,
+				`v${expectedVersion}: dark module at (size-8, 8) must be dark`
+			);
 
 			// Copy 1 (MSB bit 14 -> LSB bit 0 around top-left finder):
 			// (8,0..5) = bits 14..9, (8,7) = bit 8, (8,8) = bit 7, (7,8) = bit 6, (5..0,8) = bits 5..0
 			const copy1Coords: [number, number][] = [
-				[8, 0], [8, 1], [8, 2], [8, 3], [8, 4], [8, 5],
-				[8, 7], [8, 8], [7, 8],
-				[5, 8], [4, 8], [3, 8], [2, 8], [1, 8], [0, 8]
+				[8, 0],
+				[8, 1],
+				[8, 2],
+				[8, 3],
+				[8, 4],
+				[8, 5],
+				[8, 7],
+				[8, 8],
+				[7, 8],
+				[5, 8],
+				[4, 8],
+				[3, 8],
+				[2, 8],
+				[1, 8],
+				[0, 8]
 			];
 			let copy1 = 0;
 			for (const [r, c] of copy1Coords) {

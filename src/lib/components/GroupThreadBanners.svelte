@@ -46,9 +46,7 @@
 	let repinBusy = $state(false);
 	let repinError = $state<string | null>(null);
 
-	const peerNotices = $derived(
-		$securityAlerts.noticesByConversation.get(conversation.id) ?? []
-	);
+	const peerNotices = $derived($securityAlerts.noticesByConversation.get(conversation.id) ?? []);
 	const affectedPeersForRepin = $derived.by(() => {
 		const changed = $securityAlerts.peerKeyChangedDids;
 		if (changed.size === 0) return [];
@@ -129,24 +127,30 @@
 		const id = conversation.id;
 		void conversationRevision;
 		let active = true;
-		void listJoinRequests(id).then((requests) => {
-			if (active) {
-				inviteLinksUi.setPendingJoinRequestCount(
-					id,
-					requests.filter((request) => request.status === 'pending').length
-				);
-			}
-		}).catch(() => {});
+		void listJoinRequests(id)
+			.then((requests) => {
+				if (active) {
+					inviteLinksUi.setPendingJoinRequestCount(
+						id,
+						requests.filter((request) => request.status === 'pending').length
+					);
+				}
+			})
+			.catch(() => {});
 		if (get(inviteLinksUi).soloBanners[id]) {
-			void listInviteLinks(id).then((links) => {
-				if (!active) return;
-				const current = links.find(
-					(link) => link.status === 'active' && !link.allowedDids?.length
-				);
-				inviteLinksUi.reconcileSoloBanner(id, current ?? null);
-			}).catch(() => {});
+			void listInviteLinks(id)
+				.then((links) => {
+					if (!active) return;
+					const current = links.find(
+						(link) => link.status === 'active' && !link.allowedDids?.length
+					);
+					inviteLinksUi.reconcileSoloBanner(id, current ?? null);
+				})
+				.catch(() => {});
 		}
-		return () => { active = false; };
+		return () => {
+			active = false;
+		};
 	});
 
 	async function handleCopySoloLink() {
@@ -225,7 +229,8 @@
 					: `${affectedPeersForRepin.length} members' safety keys changed`}
 			</p>
 			<p class="banner-sub">
-				You can keep messaging. Verify their safety number out-of-band before re-pinning their backup chain.
+				You can keep messaging. Verify their safety number out-of-band before re-pinning their
+				backup chain.
 			</p>
 			{#if repinProposal}
 				<div class="repin-details">
@@ -239,7 +244,9 @@
 					</p>
 					{#if repinProposal.hold_remaining_ms > 0}
 						<p class="banner-sub">
-							72-hour security hold active ({Math.ceil(repinProposal.hold_remaining_ms / 3_600_000)}h remaining before re-pin can complete).
+							72-hour security hold active ({Math.ceil(
+								repinProposal.hold_remaining_ms / 3_600_000
+							)}h remaining before re-pin can complete).
 						</p>
 					{/if}
 					<div class="solo-actions">
@@ -288,7 +295,11 @@
 {/if}
 
 {#if showAwaitingBanner}
-	<div class="thread-banner thread-banner--waiting" role="status" data-testid="waiting-welcome-banner">
+	<div
+		class="thread-banner thread-banner--waiting"
+		role="status"
+		data-testid="waiting-welcome-banner"
+	>
 		<div class="banner-icon banner-icon--waiting" aria-hidden="true">
 			<Icon name="clock" size={16} />
 		</div>
@@ -324,7 +335,8 @@
 		>
 			<Icon name="user-plus" size={15} />
 			<span>
-				{pendingCount} {pendingCount === 1 ? 'person' : 'people'} requested to join · Review
+				{pendingCount}
+				{pendingCount === 1 ? 'person' : 'people'} requested to join · Review
 			</span>
 			<Icon name="chevron-right" size={14} />
 		</button>
@@ -332,7 +344,12 @@
 {/if}
 
 {#if showSoloBanner && soloBanner}
-	<div class="thread-banner thread-banner--solo" role="region" aria-label="Invite people to this group" data-testid="solo-invite-banner">
+	<div
+		class="thread-banner thread-banner--solo"
+		role="region"
+		aria-label="Invite people to this group"
+		data-testid="solo-invite-banner"
+	>
 		<div class="solo-header">
 			<div class="solo-title-group">
 				<span class="banner-icon banner-icon--accent" aria-hidden="true">
@@ -340,9 +357,7 @@
 				</span>
 				<div>
 					<p class="banner-title">Invite people to {conversation.displayName || 'this group'}</p>
-					<p class="banner-sub">
-						Share this encrypted invite link or QR code to bring people in.
-					</p>
+					<p class="banner-sub">Share this encrypted invite link or QR code to bring people in.</p>
 				</div>
 			</div>
 			<button

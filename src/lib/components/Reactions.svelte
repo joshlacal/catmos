@@ -83,7 +83,11 @@
 
 	function closePicker() {
 		try {
-			if (pickerEl && typeof pickerEl.hidePopover === 'function' && pickerEl.matches(':popover-open')) {
+			if (
+				pickerEl &&
+				typeof pickerEl.hidePopover === 'function' &&
+				pickerEl.matches(':popover-open')
+			) {
 				pickerEl.hidePopover();
 			}
 		} catch {

@@ -283,7 +283,7 @@
 				showToast({ message: 'Invite link turned off.', tone: 'info' });
 			} else {
 				await api.createInviteLink({
-				conversationId: convoId,
+					conversationId: convoId,
 					mode: 'open',
 					previewTitle: conversation.displayName.trim() || 'Encrypted Group',
 					previewDescription: conversation.description?.trim() || undefined,
@@ -492,7 +492,8 @@
 				<h3 class="section-heading">Invite link</h3>
 			{/if}
 			{#if loading}
-				<progress class="catmos-progress section-spinner" aria-label="Loading invite links"></progress>
+				<progress class="catmos-progress section-spinner" aria-label="Loading invite links"
+				></progress>
 			{/if}
 		</div>
 
@@ -678,7 +679,9 @@
 
 						{#if maxUsesPreset === 'custom'}
 							<div class="option-field">
-								<label class="option-label" for="invite-custom-max-uses">Custom limit (1-100)</label>
+								<label class="option-label" for="invite-custom-max-uses">
+									Custom limit (1-100)
+								</label>
 								<input
 									id="invite-custom-max-uses"
 									class="option-input"
@@ -777,8 +780,7 @@
 										class="icon-action-btn"
 										aria-label="Show QR code for scoped invite link"
 										title="Show QR code"
-										onclick={() =>
-											openQrForLink(scoped, scopedTargetSummary(scoped.allowedDids))}
+										onclick={() => openQrForLink(scoped, scopedTargetSummary(scoped.allowedDids))}
 									>
 										<Icon name="qr-code" size={14} />
 									</button>

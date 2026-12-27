@@ -22,7 +22,6 @@ import {
 	OAUTH_DPOP_KEYS_STORE,
 	OAUTH_IDB_NAME,
 	OAUTH_SECRETS_STORE,
-	purgeBrowserOAuthIdb,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
 import {
@@ -87,8 +86,7 @@ function createFakeIndexedDb() {
 						stores.set(storeName, map);
 						return {};
 					},
-					transaction(storeNames: string | string[], _mode?: string) {
-						const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+					transaction(_storeNames: string | string[], _mode?: string) {
 						const tx: Record<string, unknown> = {
 							error: null,
 							objectStore(storeName: string) {
@@ -242,7 +240,10 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		assert.equal(spoofed.url, 'https://evil-phish.example/login?next=catbird');
 
 		assert.equal(
-			normalizeLinkEmbed({ url: 'https://catbird.blue@evil-phish.example/', domain: 'catbird.blue' }),
+			normalizeLinkEmbed({
+				url: 'https://catbird.blue@evil-phish.example/',
+				domain: 'catbird.blue'
+			}),
 			null
 		);
 		assert.equal(normalizeLinkEmbed({ url: 'javascript:alert(1)', domain: 'catbird.blue' }), null);
@@ -260,7 +261,8 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 				embed: {
 					type: 'audio',
 					data: {
-						blob_id: 'at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1',
+						blob_id:
+							'at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1',
 						key: 'AQID',
 						iv: 'BAUG',
 						sha256: 'aa'.repeat(32),
@@ -399,7 +401,10 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		});
 
 		const oauthStores = ensureDb(OAUTH_IDB_NAME);
-		oauthStores.set(OAUTH_SECRETS_STORE, new Map([['catmos-web\0current_did', new Uint8Array([1, 2, 3])]]));
+		oauthStores.set(
+			OAUTH_SECRETS_STORE,
+			new Map([['catmos-web\0current_did', new Uint8Array([1, 2, 3])]])
+		);
 		oauthStores.set(OAUTH_DPOP_KEYS_STORE, new Map([['dpop-1', { x: 'a', y: 'b' }]]));
 		ensureDb('catbird-mls-credentials').set('creds', new Map([['legacy', 'secret']]));
 
@@ -435,7 +440,11 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		}));
 
 		await logout({ retireTimeoutMs: 40 });
-		assert.equal(oauthLogoutCalled, 1, 'oauthLogout must still be invoked when retireCurrentDevice times out');
+		assert.equal(
+			oauthLogoutCalled,
+			1,
+			'oauthLogout must still be invoked when retireCurrentDevice times out'
+		);
 		assert.equal(workerTerminated, true);
 		assert.ok(deletedDbs.includes(OAUTH_IDB_NAME));
 		assert.ok(deletedDbs.includes('catbird-mls-credentials'));
@@ -615,7 +624,12 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		]);
 
 		// 2. acf_2c1db7a4: overflowing 256 queued frames while ingest #1 is pending closes socket (1008) & triggers catch-up sync
-		await workerApi.subscribe('room-1', () => {}, () => {}, () => {});
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			() => {}
+		);
 		t.after(() => workerApi.unsubscribe('room-1'));
 		await new Promise((r) => setTimeout(r, 15));
 		const activeSocket = sockets[0];

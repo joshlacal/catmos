@@ -15,11 +15,7 @@ import type { SearchResult } from './tauri.ts';
 
 export type AllowIncomingPolicy = 'all' | 'following' | 'none';
 
-export type SmartSplitBucket =
-	| 'direct'
-	| 'scopedLink'
-	| 'excludedNotAccepting'
-	| 'excludedBlocked';
+export type SmartSplitBucket = 'direct' | 'scopedLink' | 'excludedNotAccepting' | 'excludedBlocked';
 
 export interface CandidateEligibilityInput {
 	did: string;
@@ -61,7 +57,10 @@ export interface SmartSplitDeps {
 	checkOptIn: (dids: string[]) => Promise<Array<{ did: string; optedIn: boolean }>>;
 	listOwnBlocks: () => Promise<Set<string>>;
 	fetchDeclarationAllowIncoming?: (did: string) => Promise<AllowIncomingPolicy | null>;
-	fetchRelationships?: (viewerDid: string, others: string[]) => Promise<Map<string, RelationshipSnapshot>>;
+	fetchRelationships?: (
+		viewerDid: string,
+		others: string[]
+	) => Promise<Map<string, RelationshipSnapshot>>;
 }
 
 const PUBLIC_APPVIEW = 'https://public.api.bsky.app';
@@ -122,7 +121,10 @@ export function generateAutoGroupTitle(members: readonly SearchResult[]): string
 	return `${labels[0]}, ${labels[1]} & ${remaining} ${remaining === 1 ? 'other' : 'others'}`;
 }
 
-async function resolveDidPdsEndpoint(did: string, fetchFn: (url: string) => Promise<Response>): Promise<string | null> {
+async function resolveDidPdsEndpoint(
+	did: string,
+	fetchFn: (url: string) => Promise<Response>
+): Promise<string | null> {
 	let docUrl: string;
 	if (did.startsWith('did:plc:')) {
 		docUrl = `${PLC_DIRECTORY}/${encodeURIComponent(did)}`;
@@ -141,7 +143,9 @@ async function resolveDidPdsEndpoint(did: string, fetchFn: (url: string) => Prom
 		};
 		const pds = doc.service?.find(
 			(s) =>
-				(s.id === '#atproto_pds' || s.id === `${did}#atproto_pds` || s.type === 'AtprotoPersonalDataServer') &&
+				(s.id === '#atproto_pds' ||
+					s.id === `${did}#atproto_pds` ||
+					s.type === 'AtprotoPersonalDataServer') &&
 				typeof s.serviceEndpoint === 'string' &&
 				s.serviceEndpoint.startsWith('https://')
 		);
@@ -325,10 +329,10 @@ export async function resolveSmartSplitPlan<T extends { did: string } = SearchRe
 		const rel = relationships.get(did);
 		const blocked = Boolean(
 			ownBlocks.has(did) ||
-				rel?.blocking ||
-				rel?.blockedBy ||
-				rel?.blockingByList ||
-				rel?.blockedByList
+			rel?.blocking ||
+			rel?.blockedBy ||
+			rel?.blockingByList ||
+			rel?.blockedByList
 		);
 		const capable = optInMap.get(did) === true;
 		const allowIncoming = declMap.get(did) ?? null;

@@ -532,8 +532,8 @@ export function createDemoDataset(options?: {
 		size: voiceBytes.byteLength,
 		durationMs: 2400,
 		waveform: [
-			0.18, 0.34, 0.58, 0.82, 0.66, 0.44, 0.72, 0.91, 0.78, 0.55,
-			0.39, 0.68, 0.85, 0.73, 0.49, 0.31, 0.54, 0.62, 0.41, 0.22
+			0.18, 0.34, 0.58, 0.82, 0.66, 0.44, 0.72, 0.91, 0.78, 0.55, 0.39, 0.68, 0.85, 0.73, 0.49,
+			0.31, 0.54, 0.62, 0.41, 0.22
 		],
 		transcript:
 			'Quick update on the MLS group reset check. The new key schedule merged cleanly on iOS and desktop.'
@@ -585,7 +585,8 @@ export function createDemoDataset(options?: {
 			conversationId: DEMO_CONVO_IDS.eng,
 			senderDid: 'did:plc:alice0001',
 			senderHandle: 'alice.bsky.social',
-			content: 'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.',
+			content:
+				'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.',
 			timestamp: y1430,
 			sequenceNumber: 13,
 			status: 'read',
@@ -629,7 +630,8 @@ export function createDemoDataset(options?: {
 				reply: {
 					messageId: 'msg-eng-104',
 					senderDid: 'did:plc:alice0001',
-					preview: 'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.'
+					preview:
+						'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.'
 				}
 			}),
 			timestamp: t0908,
@@ -1355,7 +1357,12 @@ export function createDemoWorkerFactory(
 			const normalizedAction: 'add' | 'remove' = action === 'remove' ? 'remove' : 'add';
 			for (const msg of list) {
 				if (msg.id !== messageId) continue;
-				msg.reactions = applyReactionToMap(msg.reactions, dataset.user.did, emoji, normalizedAction);
+				msg.reactions = applyReactionToMap(
+					msg.reactions,
+					dataset.user.did,
+					emoji,
+					normalizedAction
+				);
 			}
 		},
 

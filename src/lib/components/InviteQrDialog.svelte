@@ -80,7 +80,11 @@
 			const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
 			const objUrl = URL.createObjectURL(blob);
 			const a = document.createElement('a');
-			const safeName = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'group';
+			const safeName =
+				title
+					.toLowerCase()
+					.replace(/[^a-z0-9]+/g, '-')
+					.replace(/^-|-$/g, '') || 'group';
 			a.href = objUrl;
 			a.download = `catbird-invite-${safeName}.svg`;
 			document.body.appendChild(a);
@@ -137,7 +141,8 @@
 		{/if}
 
 		<p class="qr-caption">
-			Scan with a phone camera to preview and join this end-to-end encrypted group in Catbird or a browser.
+			Scan with a phone camera to preview and join this end-to-end encrypted group in Catbird or a
+			browser.
 		</p>
 
 		<div class="qr-url-box">

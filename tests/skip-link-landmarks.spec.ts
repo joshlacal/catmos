@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
-import { focusSkipLinkTarget, resolveSkipLinkTarget, type FocusableTarget } from '../src/lib/skip-link.ts';
+import {
+	focusSkipLinkTarget,
+	resolveSkipLinkTarget,
+	type FocusableTarget
+} from '../src/lib/skip-link.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../src');

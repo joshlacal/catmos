@@ -70,7 +70,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		let syncCalls = 0;
 		let listMessagesCalls: Array<{ cid: string; limit: number }> = [];
-		let roomRows: Record<string, Array<{ message_id: string; conversation_id: string; seq: number }>> = {};
+		const roomRows: Record<
+			string,
+			Array<{ message_id: string; conversation_id: string; seq: number }>
+		> = {};
 		let failTicket = false;
 		let failNextIngest = false;
 		let releaseIngest!: () => void;
@@ -185,7 +188,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 1. Subscribing emits 'connecting', never 'connected' before socket.onopen, and avoids 50-row seed read
 		listMessagesCalls = [];
 		const statuses: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => statuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => statuses.push(s)
+		);
 		assert.deepEqual(statuses, ['connecting']);
 		assert.ok(
 			listMessagesCalls.every((c) => c.limit <= 1),
@@ -207,7 +215,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		for (const entry of scheduledIntervals) {
 			if (!entry.cleared) await entry.fn();
 		}
-		assert.equal(syncCalls, 0, 'immediate 3s poll and early background tick must skip while WebSocket is open');
+		assert.equal(
+			syncCalls,
+			0,
+			'immediate 3s poll and early background tick must skip while WebSocket is open'
+		);
 
 		// Advancing 11 more background ticks reaches the 60s slow reconciliation cadence
 		const bgInterval = scheduledIntervals.find((e) => !e.cleared && e.ms === 5_000);
@@ -215,7 +227,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		for (let i = 0; i < 11; i += 1) {
 			await bgInterval.fn();
 		}
-		assert.equal(syncCalls, 1, 'slow 60s reconciliation sync must run even while WebSocket is open');
+		assert.equal(
+			syncCalls,
+			1,
+			'slow 60s reconciliation sync must run even while WebSocket is open'
+		);
 
 		// Live ingest error must trigger catch-up sync instead of silently relying on a gated tick
 		syncCalls = 0;
@@ -235,7 +251,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		// 3. Re-subscribing detaches old socket so late close/error never emits a spurious disconnect
 		const statuses2: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => statuses2.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => statuses2.push(s)
+		);
 		await new Promise((r) => setTimeout(r, 10));
 		const sock2 = sockets[1];
 		sock2.onopen?.();
@@ -250,7 +271,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 4. Buffer overflow emits disconnect + runs catch-up sync
 		const overflowStatuses: unknown[] = [];
 		holdFirstIngest = true;
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => overflowStatuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => overflowStatuses.push(s)
+		);
 		await new Promise((r) => setTimeout(r, 10));
 		const sock3 = sockets[2];
 		sock3.onopen?.();
@@ -270,7 +296,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 5. Ticket request failure emits error status instead of swallowing silently
 		failTicket = true;
 		const failStatuses: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => failStatuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => failStatuses.push(s)
+		);
 		await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(failStatuses, ['connecting', { type: 'error', reason: 'ticket unavailable' }]);
 		workerApi.unsubscribe('room-1');
@@ -309,7 +340,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			{ message_id: 'm5', conversation_id: 'room-ooo', seq: 5 }
 		];
 		await workerApi.syncUnified();
-		assert.deepEqual(receivedIds, ['m10', 'm9'], 'out-of-order lower seq above seed baseline must not be skipped');
+		assert.deepEqual(
+			receivedIds,
+			['m10', 'm9'],
+			'out-of-order lower seq above seed baseline must not be skipped'
+		);
 
 		workerApi.unsubscribe('room-ooo');
 		await workerApi.stopBackgroundTasks();
@@ -512,7 +547,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		// 5. Layout wires both visibilitychange and online catch-up recovery; desktop reconnect clears reconnecting
 		const testsDir = path.dirname(fileURLToPath(import.meta.url));
-		const layoutSrc = fs.readFileSync(path.resolve(testsDir, '../src/routes/+layout.svelte'), 'utf8');
+		const layoutSrc = fs.readFileSync(
+			path.resolve(testsDir, '../src/routes/+layout.svelte'),
+			'utf8'
+		);
 		assert.match(layoutSrc, /addEventListener\(['"]visibilitychange['"]/);
 		assert.match(layoutSrc, /addEventListener\(['"]online['"]/);
 		assert.match(layoutSrc, /removeEventListener\(['"]online['"]/);

@@ -17,7 +17,11 @@ export interface ChatErrorDescription {
 	retryable: boolean;
 }
 
-const RETRYABLE_CODES = new Set(['RelationshipPolicyUnavailable', 'CapacityUnavailable', 'RateLimited']);
+const RETRYABLE_CODES = new Set([
+	'RelationshipPolicyUnavailable',
+	'CapacityUnavailable',
+	'RateLimited'
+]);
 
 function rawMessage(err: unknown): string {
 	if (typeof err === 'string') return err;

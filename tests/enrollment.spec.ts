@@ -7,7 +7,11 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Remote } from 'comlink';
 
-import { isMlsOptedInForDid, REQUIRED_LABYRINTH_OAUTH_SCOPES, setMlsOptedInForDid } from '../src/lib/labyrinth-ui.ts';
+import {
+	isMlsOptedInForDid,
+	REQUIRED_LABYRINTH_OAUTH_SCOPES,
+	setMlsOptedInForDid
+} from '../src/lib/labyrinth-ui.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { getChatEnrollment, resetChatEnrollment } from '../src/lib/stores/enrollment.ts';
 import {
@@ -19,7 +23,10 @@ import {
 	persistBrowserAuth
 } from '../src/lib/wasm.ts';
 import { isWelcomeDone } from '../src/lib/onboarding.ts';
-import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -60,7 +67,14 @@ interface Counters {
 	pending: boolean;
 }
 
-function installWorker(opts: { spaces: boolean; probeStatus?: number; probeThrows?: () => boolean; extra?: Partial<WorkerApi>; enroll?: () => Promise<unknown>; pending?: boolean }) {
+function installWorker(opts: {
+	spaces: boolean;
+	probeStatus?: number;
+	probeThrows?: () => boolean;
+	extra?: Partial<WorkerApi>;
+	enroll?: () => Promise<unknown>;
+	pending?: boolean;
+}) {
 	const c: Counters = { probes: 0, opens: 0, enrolls: 0, pending: opts.pending ?? false };
 	__setWorkerFactoryForTests(() => {
 		const api: Partial<WorkerApi> = {
@@ -204,7 +218,11 @@ describe('ensureChatEnrolled state matrix', () => {
 		});
 		const flight = ensureChatEnrolled(DID, FULL);
 		await inEnroll;
-		assert.equal(isMlsOptedInForDid(DID), false, 'no marker while the device is still being registered');
+		assert.equal(
+			isMlsOptedInForDid(DID),
+			false,
+			'no marker while the device is still being registered'
+		);
 		release();
 		assert.equal((await flight).state, 'active');
 		assert.equal(isMlsOptedInForDid(DID), true);
@@ -228,7 +246,11 @@ describe('ensureChatEnrolled state matrix', () => {
 		await logout();
 		release();
 		assert.equal((await flight).state, 'idle');
-		assert.equal(isMlsOptedInForDid(DID), false, 'sign-out cleared the marker; a late success must not restore it');
+		assert.equal(
+			isMlsOptedInForDid(DID),
+			false,
+			'sign-out cleared the marker; a late success must not restore it'
+		);
 	});
 
 	it('a first enrollment cut off by a reload enrolls again on the next load', async () => {
@@ -262,7 +284,7 @@ describe('ensureChatEnrolled state matrix', () => {
 		assert.equal(result.state, 'active');
 		assert.equal(c.enrolls, 0);
 		assert.equal(c.probes, 0);
-		assert.ok(c.opens >= 1, "client is reopened on restore");
+		assert.ok(c.opens >= 1, 'client is reopened on restore');
 	});
 
 	it('a probe network failure is an error (not blocked_spaces) and Retry re-runs enrollment', async () => {
@@ -302,10 +324,17 @@ describe('ensureChatEnrolled state matrix', () => {
 		const gate = new Promise<void>((r) => (release = r));
 		const c = installWorker({
 			spaces: true,
-			extra: { oauthPdsExchange: (async () => {
-				await gate;
-				return { status: 400, contentType: 'application/json', headers: [], body: new TextEncoder().encode('{}') };
-			}) as unknown as WorkerApi['oauthPdsExchange'] }
+			extra: {
+				oauthPdsExchange: (async () => {
+					await gate;
+					return {
+						status: 400,
+						contentType: 'application/json',
+						headers: [],
+						body: new TextEncoder().encode('{}')
+					};
+				}) as unknown as WorkerApi['oauthPdsExchange']
+			}
 		});
 		const stale = ensureChatEnrolled(DID, FULL);
 		await logout();
@@ -334,9 +363,17 @@ describe('ensureChatEnrolled state matrix', () => {
 	it('several devices, archive_established false and no conversations needs_restore', async () => {
 		installWorker({
 			spaces: true,
-			enroll: async () => ({ ...STATUS, active_device_ids: ['a', 'b'], archive_established: false }),
+			enroll: async () => ({
+				...STATUS,
+				active_device_ids: ['a', 'b'],
+				archive_established: false
+			}),
 			extra: {
-				labyrinthStatus: (async () => ({ ...STATUS, active_device_ids: ['a', 'b'], archive_established: false })) as unknown as WorkerApi['labyrinthStatus']
+				labyrinthStatus: (async () => ({
+					...STATUS,
+					active_device_ids: ['a', 'b'],
+					archive_established: false
+				})) as unknown as WorkerApi['labyrinthStatus']
 			}
 		});
 		const result = await ensureChatEnrolled(DID, FULL);
@@ -354,9 +391,15 @@ describe('ensureChatEnrolled state matrix', () => {
 					active_device_ids: [],
 					current_device_id: own
 				})) as unknown as WorkerApi['labyrinthStatus'],
-				isDevicePendingApproval: (async () => true) as unknown as WorkerApi['isDevicePendingApproval'],
+				isDevicePendingApproval: (async () =>
+					true) as unknown as WorkerApi['isDevicePendingApproval'],
 				listRegisteredDevices: (async () => [
-					{ device_id: own, status: 'pending_approval', pending_approval: true, is_current_device: true },
+					{
+						device_id: own,
+						status: 'pending_approval',
+						pending_approval: true,
+						is_current_device: true
+					},
 					// A signed-out (revoked) earlier device is listed too and cannot approve.
 					{ device_id: '33333333-3333-4333-8333-333333333333', status: 'revoked' }
 				]) as unknown as WorkerApi['listRegisteredDevices']
@@ -381,7 +424,8 @@ describe('ensureChatEnrolled state matrix', () => {
 					active_device_ids: [sibling],
 					current_device_id: own
 				})) as unknown as WorkerApi['labyrinthStatus'],
-				isDevicePendingApproval: (async () => true) as unknown as WorkerApi['isDevicePendingApproval'],
+				isDevicePendingApproval: (async () =>
+					true) as unknown as WorkerApi['isDevicePendingApproval'],
 				listRegisteredDevices: (async () => [
 					{ device_id: own, status: 'pending_approval', pending_approval: true, is_current: true },
 					{ device_id: sibling, status: 'dormant' }

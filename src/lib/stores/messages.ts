@@ -122,11 +122,7 @@ function createMessagesStore() {
 		source: 'local' | 'open' | 'server',
 		bypassLocalCoalesce = false
 	): Promise<void> {
-		if (
-			source === 'local' &&
-			!bypassLocalCoalesce &&
-			!settledByRoom.get(conversationId)?.size
-		) {
+		if (source === 'local' && !bypassLocalCoalesce && !settledByRoom.get(conversationId)?.size) {
 			const existing = inFlightLocal.get(conversationId);
 			if (existing) {
 				// Coalesce synchronous same-turn bursts (e.g. onMessage + messagesChanged from the
@@ -153,6 +149,7 @@ function createMessagesStore() {
 			}
 		}
 		let run!: Promise<void>;
+		// eslint-disable-next-line prefer-const
 		run = (async () => {
 			const owner = session;
 			const request = Symbol();
@@ -173,32 +170,25 @@ function createMessagesStore() {
 				);
 				if (latest.get(conversationId) !== request) {
 					// A parallel local read may have completed before the server sync committed.
-					if (owner === session && source === 'server') await refresh(conversationId, 'local', true);
+					if (owner === session && source === 'server')
+						await refresh(conversationId, 'local', true);
 					return;
 				}
 				const hasMore = page.length >= DEFAULT_PAGE_SIZE;
-				updateRoom(
-					conversationId,
-					(rows) => reconcileRoom(conversationId, rows, stored),
-					{
-						loading: false,
-						error: null,
-						hasMore: source === 'open' ? hasMore : undefined
-					}
-				);
+				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, stored), {
+					loading: false,
+					error: null,
+					hasMore: source === 'open' ? hasMore : undefined
+				});
 			} catch (error) {
 				if (latest.get(conversationId) !== request) return;
 				console.warn('[catmos] Could not refresh room messages', error);
 				const errMsg = error instanceof Error ? error.message : 'Could not load messages.';
 				// A failed read cannot vouch for previously displayed plaintext.
-				updateRoom(
-					conversationId,
-					(rows) => reconcileRoom(conversationId, rows, []),
-					{
-						loading: false,
-						error: errMsg
-					}
-				);
+				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, []), {
+					loading: false,
+					error: errMsg
+				});
 			} finally {
 				if (source === 'local' && inFlightLocal.get(conversationId) === run) {
 					inFlightLocal.delete(conversationId);
@@ -361,11 +351,10 @@ function createMessagesStore() {
 				isOwn: true,
 				messageType: 'text'
 			};
-			await submit(
-				optimistic,
-				() => api.sendMessage(conversationId, content),
-				{ kind: 'text', content }
-			);
+			await submit(optimistic, () => api.sendMessage(conversationId, content), {
+				kind: 'text',
+				content
+			});
 		},
 		async sendImage(conversationId: string, content: string, upload: PreparedImageUpload) {
 			const optimistic: Message = {
@@ -441,14 +430,7 @@ function createMessagesStore() {
 			await submit(
 				optimistic,
 				() =>
-					api.sendVoice(
-						conversationId,
-						audioData,
-						contentType,
-						durationMs,
-						waveform,
-						transcript
-					),
+					api.sendVoice(conversationId, audioData, contentType, durationMs, waveform, transcript),
 				{ kind: 'voice', content: '', audioData, durationMs, waveform, contentType, transcript }
 			);
 		},

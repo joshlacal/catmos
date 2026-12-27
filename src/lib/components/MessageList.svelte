@@ -403,7 +403,10 @@
 							disabled={loadingOlder}
 						>
 							{#if loadingOlder}
-								<progress class="catmos-progress older-progress" aria-label="Loading earlier messages"></progress>
+								<progress
+									class="catmos-progress older-progress"
+									aria-label="Loading earlier messages"
+								></progress>
 								<span>Loading earlier messages</span>
 							{:else}
 								<span>Load earlier messages</span>

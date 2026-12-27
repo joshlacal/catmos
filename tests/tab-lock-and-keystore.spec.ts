@@ -46,8 +46,7 @@ class FakeNavigatorLocks {
 		maybeCallback?: (lock: { name: string } | null) => Promise<T>
 	): Promise<T> {
 		const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback;
-		const callback =
-			typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
+		const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
 		this.requestedOptions.push({ name, options });
 
 		if (options.steal === true) {
@@ -187,11 +186,19 @@ describe('Gate 9 Web Worker tab-lock and non-extractable WebCrypto keystore', ()
 		// Verify zero hex/base64 DB keys remain in sessionStorage or localStorage
 		for (let i = 0; i < sessionStore.length; i++) {
 			const k = sessionStore.key(i)!;
-			assert.equal(/mls_db_key|content_root_key/i.test(k), false, `leaked key in sessionStorage: ${k}`);
+			assert.equal(
+				/mls_db_key|content_root_key/i.test(k),
+				false,
+				`leaked key in sessionStorage: ${k}`
+			);
 		}
 		for (let i = 0; i < localStore.length; i++) {
 			const k = localStore.key(i)!;
-			assert.equal(/mls_db_key|content_root_key/i.test(k), false, `leaked key in localStorage: ${k}`);
+			assert.equal(
+				/mls_db_key|content_root_key/i.test(k),
+				false,
+				`leaked key in localStorage: ${k}`
+			);
 		}
 	});
 });

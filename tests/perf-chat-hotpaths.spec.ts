@@ -205,7 +205,11 @@ describe('Catmos chat hot-path latency & correctness', () => {
 		const optClusterSamples: number[] = [];
 		let legacyOut = legacyComputeRenderedRows(initial500);
 		let optOut = computeRenderedRows(initial500, null, 25);
-		assert.deepEqual(optOut, legacyOut, 'computeRenderedRows must match legacy clustering & day dividers 100%');
+		assert.deepEqual(
+			optOut,
+			legacyOut,
+			'computeRenderedRows must match legacy clustering & day dividers 100%'
+		);
 
 		for (let iter = 0; iter < 60; iter += 1) {
 			const t0 = performance.now();
@@ -313,7 +317,12 @@ describe('Catmos chat hot-path latency & correctness', () => {
 	});
 
 	it('enforces strict weak ordering in reconcileMessages under clock skew with temp- and unsequenced rows', () => {
-		const makeRow = (id: string, seq: number | undefined, tsMs: number, status: Message['status'] = 'sent'): Message => ({
+		const makeRow = (
+			id: string,
+			seq: number | undefined,
+			tsMs: number,
+			status: Message['status'] = 'sent'
+		): Message => ({
 			id,
 			conversationId: 'room-skew',
 			senderDid: 'did:plc:aliceperf0001',

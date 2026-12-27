@@ -51,12 +51,15 @@ const wasmReady = init().then(() => undefined);
 
 // Active WebSocket subscriptions keyed by conversation ID.
 // WsSubscription structs can't cross the Worker boundary, so we track them here.
-const subscriptions = new Map<string, {
-	client: wasm.WasmMlsClient;
-	storageChanged(conversationId?: string): void;
-	isWsOpen(): boolean;
-	close(): void;
-}>();
+const subscriptions = new Map<
+	string,
+	{
+		client: wasm.WasmMlsClient;
+		storageChanged(conversationId?: string): void;
+		isWsOpen(): boolean;
+		close(): void;
+	}
+>();
 
 const WS_OPEN_RECONCILE_INTERVAL_MS = 60_000;
 const SUBSCRIPTION_POLL_INTERVAL_MS = 3_000;
@@ -250,10 +253,7 @@ async function oauthDpopKeyDispatch(
 		if (!value) throw new Error('DPoP key store put requires entry');
 		const tx = db.transaction(OAUTH_DPOP_KEYS_STORE, 'readwrite');
 		const done = idbTxComplete(tx);
-		tx.objectStore(OAUTH_DPOP_KEYS_STORE).put(
-			{ key: value.key, x: value.x, y: value.y },
-			id
-		);
+		tx.objectStore(OAUTH_DPOP_KEYS_STORE).put({ key: value.key, x: value.x, y: value.y }, id);
 		await done;
 		return undefined;
 	}
@@ -400,10 +400,15 @@ function bestEffortAdvanceReadState(convoId: string, maxSeq: number) {
 	unifiedClient
 		.advanceReadState(convoId, BigInt(targetSeq))
 		.then((res) => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			const resolvedSeq = Number((res as any)?.readThroughSeq ?? (res as any)?.read_through_seq ?? targetSeq);
+			const resolvedSeq = Number(
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				(res as any)?.readThroughSeq ?? (res as any)?.read_through_seq ?? targetSeq
+			);
 			const prev = lastAdvancedReadSeq.get(convoId) ?? 0;
-			lastAdvancedReadSeq.set(convoId, Math.max(prev, Number.isFinite(resolvedSeq) ? resolvedSeq : targetSeq));
+			lastAdvancedReadSeq.set(
+				convoId,
+				Math.max(prev, Number.isFinite(resolvedSeq) ? resolvedSeq : targetSeq)
+			);
 		})
 		.catch(() => {})
 		.finally(() => {
@@ -420,8 +425,7 @@ function mapDetailedConversationToUi(item: any) {
 		typeof item.metaTitle === 'string' && item.metaTitle.trim() ? item.metaTitle : null;
 	const rowTitle = typeof item.title === 'string' && item.title.trim() ? item.title : null;
 	const id = String(item.conversationId ?? '');
-	const displayName =
-		metaTitle ?? rowTitle ?? (members.length > 0 ? members.join(', ') : id);
+	const displayName = metaTitle ?? rowTitle ?? (members.length > 0 ? members.join(', ') : id);
 	const description =
 		typeof item.metaDescription === 'string' && item.metaDescription.trim()
 			? item.metaDescription
@@ -445,8 +449,16 @@ function mapDetailedConversationToUi(item: any) {
 	};
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, rawLastMsg: any, alreadyNormalized = false) {
+function mapConversationRowToUi(
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	rawRow: any,
+	members: string[],
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	rawMeta: any,
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	rawLastMsg: any,
+	alreadyNormalized = false
+) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
 	const meta = rawMeta ? (alreadyNormalized ? rawMeta : plain(rawMeta)) : null;
 	const lastMsg = rawLastMsg ? (alreadyNormalized ? rawLastMsg : plain(rawLastMsg)) : null;
@@ -457,9 +469,7 @@ function mapConversationRowToUi(rawRow: any, members: string[], rawMeta: any, ra
 		rowTitle ??
 		(members.length > 0 ? members.join(', ') : String(row.conversation_id ?? ''));
 	const description =
-		typeof meta?.description === 'string' && meta.description.trim()
-			? meta.description
-			: undefined;
+		typeof meta?.description === 'string' && meta.description.trim() ? meta.description : undefined;
 	let lastMessage: string | undefined;
 	let lastMessageAt: string | undefined;
 	if (lastMsg) {
@@ -503,9 +513,10 @@ const syncAccount = createInventoryPoll();
 async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
 	let applied: number | undefined;
 	try {
-		applied = conversationId && typeof client.syncConversation === 'function'
-			? await client.syncConversation(conversationId)
-			: await syncAccount(client, periodic);
+		applied =
+			conversationId && typeof client.syncConversation === 'function'
+				? await client.syncConversation(conversationId)
+				: await syncAccount(client, periodic);
 		return applied;
 	} finally {
 		// A rejected sync can still have committed a deletion or an earlier room's entries.
@@ -517,7 +528,10 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 async function ingestAndNotify(client: wasm.WasmMlsClient, eventJson: string) {
 	const outcome = plain(await client.ingestLiveEvent(eventJson));
 	if (Number(outcome?.applied) > 0) {
-		notifyStorageChanges(client, typeof outcome.conversationId === 'string' ? outcome.conversationId : undefined);
+		notifyStorageChanges(
+			client,
+			typeof outcome.conversationId === 'string' ? outcome.conversationId : undefined
+		);
 	}
 	return outcome;
 }
@@ -549,7 +563,9 @@ const api = {
 				// half-open sockets after sleep/network switches recover and pending browser group
 				// leaves (`fulfill_pending_group_leave_for_conversation` inside `sync()`) complete.
 				if (!hasOpenLiveSocket() || bgTickCount % liveReconcileEveryTicks === 0) {
-					syncMessages(unifiedClient, undefined, true).catch((e) => console.warn('[catmos] background sync warning:', e));
+					syncMessages(unifiedClient, undefined, true).catch((e) =>
+						console.warn('[catmos] background sync warning:', e)
+					);
 				}
 				unifiedClient
 					.flushLabyrinthQueue()
@@ -720,43 +736,41 @@ const api = {
 			crypto.subtle
 				.sign({ name: 'Ed25519' }, key, transcript as BufferSource)
 				.then((signature) => new Uint8Array(signature));
-		(wasm as unknown as {
-			catbird_mls_set_signer_bridge: (
-				callback: (transcript: Uint8Array) => Promise<Uint8Array>,
-				actorDid: string,
-				deviceId: string,
-				dpopJkt: string,
-				publicKey: Uint8Array,
-				authGeneration?: number
-			) => void;
-		}).catbird_mls_set_signer_bridge(
-			sign,
-			actorDid,
-			deviceId,
-			dpopJkt,
-			publicKey,
-			authGeneration
-		);
+		(
+			wasm as unknown as {
+				catbird_mls_set_signer_bridge: (
+					callback: (transcript: Uint8Array) => Promise<Uint8Array>,
+					actorDid: string,
+					deviceId: string,
+					dpopJkt: string,
+					publicKey: Uint8Array,
+					authGeneration?: number
+				) => void;
+			}
+		).catbird_mls_set_signer_bridge(sign, actorDid, deviceId, dpopJkt, publicKey, authGeneration);
 	},
 	hasSignerBridge: () =>
-		(wasm as unknown as { catbird_mls_has_signer_bridge: () => boolean }).catbird_mls_has_signer_bridge(),
+		(
+			wasm as unknown as { catbird_mls_has_signer_bridge: () => boolean }
+		).catbird_mls_has_signer_bridge(),
 	prepareUnsignedRequest: (operation: string, requestJson: string) =>
 		plain(
-			(wasm as unknown as {
-				catbird_mls_prepare_unsigned_request: (
-					operation: string,
-					requestJson: string
-				) => unknown;
-			}).catbird_mls_prepare_unsigned_request(operation, requestJson)
+			(
+				wasm as unknown as {
+					catbird_mls_prepare_unsigned_request: (operation: string, requestJson: string) => unknown;
+				}
+			).catbird_mls_prepare_unsigned_request(operation, requestJson)
 		),
 	prepareSignedRequest: async (operation: string, requestJson: string) =>
 		plain(
-			await (wasm as unknown as {
-				catbird_mls_prepare_signed_request: (
-					operation: string,
-					requestJson: string
-				) => Promise<unknown>;
-			}).catbird_mls_prepare_signed_request(operation, requestJson)
+			await (
+				wasm as unknown as {
+					catbird_mls_prepare_signed_request: (
+						operation: string,
+						requestJson: string
+					) => Promise<unknown>;
+				}
+			).catbird_mls_prepare_signed_request(operation, requestJson)
 		),
 	setContentRootKey: async (key: Uint8Array) => {
 		await wasmReady;
@@ -948,18 +962,15 @@ const api = {
 	) => {
 		await wasmReady;
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
-			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+			throw new Error(
+				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+			);
 		}
 		const client = requireUnified();
 		const keyBytes = decodeBase64Bytes(keyB64);
 		const ivBytes = decodeBase64Bytes(ivB64);
 		const shaBytes = decodeSha256Bytes(sha256);
-		const bytes = await client.downloadConversationAttachment(
-			blobId,
-			keyBytes,
-			ivBytes,
-			shaBytes
-		);
+		const bytes = await client.downloadConversationAttachment(blobId, keyBytes, ivBytes, shaBytes);
 		if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
 			throw new Error(`Decrypted attachment exceeds maximum size (${bytes.byteLength} bytes)`);
 		}
@@ -1222,7 +1233,9 @@ const api = {
 				}
 			} finally {
 				onEvent(
-					changedId ? { type: 'messagesChanged', conversationId: changedId } : { type: 'messagesChanged' }
+					changedId
+						? { type: 'messagesChanged', conversationId: changedId }
+						: { type: 'messagesChanged' }
 				);
 			}
 		};
@@ -1241,8 +1254,7 @@ const api = {
 
 		if (canLiveStream) {
 			onStatus('connecting');
-			void dynStreamClient
-				.prepareSubscriptionTicket!()
+			void dynStreamClient.prepareSubscriptionTicket!()
 				.then((rawTicket) => {
 					if (closed || unifiedClient !== client) return;
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1324,7 +1336,9 @@ const api = {
 				.catch((err) => {
 					if (closed || unifiedClient !== client) return;
 					const reason =
-						err instanceof Error ? err.message : String(err || 'Subscription ticket request failed');
+						err instanceof Error
+							? err.message
+							: String(err || 'Subscription ticket request failed');
 					reportDisconnect('error', reason);
 				});
 		} else {
@@ -1469,7 +1483,10 @@ const api = {
 				} else if (Array.isArray(metaJson.admin_dids ?? metaJson.admins)) {
 					const adminList = (metaJson.admin_dids ?? metaJson.admins) as unknown[];
 					isCallerAdmin = adminList.some(
-						(entry) => String(entry ?? '').trim().toLowerCase() === selfDid
+						(entry) =>
+							String(entry ?? '')
+								.trim()
+								.toLowerCase() === selfDid
 					);
 				}
 			}
@@ -1482,7 +1499,11 @@ const api = {
 			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			const selfEntry = rawMembers.find((m: any) => {
 				if (!m || typeof m !== 'object') return false;
-				return String(m.did ?? '').trim().toLowerCase() === selfDid;
+				return (
+					String(m.did ?? '')
+						.trim()
+						.toLowerCase() === selfDid
+				);
 			}) as Record<string, unknown> | undefined;
 			if (selfEntry) {
 				const role = String(selfEntry.role ?? '').toLowerCase();
@@ -1593,22 +1614,36 @@ const api = {
 		return result ? plain(result) : null;
 	},
 	bootstrapGroupMetadata: async (groupIdHex: string) => {
-		const result = await (wasm as any).wasm_bootstrap_group_metadata(groupIdHex);
+		const ext = wasm as unknown as {
+			wasm_bootstrap_group_metadata: (groupIdHex: string) => Promise<unknown>;
+		};
+		const result = await ext.wasm_bootstrap_group_metadata(groupIdHex);
 		return result ? plain(result) : null;
 	},
 	republishMetadataAfterReset: async (newGroupIdHex: string, resetGeneration?: number) => {
-		const result = await (wasm as any).wasm_republish_metadata_after_reset(
-			newGroupIdHex,
-			resetGeneration
-		);
+		const ext = wasm as unknown as {
+			wasm_republish_metadata_after_reset: (
+				newGroupIdHex: string,
+				resetGeneration?: number
+			) => Promise<unknown>;
+		};
+		const result = await ext.wasm_republish_metadata_after_reset(newGroupIdHex, resetGeneration);
 		return result ? plain(result) : null;
 	},
 
 	// Voice messages
-	prepareVoice: async (pcmPath: string, sampleRate: number) =>
-		plain(await (wasm as any).catbird_mls_prepare_voice(pcmPath, sampleRate)),
-	decodeOpus: async (opusData: Uint8Array) =>
-		await (wasm as any).catbird_mls_decode_opus(opusData),
+	prepareVoice: async (pcmPath: string, sampleRate: number) => {
+		const ext = wasm as unknown as {
+			catbird_mls_prepare_voice: (pcmPath: string, sampleRate: number) => Promise<unknown>;
+		};
+		return plain(await ext.catbird_mls_prepare_voice(pcmPath, sampleRate));
+	},
+	decodeOpus: async (opusData: Uint8Array) => {
+		const ext = wasm as unknown as {
+			catbird_mls_decode_opus: (opusData: Uint8Array) => Promise<Uint8Array>;
+		};
+		return await ext.catbird_mls_decode_opus(opusData);
+	},
 	sendVoice: async (
 		convoId: string,
 		audioData: Uint8Array,
@@ -1619,7 +1654,9 @@ const api = {
 	) => {
 		await wasmReady;
 		if (audioData.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
-			throw new Error(`Voice message exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+			throw new Error(
+				`Voice message exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+			);
 		}
 		const client = requireUnified();
 		const mime = contentType || 'audio/webm;codecs=opus';
@@ -1650,7 +1687,9 @@ const api = {
 	) => {
 		await wasmReady;
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
-			throw new Error(`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+			throw new Error(
+				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+			);
 		}
 		const client = requireUnified();
 		const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
@@ -1829,9 +1868,7 @@ const api = {
 	) => {
 		await wasmReady;
 		const client = requireUnified();
-		return plain(
-			await client.registerPasskeyPrfLive(credentialId, prfOutput32, rpId ?? undefined)
-		);
+		return plain(await client.registerPasskeyPrfLive(credentialId, prfOutput32, rpId ?? undefined));
 	},
 	listPasskeyBundlesForRpId: async (rpId: string) => {
 		await wasmReady;

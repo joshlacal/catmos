@@ -60,13 +60,14 @@ export function deepLinkPlan(
  */
 export function computePlan(e: Pick<ChatEnrollment, 'state' | 'protected'>): WelcomeStep[] {
 	if (e.state === 'needs_restore') return ['hello', 'restore', 'people', 'done'];
-	return e.protected
-		? ['hello', 'people', 'done']
-		: ['hello', 'people', 'protect', 'done'];
+	return e.protected ? ['hello', 'people', 'done'] : ['hello', 'people', 'protect', 'done'];
 }
 
 /** Step to show for a demo/deep-link request, or the first step when it is not in the plan. */
-export function resolveStartStep(plan: readonly WelcomeStep[], requested: string | null | undefined): WelcomeStep {
+export function resolveStartStep(
+	plan: readonly WelcomeStep[],
+	requested: string | null | undefined
+): WelcomeStep {
 	const hit = plan.find((s) => s === requested);
 	return hit ?? plan[0];
 }
