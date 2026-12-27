@@ -37,6 +37,7 @@
 	let previewRevision = 0;
 	let enteredInviteLink = $state('');
 	let enteredInviteError = $state<string | null>(null);
+	let inviteInputEl = $state<HTMLInputElement | null>(null);
 	let previewLoading = $state(true);
 	let preview = $state<InviteLinkPreviewInfo | null>(null);
 	let previewError = $state<string | null>(null);
@@ -387,13 +388,23 @@
 
 	function handlePasteInvite(event: SubmitEvent) {
 		event.preventDefault();
+		const trimmed = enteredInviteLink.trim();
+		if (!trimmed) {
+			enteredInviteError = 'Enter a Catbird group invite link.';
+			inviteInputEl?.focus();
+			return;
+		}
 		try {
-			const decoded = decodeInviteLinkInput(enteredInviteLink);
+			const decoded = decodeInviteLinkInput(trimmed);
 			enteredInviteLink = '';
 			enteredInviteError = null;
 			window.location.hash = decoded.fragment;
-		} catch {
-			enteredInviteError = 'Enter a Catbird group invite link.';
+		} catch (err) {
+			enteredInviteError =
+				err instanceof Error && err.message
+					? err.message
+					: 'Enter a valid Catbird group invite link.';
+			inviteInputEl?.focus();
 		}
 	}
 
@@ -518,8 +529,10 @@
 				<div class="wl-field">
 					<label class="wl-label" for="group-invite-link">Invite link</label>
 					<input
+						bind:this={inviteInputEl}
 						id="group-invite-link"
 						class="wl-input"
+						placeholder="https://catbird.blue/join#…"
 						autocomplete="off"
 						spellcheck="false"
 						bind:value={enteredInviteLink}
@@ -702,10 +715,16 @@
 										loginValidationError = null;
 										if ($auth.error) auth.clearError();
 									}}
-									aria-invalid={loginValidationError ? 'true' : 'false'}
+									aria-invalid={Boolean(loginValidationError || $auth.error)}
+									aria-describedby={[
+										loginValidationError ? 'join-login-validation-error' : '',
+										$auth.error ? 'join-login-auth-error' : ''
+									]
+										.filter(Boolean)
+										.join(' ') || undefined}
 								/>
 								{#if loginValidationError}
-									<p class="wl-error" role="alert">
+									<p class="wl-error" id="join-login-validation-error" role="alert">
 										<Icon name="alert-triangle" size={16} />
 										<span>{loginValidationError}</span>
 									</p>
@@ -713,7 +732,7 @@
 							</div>
 
 							{#if $auth.error}
-								<p class="wl-error" role="alert">
+								<p class="wl-error" id="join-login-auth-error" role="alert">
 									<Icon name="shield-alert" size={16} />
 									<span>{$auth.error}</span>
 								</p>

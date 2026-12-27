@@ -104,5 +104,17 @@ describe('Modal dialog and form input accessible names (WCAG 2.2 SC 4.1.2 / 1.3.
 		const userSearch = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/UserSearch.svelte'), 'utf8');
 		assert.match(userSearch, /ariaLabel\??\s*:\s*string/);
 		assert.match(userSearch, /aria-label=\{ariaLabel\}/);
+
+		const joinPage = fs.readFileSync(path.join(SRC_ROOT, 'routes/join/+page.svelte'), 'utf8');
+		assert.match(joinPage, /id="join-login-validation-error"/);
+		assert.match(joinPage, /id="join-login-auth-error"/);
+		assert.match(joinPage, /aria-invalid=\{Boolean\(loginValidationError \|\| \$auth\.error\)\}/);
+
+		const securityBanner = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/DeviceSecurityBanner.svelte'),
+			'utf8'
+		);
+		assert.match(securityBanner, /humanizeWasmError/);
+		assert.match(securityBanner, /class="security-action-error"\s+role="alert"/);
 	});
 });

@@ -14,6 +14,7 @@
 		revokeRegisteredLabyrinthDeviceLive
 	} from '#lib/wasm.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
+	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
 	import type { LabyrinthDeviceEntryView } from '#lib/labyrinth-ui.ts';
 	import Icon from './Icon.svelte';
 
@@ -49,7 +50,10 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : String(err);
+			actionError = humanizeWasmError(err).replace(
+				/^(?:Internal error|Invalid state|Invalid input):\s*/i,
+				''
+			);
 		} finally {
 			busyDeviceId = null;
 		}
@@ -65,7 +69,10 @@
 			void securityAlerts.refreshDevicesAndWitness(did);
 			showToast({ message: `Approved ${device.deviceName}.`, tone: 'success' });
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : String(err);
+			actionError = humanizeWasmError(err).replace(
+				/^(?:Internal error|Invalid state|Invalid input):\s*/i,
+				''
+			);
 		} finally {
 			busyDeviceId = null;
 		}
@@ -164,7 +171,7 @@
 		{/if}
 
 		{#if actionError}
-			<p class="security-action-error">{actionError}</p>
+			<p class="security-action-error" role="alert">{actionError}</p>
 		{/if}
 	</aside>
 {/if}
