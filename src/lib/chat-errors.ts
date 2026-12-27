@@ -60,12 +60,18 @@ export function chatErrorCode(err: unknown): string | null {
 		'InviteLinkLimitReached',
 		'DevicePendingApproval',
 		'JoinRequestNotFound',
-		'DirectParticipantMutationForbidden'
+		'DirectParticipantMutationForbidden',
+		'LastAdminCannotLeave'
 	];
 	for (const code of knownDirectCodes) {
 		if (text.includes(code)) return code;
 	}
 	return null;
+}
+
+function logUnexpectedError(context: string, err: unknown, code: string | null): void {
+	if (err === undefined || err === null) return;
+	console.error('[catmos] Unexpected runtime error:', { context, code, error: err });
 }
 
 function inviteErrorMessageForCode(code: string): string | null {
@@ -111,10 +117,10 @@ export function describeInviteLinkError(err: unknown): ChatErrorDescription {
 		const message = inviteErrorMessageForCode(code);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^(?:Internal error|Invalid state|Invalid input):\s*/i, '');
+	logUnexpectedError('invite-link', err, code);
 	return {
 		code,
-		message: raw || 'Could not complete this invite link action.',
+		message: 'Could not complete this invite link action.',
 		retryable: false
 	};
 }
@@ -163,10 +169,61 @@ export function describeCreateConversationError(
 		const message = messageForCode(code, kind);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^Internal error:\s*/, '');
+	logUnexpectedError(`create-conversation:${kind}`, err, code);
 	return {
 		code,
-		message: raw || 'Could not create conversation.',
+		message: 'Could not create conversation.',
+		retryable: false
+	};
+}
+
+function inspectorErrorMessageForCode(code: string): string | null {
+	switch (code) {
+		case 'LastAdminCannotLeave':
+			return 'You are the last admin in this group. Promote another member to admin before leaving.';
+		case 'GroupFull':
+			return 'This group has reached its maximum size of 100 members.';
+		case 'BlockedRelationship':
+			return 'This action cannot be completed because of a block between accounts.';
+		case 'NotFollowedByRecipient':
+			return 'One of these people only accepts invitations from people they follow.';
+		case 'GroupInvitesDisabled':
+			return 'One of these people is not accepting group invitations on Catbird.';
+		case 'RecipientNotReady':
+			return "One of these people isn't on Catbird Chat yet.";
+		case 'DevicePendingApproval':
+			return 'Approve this device from another device or unlock your encrypted backup before continuing.';
+		case 'DirectParticipantMutationForbidden':
+			return 'This action is only available for group conversations.';
+		case 'RateLimited':
+			return 'Too many requests in a short time. Wait a moment, then try again.';
+		case 'CapacityUnavailable':
+		case 'RelationshipPolicyUnavailable':
+			return 'The chat service is temporarily busy. Try again in a moment.';
+		default:
+			return null;
+	}
+}
+
+/**
+ * Plain-language error formatter for ConversationInspector and QuarantineBanner actions.
+ * Maps recognized protocol codes to user-friendly copy and logs unrecognized runtime,
+ * WASM, or JavaScript exceptions to the console instead of leaking raw messages.
+ */
+export function describeInspectorError(
+	err: unknown,
+	fallback = 'Action could not be completed.',
+	context = 'inspector'
+): ChatErrorDescription {
+	const code = chatErrorCode(err);
+	if (code) {
+		const message = inspectorErrorMessageForCode(code);
+		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
+	}
+	logUnexpectedError(context, err, code);
+	return {
+		code,
+		message: fallback,
 		retryable: false
 	};
 }

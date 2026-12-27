@@ -4,7 +4,8 @@
 	 * Shown above the message stream when a conversation is paused due to
 	 * unverified commits or framing failures.
 	 */
-	import { confirmManualReset, type QuarantineState } from '#lib/wasm.ts';
+	import { confirmManualReset, getRuntimeCapabilities, type QuarantineState } from '#lib/wasm.ts';
+	import { describeInspectorError } from '#lib/chat-errors.ts';
 	import { quarantineReasonCopy } from '#lib/stores/quarantine.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
@@ -29,6 +30,7 @@
 	} = $props();
 
 	const quarantineState = $derived(stateProp ?? quarantineStateProp ?? null);
+	const capabilities = $derived(getRuntimeCapabilities());
 
 	let resetDialog = $state<HTMLDialogElement | null>(null);
 	let resetting = $state(false);
@@ -60,6 +62,7 @@
 	});
 
 	function openResetDialog() {
+		if (!capabilities.manualQuarantineReset) return;
 		resetError = null;
 		if (resetDialog && !resetDialog.open) {
 			resetDialog.showModal();
@@ -82,7 +85,7 @@
 	}
 
 	async function confirmReset() {
-		if (resetting) return;
+		if (resetting || !capabilities.manualQuarantineReset) return;
 		const targetConvoId = conversationId;
 		resetting = true;
 		resetError = null;
@@ -95,8 +98,11 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			resetError = message || 'Could not reset this conversation.';
+			resetError = describeInspectorError(
+				err,
+				'Could not reset this conversation.',
+				'quarantine-manual-reset'
+			).message;
 			announce(`Reset failed: ${resetError}`, 'assertive');
 		} finally {
 			resetting = false;
@@ -116,14 +122,16 @@
 					A participant's device sent messages that could not be verified.
 				</p>
 			</div>
-			<button
-				type="button"
-				class="reset-trigger"
-				onclick={openResetDialog}
-				disabled={resetting}
-			>
-				Reset conversation
-			</button>
+			{#if capabilities.manualQuarantineReset}
+				<button
+					type="button"
+					class="reset-trigger"
+					onclick={openResetDialog}
+					disabled={resetting}
+				>
+					Reset conversation
+				</button>
+			{/if}
 		</div>
 
 		<details class="banner-details">

@@ -382,7 +382,7 @@
 	}
 
 	async function bootstrapMetadataIfNeeded(convoId: string, switchToken: number) {
-		if (isDemoActive()) return;
+		if (isDemoActive() || !api.getRuntimeCapabilities().metadataBootstrap) return;
 		const convo = get(conversations).items.find((c) => c.id === convoId);
 		if (!convo || !convo.isGroup || !convo.groupId) return;
 		if (bootstrappedGroupIds.has(convo.groupId)) return;

@@ -1593,7 +1593,12 @@ const api = {
 		return result ? plain(result) : null;
 	},
 	bootstrapGroupMetadata: async (groupIdHex: string) => {
-		const result = await (wasm as any).wasm_bootstrap_group_metadata(groupIdHex);
+		await wasmReady;
+		const bootstrapFn = (wasm as Record<string, unknown>).wasm_bootstrap_group_metadata;
+		if (typeof bootstrapFn !== 'function') {
+			return null;
+		}
+		const result = await (bootstrapFn as (groupId: string) => Promise<unknown>)(groupIdHex);
 		return result ? plain(result) : null;
 	},
 	republishMetadataAfterReset: async (newGroupIdHex: string, resetGeneration?: number) => {
@@ -1605,10 +1610,6 @@ const api = {
 	},
 
 	// Voice messages
-	prepareVoice: async (pcmPath: string, sampleRate: number) =>
-		plain(await (wasm as any).catbird_mls_prepare_voice(pcmPath, sampleRate)),
-	decodeOpus: async (opusData: Uint8Array) =>
-		await (wasm as any).catbird_mls_decode_opus(opusData),
 	sendVoice: async (
 		convoId: string,
 		audioData: Uint8Array,

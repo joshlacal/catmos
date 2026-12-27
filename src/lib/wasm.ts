@@ -116,6 +116,13 @@ import { setWelcomeDone } from './onboarding.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
 import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
 import { requestStoragePersistence } from './storage-persistence.ts';
+import {
+	hasWorkerMethod,
+	resolveRuntimeCapabilities,
+	type RuntimeCapabilities
+} from './capabilities.ts';
+
+export { resolveRuntimeCapabilities, type RuntimeCapabilities };
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -133,6 +140,20 @@ declare global {
  */
 export const isTauri: boolean =
 	typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+let _workerMetadataBootstrapSupported = false;
+
+/**
+ * Return the typed runtime capability manifest for the active environment
+ * (Tauri desktop vs. browser WASM / mock worker).
+ */
+export function getRuntimeCapabilities(): RuntimeCapabilities {
+	return resolveRuntimeCapabilities({
+		isTauri,
+		worker: _worker,
+		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
+	});
+}
 
 // ---------------------------------------------------------------------------
 // Backend loaders (lazy, cached)
@@ -192,6 +213,7 @@ function terminateWorkerInstance(): void {
 	_worker = null;
 	_workerDid = null;
 	_wasmReady = null;
+	_workerMetadataBootstrapSupported = false;
 	cancelDeviceRecordRetry();
 }
 
@@ -256,6 +278,30 @@ function getWorker(): Remote<WorkerApi> {
 		}
 	}
 	return _worker;
+}
+
+function getWorkerMethod<K extends keyof WorkerApi>(
+	w: Remote<WorkerApi>,
+	method: K
+): ((...args: unknown[]) => Promise<unknown>) | null {
+	if (!hasWorkerMethod(w, String(method))) {
+		return null;
+	}
+	const fn = (w as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[
+		String(method)
+	];
+	return (...args: unknown[]) => fn.apply(w, args);
+}
+
+function requireWorkerMethod<K extends keyof WorkerApi>(
+	w: Remote<WorkerApi>,
+	method: K
+): (...args: unknown[]) => Promise<unknown> {
+	const fn = getWorkerMethod(w, method);
+	if (!fn) {
+		throw new Error(`Worker method "${String(method)}" is not available in this runtime`);
+	}
+	return fn;
 }
 
 // ---------------------------------------------------------------------------
@@ -1993,14 +2039,16 @@ export async function getGroupMetadata(
 export async function bootstrapGroupMetadata(
 	groupIdHex: string
 ): Promise<{ title: string; description: string; avatarBytesBase64: string | null; avatarContentType: string | null; metadataVersion: number; epoch: number } | null> {
-	if (isTauri) {
-		// Desktop already bootstraps inline via Rust. JS no-op.
+	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
+		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
 		return null;
 	}
 	const w = getWorker();
-	const result = await (w as unknown as {
-		bootstrapGroupMetadata: (g: string) => Promise<unknown>;
-	}).bootstrapGroupMetadata(groupIdHex);
+	const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
+	if (!bootstrapFn) {
+		return null;
+	}
+	const result = await bootstrapFn(groupIdHex);
 	return result as never;
 }
 
@@ -2270,16 +2318,14 @@ export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: num
 	if (isTauri) {
 		return tauriInvoke('prepare_voice_message', { pcmPath, sampleRate });
 	}
-	const w = getWorker();
-	return w.prepareVoice(pcmPath, sampleRate);
+	throw new Error('Voice transcoding helpers are only available on desktop');
 }
 
 export async function catbird_mls_decode_opus(opusData: Uint8Array): Promise<Uint8Array> {
 	if (isTauri) {
 		return tauriInvoke('decode_opus_to_pcm', { opusData: Array.from(opusData) });
 	}
-	const w = getWorker();
-	return w.decodeOpus(opusData) as Promise<Uint8Array>;
+	throw new Error('Opus decoding helpers are only available on desktop');
 }
 
 export async function sendVoice(
@@ -4033,13 +4079,17 @@ export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<Pars
 		return tauriInvoke('parse_invite_link_url', { rawUrlOrFragment });
 	}
 	const w = getWorker();
-	return (await w.parseInviteLinkUrl(rawUrlOrFragment)) as ParsedInviteLink;
+	const fn = requireWorkerMethod(w, 'parseInviteLinkUrl');
+	return (await fn(rawUrlOrFragment)) as ParsedInviteLink;
 }
 
 export async function createInviteLink(input: CreateInviteLinkInput): Promise<InviteLinkInfo> {
 	const result = isTauri
 		? await tauriInvoke<InviteLinkInfo>('create_invite_link', { input })
-		: ((await (await ensureActiveWorkerForInviteOps()).createInviteLink(input)) as InviteLinkInfo);
+		: ((await requireWorkerMethod(
+				await ensureActiveWorkerForInviteOps(),
+				'createInviteLink'
+			)(input)) as InviteLinkInfo);
 	emitInviteLinksUpdated({ conversationId: result.conversationId });
 	return result;
 }
@@ -4052,7 +4102,7 @@ export async function revokeInviteLink(
 		await tauriInvoke('revoke_invite_link', { conversationId, inviteLinkId });
 	} else {
 		const w = await ensureActiveWorkerForInviteOps();
-		await w.revokeInviteLink(conversationId, inviteLinkId);
+		await requireWorkerMethod(w, 'revokeInviteLink')(conversationId, inviteLinkId);
 	}
 	emitInviteLinksUpdated({ conversationId });
 }
@@ -4062,12 +4112,18 @@ export async function previewInviteLink(rawUrlOrFragment: string): Promise<Invit
 		return tauriInvoke('preview_invite_link', { rawUrlOrFragment });
 	}
 	if (_worker && _workerDid) {
-		return (await _worker.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+		const fn = getWorkerMethod(_worker, 'previewInviteLink');
+		if (fn) {
+			return (await fn(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+		}
 	}
 	const saved = readBrowserAuth();
 	if (saved?.did && isMlsOptedInForDid(saved.did)) {
 		const w = await ensureUnifiedBrowserClientOpen(saved.did);
-		return (await w.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+		const fn = getWorkerMethod(w, 'previewInviteLink');
+		if (fn) {
+			return (await fn(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+		}
 	}
 	const { fetchAndDecryptPublicInvitePreview } = await import('./invite-links.ts');
 	return fetchAndDecryptPublicInvitePreview(rawUrlOrFragment);
@@ -4081,7 +4137,10 @@ export async function listInviteLinks(
 		return tauriInvoke('list_invite_links', { conversationId, includeRevoked });
 	}
 	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listInviteLinks(conversationId, includeRevoked)) as InviteLinkInfo[];
+	return (await requireWorkerMethod(w, 'listInviteLinks')(
+		conversationId,
+		includeRevoked
+	)) as InviteLinkInfo[];
 }
 
 export async function redeemInviteLink(
@@ -4089,9 +4148,10 @@ export async function redeemInviteLink(
 ): Promise<RedeemInviteLinkResult> {
 	const result = isTauri
 		? await tauriInvoke<RedeemInviteLinkResult>('redeem_invite_link', { rawUrlOrFragment })
-		: ((await (await ensureActiveWorkerForInviteOps()).redeemInviteLink(
-				rawUrlOrFragment
-			)) as RedeemInviteLinkResult);
+		: ((await requireWorkerMethod(
+				await ensureActiveWorkerForInviteOps(),
+				'redeemInviteLink'
+			)(rawUrlOrFragment)) as RedeemInviteLinkResult);
 	if (result.outcome === 'joinRequested' && result.joinRequest) {
 		emitJoinRequestsUpdated({
 			conversationId: result.conversationId,
@@ -4113,11 +4173,10 @@ export async function resolveJoinRequest(
 				joinRequestId,
 				approve
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).resolveJoinRequest(
-				conversationId,
-				joinRequestId,
-				approve
-			)) as ResolveJoinRequestResult);
+		: ((await requireWorkerMethod(
+				await ensureActiveWorkerForInviteOps(),
+				'resolveJoinRequest'
+			)(conversationId, joinRequestId, approve)) as ResolveJoinRequestResult);
 	emitJoinRequestsUpdated({
 		conversationId,
 		kind: approve ? 'approved' : 'rejected',
@@ -4140,11 +4199,10 @@ export async function withdrawJoinRequest(
 				sequencerDid,
 				joinRequestId
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).withdrawJoinRequest(
-				conversationId,
-				sequencerDid,
-				joinRequestId
-			)) as OwnJoinRequestInfo);
+		: ((await requireWorkerMethod(
+				await ensureActiveWorkerForInviteOps(),
+				'withdrawJoinRequest'
+			)(conversationId, sequencerDid, joinRequestId)) as OwnJoinRequestInfo);
 	emitJoinRequestsUpdated({
 		conversationId,
 		kind: 'withdrawn',
@@ -4158,7 +4216,9 @@ export async function listJoinRequests(conversationId: string): Promise<JoinRequ
 		return tauriInvoke('list_join_requests', { conversationId });
 	}
 	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listJoinRequests(conversationId)) as JoinRequestInfo[];
+	return (await requireWorkerMethod(w, 'listJoinRequests')(
+		conversationId
+	)) as JoinRequestInfo[];
 }
 
 export async function listOwnJoinRequests(
@@ -4168,5 +4228,7 @@ export async function listOwnJoinRequests(
 		return tauriInvoke('list_own_join_requests', { includeResolved });
 	}
 	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listOwnJoinRequests(includeResolved)) as OwnJoinRequestInfo[];
+	return (await requireWorkerMethod(w, 'listOwnJoinRequests')(
+		includeResolved
+	)) as OwnJoinRequestInfo[];
 }

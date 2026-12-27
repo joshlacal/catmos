@@ -13,6 +13,7 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
+		getRuntimeCapabilities,
 		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
@@ -24,6 +25,7 @@
 		type QuarantineState,
 		type SearchResult
 	} from '#lib/wasm.ts';
+	import { describeInspectorError } from '#lib/chat-errors.ts';
 	import {
 		dedupeAccountDids,
 		foldGroupMembersByAccount,
@@ -217,6 +219,7 @@
 	}
 
 	// Reactive derived values from stores
+	const capabilities = $derived(getRuntimeCapabilities());
 	const myDid = $derived(stripDidFragment($auth.user?.did));
 
 	const otherDmDid = $derived.by(() => {
@@ -309,7 +312,11 @@
 		} catch (err) {
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
 			members = [];
-			membersError = err instanceof Error ? err.message : 'Could not load group members.';
+			membersError = describeInspectorError(
+				err,
+				'Could not load group members.',
+				'inspector:load-members'
+			).message;
 		} finally {
 			if (seq === loadMembersSeq) {
 				membersLoading = false;
@@ -419,8 +426,11 @@
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			metadataError = message || 'Could not update group details.';
+			metadataError = describeInspectorError(
+				err,
+				'Could not update group details.',
+				'inspector:save-metadata'
+			).message;
 			announce(metadataError, 'assertive');
 		} finally {
 			savingMetadata = false;
@@ -498,10 +508,20 @@
 		}
 	}
 
+	const canResetEncryption = $derived(
+		activeQuarantine ? capabilities.manualQuarantineReset : capabilities.encryptionReset
+	);
+
 	// Confirmation dialog orchestration
 	function openConfirm(confirm: PendingConfirm, popoverId?: string) {
 		if (popoverId) {
 			hidePopoverById(popoverId);
+		}
+		if ((confirm.kind === 'promote' || confirm.kind === 'demote') && !capabilities.roleManagement) {
+			return;
+		}
+		if (confirm.kind === 'reset-encryption' && !canResetEncryption) {
+			return;
 		}
 		if (confirm.kind === 'block' && confirm.did) {
 			confirm = {
@@ -676,8 +696,11 @@
 				});
 			}
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Action could not be completed.';
+			const resolvedMessage = describeInspectorError(
+				err,
+				'Action could not be completed.',
+				`inspector:${kind}`
+			).message;
 			confirmError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');
@@ -730,8 +753,11 @@
 			closeWithReset(reportDialog, 'confirmed');
 			showToast({ message: `Reported ${target.name} as spam.`, tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			reportError = message || 'Could not submit spam report.';
+			reportError = describeInspectorError(
+				err,
+				'Could not submit spam report.',
+				'inspector:report-spam'
+			).message;
 			announce(reportError, 'assertive');
 		} finally {
 			reportBusy = false;
@@ -794,8 +820,11 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Could not add members.';
+			const resolvedMessage = describeInspectorError(
+				err,
+				'Could not add members.',
+				'inspector:add-members'
+			).message;
 			addMembersError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');
@@ -971,7 +1000,7 @@
 		</section>
 
 		<!-- Group Invite Links & Join Requests (Group admins only, Spec §7.4) -->
-		{#if conversation.isGroup && isCurrentUserAdmin}
+		{#if conversation.isGroup && isCurrentUserAdmin && capabilities.inviteLinks}
 			<GroupInviteSettings
 				{conversation}
 				{isModal}
@@ -1063,18 +1092,20 @@
 						{/if}
 					</dl>
 
-					<button
-						type="button"
-						class="catmos-btn-secondary btn-compact reset-session-btn"
-						onclick={() =>
-							openConfirm({
-								kind: 'reset-encryption',
-								name: resolvedTitle
-							})}
-					>
-						<Icon name="refresh" size={15} />
-						<span>Reset encryption session</span>
-					</button>
+					{#if canResetEncryption}
+						<button
+							type="button"
+							class="catmos-btn-secondary btn-compact reset-session-btn"
+							onclick={() =>
+								openConfirm({
+									kind: 'reset-encryption',
+									name: resolvedTitle
+								})}
+						>
+							<Icon name="refresh" size={15} />
+							<span>Reset encryption session</span>
+						</button>
+					{/if}
 				</div>
 			</details>
 		</section>
@@ -1172,40 +1203,42 @@
 										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
 									>
 										{#if isCurrentUserAdmin}
-											{#if memberIsAdmin}
-												<button
-													type="button"
-													class="menu-item"
-													onclick={() =>
-														openConfirm(
-															{
-																kind: 'demote',
-																did: member.did,
-																name: displayName
-															},
-															popoverId
-														)}
-												>
-													<Icon name="user" size={16} />
-													<span>Demote to member</span>
-												</button>
-											{:else}
-												<button
-													type="button"
-													class="menu-item"
-													onclick={() =>
-														openConfirm(
-															{
-																kind: 'promote',
-																did: member.did,
-																name: displayName
-															},
-															popoverId
-														)}
-												>
-													<Icon name="shield" size={16} />
-													<span>Promote to admin</span>
-												</button>
+											{#if capabilities.roleManagement}
+												{#if memberIsAdmin}
+													<button
+														type="button"
+														class="menu-item"
+														onclick={() =>
+															openConfirm(
+																{
+																	kind: 'demote',
+																	did: member.did,
+																	name: displayName
+																},
+																popoverId
+															)}
+													>
+														<Icon name="user" size={16} />
+														<span>Demote to member</span>
+													</button>
+												{:else}
+													<button
+														type="button"
+														class="menu-item"
+														onclick={() =>
+															openConfirm(
+																{
+																	kind: 'promote',
+																	did: member.did,
+																	name: displayName
+																},
+																popoverId
+															)}
+													>
+														<Icon name="shield" size={16} />
+														<span>Promote to admin</span>
+													</button>
+												{/if}
 											{/if}
 											<button
 												type="button"
