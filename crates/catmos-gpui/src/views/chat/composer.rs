@@ -1062,9 +1062,9 @@ impl ComposerView {
             return;
         };
 
-        if self.staged_image.is_some() && crate::demo::DemoMode::is_active(cx) {
-            self.error = Some("This offline preview can’t send images.".into());
-            cx.notify();
+        // Enter can submit even when the preview has no send button. Keep the
+        // draft, reply target and staged photo intact in the temporary session.
+        if crate::demo::DemoMode::is_active(cx) {
             return;
         }
 
@@ -1202,7 +1202,8 @@ impl ComposerView {
     }
 
     pub fn start_voice_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_disabled(cx)
+        if crate::demo::DemoMode::is_active(cx)
+            || self.is_disabled(cx)
             || self.sending
             || self.voice_encoding
             || self.voice_recorder.is_some()
@@ -1228,6 +1229,10 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if crate::demo::DemoMode::is_active(cx) {
+            recorder.cancel();
+            return;
+        }
         self.clear_staged_image(window, cx);
         self.clear_mention_state(true);
         self.stop_typing_immediately(cx);
@@ -1377,6 +1382,7 @@ impl Render for ComposerView {
             .as_deref()
             .and_then(|cid| stores.messages.read(cx).reply_target(cid).cloned());
         let own_norm = stores.auth.read(cx).current_did().map(normalize_did);
+        let demo = crate::demo::DemoMode::is_active(cx);
         let can_send = !disabled
             && !self.sending
             && !self.voice_encoding
@@ -1407,6 +1413,13 @@ impl Render for ComposerView {
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
                 if this.mention_popup_takes_keys(window, cx) && !action.shift && !action.secondary {
                     this.accept_selected_mention(window, cx);
+                    cx.stop_propagation();
+                } else if !action.shift
+                    && crate::demo::DemoMode::is_active(cx)
+                    && this.is_input_focused(window, cx)
+                    && !this.input_state.read(cx).is_composing()
+                {
+                    // A propagated submit can fall through to native newline insertion.
                     cx.stop_propagation();
                 }
             }))
@@ -1892,6 +1905,8 @@ impl Render for ComposerView {
                     ),
             );
         } else {
+            const PREVIEW_HINT: &str =
+                "Offline preview. Messages aren’t sent. Drafts disappear when you quit.";
             let weak_paste = cx.weak_entity();
             let icon_fg = if disabled {
                 with_alpha(c.text_secondary, 0.45)
@@ -1955,33 +1970,35 @@ impl Render for ComposerView {
                                     .child(catmos_icon(CatmosIcon::Image, 18.0, icon_fg)),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("composer-start-voice")
-                            .group("composer-start-voice-grp")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .min_w(min_h)
-                            .min_h(min_h)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.start_voice_recording(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .rounded_full()
-                                    .group_hover("composer-start-voice-grp", move |s| {
-                                        s.bg(hover_bg)
-                                    })
-                                    .child(catmos_icon(CatmosIcon::Mic, 18.0, icon_fg)),
-                            ),
+                    .children(
+                        (!demo).then_some(
+                            div()
+                                .id("composer-start-voice")
+                                .group("composer-start-voice-grp")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .min_w(min_h)
+                                .min_h(min_h)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.start_voice_recording(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .group_hover("composer-start-voice-grp", move |s| {
+                                            s.bg(hover_bg)
+                                        })
+                                        .child(catmos_icon(CatmosIcon::Mic, 18.0, icon_fg)),
+                                ),
+                        ),
                     )
                     .child(
                         div().flex_1().min_w_0().py(px(4.0)).child(
@@ -1998,51 +2015,72 @@ impl Render for ComposerView {
                                 }),
                         ),
                     )
-                    .child(
-                        div()
-                            .id("composer-send")
-                            .role(gpui::Role::Button)
-                            .aria_label(if self.staged_image.is_some() {
-                                "Send image"
-                            } else {
-                                "Send message"
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .min_w(min_h)
-                            .min_h(min_h)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.send_current(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .rounded_full()
-                                    .when(can_send || self.sending, |el| {
-                                        el.bg(theme.bubble_outgoing_gradient()).shadow(accent_glow)
-                                    })
-                                    .when(!can_send && !self.sending, |el| el.bg(hover_bg))
-                                    .child(catmos_icon(
-                                        if self.sending {
-                                            CatmosIcon::RefreshCw
-                                        } else {
-                                            CatmosIcon::ArrowUp
-                                        },
-                                        17.0,
-                                        if can_send || self.sending {
-                                            c.on_accent
-                                        } else {
-                                            with_alpha(c.text_secondary, 0.55)
-                                        },
-                                    )),
-                            ),
+                    .when(demo, |el| {
+                        el.child(
+                            div()
+                                .id("composer-offline")
+                                .debug_selector(|| "composer-offline".to_owned())
+                                .role(gpui::Role::Status)
+                                .aria_label(PREVIEW_HINT)
+                                .tooltip(|window, cx| Tooltip::new(PREVIEW_HINT).build(window, cx))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .min_h(min_h)
+                                .px(theme.space_2())
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .child(if can_send { "Draft only" } else { "Offline" }),
+                        )
+                    })
+                    .children(
+                        (!demo).then_some(
+                            div()
+                                .id("composer-send")
+                                .role(gpui::Role::Button)
+                                .aria_label(if self.staged_image.is_some() {
+                                    "Send image"
+                                } else {
+                                    "Send message"
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .min_w(min_h)
+                                .min_h(min_h)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.send_current(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .when(can_send || self.sending, |el| {
+                                            el.bg(theme.bubble_outgoing_gradient())
+                                                .shadow(accent_glow)
+                                        })
+                                        .when(!can_send && !self.sending, |el| el.bg(hover_bg))
+                                        .child(catmos_icon(
+                                            if self.sending {
+                                                CatmosIcon::RefreshCw
+                                            } else {
+                                                CatmosIcon::ArrowUp
+                                            },
+                                            17.0,
+                                            if can_send || self.sending {
+                                                c.on_accent
+                                            } else {
+                                                with_alpha(c.text_secondary, 0.55)
+                                            },
+                                        )),
+                                ),
+                        ),
                     ),
             );
         }

@@ -1185,7 +1185,12 @@ impl SidebarView {
             .connection_status
             .clone();
 
+        let demo = crate::demo::DemoMode::is_active(cx);
         let (indicator, label): (gpui::AnyElement, String) = match status {
+            _ if demo => (
+                catmos_icon(CatmosIcon::WifiOff, 13.0, c.text_secondary).into_any_element(),
+                "Sample chat · offline".to_string(),
+            ),
             WsConnectionStatus::Connected => {
                 let glow = vec![BoxShadow {
                     color: with_alpha(c.success, 0.45),
@@ -1238,6 +1243,9 @@ impl SidebarView {
 
         div()
             .id("sidebar-connection-status")
+            .when(demo, |el| {
+                el.role(gpui::Role::Status).aria_label(label.clone())
+            })
             .flex()
             .flex_row()
             .items_center()

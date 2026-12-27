@@ -982,27 +982,29 @@ impl Render for ChatHeaderView {
                                 theme.space_2()
                             })
                             .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("chat-header-e2ee-badge")
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(if compact_header { px(6.) } else { px(10.) })
-                                    .py(px(4.0))
-                                    .rounded_full()
-                                    .bg(shield_bg)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.encryption_shield)
-                                    .child(catmos_icon(
-                                        CatmosIcon::ShieldCheck,
-                                        13.0,
-                                        c.encryption_shield,
-                                    ))
-                                    .when(!compact_header, |el| el.child("Encrypted")),
-                            )
+                            .when(!crate::demo::DemoMode::is_active(cx), |el| {
+                                el.child(
+                                    div()
+                                        .id("chat-header-e2ee-badge")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(if compact_header { px(6.) } else { px(10.) })
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(shield_bg)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.encryption_shield)
+                                        .child(catmos_icon(
+                                            CatmosIcon::ShieldCheck,
+                                            13.0,
+                                            c.encryption_shield,
+                                        ))
+                                        .when(!compact_header, |el| el.child("Encrypted")),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("chat-find")
