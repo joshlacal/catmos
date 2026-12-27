@@ -295,6 +295,9 @@ pub fn open_main_window(
                             {
                                 view.preview_image_failure(window, cx);
                             }
+                            if std::env::var("CATMOS_GPUI_DEMO_IMAGE_REPLY").as_deref() == Ok("1") {
+                                view.preview_photo_reply(window, cx);
+                            }
                         });
                     } else if let Ok(mode @ ("preparing" | "sending")) =
                         std::env::var("CATMOS_GPUI_DEMO_VOICE").as_deref()

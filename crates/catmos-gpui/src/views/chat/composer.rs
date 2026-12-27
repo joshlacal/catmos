@@ -1185,6 +1185,9 @@ impl ComposerView {
             }
             match key.key.as_str() {
                 "escape" if !shift => self.remove_attachment(window, cx),
+                "escape" if self.photo_reply_conflict(cx) => {
+                    self.remove_conflicting_reply(window, cx)
+                }
                 "tab" if draft && shift => {
                     self.alt_text_input.update(cx, |s, cx| s.focus(window, cx))
                 }
@@ -1433,6 +1436,7 @@ impl ComposerView {
         if crate::demo::DemoMode::is_active(cx)
             || self.is_disabled(cx)
             || self.sending
+            || self.staged_image.is_some()
             || self.voice_active()
         {
             return;
@@ -1456,7 +1460,7 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if crate::demo::DemoMode::is_active(cx) {
+        if crate::demo::DemoMode::is_active(cx) || self.staged_image.is_some() {
             recorder.cancel();
             return;
         }
@@ -1538,7 +1542,9 @@ impl Render for ComposerView {
             .and_then(|cid| stores.messages.read(cx).reply_target(cid).cloned());
         let own_norm = stores.auth.read(cx).current_did().map(normalize_did);
         let demo = crate::demo::DemoMode::is_active(cx);
+        let photo_conflict = !disabled && self.photo_reply_conflict(cx);
         let can_send = !disabled
+            && !photo_conflict
             && !self.image_needs_review()
             && self.picker.is_none()
             && !self.sending
@@ -1581,7 +1587,7 @@ impl Render for ComposerView {
                     this.accept_selected_mention(window, cx);
                     cx.stop_propagation();
                 } else if !action.shift
-                    && crate::demo::DemoMode::is_active(cx)
+                    && (crate::demo::DemoMode::is_active(cx) || this.photo_reply_conflict(cx))
                     && this.is_input_focused(window, cx)
                     && !this.input_state.read(cx).is_composing()
                 {
@@ -1750,22 +1756,26 @@ impl Render for ComposerView {
                                             .child(reply_snippet),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("composer-reply-cancel")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.clear_reply_target(cx);
-                                    }))
-                                    .child(catmos_icon(CatmosIcon::X, 14.0, c.text_secondary)),
-                            ),
+                            .when(!photo_conflict, |panel| {
+                                panel.child(
+                                    div()
+                                        .id("composer-reply-cancel")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Remove reply")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.clear_reply_target(cx);
+                                        }))
+                                        .child(catmos_icon(CatmosIcon::X, 14.0, c.text_secondary)),
+                                )
+                            }),
                     ),
             );
         }
@@ -1912,7 +1922,7 @@ impl Render for ComposerView {
                                     .child(div().flex_shrink_0().child(attachment_hint)),
                             ),
                     )
-                    .when(!self.uploading_image(), |panel| panel.child(
+                    .when(!self.uploading_image() && !photo_conflict, |panel| panel.child(
                         div()
                             .id("composer-staged-image-remove")
                             .role(gpui::Role::Button)
@@ -1967,6 +1977,9 @@ impl Render for ComposerView {
                     .border_color(hairline)
                     .shadow(theme.floating_shadow())
                     .child(image_row)
+                    .when(photo_conflict, |panel| {
+                        panel.child(self.photo_reply_choice(&theme, cx))
+                    })
                     .when_some(staged.bluemoji_source.as_ref(), |panel, source| {
                         let label = format!("Source · {source}");
                         panel.child(
@@ -2281,7 +2294,7 @@ impl Render for ComposerView {
                         )
                     })
                     .children(
-                        (!demo).then_some(
+                        (!demo && self.staged_image.is_none()).then_some(
                             div()
                                 .id("composer-start-voice")
                                 .role(gpui::Role::Button)
@@ -2348,7 +2361,9 @@ impl Render for ComposerView {
                             div()
                                 .id("composer-send")
                                 .role(gpui::Role::Button)
-                                .aria_label(if self.uploading_image() {
+                                .aria_label(if photo_conflict {
+                                    "Choose a photo or reply before sending"
+                                } else if self.uploading_image() {
                                     "Sending image"
                                 } else if self.image_needs_review() {
                                     "Check this chat before sending again"
@@ -3240,7 +3255,21 @@ mod tests {
                 Some("dropped.png")
             );
 
-            // 5. Starting voice recording clears staged image; cancelling unlinks temp PCM file.
+            // 5. Recording cannot silently discard a photo, even if a stale
+            // microphone action arrives after staging.
+            let blocked = PcmWriterSession::start(48_000, 1).expect("test recorder");
+            let path = blocked.temp_pcm_path();
+            composer.update(cx, |view, cx| {
+                view.start_voice_recording_with_recorder(
+                    VoiceRecorder::from_session(blocked),
+                    window,
+                    cx,
+                );
+                assert!(!view.is_recording_voice() && !path.exists());
+                assert_eq!(view.staged_image().unwrap().file_name, "dropped.png");
+                view.remove_attachment(window, cx);
+            });
+
             let session = PcmWriterSession::start(48_000, 1).expect("start pcm session");
             let pcm_path = session.temp_pcm_path();
             assert!(pcm_path.exists());
