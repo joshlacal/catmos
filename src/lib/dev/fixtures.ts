@@ -1199,15 +1199,11 @@ export function createDemoWorkerFactory(
 			_onEvent: (data: unknown) => void,
 			onStatus: (status: unknown) => void
 		) => {
-			if (options.connectionMode === 'reconnecting') {
-				throw new Error('Reconnecting to encrypted sync...');
-			}
-			if (options.connectionMode === 'reauth') {
-				throw new Error(
-					'catmos-recovery:reauthenticate:Your Bluesky session expired. Sign in again to resume encrypted sync.'
-				);
-			}
-			if (options.connectionMode === 'offline') {
+			if (
+				options.connectionMode === 'reconnecting' ||
+				options.connectionMode === 'reauth' ||
+				options.connectionMode === 'offline'
+			) {
 				return;
 			}
 			onStatus?.({ type: 'connected' });

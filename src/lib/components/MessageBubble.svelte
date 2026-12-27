@@ -910,6 +910,12 @@
 		opacity: 0.84;
 	}
 
+	:global(html[data-contrast='more']) .bubble.failed {
+		opacity: 1;
+		outline: 1.5px dashed var(--danger-text);
+		outline-offset: 1px;
+	}
+
 	@media (forced-colors: active) {
 		.bubble.failed {
 			outline: 1.5px dashed CanvasText;

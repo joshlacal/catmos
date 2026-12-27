@@ -358,9 +358,9 @@
 					type="button"
 					class="filter-kbd-btn"
 					onclick={onOpenCommandPalette}
-					aria-label="Search conversations and messages"
 					title={`Quick search (${shortcutMod}K)`}
 				>
+					<span class="visually-hidden">Search conversations and messages </span>
 					<kbd>{shortcutMod}K</kbd>
 				</button>
 			{/if}
@@ -545,7 +545,7 @@
 			type="button"
 			class="account-btn"
 			onclick={() => onOpenSettings('account')}
-			aria-label="Account and security settings"
+			title="Account and security settings"
 		>
 			<Avatar
 				src={$auth.user?.avatar ?? null}
@@ -558,6 +558,7 @@
 				<span class="account-name">{userDisplayName}</span>
 				<span class="account-handle">{userHandle}</span>
 			</span>
+			<span class="visually-hidden"> — Account and security settings</span>
 		</button>
 
 		<div class="footer-actions">

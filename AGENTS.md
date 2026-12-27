@@ -11,8 +11,10 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 npm run check                                    # svelte-kit sync, svelte-check, and service-worker tsc
 npm test                                         # Node TypeScript test suite (tests/*.spec.ts)
+npm run test:e2e                                 # Playwright Chromium E2E suite against offline ?demo= harness
 ctl run --slot cargo -- npm run check:rust       # locked cargo check in src-tauri
 npm run build                                    # generate brand tokens and build static frontend
+npm run test:e2e:prod                            # Playwright production preview smoke test (hydration, CSP, SW)
 ctl run --slot cargo -- npm run tauri:build      # verify qualified inputs and bundle desktop app
 ```
 
