@@ -1072,6 +1072,18 @@ const api = {
 
 		if (convoId !== '*') {
 			ensureHighWaterSeeded(convoId);
+		} else {
+			try {
+				const rooms =
+					(plain(client.listConversations(null, 100)) as { conversation_id?: string }[]) ?? [];
+				for (const room of rooms) {
+					if (room?.conversation_id) {
+						ensureHighWaterSeeded(room.conversation_id);
+					}
+				}
+			} catch {
+				// Ignore seeding errors if local DB has no conversations yet
+			}
 		}
 
 		let closed = false;

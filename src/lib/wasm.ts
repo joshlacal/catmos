@@ -1611,21 +1611,34 @@ export async function unsubscribeConversation(conversationId: string): Promise<v
 
 /**
  * Open a global WebSocket that receives events for every conversation the
- * signed-in user belongs to. Only supported on Tauri — the WASM target still
- * relies on per-convo subscriptions. Call once after login.
+ * signed-in user belongs to. On Tauri this invokes the native command; on web
+ * it delegates to the worker's wildcard `'*'` subscription. Call once after login.
  */
-export async function subscribeAllEvents(): Promise<void> {
+export async function subscribeAllEvents(
+	onMessage?: (msg: unknown) => void,
+	onEvent?: (event: unknown) => void,
+	onStatus?: (status: unknown) => void,
+	cursor?: string
+): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('subscribe_all_events');
 	}
-	// Browser/WASM: no-op for now. Per-convo subscribe still works; full
-	// parity is tracked separately.
+	const w = getWorker();
+	await w.subscribe(
+		'*',
+		proxy(onMessage ?? (() => {})),
+		proxy(onEvent ?? (() => {})),
+		proxy(onStatus ?? (() => {})),
+		cursor
+	);
 }
 
 export async function unsubscribeAllEvents(): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('unsubscribe_all_events');
 	}
+	if (!_worker) return;
+	await _worker.unsubscribe('*');
 }
 
 // ---------------------------------------------------------------------------
