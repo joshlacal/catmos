@@ -10,6 +10,7 @@ import {
 	inspectWrappingCryptoKey,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
+import { until } from './helpers/async.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
@@ -133,8 +134,8 @@ describe('Gate 9 Web Worker tab-lock and non-extractable WebCrypto keystore', ()
 			return handle;
 		});
 
-		// Yield microtasks so Tab 2 probes availability and enters exclusive wait
-		await new Promise((r) => setTimeout(r, 20));
+		// Wait until Tab 2 probes availability and enters exclusive wait
+		await until(() => waitingMessages.length === 1, 'tab lock waiting callback');
 		assert.deepEqual(waitingMessages, ['Chat active in another tab']);
 		assert.equal(tab2Acquired, false);
 

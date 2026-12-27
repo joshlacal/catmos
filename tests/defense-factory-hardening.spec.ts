@@ -34,6 +34,7 @@ import {
 	purgeAccountOpfsDatabase,
 	tryRestoreSession
 } from '../src/lib/wasm.ts';
+import { until } from './helpers/async.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
@@ -307,7 +308,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		drafts.setActiveDid(null);
 		drafts.reset();
 		drafts.setActiveDid(did);
-		await new Promise((r) => setTimeout(r, 25));
+		await drafts.flushPendingForTests();
 		assert.equal(drafts.getDraft('convo-secret-id-99'), 'Top secret unsent message');
 
 		// Purge on logout/delete removes persistent entry and blocks post-logout writes
@@ -367,7 +368,12 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		const task7 = getImageAttachment(makeImg(7), abort7.signal);
 		const task8 = getImageAttachment(makeImg(8), abort8.signal);
 
-		await new Promise((r) => setTimeout(r, 15));
+		await until(
+			() =>
+				networkCalls === MAX_CONCURRENT_ATTACHMENT_FETCHES &&
+				resolvers.length === MAX_CONCURRENT_ATTACHMENT_FETCHES,
+			'initial attachment fetches to reach concurrency limit'
+		);
 		assert.equal(peakActive, MAX_CONCURRENT_ATTACHMENT_FETCHES);
 		assert.equal(networkCalls, 4);
 
@@ -376,9 +382,11 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		await assert.rejects(task7);
 		await assert.rejects(task8);
 
-		while (resolvers.length > 0) {
+		let released = 0;
+		while (released < tasks.length) {
+			await until(() => resolvers.length > 0, `attachment resolver #${released + 1}`);
 			resolvers.shift()!();
-			await new Promise((r) => setTimeout(r, 5));
+			released += 1;
 		}
 
 		const urls = await Promise.all(tasks);
@@ -495,6 +503,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		let syncCalls = 0;
 		let authLogoutCalls = 0;
 		let hangRestore = false;
+		let restoreStarted = false;
 		const removeCalls: Array<{ isAdmin: boolean; convoId: string; targetDid: string }> = [];
 		let metadataJson = JSON.stringify({
 			roster: {
@@ -543,6 +552,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		const mockAuthClient = {
 			restoreSession: async () => {
 				if (hangRestore) {
+					restoreStarted = true;
 					await new Promise<void>(() => {});
 				}
 				return {
@@ -617,7 +627,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		// 2. acf_2c1db7a4: overflowing 256 queued frames while ingest #1 is pending closes socket (1008) & triggers catch-up sync
 		await workerApi.subscribe('room-1', () => {}, () => {}, () => {});
 		t.after(() => workerApi.unsubscribe('room-1'));
-		await new Promise((r) => setTimeout(r, 15));
+		await until(() => Boolean(sockets[0]?.onmessage), 'live WebSocket to connect');
 		const activeSocket = sockets[0];
 		assert.ok(activeSocket?.onmessage, 'live WebSocket should be connected');
 
@@ -626,7 +636,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		}
 		assert.equal(activeSocket.closedCode, 1008, 'socket must close with 1008 on queue overflow');
 		releaseFirstIngest();
-		await new Promise((r) => setTimeout(r, 15));
+		await until(() => syncCalls >= 1, 'overflow fallback sync catch-up');
 		assert.equal(ingestCalls, 1, 'overflowed frames must be dropped rather than retained');
 		assert.ok(syncCalls >= 1, 'overflow must trigger fallback sync catch-up');
 
@@ -634,7 +644,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		hangRestore = true;
 		const hungRestorePromise = workerApi.oauthRestoreSession();
 		void hungRestorePromise;
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => restoreStarted, 'hung oauthRestoreSession to start');
 		await workerApi.oauthLogout('did:plc:caller');
 		assert.equal(authLogoutCalls, 1, 'oauthLogout must execute without waiting on hung restore');
 		assert.equal(oauthStores.get(OAUTH_SECRETS_STORE)?.size, 0);

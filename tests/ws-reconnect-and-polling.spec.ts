@@ -16,6 +16,7 @@ import {
 	setupLabyrinthRecoveryCode,
 	clearBrowserAuth
 } from '../src/lib/wasm.ts';
+import { until } from './helpers/async.ts';
 
 describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplication', () => {
 	it('emits real WebSocket states, ignores stale closes, emits disconnect on overflow/ticket error, and gates polling while open', async (t) => {
@@ -192,7 +193,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			`subscribe must not run 50-row seedConvo read; saw ${JSON.stringify(listMessagesCalls)}`
 		);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => sockets.length === 1, 'first WebSocket to open');
 		assert.equal(sockets.length, 1);
 		const sock1 = sockets[0];
 		assert.deepEqual(statuses, ['connecting'], 'must stay connecting until onopen fires');
@@ -221,7 +222,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		syncCalls = 0;
 		failNextIngest = true;
 		sock1.onmessage?.({ data: JSON.stringify({ seq: 99 }) });
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => syncCalls >= 1, 'catch-up sync after ingestLiveEvent error');
 		assert.ok(syncCalls >= 1, 'ingestLiveEvent error must trigger immediate catch-up sync');
 
 		// 2. Unexpected close emits disconnected and re-enables fallback polling
@@ -236,7 +237,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 3. Re-subscribing detaches old socket so late close/error never emits a spurious disconnect
 		const statuses2: unknown[] = [];
 		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => statuses2.push(s));
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => sockets.length === 2, 'second WebSocket to open');
 		const sock2 = sockets[1];
 		sock2.onopen?.();
 		assert.deepEqual(statuses2, ['connecting', 'connected']);
@@ -251,7 +252,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		const overflowStatuses: unknown[] = [];
 		holdFirstIngest = true;
 		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => overflowStatuses.push(s));
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => sockets.length === 3, 'third WebSocket to open');
 		const sock3 = sockets[2];
 		sock3.onopen?.();
 		syncCalls = 0;
@@ -271,7 +272,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		failTicket = true;
 		const failStatuses: unknown[] = [];
 		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => failStatuses.push(s));
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => failStatuses.length >= 2, 'ticket failure error status');
 		assert.deepEqual(failStatuses, ['connecting', { type: 'error', reason: 'ticket unavailable' }]);
 		workerApi.unsubscribe('room-1');
 
@@ -285,7 +286,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			() => {},
 			() => {}
 		);
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => sockets.length === 4, 'room-ooo WebSocket to open');
 		const sockOoo = sockets.at(-1)!;
 		sockOoo.onopen?.();
 
@@ -399,6 +400,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		const syncFlags: boolean[] = [];
 		let requestsStartedBeforeConvosResolved = false;
 		let convosResolved = false;
+		const convosDeferred = Promise.withResolvers<void>();
 
 		__setWorkerFactoryForTests(() => ({
 			worker: {
@@ -409,12 +411,13 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 				setupRecoveryCode: async () => 'ABCD-EFGH',
 				listConversations: async (sync = true) => {
 					syncFlags.push(sync);
-					await new Promise((r) => setTimeout(r, 10));
+					await convosDeferred.promise;
 					convosResolved = true;
 					return [];
 				},
 				listDirectRequests: async () => {
 					if (!convosResolved) requestsStartedBeforeConvosResolved = true;
+					convosDeferred.resolve();
 					return [];
 				},
 				getMessages: () => {
