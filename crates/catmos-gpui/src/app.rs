@@ -277,6 +277,22 @@ pub fn open_main_window(
             if demo.is_some() {
                 app.workspace_view.update(cx, |ws, cx| {
                     ws.seed_demo_inspector_members(cx);
+                    if demo
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.screen == crate::demo::DemoScreen::Attachment)
+                    {
+                        ws.composer().update(cx, |view, cx| {
+                            view.set_text("How about this trail on Saturday?", window, cx);
+                            view.stage_image_bytes(
+                                include_bytes!("../assets/demo/walks.webp").to_vec(),
+                                "Weekend walk through the snow by the old park entrance.webp"
+                                    .to_owned(),
+                                window,
+                                cx,
+                            )
+                            .expect("bundled demo image");
+                        });
+                    }
                 });
             }
             app

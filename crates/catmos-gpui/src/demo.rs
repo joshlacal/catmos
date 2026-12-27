@@ -29,6 +29,7 @@ pub enum DemoScreen {
     Auth,
     Welcome,
     Workspace,
+    Attachment,
     Inspector,
     CommandPalette,
     Settings(SettingsTab),
@@ -39,6 +40,7 @@ impl DemoScreen {
     pub fn from_env_str(raw: &str, tab: Option<&str>) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auth" | "login" => Self::Auth,
+            "attachment" => Self::Attachment,
             "welcome" | "onboarding" => Self::Welcome,
             "inspector" | "members" => Self::Inspector,
             "command_palette" | "command-palette" | "palette" => Self::CommandPalette,
@@ -735,7 +737,7 @@ impl DemoConfig {
         stores.ui.update(cx, |ui, cx| match self.screen {
             DemoScreen::Auth => ui.set_route(AppRoute::Auth, cx),
             DemoScreen::Welcome => ui.open_welcome_step(self.welcome_step, cx),
-            DemoScreen::Workspace => {
+            DemoScreen::Workspace | DemoScreen::Attachment => {
                 ui.set_route(AppRoute::Workspace, cx);
                 ui.sidebar_open = true;
                 ui.inspector_open = false;

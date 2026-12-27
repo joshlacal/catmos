@@ -22,6 +22,7 @@ use gpui::{
 };
 use gpui_kit::base::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 
 use crate::assets::{CatmosIcon, catmos_icon};
 use crate::audio::{RMS_WINDOW_MS, VOICE_MAX_DURATION_MS, VoiceRecorder};
@@ -65,6 +66,9 @@ pub struct ComposerView {
     input_state: Entity<TextareaState>,
     alt_text_input: Entity<InputState>,
     staged_image: Option<StagedImage>,
+    // Invalidate outstanding file dialogs even on a round trip back to the same chat.
+    attachment_revision: u64,
+    attachment_account: Option<String>,
     active_conversation_id: Option<String>,
     sending: bool,
     error: Option<String>,
@@ -97,7 +101,7 @@ impl ComposerView {
                 .submit_on_enter(true)
         });
         let alt_text_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Add alt text (optional)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Image description (optional)"));
 
         let stores = AppStores::global(cx).clone();
         let convos_sub = cx.observe_in(&stores.conversations, window, |this, _, window, cx| {
@@ -120,7 +124,12 @@ impl ComposerView {
             this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
-        let auth_sub = cx.observe_in(&stores.auth, window, |this, _, window, cx| {
+        let auth_sub = cx.observe_in(&stores.auth, window, |this, auth, window, cx| {
+            let did = auth.read(cx).current_did();
+            if did != this.attachment_account.as_deref() {
+                this.attachment_account = did.map(str::to_owned);
+                this.clear_staged_image(window, cx);
+            }
             this.refresh_mention_suggestions(window, cx);
             cx.notify();
         });
@@ -192,6 +201,8 @@ impl ComposerView {
             input_state,
             alt_text_input,
             staged_image: None,
+            attachment_revision: 0,
+            attachment_account: stores.auth.read(cx).current_did().map(str::to_owned),
             active_conversation_id: None,
             sending: false,
             error: None,
@@ -460,13 +471,14 @@ impl ComposerView {
         true
     }
 
-    fn handle_mention_key_down(
+    fn handle_composer_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.mention_popup_takes_keys(window, cx) {
+            self.attachment_key(event, window, cx);
             return;
         }
         let mods = event.keystroke.modifiers;
@@ -730,7 +742,7 @@ impl ComposerView {
     }
 
     fn handle_focus(&mut self, cx: &mut Context<Self>) {
-        if self.is_disabled(cx) {
+        if crate::demo::DemoMode::is_active(cx) || self.is_disabled(cx) {
             return;
         }
         let Some(cid) = self.active_conversation_id.clone() else {
@@ -798,6 +810,9 @@ impl ComposerView {
             self.typing_signals.remove(0);
         }
 
+        if crate::demo::DemoMode::is_active(cx) {
+            return;
+        }
         let engine = AppStores::global(cx).engine.clone();
         let cid = conversation_id.to_string();
         runtime::spawn(cx, async move {
@@ -851,6 +866,7 @@ impl ComposerView {
             .ok_or_else(|| "Invalid staged image dimensions.".to_string())?;
 
         self.cancel_voice_recording(cx);
+        self.attachment_revision += 1;
         if let Some(prev) = self.staged_image.replace(StagedImage {
             prepared,
             render_image,
@@ -858,8 +874,10 @@ impl ComposerView {
         }) {
             let _ = window.drop_image(prev.render_image);
         }
-        self.alt_text_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.alt_text_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
         self.error = None;
         cx.notify();
         Ok(())
@@ -883,6 +901,7 @@ impl ComposerView {
     }
 
     pub fn clear_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachment_revision += 1;
         if let Some(prev) = self.staged_image.take() {
             let _ = window.drop_image(prev.render_image);
         }
@@ -891,15 +910,73 @@ impl ComposerView {
         cx.notify();
     }
 
+    fn remove_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_staged_image(window, cx);
+        self.focus_input(window, cx);
+    }
+
+    fn attachment_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        let mut mods = key.modifiers;
+        let draft = self.is_input_focused(window, cx);
+        let description = self.alt_text_input.read(cx);
+        if !(draft || description.focus_handle(cx).is_focused(window))
+            || description.is_composing()
+            || self.input_state.read(cx).is_composing()
+        {
+            return;
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            std::mem::take(&mut mods.platform)
+        } else {
+            std::mem::take(&mut mods.control)
+        };
+        if shortcut && !mods.modified() && key.key == "o" {
+            self.open_image_picker(window, cx);
+        } else if self.staged_image.is_some() {
+            let shift = std::mem::take(&mut mods.shift);
+            if shortcut || mods.modified() {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" if !shift => self.remove_attachment(window, cx),
+                "tab" if draft && shift => {
+                    self.alt_text_input.update(cx, |s, cx| s.focus(window, cx))
+                }
+                "tab" if !draft && !shift => self.focus_input(window, cx),
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    fn accepts_picker_result(&self, revision: u64, cx: &App) -> bool {
+        let stores = AppStores::global(cx);
+        revision == self.attachment_revision
+            && !self.sending
+            && !self.is_disabled(cx)
+            && self.attachment_account.as_deref() == stores.auth.read(cx).current_did()
+            && self.active_conversation_id == stores.conversations.read(cx).selected_id
+    }
+
     pub fn open_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disabled(cx) || self.sending {
             return;
         }
+        self.attachment_revision += 1;
+        let revision = self.attachment_revision;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("Choose an image to encrypt and send")),
+            prompt: Some(SharedString::from("Attach image")),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -907,6 +984,9 @@ impl ComposerView {
             {
                 let _ = cx.update(|window, cx| {
                     let _ = this.update(cx, |view, cx| {
+                        if !view.accepts_picker_result(revision, cx) {
+                            return;
+                        }
                         if let Err(err) = view.stage_image_path(&path, window, cx) {
                             view.error = Some(err);
                             cx.notify();
@@ -982,6 +1062,12 @@ impl ComposerView {
             return;
         };
 
+        if self.staged_image.is_some() && crate::demo::DemoMode::is_active(cx) {
+            self.error = Some("This offline preview can’t send images.".into());
+            cx.notify();
+            return;
+        }
+
         let raw_text = self.input_state.read(cx).value().to_string();
         let trimmed = raw_text.trim().to_string();
         let staged = self.staged_image.take();
@@ -990,6 +1076,7 @@ impl ComposerView {
             return;
         }
 
+        self.attachment_revision += 1;
         self.error = None;
         self.clear_mention_state(true);
         self.stop_typing_immediately(cx);
@@ -1018,6 +1105,14 @@ impl ComposerView {
         let ui_entity = stores.ui.clone();
 
         if let Some(staged_img) = staged {
+            if self
+                .alt_text_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                self.focus_input(window, cx);
+            }
             let _ = window.drop_image(staged_img.render_image);
             self.sending = true;
             cx.notify();
@@ -1266,7 +1361,7 @@ impl ComposerView {
 }
 
 impl Render for ComposerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -1327,7 +1422,7 @@ impl Render for ComposerView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(Self::handle_mention_key_down))
+            .capture_key_down(cx.listener(Self::handle_composer_key_down))
             .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| style.bg(c.accent_soft))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_drop(paths, window, cx);
@@ -1485,12 +1580,25 @@ impl Render for ComposerView {
             );
         }
 
-        // Staged image preview + alt text input cleanly above the floating pill
-        if let Some(staged) = self.staged_image.clone() {
-            let size_kb = (staged.prepared.data.len() as f32 / 1024.0).max(1.0);
+        // Borrow the prepared payload. A render must not copy up to 10 MB per keystroke.
+        if let Some(staged) = self.staged_image.as_ref() {
+            let name = staged.file_name.clone();
+            let details = format!(
+                "{}×{} · {:.0} KB",
+                staged.prepared.width,
+                staged.prepared.height,
+                (staged.prepared.data.len() as f32 / 1024.0).max(1.0)
+            );
+            let description_focused = self
+                .alt_text_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+
             root = root.child(
                 div()
                     .id("composer-staged-image")
+                    .debug_selector(|| "composer-staged-image".into())
                     .mx_4()
                     .flex()
                     .flex_row()
@@ -1505,16 +1613,19 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(theme.tokens.space.s16))
-                            .h(px(theme.tokens.space.s16))
+                            .id("composer-image-preview")
+                            .role(gpui::Role::Image)
+                            .aria_label(format!("Attached image, {name}, {details}"))
+                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                            .w(px(84.))
+                            .h(px(84.))
                             .rounded(theme.radius_md())
                             .overflow_hidden()
                             .bg(c.bg_container_high)
                             .child(
-                                img(staged.render_image)
-                                    .w(px(theme.tokens.space.s16))
-                                    .h(px(theme.tokens.space.s16))
-                                    .object_fit(ObjectFit::Cover),
+                                img(Arc::clone(&staged.render_image))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
                             ),
                     )
                     .child(
@@ -1529,28 +1640,54 @@ impl Render for ComposerView {
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_primary)
-                                    .child(format!(
-                                        "{} ({}×{}, {:.0} KB)",
-                                        staged.file_name,
-                                        staged.prepared.width,
-                                        staged.prepared.height,
-                                        size_kb
-                                    )),
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(staged.file_name.clone()),
                             )
-                            .child(Input::new(&self.alt_text_input)),
+                            .child(Input::new(&self.alt_text_input))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme.space_2())
+                                    .text_size(theme.font_size_caption())
+                                    .text_color(c.text_secondary)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(details),
+                                    )
+                                    .child(div().flex_shrink_0().child(if description_focused {
+                                        "Tab to message"
+                                    } else {
+                                        "Shift+Tab to edit"
+                                    })),
+                            ),
                     )
                     .child(
                         div()
                             .id("composer-staged-image-remove")
+                            .role(gpui::Role::Button)
+                            .aria_label("Remove image")
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Remove image (Esc)").build(window, cx)
+                            })
+                            .flex_shrink_0()
                             .group("composer-staged-image-remove-grp")
                             .flex()
+                            .flex_col()
                             .items_center()
                             .justify_center()
                             .min_w(min_h)
                             .min_h(min_h)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.clear_staged_image(window, cx);
+                                this.remove_attachment(window, cx);
                             }))
                             .child(
                                 div()
@@ -1564,6 +1701,12 @@ impl Render for ComposerView {
                                         s.bg(hover_bg)
                                     })
                                     .child(catmos_icon(CatmosIcon::X, 15.0, c.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .text_color(c.text_secondary)
+                                    .child("Esc"),
                             ),
                     ),
             );
@@ -1777,6 +1920,16 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-attach-image")
+                            .role(gpui::Role::Button)
+                            .aria_label("Attach image")
+                            .tooltip(|window, cx| {
+                                Tooltip::new(if cfg!(target_os = "macos") {
+                                    "Attach image (⌘O)"
+                                } else {
+                                    "Attach image (Ctrl+O)"
+                                })
+                                .build(window, cx)
+                            })
                             .group("composer-attach-image-grp")
                             .flex()
                             .items_center()
@@ -1848,6 +2001,12 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-send")
+                            .role(gpui::Role::Button)
+                            .aria_label(if self.staged_image.is_some() {
+                                "Send image"
+                            } else {
+                                "Send message"
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1933,10 +2092,7 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    async fn composer_persists_drafts_handles_reply_image_staging_clipboard_and_voice_cancel(
-        cx: &mut TestAppContext,
-    ) {
+    fn composer_fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, AppStores) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
@@ -1968,6 +2124,113 @@ mod tests {
             stores
         });
 
+        (tmp, stores)
+    }
+
+    #[gpui::test]
+    async fn image_picker_review_and_cancel_keep_the_draft(cx: &mut TestAppContext) {
+        let (tmp, stores) = composer_fixture(cx);
+        let path = tmp.path().join("winter.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.set_text("Caption", window, cx);
+                view.focus_input(window, cx);
+            });
+        });
+        visual.refresh().unwrap();
+        let open = if cfg!(target_os = "macos") {
+            "cmd-o"
+        } else {
+            "ctrl-o"
+        };
+        visual.simulate_keystrokes(open);
+        assert!(visual.did_prompt_for_paths());
+        visual.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(
+                composer.read(cx).staged_image().unwrap().file_name,
+                "winter.png"
+            );
+            assert!(
+                composer
+                    .read(cx)
+                    .alt_text_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            composer.update(cx, |view, cx| view.set_alt_text("Blue square", window, cx));
+        });
+        // Cancelling the system dialog must leave the original selection alone.
+        visual.simulate_keystrokes(open);
+        visual.simulate_path_prompt_response(|_| None);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("tab");
+        visual.update(|window, cx| assert!(composer.read(cx).is_input_focused(window, cx)));
+        visual.simulate_keystrokes("shift-tab");
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(
+                view.alt_text_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(view.alt_text(cx), "Blue square");
+            assert!(view.staged_image().is_some());
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(view.is_input_focused(window, cx));
+            assert!(view.staged_image().is_none());
+            assert!(view.alt_text(cx).is_empty());
+            assert_eq!(view.text(cx), "Caption");
+            assert_eq!(
+                stores.prefs.read(cx).draft_for("c1").as_deref(),
+                Some("Caption")
+            );
+        });
+
+        // A dialog opened in c1 cannot attach after a c1 → c2 → c1 round trip.
+        visual.simulate_keystrokes(open);
+        for cid in ["c2", "c1"] {
+            visual.update(|_, cx| {
+                stores
+                    .conversations
+                    .update(cx, |c, cx| c.select(Some(cid.into()), cx))
+            });
+            visual.run_until_parked();
+        }
+        visual.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(composer.read(cx).staged_image().is_none());
+            composer.update(cx, |view, cx| {
+                view.stage_image_path(&path, window, cx).unwrap();
+                view.set_alt_text("Private description", window, cx);
+                view.open_image_picker(window, cx);
+            });
+            stores.auth.update(cx, |a, cx| a.reset(cx));
+        });
+        visual.run_until_parked();
+        visual.simulate_path_prompt_response(|_| Some(vec![path]));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(composer.read(cx).staged_image().is_none());
+            assert!(composer.read(cx).alt_text(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn composer_persists_drafts_handles_reply_image_staging_clipboard_and_voice_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        let (tmp, stores) = composer_fixture(cx);
         let (composer, visual_cx) = cx.add_window_view(ComposerView::new);
 
         // 1. Draft persistence across conversation switches + typing dispatch.

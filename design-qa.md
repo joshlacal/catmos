@@ -87,3 +87,9 @@ Open Details at 720 × 520 pt and repeat the search. The finder should fit besid
 A photo’s description appears in the conversation above the image. The sender’s text stays visible while the image loads or if it cannot be opened. A blank description leaves the photo on its own.
 
 In the offline demo, open Details at 720 × 520 pt. Press **⌘F** or **Ctrl+F**, type “Walks” and press **Enter**. Check that the composer has focus in Weekend Walks. Press **⌘I** or **Ctrl+I** to reopen Details, then **⌥⌘F** or **Ctrl+Alt+F** and type “lamppost”. This word appears only in the photo description. Check for one match and verify that the description wraps inside the chat, above the photo. **Escape** should return focus to the composer.
+
+## Reviewing a photo before sending · 26 December 2026
+
+In the message field, choose **Attach image** or press **⌘O** on macOS or **Ctrl+O** on Windows and Linux. Check that the whole photo fits in the preview. A long filename should shorten on screen and remain available by hovering over the thumbnail. The description field takes focus so you can describe the image separately from your caption. **Tab** returns to the message and **Shift+Tab** goes back to the description. **Esc** or **Remove image** removes the attachment and its description while keeping the message draft.
+
+Set `CATMOS_GPUI_DEMO_SCREEN=attachment` when launching with `--demo` to review the bundled winter photo and a caption offline. Repeat at `CATMOS_GPUI_DEMO_SIZE=720x520`. Type a description, switch between the fields and cancel the file picker while choosing a replacement. The first photo and description should still be there. Remove the image and check that the caret returns to the original caption. The offline sample cannot send images.
