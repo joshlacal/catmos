@@ -30,6 +30,7 @@ import {
 	tryRestoreSession
 } from '../src/lib/wasm.ts';
 import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import { until } from './helpers/async.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -115,14 +116,6 @@ function installWorker(options: { failures: number; pending: boolean; terminal?:
 		return { worker: worker as unknown as Remote<WorkerApi> };
 	});
 	return state;
-}
-
-async function until(done: () => boolean, what: string): Promise<void> {
-	for (let i = 0; i < 400; i += 1) {
-		if (done()) return;
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
-	assert.fail(`timed out waiting for ${what}`);
 }
 
 describe('Device record retry after the chat service enrolled the device', () => {

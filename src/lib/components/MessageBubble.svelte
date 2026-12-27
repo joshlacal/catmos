@@ -744,9 +744,9 @@
 
 			{#if message.status === 'failed'}
 				<div class="failed-bar" role="alert">
-					<span class="failed-label" title="Message could not be sent">
+					<span class="failed-label" title={message.errorReason || 'Message could not be sent'}>
 						<Icon name="alert-triangle" size={14} />
-						<span>Not sent</span>
+						<span>{message.errorReason || 'Not sent'}</span>
 					</span>
 					<button type="button" class="failed-action retry" onclick={handleRetry}>Retry</button>
 					<button type="button" class="failed-action remove" onclick={handleRemoveFailed}>
@@ -908,6 +908,12 @@
 
 	.bubble.failed {
 		opacity: 0.84;
+	}
+
+	:global(html[data-contrast='more']) .bubble.failed {
+		opacity: 1;
+		outline: 1.5px dashed var(--danger-text);
+		outline-offset: 1px;
 	}
 
 	@media (forced-colors: active) {

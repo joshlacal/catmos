@@ -726,3 +726,44 @@ export function inactiveInviteReasonCopy(reason: string | null | undefined): str
 			return 'This invite link is no longer active.';
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Admin invite link options expiry helpers
+// ---------------------------------------------------------------------------
+
+export type ExpiryPreset = 'keep' | 'never' | '24h' | '7d' | '30d';
+
+export function syncExpiryPresetFromLink(expiresAt: string | null | undefined): ExpiryPreset {
+	return typeof expiresAt === 'string' && expiresAt.trim().length > 0 ? 'keep' : 'never';
+}
+
+export function isInviteLinkExpired(
+	expiresAt: string | null | undefined,
+	nowMs: number = Date.now()
+): boolean {
+	if (!expiresAt || !expiresAt.trim()) return false;
+	const ms = Date.parse(expiresAt);
+	return !Number.isFinite(ms) || ms <= nowMs;
+}
+
+export function computeInviteLinkExpiresAt(
+	preset: ExpiryPreset,
+	currentExpiresAt?: string | null,
+	nowMs: number = Date.now()
+): string | undefined {
+	if (preset === 'never') return undefined;
+	if (preset === '24h') return new Date(nowMs + 24 * 3_600_000).toISOString();
+	if (preset === '7d') return new Date(nowMs + 7 * 24 * 3_600_000).toISOString();
+	if (preset === '30d') return new Date(nowMs + 30 * 24 * 3_600_000).toISOString();
+
+	if (!currentExpiresAt || !currentExpiresAt.trim()) {
+		throw new Error('Choose a new expiry duration before updating this invite link.');
+	}
+	const parsedMs = Date.parse(currentExpiresAt);
+	if (!Number.isFinite(parsedMs) || parsedMs <= nowMs) {
+		throw new Error(
+			'The current link expiry has already passed. Choose a new expiry duration before updating.'
+		);
+	}
+	return currentExpiresAt;
+}

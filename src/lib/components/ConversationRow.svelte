@@ -344,6 +344,10 @@
 		transition: opacity var(--dur-fast) var(--ease-out);
 	}
 
+	.convo-row.selected .convo-time {
+		color: var(--text-secondary);
+	}
+
 	.convo-bottom-row {
 		display: flex;
 		align-items: center;

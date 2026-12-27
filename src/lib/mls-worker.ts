@@ -708,56 +708,6 @@ const api = {
 			unifiedClient.clearPetrelAuth();
 		}
 	},
-	setSignerBridge: async (
-		actorDid: string,
-		deviceId: string,
-		dpopJkt: string,
-		publicKey: Uint8Array,
-		key: CryptoKey,
-		authGeneration?: number
-	) => {
-		const sign = (transcript: Uint8Array) =>
-			crypto.subtle
-				.sign({ name: 'Ed25519' }, key, transcript as BufferSource)
-				.then((signature) => new Uint8Array(signature));
-		(wasm as unknown as {
-			catbird_mls_set_signer_bridge: (
-				callback: (transcript: Uint8Array) => Promise<Uint8Array>,
-				actorDid: string,
-				deviceId: string,
-				dpopJkt: string,
-				publicKey: Uint8Array,
-				authGeneration?: number
-			) => void;
-		}).catbird_mls_set_signer_bridge(
-			sign,
-			actorDid,
-			deviceId,
-			dpopJkt,
-			publicKey,
-			authGeneration
-		);
-	},
-	hasSignerBridge: () =>
-		(wasm as unknown as { catbird_mls_has_signer_bridge: () => boolean }).catbird_mls_has_signer_bridge(),
-	prepareUnsignedRequest: (operation: string, requestJson: string) =>
-		plain(
-			(wasm as unknown as {
-				catbird_mls_prepare_unsigned_request: (
-					operation: string,
-					requestJson: string
-				) => unknown;
-			}).catbird_mls_prepare_unsigned_request(operation, requestJson)
-		),
-	prepareSignedRequest: async (operation: string, requestJson: string) =>
-		plain(
-			await (wasm as unknown as {
-				catbird_mls_prepare_signed_request: (
-					operation: string,
-					requestJson: string
-				) => Promise<unknown>;
-			}).catbird_mls_prepare_signed_request(operation, requestJson)
-		),
 	setContentRootKey: async (key: Uint8Array) => {
 		await wasmReady;
 		const mod = wasm as unknown as { setContentRootKey?: (k: Uint8Array) => void };
@@ -1072,6 +1022,18 @@ const api = {
 
 		if (convoId !== '*') {
 			ensureHighWaterSeeded(convoId);
+		} else {
+			try {
+				const rooms =
+					(plain(client.listConversations(null, 100)) as { conversation_id?: string }[]) ?? [];
+				for (const room of rooms) {
+					if (room?.conversation_id) {
+						ensureHighWaterSeeded(room.conversation_id);
+					}
+				}
+			} catch {
+				// Ignore seeding errors if local DB has no conversations yet
+			}
 		}
 
 		let closed = false;
@@ -1593,7 +1555,12 @@ const api = {
 		return result ? plain(result) : null;
 	},
 	bootstrapGroupMetadata: async (groupIdHex: string) => {
-		const result = await (wasm as any).wasm_bootstrap_group_metadata(groupIdHex);
+		await wasmReady;
+		const bootstrapFn = (wasm as Record<string, unknown>).wasm_bootstrap_group_metadata;
+		if (typeof bootstrapFn !== 'function') {
+			return null;
+		}
+		const result = await (bootstrapFn as (groupId: string) => Promise<unknown>)(groupIdHex);
 		return result ? plain(result) : null;
 	},
 	republishMetadataAfterReset: async (newGroupIdHex: string, resetGeneration?: number) => {
@@ -1605,10 +1572,6 @@ const api = {
 	},
 
 	// Voice messages
-	prepareVoice: async (pcmPath: string, sampleRate: number) =>
-		plain(await (wasm as any).catbird_mls_prepare_voice(pcmPath, sampleRate)),
-	decodeOpus: async (opusData: Uint8Array) =>
-		await (wasm as any).catbird_mls_decode_opus(opusData),
 	sendVoice: async (
 		convoId: string,
 		audioData: Uint8Array,
@@ -2159,6 +2122,16 @@ const api = {
 				unifiedClient = null;
 			}
 			unifiedDeviceId = null;
+			const staticClient = wasm.WasmMlsClient as unknown as {
+				releaseOpfsLock?: () => void;
+			};
+			if (typeof staticClient?.releaseOpfsLock === 'function') {
+				try {
+					staticClient.releaseOpfsLock();
+				} catch {
+					// Ignore release warning if OPFS was never initialized or already released
+				}
+			}
 		})
 };
 

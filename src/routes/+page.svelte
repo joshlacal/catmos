@@ -30,7 +30,7 @@
 		selectedConversation,
 		selectedConversationId
 	} from '#lib/stores/conversations.ts';
-	import { getCursor, saveCursor } from '#lib/stores/cursors.ts';
+	import { saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
@@ -64,6 +64,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
 		useDialogLightDismiss,
@@ -90,6 +91,8 @@
 	let mounted = true;
 	let subscribedConvoId: string | null = null;
 	let subscription = Symbol();
+	let globalSubscription = Symbol();
+	const lastOnMessageAtByConvo = new Map<string, number>();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
@@ -233,11 +236,134 @@
 		});
 	}
 
+	async function subscribeGlobalEvents(options: { throwOnError?: boolean } = {}) {
+		const { throwOnError = false } = options;
+		if (isTauri) {
+			try {
+				await api.subscribeAllEvents();
+			} catch (err) {
+				console.warn('[catmos] subscribeAllEvents failed:', err);
+				if (throwOnError) throw err;
+			}
+			return;
+		}
+
+		const request = Symbol();
+		globalSubscription = request;
+		const account = get(auth).user?.did;
+		const isCurrentGlobal = () =>
+			mounted && globalSubscription === request && get(auth).user?.did === account;
+
+		try {
+			await api.subscribeAllEvents(
+				(msg) => {
+					if (!isCurrentGlobal()) return;
+					const incoming = msg as Message;
+					const convoId = incoming.conversationId;
+					if (!convoId) return;
+					lastOnMessageAtByConvo.set(convoId, Date.now());
+					void messages.refreshLocal(convoId);
+					saveCursor(convoId, incoming.id);
+					const currentUserDid = get(auth).user?.did;
+					conversations.applyMessageActivity(convoId, {
+						text: incoming.content,
+						timestamp: incoming.timestamp,
+						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
+						isSelected: get(conversations).selectedId === convoId
+					});
+					const senderLabel = resolveProfileName(
+						get(profiles).cache,
+						incoming.senderDid,
+						incoming.senderHandle
+					);
+					// Removed reactions, edits, receipts and unknown payloads have no words to show.
+					if (!isSilentIncoming(incoming)) {
+						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
+							senderDid: incoming.senderDid,
+							currentUserDid,
+							onSelectConversation: handleSelectConvo
+						});
+					}
+				},
+				(event) => {
+					if (!isCurrentGlobal()) return;
+					const e = event as {
+						type: string;
+						data?: unknown;
+						reason?: string;
+						conversationId?: string;
+					};
+					const selectedId = get(conversations).selectedId;
+					if (e?.type === 'reaction') {
+						messages.applyReaction(e.data as ReactionEvent);
+					} else if (e?.type === 'typing') {
+						messages.applyTyping(e.data as TypingEvent);
+					} else if (e?.type === 'inviteLinksUpdated') {
+						api.emitInviteLinksUpdated(e.data as InviteLinksUpdatedEvent);
+					} else if (e?.type === 'joinRequestsUpdated') {
+						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
+					} else if (e?.type === 'messagesChanged') {
+						refreshRequestConsent();
+						const changedId =
+							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+						if (changedId) {
+							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
+							const justRefreshed = Date.now() - lastMsgAt < 100;
+							if (!justRefreshed) {
+								void messages.refreshLocal(changedId);
+							}
+						} else if (selectedId) {
+							void messages.refreshCached(selectedId);
+						}
+					} else if (e?.type === 'fetchNeeded') {
+						const reason = e.reason ?? 'unknown';
+						console.warn(`[catmos] WS decrypt failed (${reason}), fetching via HTTP`);
+						const targetId =
+							typeof e.conversationId === 'string' && e.conversationId
+								? e.conversationId
+								: selectedId;
+						if (targetId) {
+							void messages.fetchFromServer(targetId);
+						}
+					}
+				},
+				(rawStatus) => {
+					if (!isCurrentGlobal()) return;
+					const normalized = normalizeWsStatus(rawStatus);
+					if (normalized.type === 'connecting') {
+						connection.setConnecting();
+					} else if (normalized.type === 'connected' || normalized.type === 'open') {
+						if (
+							isDemoActive() &&
+							get(connection).state !== 'connecting' &&
+							get(connection).state !== 'connected'
+						) {
+							return;
+						}
+						connection.setConnected();
+					} else if (
+						normalized.type === 'closed' ||
+						normalized.type === 'error' ||
+						normalized.type === 'disconnected'
+					) {
+						connection.setDisconnected(normalized.reason ?? normalized.type);
+					}
+				}
+			);
+		} catch (err) {
+			console.error('[catmos] Global WebSocket subscribe failed:', err);
+			connection.setDisconnected(err instanceof Error ? err.message : String(err));
+			if (throwOnError) {
+				throw err;
+			}
+		}
+	}
+
 	async function subscribeToConversation(
 		convoId: string,
 		options: { force?: boolean; switchToken?: number; throwOnError?: boolean } = {}
 	) {
-		const { force = false, switchToken, throwOnError = false } = options;
+		const { force = false, switchToken } = options;
 		if (!force && subscribedConvoId === convoId) return;
 
 		const request = Symbol();
@@ -250,9 +376,10 @@
 			get(auth).user?.did === account &&
 			get(conversations).selectedId === convoId;
 
-		// On Tauri, the global WS started on login already covers this convo;
-		// still tear down any prior per-convo handle and advance the read cursor.
-		if (subscribedConvoId) {
+		// Both Tauri and web use a single account-wide global WS started on login.
+		// On Tauri, still tear down any prior per-convo handle; on web, never close
+		// or reopen a per-room socket when switching rooms.
+		if (isTauri && subscribedConvoId) {
 			const previousId = subscribedConvoId;
 			subscribedConvoId = null;
 			await api.unsubscribeConversation(previousId).catch(() => {});
@@ -260,112 +387,9 @@
 		if (!isCurrent()) return;
 		subscribedConvoId = convoId;
 
-		if (!isTauri) {
-			const savedCursor = getCursor(convoId);
-			let lastOnMessageAt = 0;
-			try {
-				await api.subscribeConversation(
-					convoId,
-					(msg) => {
-						if (!isCurrent()) return;
-						const incoming = msg as Message;
-						lastOnMessageAt = Date.now();
-						void messages.refreshLocal(convoId);
-						saveCursor(convoId, incoming.id);
-						const currentUserDid = get(auth).user?.did;
-						conversations.applyMessageActivity(convoId, {
-							text: incoming.content,
-							timestamp: incoming.timestamp,
-							isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
-							isSelected: true
-						});
-						const senderLabel = resolveProfileName(
-							get(profiles).cache,
-							incoming.senderDid,
-							incoming.senderHandle
-						);
-						// Removed reactions, edits, receipts and unknown payloads have no words to show.
-						if (!isSilentIncoming(incoming)) {
-							notifyIncomingMessage(senderLabel, incoming.content, convoId, {
-								senderDid: incoming.senderDid,
-								currentUserDid,
-								onSelectConversation: handleSelectConvo
-							});
-						}
-					},
-					(event) => {
-						if (!isCurrent()) return;
-						const e = event as {
-							type: string;
-							data?: unknown;
-							reason?: string;
-							conversationId?: string;
-						};
-						if (e?.type === 'reaction') {
-							messages.applyReaction(e.data as ReactionEvent);
-						} else if (e?.type === 'typing') {
-							messages.applyTyping(e.data as TypingEvent);
-						} else if (e?.type === 'inviteLinksUpdated') {
-							api.emitInviteLinksUpdated(e.data as InviteLinksUpdatedEvent);
-						} else if (e?.type === 'joinRequestsUpdated') {
-							api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
-						} else if (e?.type === 'messagesChanged') {
-							refreshRequestConsent();
-							const changedId =
-								typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
-							if (changedId) {
-								const justRefreshedActive =
-									changedId === convoId && Date.now() - lastOnMessageAt < 100;
-								if (!justRefreshedActive) {
-									void messages.refreshLocal(changedId);
-								}
-							} else {
-								void messages.refreshCached(convoId);
-							}
-						} else if (e?.type === 'fetchNeeded') {
-							const reason = e.reason ?? 'unknown';
-							console.warn(`[catmos] WS decrypt failed (${reason}), fetching via HTTP`);
-							messages.fetchFromServer(convoId);
-						}
-					},
-					(rawStatus) => {
-						if (!isCurrent()) return;
-						const normalized = normalizeWsStatus(rawStatus);
-						if (normalized.type === 'connecting') {
-							connection.setConnecting();
-						} else if (normalized.type === 'connected' || normalized.type === 'open') {
-							if (
-								isDemoActive() &&
-								get(connection).state !== 'connecting' &&
-								get(connection).state !== 'connected'
-							) {
-								return;
-							}
-							connection.setConnected();
-						} else if (
-							normalized.type === 'closed' ||
-							normalized.type === 'error' ||
-							normalized.type === 'disconnected'
-						) {
-							connection.setDisconnected(normalized.reason ?? normalized.type);
-						}
-					},
-					savedCursor ?? undefined
-				);
-			} catch (err) {
-				console.error('[catmos] WebSocket subscribe failed:', err);
-				if (subscribedConvoId === convoId) {
-					subscribedConvoId = null;
-				}
-				connection.setDisconnected(err instanceof Error ? err.message : String(err));
-				if (throwOnError) {
-					throw err;
-				}
-				return;
-			}
-		} else if (
-			get(connection).state === 'connecting' ||
-			get(connection).state === 'reconnecting'
+		if (
+			isTauri &&
+			(get(connection).state === 'connecting' || get(connection).state === 'reconnecting')
 		) {
 			connection.setConnected();
 		}
@@ -382,7 +406,7 @@
 	}
 
 	async function bootstrapMetadataIfNeeded(convoId: string, switchToken: number) {
-		if (isDemoActive()) return;
+		if (isDemoActive() || !api.getRuntimeCapabilities().metadataBootstrap) return;
 		const convo = get(conversations).items.find((c) => c.id === convoId);
 		if (!convo || !convo.isGroup || !convo.groupId) return;
 		if (bootstrappedGroupIds.has(convo.groupId)) return;
@@ -434,14 +458,16 @@
 		if (subscribedConvoId) {
 			const prev = subscribedConvoId;
 			subscribedConvoId = null;
-			api.unsubscribeConversation(prev).catch(() => {});
+			if (isTauri) {
+				api.unsubscribeConversation(prev).catch(() => {});
+			}
 		}
 	}
 
 	async function handleResetLocalStorage() {
-		await auth.logout();
+		const did = stripDidFragment($auth.user?.did) || undefined;
+		await auth.deleteAccountData(did);
 		resetUi();
-		window.location.reload();
 	}
 
 	function handleSignOutDialogClose() {
@@ -457,11 +483,16 @@
 			closeWithReset(signOutDialog, 'confirm');
 			activeSwitchToken += 1;
 			subscription = Symbol();
+			globalSubscription = Symbol();
+			lastOnMessageAtByConvo.clear();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
-				await api.unsubscribeConversation(prev).catch(() => {});
+				if (isTauri) {
+					await api.unsubscribeConversation(prev).catch(() => {});
+				}
 			}
+			await api.unsubscribeAllEvents().catch(() => {});
 			replyingTo = null;
 			blockReconcileRan = false;
 			lastInitializedDid = null;
@@ -485,9 +516,17 @@
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
-				if (!mounted) return;
-				const targetId = subscribedConvoId ?? get(conversations).selectedId;
+				if (!mounted || !get(auth).user?.did) return;
+				const targetId = get(conversations).selectedId ?? subscribedConvoId;
+				if (!isTauri) {
+					if (targetId) {
+						await messages.fetchFromServer(targetId);
+					}
+					await subscribeGlobalEvents({ throwOnError: true });
+					return;
+				}
 				if (!targetId) {
+					await api.subscribeAllEvents();
 					connection.setConnected();
 					return;
 				}
@@ -639,6 +678,8 @@
 		}
 		messages.setAccount(activeDid);
 		if (!activeDid) {
+			globalSubscription = Symbol();
+			lastOnMessageAtByConvo.clear();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
 			return;
@@ -650,9 +691,7 @@
 		if (lastInitializedDid === activeDid) return;
 		lastInitializedDid = activeDid;
 
-		api.subscribeAllEvents().catch((err) => {
-			console.warn('[catmos] subscribeAllEvents failed:', err);
-		});
+		void subscribeGlobalEvents();
 
 		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
@@ -736,7 +775,9 @@
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
-				void api.unsubscribeConversation(prev).catch(() => {});
+				if (isTauri) {
+					void api.unsubscribeConversation(prev).catch(() => {});
+				}
 			}
 		};
 	});
@@ -776,10 +817,15 @@
 		unlistenQuarantined?.();
 		unlistenQuarantineCleared?.();
 		unlistenRecovery?.();
+		globalSubscription = Symbol();
+		lastOnMessageAtByConvo.clear();
 		if (subscribedConvoId) {
-			api.unsubscribeConversation(subscribedConvoId).catch(() => {});
+			if (isTauri) {
+				api.unsubscribeConversation(subscribedConvoId).catch(() => {});
+			}
 			subscribedConvoId = null;
 		}
+		api.unsubscribeAllEvents().catch(() => {});
 	});
 </script>
 
@@ -871,6 +917,7 @@
 								conversationId={currentConversation.id}
 								replyTo={replyingTo}
 								disabled={awaitingWelcome || Boolean(currentQuarantine)}
+								offline={$connection.state === 'offline'}
 								disabledReason={awaitingWelcome
 									? 'You can send messages after encryption setup finishes.'
 									: currentQuarantine
@@ -902,7 +949,7 @@
 								class="catmos-btn-ghost expand-sidebar-btn"
 								onclick={toggleSidebar}
 								aria-label="Show sidebar"
-								title="Show sidebar"
+								title={`Show sidebar (${formatShortcut('B')})`}
 							>
 								<Icon name="sidebar" size={18} />
 								<span>Conversations</span>

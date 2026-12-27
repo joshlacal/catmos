@@ -13,10 +13,13 @@
  */
 import { writable, derived } from 'svelte/store';
 import type {
+	ProfileView,
 	QuarantineState,
 	QuarantineEnteredEvent,
 	QuarantineClearedEvent
 } from '#lib/tauri.ts';
+import { stripDidFragment } from '#lib/did.ts';
+import { resolveProfileName } from '#lib/stores/profiles.ts';
 import { getQuarantineState as fetchQuarantineState } from '#lib/wasm.ts';
 
 type QuarantineMap = Record<string, QuarantineState>;
@@ -88,16 +91,69 @@ export function isQuarantined(map: QuarantineMap, conversationId: string | null)
 	return conversationId in map;
 }
 
-/** Friendlier copy for each `QuarantineReasonTag`, used in the banner / info panel. */
+/** Plain-language explanation for each `QuarantineReasonTag`, used in the banner and info panel. */
 export function quarantineReasonCopy(reasonTag: string): string {
 	switch (reasonTag) {
 		case 'peer_bad_commit':
-			return 'A participant repeatedly sent invalid commits.';
+			return 'A device in this chat sent messages that could not be verified.';
 		case 'multi_peer_bad_commits':
-			return 'Multiple participants sent invalid commits.';
+			return 'Multiple devices in this chat sent messages that could not be verified.';
 		case 'repeated_framing_failures':
-			return 'Recent messages could not be decoded. Likely a buggy client.';
+			return 'Recent messages could not be read properly, likely due to a temporary app issue.';
 		default:
-			return 'A participant may be sending invalid messages.';
+			return 'Recent messages in this chat could not be verified.';
 	}
+}
+
+export interface QuarantineParticipant {
+	key: string;
+	name: string;
+	handle: string | null;
+}
+
+/**
+ * Resolves suspected device DIDs into deduplicated participant display names and handles
+ * for plain-language display outside technical diagnostics.
+ */
+export function resolveQuarantineParticipants(
+	cache: Map<string, ProfileView>,
+	suspectedDids: string[]
+): QuarantineParticipant[] {
+	const seen = new Set<string>();
+	const participants: QuarantineParticipant[] = [];
+	for (const rawDid of suspectedDids) {
+		const bareDid = stripDidFragment(rawDid) || rawDid;
+		if (!bareDid || seen.has(bareDid)) continue;
+		seen.add(bareDid);
+		const profile = cache.get(bareDid);
+		const name = resolveProfileName(cache, bareDid);
+		const rawHandle = profile?.handle?.trim();
+		const formattedHandle =
+			rawHandle && !rawHandle.startsWith('did:')
+				? rawHandle.startsWith('@')
+					? rawHandle
+					: `@${rawHandle}`
+				: null;
+		participants.push({
+			key: bareDid,
+			name,
+			handle: formattedHandle && formattedHandle !== name ? formattedHandle : null
+		});
+	}
+	return participants;
+}
+
+/** Builds a plain-text diagnostics block for support or bug reports. */
+export function buildQuarantineDiagnosticsText(
+	conversationId: string,
+	state: QuarantineState
+): string {
+	const pausedAt = Number.isFinite(state.sinceMs) ? new Date(state.sinceMs).toISOString() : 'unknown';
+	const devices = state.suspectedDids.length > 0 ? state.suspectedDids.join(', ') : 'none';
+	return [
+		`Conversation ID: ${conversationId}`,
+		`Diagnostic tag: ${state.reasonTag}`,
+		`Paused since: ${pausedAt}`,
+		`Device IDs: ${devices}`
+	].join('\n');
 }

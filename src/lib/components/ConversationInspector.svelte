@@ -13,6 +13,7 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
+		getRuntimeCapabilities,
 		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
@@ -30,6 +31,7 @@
 		isSameAccountDid,
 		stripDidFragment
 	} from '#lib/did.ts';
+	import { describeChatError } from '#lib/chat-errors.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import {
@@ -38,7 +40,12 @@
 		conversations,
 		unblockUser
 	} from '#lib/stores/conversations.ts';
-	import { quarantine, quarantineReasonCopy } from '#lib/stores/quarantine.ts';
+	import {
+		buildQuarantineDiagnosticsText,
+		quarantine,
+		quarantineReasonCopy,
+		resolveQuarantineParticipants
+	} from '#lib/stores/quarantine.ts';
 	import { preferences, toggleMute, togglePin } from '#lib/stores/preferences.ts';
 	import {
 		closeWithReset,
@@ -217,6 +224,7 @@
 	}
 
 	// Reactive derived values from stores
+	const capabilities = $derived(getRuntimeCapabilities());
 	const myDid = $derived(stripDidFragment($auth.user?.did));
 
 	const otherDmDid = $derived.by(() => {
@@ -270,6 +278,11 @@
 	});
 
 	const activeQuarantine = $derived(quarantineState ?? $quarantine[conversation.id] ?? null);
+	const affectedParticipants = $derived(
+		activeQuarantine
+			? resolveQuarantineParticipants($profiles.cache, activeQuarantine.suspectedDids)
+			: []
+	);
 	const isConvoPinned = $derived($preferences.pinnedIds.includes(conversation.id));
 	const isConvoMuted = $derived(
 		$preferences.mutedIds.includes(conversation.id) || Boolean(conversation.mutedUntil)
@@ -308,8 +321,9 @@
 			}
 		} catch (err) {
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+			console.warn('[catmos] Failed to load group members:', err);
 			members = [];
-			membersError = err instanceof Error ? err.message : 'Could not load group members.';
+			membersError = describeChatError(err, 'Could not load group members.').message;
 		} finally {
 			if (seq === loadMembersSeq) {
 				membersLoading = false;
@@ -419,8 +433,8 @@
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			metadataError = message || 'Could not update group details.';
+			console.warn('[catmos] Failed to update group details:', err);
+			metadataError = describeChatError(err, 'Could not update group details.').message;
 			announce(metadataError, 'assertive');
 		} finally {
 			savingMetadata = false;
@@ -473,6 +487,22 @@
 		}
 	}
 
+	async function handleCopyQuarantineDiagnostics() {
+		if (!activeQuarantine) return;
+		const text = buildQuarantineDiagnosticsText(conversation.id, activeQuarantine);
+		try {
+			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+				await navigator.clipboard.writeText(text);
+				showToast({ message: 'Diagnostics copied.', tone: 'success' });
+				announce('Diagnostics copied to clipboard');
+				return;
+			}
+			throw new Error('Clipboard unavailable');
+		} catch {
+			showToast({ message: 'Could not copy diagnostics.', tone: 'error' });
+		}
+	}
+
 	// Popover positioning fallback for member overflow menu
 	function handleMemberMenuToggle(event: Event, popoverId: string) {
 		const toggleEvent = event as ToggleEvent;
@@ -498,10 +528,20 @@
 		}
 	}
 
+	const canResetEncryption = $derived(
+		activeQuarantine ? capabilities.manualQuarantineReset : capabilities.encryptionReset
+	);
+
 	// Confirmation dialog orchestration
 	function openConfirm(confirm: PendingConfirm, popoverId?: string) {
 		if (popoverId) {
 			hidePopoverById(popoverId);
+		}
+		if ((confirm.kind === 'promote' || confirm.kind === 'demote') && !capabilities.roleManagement) {
+			return;
+		}
+		if (confirm.kind === 'reset-encryption' && !canResetEncryption) {
+			return;
 		}
 		if (confirm.kind === 'block' && confirm.did) {
 			confirm = {
@@ -595,9 +635,9 @@
 				};
 			case 'reset-encryption':
 				return {
-					title: 'Reset encryption session?',
+					title: 'Reset secure session?',
 					description:
-						'Resetting creates a new encrypted epoch for current members so messaging can recover. Previous messages remain in your local history.',
+						'Resetting starts a fresh secure session for everyone in this chat so messaging can resume. Your previous messages stay in your local history.',
 					actionLabel: 'Reset session',
 					danger: false
 				};
@@ -676,8 +716,8 @@
 				});
 			}
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Action could not be completed.';
+			console.warn('[catmos] Inspector action failed:', err);
+			const resolvedMessage = describeChatError(err, 'Action could not be completed.').message;
 			confirmError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');
@@ -730,8 +770,8 @@
 			closeWithReset(reportDialog, 'confirmed');
 			showToast({ message: `Reported ${target.name} as spam.`, tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			reportError = message || 'Could not submit spam report.';
+			console.warn('[catmos] Spam report failed:', err);
+			reportError = describeChatError(err, 'Could not submit spam report.').message;
 			announce(reportError, 'assertive');
 		} finally {
 			reportBusy = false;
@@ -794,8 +834,8 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Could not add members.';
+			console.warn('[catmos] Adding group members failed:', err);
+			const resolvedMessage = describeChatError(err, 'Could not add members.').message;
 			addMembersError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');
@@ -971,7 +1011,7 @@
 		</section>
 
 		<!-- Group Invite Links & Join Requests (Group admins only, Spec §7.4) -->
-		{#if conversation.isGroup && isCurrentUserAdmin}
+		{#if conversation.isGroup && isCurrentUserAdmin && capabilities.inviteLinks}
 			<GroupInviteSettings
 				{conversation}
 				{isModal}
@@ -1035,27 +1075,29 @@
 						<dd class="tabular-nums">{effectiveMemberCount}</dd>
 
 						{#if activeQuarantine}
-							<dt>Quarantine status</dt>
+							<dt>Chat status</dt>
 							<dd>Paused</dd>
-
-							<dt>Reason code</dt>
-							<dd><code class="mono">{activeQuarantine.reasonTag}</code></dd>
 
 							<dt>Paused since</dt>
 							<dd class="tabular-nums">
 								{formatQuarantineSince(activeQuarantine.sinceMs)}
 							</dd>
 
-							<dt>Suspected devices</dt>
+							<dt>Affected participants</dt>
 							<dd>
-								{#if activeQuarantine.suspectedDids.length === 0}
+								{#if affectedParticipants.length === 0}
 									<span class="muted-note">
-										None identified. Likely a framing failure burst.
+										No specific participant identified. This is usually caused by a temporary connection or app issue.
 									</span>
 								{:else}
 									<ul class="suspected-dids" role="list">
-										{#each activeQuarantine.suspectedDids as did (did)}
-											<li><code class="mono">{did}</code></li>
+										{#each affectedParticipants as participant (participant.key)}
+											<li class="affected-participant">
+												<span class="affected-participant-name">{participant.name}</span>
+												{#if participant.handle}
+													<span class="affected-participant-handle">{participant.handle}</span>
+												{/if}
+											</li>
 										{/each}
 									</ul>
 								{/if}
@@ -1063,18 +1105,56 @@
 						{/if}
 					</dl>
 
-					<button
-						type="button"
-						class="catmos-btn-secondary btn-compact reset-session-btn"
-						onclick={() =>
-							openConfirm({
-								kind: 'reset-encryption',
-								name: resolvedTitle
-							})}
-					>
-						<Icon name="refresh" size={15} />
-						<span>Reset encryption session</span>
-					</button>
+					{#if activeQuarantine}
+						<details class="diagnostics-details">
+							<summary class="diagnostics-summary">
+								<Icon name="chevron-right" size={13} class="details-chevron" />
+								<span>Advanced diagnostics</span>
+							</summary>
+							<div class="diagnostics-body">
+								<dl class="security-dl">
+									<dt>Diagnostic tag</dt>
+									<dd><code class="mono">{activeQuarantine.reasonTag}</code></dd>
+									<dt>Device IDs</dt>
+									<dd>
+										{#if activeQuarantine.suspectedDids.length === 0}
+											<span class="muted-note">None recorded</span>
+										{:else}
+											<ul class="suspected-dids" role="list">
+												{#each activeQuarantine.suspectedDids as did (did)}
+													<li><code class="mono">{did}</code></li>
+												{/each}
+											</ul>
+										{/if}
+									</dd>
+								</dl>
+								<button
+									type="button"
+									class="copy-btn"
+									onclick={handleCopyQuarantineDiagnostics}
+									aria-label="Copy diagnostics"
+								>
+									<Icon name="copy" size={14} />
+									<span>Copy diagnostics</span>
+								</button>
+							</div>
+						</details>
+					{/if}
+
+					{#if canResetEncryption}
+						<button
+							type="button"
+							class="catmos-btn-secondary btn-compact reset-session-btn"
+							onclick={() =>
+								openConfirm({
+									kind: 'reset-encryption',
+									name: resolvedTitle
+								})}
+						>
+							<Icon name="refresh" size={15} />
+							<span>Reset secure session</span>
+						</button>
+					{/if}
 				</div>
 			</details>
 		</section>
@@ -1172,40 +1252,42 @@
 										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
 									>
 										{#if isCurrentUserAdmin}
-											{#if memberIsAdmin}
-												<button
-													type="button"
-													class="menu-item"
-													onclick={() =>
-														openConfirm(
-															{
-																kind: 'demote',
-																did: member.did,
-																name: displayName
-															},
-															popoverId
-														)}
-												>
-													<Icon name="user" size={16} />
-													<span>Demote to member</span>
-												</button>
-											{:else}
-												<button
-													type="button"
-													class="menu-item"
-													onclick={() =>
-														openConfirm(
-															{
-																kind: 'promote',
-																did: member.did,
-																name: displayName
-															},
-															popoverId
-														)}
-												>
-													<Icon name="shield" size={16} />
-													<span>Promote to admin</span>
-												</button>
+											{#if capabilities.roleManagement}
+												{#if memberIsAdmin}
+													<button
+														type="button"
+														class="menu-item"
+														onclick={() =>
+															openConfirm(
+																{
+																	kind: 'demote',
+																	did: member.did,
+																	name: displayName
+																},
+																popoverId
+															)}
+													>
+														<Icon name="user" size={16} />
+														<span>Demote to member</span>
+													</button>
+												{:else}
+													<button
+														type="button"
+														class="menu-item"
+														onclick={() =>
+															openConfirm(
+																{
+																	kind: 'promote',
+																	did: member.did,
+																	name: displayName
+																},
+																popoverId
+															)}
+													>
+														<Icon name="shield" size={16} />
+														<span>Promote to admin</span>
+													</button>
+												{/if}
 											{/if}
 											<button
 												type="button"
@@ -1889,6 +1971,65 @@
 	.security-dl dd {
 		color: var(--text-primary);
 		margin-block-end: var(--space-1);
+	}
+
+	.affected-participant {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: var(--space-1);
+	}
+
+	.affected-participant-name {
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.affected-participant-handle {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+	}
+
+	.diagnostics-details {
+		padding-block-start: var(--space-2);
+		border-block-start: 1px dashed var(--border);
+	}
+
+	.diagnostics-summary {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		min-block-size: max(1.75rem, var(--touch-min));
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-secondary);
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.diagnostics-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.diagnostics-summary :global(.details-chevron) {
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.diagnostics-details[open] > .diagnostics-summary :global(.details-chevron) {
+		transform: rotate(90deg);
+	}
+
+	.diagnostics-summary:hover {
+		color: var(--text-primary);
+		text-decoration: underline;
+	}
+
+	.diagnostics-body {
+		margin-block-start: var(--space-2);
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
 	}
 
 	.group-id-cell {

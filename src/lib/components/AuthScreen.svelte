@@ -182,7 +182,7 @@
 					<p class="brand-wordmark">Catbird Chat</p>
 					<h1 id="auth-heading" class="auth-heading">Private messages on Bluesky</h1>
 					<p class="auth-subtitle">
-						End-to-end encrypted with MLS. Sign in with your handle — no phone number needed.
+						End-to-end encrypted messaging. Sign in with your handle — no phone number needed.
 					</p>
 				</div>
 
@@ -202,7 +202,7 @@
 						{:else if qrStart}
 							<QrCodeSvg value={qrStart.qrJson} size={204} label="Scan to sign in to Catbird Chat" />
 							<p class="waiting-text">
-								Open Catbird on a device you already use → Settings → Encrypted backup → Link a device, and scan this QR code.
+								Open Catbird on a device you already use → Settings → Devices → Approve another device, and scan this QR code.
 							</p>
 							<button
 								type="button"
@@ -285,14 +285,16 @@
 									<Icon name="shield-alert" size={18} />
 									<p class="auth-error-text">{$auth.error}</p>
 								</div>
-								<button
-									type="button"
-									class="catmos-btn-secondary full-width"
-									disabled={$auth.loading}
-									onclick={handleRestore}
-								>
-									Try restoring previous session
-								</button>
+								{#if $auth.restoreFailed}
+									<button
+										type="button"
+										class="catmos-btn-secondary full-width"
+										disabled={$auth.loading}
+										onclick={handleRestore}
+									>
+										Try restoring previous session
+									</button>
+								{/if}
 							</div>
 						{/if}
 

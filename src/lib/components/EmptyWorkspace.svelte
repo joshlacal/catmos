@@ -3,6 +3,7 @@
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	import { auth } from '#lib/stores/auth.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import * as api from '#lib/wasm.ts';
 
 	let {
@@ -13,9 +14,7 @@
 		onOpenCommandPalette: () => void;
 	} = $props();
 
-	const isApple =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
-	const shortcutLabel = isApple ? '\u2318K' : 'Ctrl+K';
+	const shortcutLabel = formatShortcut('K');
 
 	const enrollState = $derived($chatEnrollment.state);
 	const needsFinish = $derived(

@@ -7,6 +7,7 @@ import type {
 	TypingEvent
 } from '#lib/tauri.ts';
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
+import { describeChatError } from '#lib/chat-errors.ts';
 import { readMessageWindow, reconcileMessages } from '../message-window.ts';
 import { conversations } from './conversations.ts';
 import * as api from '#lib/wasm.ts';
@@ -189,11 +190,11 @@ function createMessagesStore() {
 			} catch (error) {
 				if (latest.get(conversationId) !== request) return;
 				console.warn('[catmos] Could not refresh room messages', error);
-				const errMsg = error instanceof Error ? error.message : 'Could not load messages.';
-				// A failed read cannot vouch for previously displayed plaintext.
+				const errMsg = describeChatError(error, 'Could not load messages.').message;
+				// Preserve already-rendered messages while surfacing a retryable plain-language banner.
 				updateRoom(
 					conversationId,
-					(rows) => reconcileRoom(conversationId, rows, []),
+					(rows) => rows,
 					{
 						loading: false,
 						error: errMsg
@@ -255,8 +256,11 @@ function createMessagesStore() {
 		} catch (error) {
 			if (owner !== session) return;
 			console.error('[catmos] Message send failed', error);
+			const errorReason = describeChatError(error, 'Message could not be sent.').message;
 			updateRoom(cid, (rows) =>
-				rows.map((row) => (row.id === optimistic.id ? { ...row, status: 'failed' } : row))
+				rows.map((row) =>
+					row.id === optimistic.id ? { ...row, status: 'failed', errorReason } : row
+				)
 			);
 			return;
 		} finally {

@@ -1,6 +1,14 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
 	import { TAB_WAITING_MESSAGE } from '#lib/tab-lock.ts';
+
+	interface Props {
+		onTakeover?: () => void;
+		takingOver?: boolean;
+		takeoverError?: string | null;
+	}
+
+	let { onTakeover, takingOver = false, takeoverError = null }: Props = $props();
 </script>
 
 <main id="main-thread" tabindex="-1" class="tab-blocked-shell">
@@ -12,16 +20,26 @@
 		<h1 id="tab-blocked-heading" class="tab-blocked-heading">{TAB_WAITING_MESSAGE}</h1>
 
 		<p class="tab-blocked-body">
-			Catbird Chat can only be open in one tab at a time. Close the other Catbird Chat tab and
-			this one will pick up where you left off.
+			Catbird Chat can only be active in one tab at a time to protect your encrypted local storage.
+			You can switch your session here — the other tab will pause automatically.
 		</p>
+
+		{#if takeoverError}
+			<p class="tab-blocked-error" role="alert">{takeoverError}</p>
+		{/if}
 
 		<button
 			type="button"
-			class="catmos-btn-secondary close-tab-btn"
-			onclick={() => window.close()}
+			class="catmos-btn-primary takeover-tab-btn"
+			disabled={takingOver}
+			onclick={() => onTakeover?.()}
 		>
-			Close this tab
+			{#if takingOver}
+				<progress class="catmos-progress takeover-progress" aria-label="Switching Catbird Chat to this tab"></progress>
+				<span>Switching to this tab...</span>
+			{:else}
+				<span>Use Catbird Chat here</span>
+			{/if}
 		</button>
 	</section>
 </main>
@@ -81,8 +99,22 @@
 		margin-block-end: var(--space-2);
 	}
 
-	.close-tab-btn {
+	.tab-blocked-error {
+		font-size: var(--text-sm);
+		line-height: 1.45;
+		color: var(--danger-text);
+		max-inline-size: 40ch;
+	}
+
+	.takeover-tab-btn {
 		inline-size: 100%;
 		min-block-size: 2.75rem;
+	}
+
+	.takeover-progress {
+		inline-size: 1rem;
+		block-size: 1rem;
+		border-color: rgba(255, 255, 255, 0.35);
+		border-top-color: #ffffff;
 	}
 </style>

@@ -11,8 +11,12 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 npm run check                                    # svelte-kit sync, svelte-check, and service-worker tsc
 npm test                                         # Node TypeScript test suite (tests/*.spec.ts)
+npx playwright install chromium                  # install headless Chromium for browser suites (once)
+npm run test:browser                             # Playwright browser suites (tests/browser/*.mjs)
+npm run test:e2e                                 # Playwright Chromium E2E suite against offline ?demo= harness
 ctl run --slot cargo -- npm run check:rust       # locked cargo check in src-tauri
 npm run build                                    # generate brand tokens and build static frontend
+npm run test:e2e:prod                            # Playwright production preview smoke test (hydration, CSP, SW)
 ctl run --slot cargo -- npm run tauri:build      # verify qualified inputs and bundle desktop app
 ```
 
@@ -34,7 +38,7 @@ Start at the feature's Svelte store in [src/lib/stores](src/lib/stores). Stores 
 | Messaging and local history | [TauriMlsManager](src-tauri/src/mls.rs) opens native `CatbirdMlsClient` (`catbird-mls`) backed by SQLCipher (`rusqlite` `bundled-sqlcipher`). | The worker opens `WasmMlsClient` (`catbird-mls-web`) backed by encrypted SQLite (`sqlite3mc`) in the browser Origin Private File System (OPFS, generation `2026-12-pq0010`). |
 | Sign-in and PDS access | [DesktopAuth](src-tauri/src/auth.rs) uses the Petrel Rust SDK (`petrel`, `petrel-core`, `petrel-api`, `petrel-spaces`) with CAB client assertions, storing encrypted session material on disk and the wrapping key in the OS keyring ([native_keyring.rs](src-tauri/src/native_keyring.rs)). | The worker uses `WasmAuthClient` with IndexedDB/WebCrypto key storage ([src/lib/webcrypto-keystore.ts](src/lib/webcrypto-keystore.ts)) for OAuth sessions and DPoP keys. |
 | QR login and device linking | [AppState](src-tauri/src/lib.rs) tracks `QrRendezvousInitiator` / `QrRendezvousResponder` state via `qr_rendezvous_*` commands. | [src/lib/qr.ts](src/lib/qr.ts) drives the same post-OAuth stateless hybrid-PQ QR Partridge handoff through worker methods and `QrApprovalSheet` / `QrScannerPanel`. |
-| API models | Native Rust depends on `petrel-api` and `petrel-catbird` via sibling Cargo paths. | TypeScript consumes the generated declarations from `catbird-mls-web/pkg` ([scripts/wasm-package.ts](scripts/wasm-package.ts)). |
+| API models | Native Rust depends on `petrel-api` and `petrel-catbird` via sibling Cargo paths. | TypeScript prefers generated declarations from `catbird-mls-web/pkg` (then `src/lib/wasm-pkg`) and falls back to the hash-verified snapshot at [src/lib/types/catbird-mls-web.d.ts](src/lib/types/catbird-mls-web.d.ts) for standalone typechecking ([tsconfig.json](tsconfig.json), [scripts/wasm-package.ts](scripts/wasm-package.ts)); run `npm run sync:wasm-types` after `npm run build:wasm` whenever `catbird-mls-web` exports change. |
 
 UI accessibility and sync invariants are pinned by Node specs in `tests/`: WCAG 2.2 AA token contrast (`tests/contrast-tokens.spec.ts`), modal/input accessible names (`tests/dialog-and-input-a11y.spec.ts`), focusable main landmarks and skip-link visibility (`tests/skip-link-landmarks.spec.ts`), WebSocket reconnect + slow reconciliation polling (`tests/ws-reconnect-and-polling.spec.ts`), unblock parity (`tests/unblock.spec.ts`), and Partridge alerts + QR handoff (`tests/partridge-alerts-and-qr.spec.ts`).
 
