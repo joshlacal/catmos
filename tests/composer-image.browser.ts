@@ -14,6 +14,8 @@ interface DemoControls {
 	revoked: string[];
 	release?: () => void;
 	fail?: () => void;
+	denyVoice?: () => void;
+	rejectText?: () => void;
 }
 
 declare const testChat: DemoControls;
@@ -138,28 +140,108 @@ try {
 	assert.equal(await caption.inputValue(), 'Room A caption');
 	console.log('PASS round trip never reactivates preparation');
 
+	// Reject a pending microphone prompt without accessing any device.
+	await page.evaluate(() => {
+		navigator.mediaDevices.getUserMedia = () => new Promise<MediaStream>((_, reject) => {
+			testChat.denyVoice = () => reject(new DOMException('Fixture', 'NotAllowedError'));
+		});
+		const send = testChat.messages.send;
+		testChat.messages.send = () => new Promise<void>((_, reject) => {
+			testChat.messages.send = send;
+			testChat.rejectText = () => reject(new Error('Room A only'));
+		});
+	});
+	await page.getByRole('button', { name: 'Record voice message' }).click();
+	await page.waitForFunction(() => testChat.denyVoice);
+	await select(b);
+	await page.evaluate(() => testChat.denyVoice!());
+	assert.equal(await page.locator('.composer-error').count(), 0);
+	await select(a);
+	await caption.fill('Room A text');
+	await caption.press('Enter');
+	await page.waitForFunction(() => testChat.rejectText);
+	await select(b);
+	await page.getByRole('button', { name: 'Attach image' }).focus();
+	await page.evaluate(() => testChat.rejectText!());
+	assert.equal(await page.locator('.composer-error').count(), 0);
+	assert.equal(await page.evaluate(() => document.activeElement?.ariaLabel), 'Attach image');
+	await snap('no-stale-errors');
+	await select(a);
+	console.log('PASS late text and voice errors leave the new room alone');
+
 	const reply = page.getByRole('button', { name: 'Reply to message' }).first();
-	await reply.evaluate((button: HTMLButtonElement) => button.click());
+	const replyPreview = page.getByRole('region', { name: 'Replying to message' });
+	const removePhoto = page.getByRole('button', { name: 'Remove photo' });
+	const removeReply = page.getByRole('button', { name: 'Remove reply' });
 	await start();
 	await caption.fill('New caption');
 	await cancel();
 	assert.equal(await alt.inputValue(), 'Blue square');
 	assert.equal(await caption.inputValue(), 'New caption');
 	assert.equal(await send.isEnabled(), true);
-	await page.setViewportSize({ width: 390, height: 640 });
-	assert.equal(await page.getByRole('region', { name: 'Replying to message' }).count(), 1);
-	await snap('after-edit');
+	await reply.evaluate((button: HTMLButtonElement) => button.click());
+	await page.setViewportSize({ width: 320, height: 568 });
+	assert.equal(await replyPreview.count(), 1);
+	assert.equal(await send.isDisabled(), true);
+	await caption.press('Enter');
+	assert.equal(await caption.inputValue(), 'New caption');
+	assert.equal(await replyPreview.count(), 1);
+	await snap('choice-320');
+	for (const action of [removePhoto, removeReply]) {
+		const bounds = await action.boundingBox();
+		assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 320 && bounds.height >= 44);
+	}
+	await removePhoto.press('Enter');
+	assert.equal(await caption.evaluate((el: Element) => el === document.activeElement), true);
+	assert.equal(await replyPreview.count(), 1);
+	assert.equal(await caption.inputValue(), 'New caption');
+	assert.equal(await alt.count(), 0);
+	await snap('keep-reply');
+	await caption.press('Enter');
+	await page.getByRole('article').filter({ hasText: 'New caption' }).locator('.reply-quote').waitFor();
+	console.log('PASS 320px choice keeps the caption and sends a quoted text reply only on Enter');
+
+	await page.setViewportSize({ width: 1200, height: 800 });
+	await reply.evaluate((button: HTMLButtonElement) => button.click());
+	await caption.fill('Pasted caption');
+	await caption.evaluate((el: Element, data: string) => {
+		const clipboardData = new DataTransfer();
+		clipboardData.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))],
+			'draft.png', { type: 'image/png' }));
+		el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+	}, png);
+	await removeReply.waitFor();
+	assert.equal(await send.isDisabled(), true);
+	await alt.fill('Pasted square');
+	await snap('choice-wide');
+	await caption.press('Escape');
+	assert.equal(await replyPreview.count(), 0);
+	assert.equal(await caption.inputValue(), 'Pasted caption');
+	assert.equal(await alt.inputValue(), 'Pasted square');
+	assert.equal(await send.isEnabled(), true);
+	assert.deepEqual(await calls(), []);
 	const remove = page.getByRole('button', { name: 'Remove image' });
 	await remove.press('Enter');
-	assert.equal(await caption.evaluate((el: Element) => el === document.activeElement), true);
+
+	// A reply added and removed while decoding must not re-arm that upload.
+	await start('');
+	await reply.evaluate((button: HTMLButtonElement) => button.click());
+	await page.setViewportSize({ width: 390, height: 640 });
+	await removeReply.press('Enter');
+	await cancel();
+	assert.equal(await caption.inputValue(), '');
+	assert.equal(await alt.inputValue(), 'Blue square');
+	assert.equal(await send.isEnabled(), true);
+	await snap('keep-photo');
+	await remove.press('Enter');
+	console.log('PASS paste, Escape and captionless photo choice never auto-send');
 
 	const removed = await start();
 	await remove.press('Enter');
 	await cancel();
 	assert.equal(await alt.count(), 0);
 	assert.ok(await page.evaluate((url: string) => testChat.revoked.includes(url), removed));
-	console.log('PASS new caption retains attachment and reply, keyboard removal restores focus');
-	await page.getByRole('button', { name: 'Cancel reply' }).click();
+	console.log('PASS keyboard removal cancels preparation and revokes its preview');
 
 	await start();
 	await alt.fill('Edited description');

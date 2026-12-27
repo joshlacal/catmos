@@ -71,6 +71,7 @@
 	let prevConvoId: string | null = null;
 	let prevAccount: string | undefined;
 	let imageAttempt: symbol | null = null;
+	let composerSession = Symbol();
 	let prevReplyId: string | null = null;
 	let lastMentionQueryKey = '';
 	const ownedObjectUrls = new Set<string>();
@@ -81,7 +82,13 @@
 		return `composer-mention-option-${index}`;
 	}
 
-	let canSend = $derived(!disabled && !sending && (text.trim().length > 0 || pendingImage !== null));
+	// The image API takes a plain caption. A text reply envelope would
+	// display as literal JSON on clients expecting a separate reply target.
+	const needsChoice = $derived(Boolean(replyTo && pendingImage));
+	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
+	const canSend = $derived(
+		!disabled && !sending && !needsChoice && (text.trim().length > 0 || pendingImage !== null)
+	);
 
 	// Strictly local mention candidates from the active encrypted group roster (zero network calls)
 	let activeConversation = $derived(
@@ -167,6 +174,23 @@
 		}
 	}
 
+	function resetComposerSession() {
+		composerSession = Symbol();
+		sending = false;
+		isRecordingVoice = false;
+		clearPendingImage();
+	}
+
+	function removePhoto() {
+		clearPendingImage();
+		inputEl?.focus();
+	}
+
+	function removeReply() {
+		onCancelReply();
+		inputEl?.focus();
+	}
+
 	function syncTextareaHeight() {
 		if (!inputEl) return;
 		if (
@@ -223,8 +247,7 @@
 					drafts.clearDraft(prevConvoId);
 				}
 			}
-			clearPendingImage();
-			isRecordingVoice = false;
+			resetComposerSession();
 			uploadError = null;
 			text = nextConvoId ? drafts.getDraft(nextConvoId) : '';
 			cursorPos = text.length;
@@ -260,14 +283,11 @@
 	// Enforce lock immediately if conversation becomes disabled / quarantined
 	$effect(() => {
 		if (disabled) {
-			clearPendingImage();
+			resetComposerSession();
 			isDragOver = false;
 			dragCounter = 0;
 			dismissedMentionStart = null;
 			mentionActiveIndex = 0;
-			if (isRecordingVoice) {
-				isRecordingVoice = false;
-			}
 			clearIdleTimer();
 			emitTyping(conversationId, false);
 		}
@@ -276,8 +296,12 @@
 	// Focus composer input when entering reply mode
 	$effect(() => {
 		const nextReplyId = replyTo?.id ?? null;
+		if (needsChoice) cancelImageAttempt();
 		if (nextReplyId && nextReplyId !== prevReplyId && !disabled) {
-			void tick().then(() => inputEl?.focus());
+			const session = composerSession;
+			void tick().then(() => {
+				if (session === composerSession && !disabled && nextReplyId === replyTo?.id) inputEl?.focus();
+			});
 		}
 		prevReplyId = nextReplyId;
 	});
@@ -395,7 +419,8 @@
 
 		if (event.key === 'Escape' && replyTo && !event.isComposing) {
 			event.preventDefault();
-			onCancelReply();
+			event.stopPropagation();
+			removeReply();
 			return;
 		}
 
@@ -632,11 +657,10 @@
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (disabled || sending) return;
+		if (!canSend) return;
 
 		const trimmed = text.trim();
 		const staged = pendingImage;
-		if (!trimmed && !staged) return;
 
 		uploadError = null;
 		clearIdleTimer();
@@ -646,7 +670,6 @@
 			const room = conversationId;
 			const account = $auth.user?.did;
 			if (!account || account !== prevAccount || room !== prevConvoId) return;
-			const replyId = replyTo?.id;
 			const caption = text;
 			const description = staged.altText;
 			const attempt = Symbol();
@@ -668,7 +691,7 @@
 					pendingImage !== staged ||
 					text !== caption ||
 					staged.altText !== description ||
-					replyTo?.id !== replyId
+					replyTo
 				) return;
 
 				// No async gap between validating ownership, consuming the draft
@@ -680,7 +703,6 @@
 				hasRangeSelection = false;
 				dismissedMentionStart = null;
 				drafts.clearDraft(room);
-				if (replyTo) onCancelReply();
 				void tick().then(() => {
 					if (current()) syncTextareaHeight();
 				});
@@ -731,13 +753,15 @@
 		hasRangeSelection = false;
 		dismissedMentionStart = null;
 		drafts.clearDraft(conversationId);
+		const session = composerSession;
+		if (formEl?.contains(document.activeElement)) inputEl?.focus();
 		void tick().then(() => {
-			syncTextareaHeight();
-			inputEl?.focus();
+			if (session === composerSession) syncTextareaHeight();
 		});
 		// Dispatch without locking `sending`: `messages.send` inserts the optimistic bubble
 		// synchronously, serializes network sends per conversation, and marks failures inline.
 		void messages.send(conversationId, payload).catch((err) => {
+			if (session !== composerSession) return;
 			console.error('[catmos] Failed to send message:', err);
 			uploadError = err instanceof Error ? err.message : 'Could not send message.';
 		});
@@ -751,8 +775,9 @@
 	}
 
 	async function handleVoiceRecorded(payload: RecordedVoicePayload) {
+		if (!isRecordingVoice || disabled) return;
 		isRecordingVoice = false;
-		if (disabled) return;
+		const session = composerSession;
 		sending = true;
 		uploadError = null;
 		try {
@@ -763,13 +788,14 @@
 				payload.waveform,
 				payload.contentType
 			);
-			announce('Voice message sent');
+			if (session === composerSession) announce('Voice message sent');
 		} catch (err) {
+			if (session !== composerSession) return;
 			const msg = err instanceof Error ? err.message : 'Could not send voice message.';
 			uploadError = msg;
 			showToast({ message: msg, tone: 'error' });
 		} finally {
-			sending = false;
+			if (session === composerSession) sending = false;
 		}
 	}
 
@@ -782,7 +808,7 @@
 	onDestroy(() => {
 		clearIdleTimer();
 		emitTyping(prevConvoId ?? conversationId, false);
-		clearPendingImage();
+		resetComposerSession();
 		for (const url of Array.from(ownedObjectUrls)) {
 			URL.revokeObjectURL(url);
 		}
@@ -867,7 +893,7 @@
 		{:else}
 			<div class="composer-dock" class:has-top-strip={Boolean(replyTo || pendingImage)}>
 				{#if replyTo}
-					<ReplyPreview message={replyTo} onCancel={onCancelReply} />
+					<ReplyPreview message={replyTo} onCancel={needsChoice ? undefined : removeReply} />
 				{/if}
 
 				{#if pendingImage}
@@ -885,23 +911,37 @@
 								class="pending-alt-input"
 								bind:value={pendingImage.altText}
 								oninput={cancelImageAttempt}
+								aria-describedby={choiceHint}
 								placeholder="Add alt text (optional)"
 								{disabled}
 							/>
 						</div>
-						<button
-							type="button"
-							class="pending-remove-btn"
-							onclick={() => {
-								clearPendingImage();
-								inputEl?.focus();
-							}}
-							aria-label="Remove image"
-							title="Remove image"
-							{disabled}
-						>
-							<Icon name="x" size={16} />
-						</button>
+						{#if !needsChoice}
+							<button
+								type="button"
+								class="pending-remove-btn"
+								onclick={removePhoto}
+								aria-label="Remove image"
+								title="Remove image"
+								{disabled}
+							>
+								<Icon name="x" size={16} />
+							</button>
+						{/if}
+					</div>
+				{/if}
+
+				{#if needsChoice}
+					<div class="photo-choice">
+						<p id="composer-photo-choice" role="status">
+							Send a photo or a reply. Your caption stays either way.
+						</p>
+						<div class="choice-actions">
+							<button type="button" onclick={removePhoto}>Remove photo</button>
+							<button type="button" onclick={removeReply} aria-keyshortcuts="Escape">
+								Remove reply
+							</button>
+						</div>
 					</div>
 				{/if}
 
@@ -960,6 +1000,7 @@
 						rows="1"
 						disabled={disabled}
 						aria-disabled={disabled}
+						aria-describedby={choiceHint}
 						role="combobox"
 						aria-autocomplete="list"
 						aria-haspopup="listbox"
@@ -973,6 +1014,7 @@
 						class="composer-btn send-btn"
 						disabled={!canSend}
 						aria-label="Send message"
+						aria-describedby={choiceHint}
 						title="Send message"
 					>
 						<Icon name="send" size={17} />
@@ -1114,6 +1156,42 @@
 	}
 
 	/* Pre-send staged attachment preview strip (docked inside composer-dock) */
+	.photo-choice {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1) var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border-block-end: 1px solid var(--border);
+		font-size: var(--text-sm);
+	}
+
+	.photo-choice p {
+		flex: 1 1 16rem;
+		margin: 0;
+	}
+
+	.choice-actions {
+		display: flex;
+		flex: 1 1 auto;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+
+	.choice-actions button {
+		flex: 1 0 auto;
+		min-block-size: max(2.75rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		border: 1px solid var(--border-input);
+		border-radius: var(--radius-sm);
+		color: var(--text-primary);
+		background: var(--bg-input);
+	}
+
+	.choice-actions button:hover {
+		background: var(--bg-hover);
+	}
+
 	.pending-attachment {
 		display: flex;
 		align-items: center;
