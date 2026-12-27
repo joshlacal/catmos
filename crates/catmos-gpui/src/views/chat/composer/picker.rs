@@ -224,10 +224,16 @@ impl ComposerView {
         let Some(tile) = self.picker.as_ref().and_then(|p| p.tiles.get(index)) else {
             return;
         };
+        let source = tile.photo.source.clone();
         let description = tile.photo.description.clone();
         let filename = format!("{}.png", tile.photo.name.trim_matches(':'));
         match self.stage_image_bytes(tile.photo.data.clone(), filename, window, cx) {
-            Ok(()) => self.set_alt_text(&description, window, cx),
+            Ok(()) => {
+                if let Some(image) = &mut self.staged_image {
+                    image.bluemoji_source = Some(source);
+                }
+                self.set_alt_text(&description, window, cx);
+            }
             Err(err) => {
                 self.error = Some(err);
                 cx.notify();
@@ -483,6 +489,102 @@ impl ComposerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn duplicate_alias_keeps_the_selected_source_in_local_review(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_tmp, stores) = super::super::tests::composer_fixture(cx);
+        cx.update(|cx| cx.set_global(DemoMode(true)));
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.simulate_resize(gpui::size(px(320.), px(520.)));
+        let first = "did:plc:wwwwwwwwwwwwwwwwwwwwwwwa";
+        let second = "did:plc:wwwwwwwwwwwwwwwwwwwwwwwb";
+        let selected = include_bytes!("../../../../assets/icons/128x128.png").to_vec();
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.set_text("Caption", window, cx);
+                view.toggle_picker(window, cx);
+                let picker = view.picker.as_mut().unwrap();
+                for (source, data) in [
+                    (first, super::super::tests::sample_png()),
+                    (second, selected.clone()),
+                ] {
+                    let image =
+                        bgra_frame_to_render_image(decode_image_to_bgra(&data).unwrap()).unwrap();
+                    picker.tiles.push(ResultTile {
+                        photo: catalog::Photo {
+                            source: source.into(),
+                            name: ":bird:".into(),
+                            description: "Blue bird".into(),
+                            data,
+                        },
+                        image,
+                    });
+                }
+            });
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes("down enter");
+        for step in ["review", "undo", "return"] {
+            match step {
+                "undo" => {
+                    visual.simulate_keystrokes("escape");
+                    visual.refresh().unwrap();
+                    assert!(visual.debug_bounds("composer-bluemoji-source").is_none());
+                    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                        "cmd-z"
+                    } else {
+                        "ctrl-z"
+                    });
+                }
+                "return" => {
+                    for cid in ["c2", "c1"] {
+                        visual.update(|_, cx| {
+                            stores
+                                .conversations
+                                .update(cx, |store, cx| store.select(Some(cid.into()), cx))
+                        });
+                        visual.run_until_parked();
+                        if cid == "c2" {
+                            visual.refresh().unwrap();
+                            assert!(visual.debug_bounds("composer-bluemoji-source").is_none());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            visual.refresh().unwrap();
+            let panel = visual.debug_bounds("composer-staged-image").unwrap();
+            let source = visual
+                .debug_bounds("composer-bluemoji-source")
+                .expect("source in review");
+            assert!(source.right() <= panel.right() && source.bottom() <= panel.bottom());
+            visual.update(|_, cx| {
+                let view = composer.read(cx);
+                let staged = view.staged_image().unwrap();
+                assert_eq!(staged.bluemoji_source.as_deref(), Some(second));
+                assert_eq!(staged.file_name, "bird.png");
+                assert_eq!(staged.prepared.data, selected);
+                assert_eq!(view.alt_text(cx), "Blue bird");
+                assert_eq!(view.text(cx), "Caption");
+                assert_eq!(
+                    stores.prefs.read(cx).draft_for("c1").as_deref(),
+                    Some("Caption")
+                );
+            });
+        }
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.stage_image_bytes(selected, "bird.png".into(), window, cx)
+                    .unwrap();
+            })
+        });
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("composer-bluemoji-source").is_none());
+    }
+
     #[cfg(debug_assertions)]
     #[gpui::test]
     async fn picker_empty_retry_and_review_preserve_caption_at_narrow_width(

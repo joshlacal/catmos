@@ -22,7 +22,7 @@ const MAX_CANDIDATES: usize = 8;
 const PNG_END: &[u8] = b"\0\0\0\0IEND\xaeB`\x82";
 
 pub(super) struct Photo {
-    // Shown only in the picker. Never attach the source to the private image.
+    // Local picker and draft review only. Never send the source with the private image.
     pub source: String,
     pub name: String,
     pub description: String,
