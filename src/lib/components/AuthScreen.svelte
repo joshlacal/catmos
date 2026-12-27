@@ -202,7 +202,7 @@
 						{:else if qrStart}
 							<QrCodeSvg value={qrStart.qrJson} size={204} label="Scan to sign in to Catbird Chat" />
 							<p class="waiting-text">
-								Open Catbird on a device you already use → Settings → Encrypted backup → Link a device, and scan this QR code.
+								Open Catbird on a device you already use → Settings → Devices → Approve another device, and scan this QR code.
 							</p>
 							<button
 								type="button"

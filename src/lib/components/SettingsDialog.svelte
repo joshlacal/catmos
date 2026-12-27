@@ -27,10 +27,12 @@
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
+	import { plainBackupMessage } from '#lib/backup-actions.ts';
+	import type { SettingsTab } from '#lib/stores/ui.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
-
-	type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
+	import BackupSettingsTab from './settings/BackupSettingsTab.svelte';
+	import DevicesSettingsTab from './settings/DevicesSettingsTab.svelte';
 
 	let {
 		open = false,
@@ -119,7 +121,9 @@
 	const tabs: ReadonlyArray<{ id: SettingsTab; label: string; icon: IconName }> = [
 		{ id: 'appearance', label: 'Appearance', icon: 'contrast' },
 		{ id: 'notifications', label: 'Notifications', icon: 'bell' },
-		{ id: 'account', label: 'Account & security', icon: 'shield' },
+		{ id: 'backup', label: 'Backup', icon: 'lock' },
+		{ id: 'devices', label: 'Devices', icon: 'link' },
+		{ id: 'account', label: 'Account', icon: 'user' },
 		{ id: 'shortcuts', label: 'Shortcuts', icon: 'keyboard' }
 	];
 
@@ -150,6 +154,12 @@
 				closeWithReset(dialogEl);
 			}
 		}
+	});
+
+	$effect(() => {
+		if (!open || !dialogEl) return;
+		const tabEl = dialogEl.querySelector<HTMLButtonElement>(`#settings-tab-${activeTab}`);
+		tabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 	});
 
 	$effect(() => {
@@ -323,8 +333,7 @@
 			showToast({ message: 'Encrypted account data deleted', tone: 'info' });
 		} catch (err) {
 			resetting = false;
-			resetError =
-				err instanceof Error ? err.message : 'Could not delete encrypted account data.';
+			resetError = plainBackupMessage(err, 'Could not delete encrypted account data.');
 		}
 	}
 </script>
@@ -533,6 +542,10 @@
 						/>
 					</div>
 				</div>
+			{:else if activeTab === 'backup'}
+				<BackupSettingsTab />
+			{:else if activeTab === 'devices'}
+				<DevicesSettingsTab />
 			{:else if activeTab === 'account'}
 				<div class="panel-stack">
 					<div class="account-summary">
@@ -546,59 +559,6 @@
 						<div class="account-summary-info">
 							<span class="account-summary-name">{userDisplayName}</span>
 							<span class="account-summary-handle">{userHandle}</span>
-						</div>
-					</div>
-
-					<dl class="account-meta-list">
-						<div class="meta-row">
-							<dt>DID</dt>
-							<dd class="did-row">
-								<code class="mono did-value">{accountDid || 'Not signed in'}</code>
-								{#if accountDid}
-									<button
-										type="button"
-										class="catmos-btn-ghost copy-btn"
-										onclick={handleCopyDid}
-									>
-										<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
-										<span>{copiedDid ? 'Copied' : 'Copy'}</span>
-									</button>
-								{/if}
-							</dd>
-						</div>
-
-						<div class="meta-row">
-							<dt>Runtime</dt>
-							<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
-						</div>
-
-						<div class="meta-row">
-							<dt>Encryption</dt>
-							<dd class="encryption-row">
-								<span class="shield-wrap" aria-hidden="true">
-									<Icon name="shield-filled" size={15} />
-								</span>
-								<span>End-to-end encrypted with MLS</span>
-							</dd>
-						</div>
-					</dl>
-
-					<div class="labyrinth-section">
-						<div class="danger-text-block">
-							<span class="setting-title">Encrypted backup</span>
-							<span class="setting-desc">
-								Back up history, link devices, and manage passkeys or recovery codes.
-							</span>
-						</div>
-						<div class="account-actions">
-							<a
-								href="/settings/backup"
-								class="catmos-btn-secondary"
-								onclick={() => onClose()}
-							>
-								<Icon name="shield-filled" size={15} />
-								<span>Backup and devices</span>
-							</a>
 						</div>
 					</div>
 
@@ -692,6 +652,46 @@
 							</button>
 						</div>
 					</div>
+
+					<details class="technical-details">
+						<summary class="technical-summary">
+							<Icon name="chevron-right" size={15} class="details-chevron" />
+							<span>Technical details</span>
+						</summary>
+						<dl class="account-meta-list technical-body">
+							<div class="meta-row">
+								<dt>DID</dt>
+								<dd class="did-row">
+									<code class="mono did-value">{accountDid || 'Not signed in'}</code>
+									{#if accountDid}
+										<button
+											type="button"
+											class="catmos-btn-ghost copy-btn"
+											onclick={handleCopyDid}
+										>
+											<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
+											<span>{copiedDid ? 'Copied' : 'Copy'}</span>
+										</button>
+									{/if}
+								</dd>
+							</div>
+
+							<div class="meta-row">
+								<dt>Runtime</dt>
+								<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
+							</div>
+
+							<div class="meta-row">
+								<dt>Encryption</dt>
+								<dd class="encryption-row">
+									<span class="shield-wrap" aria-hidden="true">
+										<Icon name="shield-filled" size={15} />
+									</span>
+									<span>End-to-end encrypted with MLS</span>
+								</dd>
+							</div>
+						</dl>
+					</details>
 				</div>
 			{:else if activeTab === 'shortcuts'}
 				<div class="panel-stack">
@@ -1196,6 +1196,49 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
+	}
+
+	.technical-details {
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+	}
+
+	.technical-summary {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-block-size: max(2rem, var(--touch-min));
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-secondary);
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.technical-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.technical-summary :global(.details-chevron) {
+		color: var(--text-muted);
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.technical-details[open] > .technical-summary :global(.details-chevron) {
+		transform: rotate(90deg);
+	}
+
+	.technical-body {
+		padding-block-start: var(--space-3);
+		margin-block-start: var(--space-2);
+		border-block-start: 1px solid var(--border);
+	}
+
+	.technical-body .meta-row:last-child {
+		padding-block-end: 0;
+		border-block-end: none;
 	}
 
 	.shortcuts-list {

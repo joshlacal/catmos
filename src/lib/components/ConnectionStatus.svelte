@@ -67,7 +67,7 @@
 				resetUi();
 				break;
 			case 'rebind':
-				openSettings('account');
+				openSettings('devices');
 				break;
 			case 'access-ended':
 				await conversations.load();

@@ -20,8 +20,8 @@
 	import Icon from './Icon.svelte';
 	import BrandMark from './BrandMark.svelte';
 	import ConversationRow from './ConversationRow.svelte';
+	import type { SettingsTab } from '#lib/stores/ui.ts';
 
-	type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
 	type ConvoFilter = 'all' | 'unread' | 'direct' | 'groups' | 'requests';
 
 	let {
@@ -516,7 +516,13 @@
 			<div class="sidebar-state">
 				<p class="state-title">No conversations yet</p>
 				<p class="state-desc">Start a chat with someone you follow on Bluesky.</p>
-				<a href="/settings/backup" class="state-secondary-link">Backup and restore</a>
+				<button
+					type="button"
+					class="state-secondary-link"
+					onclick={() => onOpenSettings('backup')}
+				>
+					Backup and restore
+				</button>
 			</div>
 		{:else if hasActiveFilters}
 			<div class="sidebar-state">
@@ -561,14 +567,15 @@
 		</button>
 
 		<div class="footer-actions">
-			<a
-				href="/settings/backup"
+			<button
+				type="button"
 				class="icon-btn"
+				onclick={() => onOpenSettings('backup')}
 				title="Backup and security"
 				aria-label="Backup and security"
 			>
 				<Icon name="shield" size={18} />
-			</a>
+			</button>
 			<button
 				type="button"
 				class="icon-btn"

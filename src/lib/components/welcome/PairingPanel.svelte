@@ -134,12 +134,12 @@
 				{#if copied}<p class="wl-note">{copied}</p>{/if}
 			</div>
 			<p class="wl-lede">
-				Scan this QR code from Settings → Encrypted backup → Link a device on a device you already
+				Scan this QR code from Settings → Devices → Approve another device on a device you already
 				use, or enter the 6-digit code above. This screen finishes automatically once approved.
 			</p>
 		{:else}
 			<p class="wl-lede">
-				On your other device open Settings → Encrypted backup → Link a device and enter this code.
+				On your other device open Settings → Devices → Approve another device and enter this code.
 			</p>
 		{/if}
 		<div class="wl-actions">

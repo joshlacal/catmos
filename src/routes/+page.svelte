@@ -439,9 +439,9 @@
 	}
 
 	async function handleResetLocalStorage() {
-		await auth.logout();
+		const did = stripDidFragment($auth.user?.did) || undefined;
+		await auth.deleteAccountData(did);
 		resetUi();
-		window.location.reload();
 	}
 
 	function handleSignOutDialogClose() {

@@ -119,8 +119,9 @@ export function plainBackupMessage(err: unknown, fallback = GENERIC_FAILURE): st
 		return 'Catbird Chat needs one more permission from Bluesky. Sign in again to grant it.';
 	}
 	return text
-		.replace(/\bLabyrinth\b/g, 'encrypted backup')
-		.replace(/\bPartridge\b/g, 'encrypted backup')
+		.replace(/\bATProto\s+Spaces\b/gi, 'encrypted storage')
+		.replace(/\bLabyrinth\b/gi, 'encrypted backup')
+		.replace(/\bPartridge\b/gi, 'encrypted backup')
 		.replace(/\bPRF\b/g, 'passkey');
 }
 

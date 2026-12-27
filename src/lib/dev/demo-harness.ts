@@ -527,6 +527,24 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 			return { active: true, scenario };
 		}
 
+		case 'settings-backup': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('backup');
+			return { active: true, scenario };
+		}
+
+		case 'settings-devices': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('devices');
+			return { active: true, scenario };
+		}
+
+		case 'settings-account': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('account');
+			return { active: true, scenario };
+		}
+
 		case 'reconnecting': {
 			await seedAuthenticatedWorkspace({
 				selectedConvoId: DEMO_CONVO_IDS.eng,

@@ -14,6 +14,8 @@
 		revokeRegisteredLabyrinthDeviceLive
 	} from '#lib/wasm.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
+	import { openSettings } from '#lib/stores/ui.ts';
+	import { plainBackupMessage } from '#lib/backup-actions.ts';
 	import type { LabyrinthDeviceEntryView } from '#lib/labyrinth-ui.ts';
 	import Icon from './Icon.svelte';
 
@@ -49,7 +51,7 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : String(err);
+			actionError = plainBackupMessage(err);
 		} finally {
 			busyDeviceId = null;
 		}
@@ -65,7 +67,7 @@
 			void securityAlerts.refreshDevicesAndWitness(did);
 			showToast({ message: `Approved ${device.deviceName}.`, tone: 'success' });
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : String(err);
+			actionError = plainBackupMessage(err);
 		} finally {
 			busyDeviceId = null;
 		}
@@ -94,9 +96,13 @@
 						Review each device below. Revoke any device you don't recognize immediately.
 					</p>
 				</div>
-				<a class="catmos-btn-secondary security-manage-link" href="/settings/backup">
+				<button
+					type="button"
+					class="catmos-btn-secondary security-manage-link"
+					onclick={() => openSettings('devices')}
+				>
 					Manage devices
-				</a>
+				</button>
 			</div>
 
 			<ul class="security-device-list" role="list">
@@ -157,9 +163,13 @@
 						Verify your devices and PDS integrity in Backup settings.
 					</p>
 				</div>
-				<a class="catmos-btn-secondary security-manage-link" href="/settings/backup">
+				<button
+					type="button"
+					class="catmos-btn-secondary security-manage-link"
+					onclick={() => openSettings('backup')}
+				>
 					Review
-				</a>
+				</button>
 			</div>
 		{/if}
 
