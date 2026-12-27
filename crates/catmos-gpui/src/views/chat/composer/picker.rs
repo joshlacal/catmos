@@ -109,8 +109,7 @@ impl ComposerView {
         if self.is_disabled(cx)
             || self.staged_image.is_some()
             || self.sending
-            || self.voice_encoding
-            || self.voice_recorder.is_some()
+            || self.voice_active()
             || self.attachment_account.is_none()
         {
             return;

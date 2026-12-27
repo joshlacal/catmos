@@ -296,6 +296,12 @@ pub fn open_main_window(
                                 view.preview_image_failure(window, cx);
                             }
                         });
+                    } else if let Ok(mode @ ("preparing" | "sending")) =
+                        std::env::var("CATMOS_GPUI_DEMO_VOICE").as_deref()
+                    {
+                        ws.composer().update(cx, |view, cx| {
+                            view.preview_voice(mode == "sending", window, cx)
+                        });
                     }
                 });
             }
