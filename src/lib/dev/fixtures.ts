@@ -1342,9 +1342,6 @@ export function createDemoWorkerFactory(
 			return bytes;
 		},
 
-		prepareVoice: async () => ({}),
-		decodeOpus: async (opusData: Uint8Array) => opusData,
-
 		sendReaction: async (
 			conversationId: string,
 			messageId: string,

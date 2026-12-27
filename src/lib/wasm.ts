@@ -2266,22 +2266,6 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 // Voice Messages
 // ---------------------------------------------------------------------------
 
-export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: number): Promise<any> {
-	if (isTauri) {
-		return tauriInvoke('prepare_voice_message', { pcmPath, sampleRate });
-	}
-	const w = getWorker();
-	return w.prepareVoice(pcmPath, sampleRate);
-}
-
-export async function catbird_mls_decode_opus(opusData: Uint8Array): Promise<Uint8Array> {
-	if (isTauri) {
-		return tauriInvoke('decode_opus_to_pcm', { opusData: Array.from(opusData) });
-	}
-	const w = getWorker();
-	return w.decodeOpus(opusData) as Promise<Uint8Array>;
-}
-
 export async function sendVoice(
 	conversationId: string,
 	audioData: Uint8Array,
@@ -3942,7 +3926,7 @@ export async function getReadState(
 	conversationId: string
 ): Promise<ReadStateView | null> {
 	if (isTauri) {
-		return tauriInvoke('get_read_state', { did, conversationId });
+		return tauriInvoke('labyrinth_get_read_state', { did, conversationId });
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.getReadState(conversationId)) as ReadStateView | null;
@@ -3954,7 +3938,7 @@ export async function advanceReadState(
 	candidateSeq: number
 ): Promise<ReadStateView> {
 	if (isTauri) {
-		return tauriInvoke('advance_read_state', { did, conversationId, candidateSeq });
+		return tauriInvoke('labyrinth_advance_read_state', { did, conversationId, candidateSeq });
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.advanceReadState(conversationId, candidateSeq)) as ReadStateView;
@@ -3962,7 +3946,7 @@ export async function advanceReadState(
 
 export async function listReadStates(did: string): Promise<ReadStateView[]> {
 	if (isTauri) {
-		return tauriInvoke('list_read_states', { did });
+		return tauriInvoke('labyrinth_list_read_states', { did });
 	}
 	const w = await ensureUnifiedBrowserClientOpen(did);
 	return (await w.listReadStates()) as ReadStateView[];

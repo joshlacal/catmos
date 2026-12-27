@@ -1605,10 +1605,6 @@ const api = {
 	},
 
 	// Voice messages
-	prepareVoice: async (pcmPath: string, sampleRate: number) =>
-		plain(await (wasm as any).catbird_mls_prepare_voice(pcmPath, sampleRate)),
-	decodeOpus: async (opusData: Uint8Array) =>
-		await (wasm as any).catbird_mls_decode_opus(opusData),
 	sendVoice: async (
 		convoId: string,
 		audioData: Uint8Array,
