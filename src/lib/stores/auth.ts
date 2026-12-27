@@ -140,6 +140,7 @@ function createAuthStore() {
 
 	let unlistenOAuth: (() => void) | null = null;
 	let unlistenOAuthError: (() => void) | null = null;
+	let inFlightRestore: Promise<void> | null = null;
 
 	function cleanupOAuthListeners() {
 		if (unlistenOAuth) {
@@ -234,6 +235,7 @@ function createAuthStore() {
 			} finally {
 				resetClientStores(prevDid);
 				set(initialState);
+				authRestoreSettled.set(true);
 			}
 		},
 		async deleteAccountData(did?: string) {
@@ -243,33 +245,45 @@ function createAuthStore() {
 			await api.deleteAccountData(did);
 			resetClientStores(prevDid);
 			set(initialState);
+			authRestoreSettled.set(true);
 		},
-		async tryRestore() {
-			update((s) => ({ ...s, loading: true, error: null }));
-			try {
-				const user = await api.tryRestoreSession();
-				if (user) {
-					await fetchOwnProfile(user);
-					syncUserScope(user);
-					set({ user, loading: false, error: null, waitingForOAuth: false });
-					startChatEnrollment(user);
-				} else {
-					syncUserScope(null);
-					set({ ...initialState, loading: false });
-				}
-			} catch (e) {
-				// A transient restore failure must be visible and retryable. The
-				// desktop backend intentionally keeps the keychained session so a
-				// retry can resume the existing encrypted transcript.
-				set({
-					user: null,
-					loading: false,
-					error: e instanceof Error ? e.message : String(e),
-					waitingForOAuth: false
-				});
-			} finally {
-				authRestoreSettled.set(true);
+		tryRestore(): Promise<void> {
+			if (inFlightRestore) {
+				return inFlightRestore;
 			}
+			const run = (async () => {
+				update((s) => ({ ...s, loading: true, error: null }));
+				try {
+					const user = await api.tryRestoreSession();
+					if (user) {
+						await fetchOwnProfile(user);
+						syncUserScope(user);
+						set({ user, loading: false, error: null, waitingForOAuth: false });
+						startChatEnrollment(user);
+					} else {
+						syncUserScope(null);
+						set({ ...initialState, loading: false });
+					}
+				} catch (e) {
+					// A transient restore failure must be visible and retryable. The
+					// desktop backend intentionally keeps the keychained session so a
+					// retry can resume the existing encrypted transcript.
+					set({
+						user: null,
+						loading: false,
+						error: e instanceof Error ? e.message : String(e),
+						waitingForOAuth: false
+					});
+				} finally {
+					authRestoreSettled.set(true);
+				}
+			})().finally(() => {
+				if (inFlightRestore === run) {
+					inFlightRestore = null;
+				}
+			});
+			inFlightRestore = run;
+			return run;
 		},
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */
 		async upgradeScopes(
@@ -310,11 +324,14 @@ function createAuthStore() {
 				const message = e instanceof Error ? e.message : String(e);
 				set({ user: null, loading: false, error: message, waitingForOAuth: false });
 				throw e;
+			} finally {
+				authRestoreSettled.set(true);
 			}
 		},
 		setUser(user: AuthState) {
 			syncUserScope(user);
 			set({ user, loading: false, error: null, waitingForOAuth: false });
+			authRestoreSettled.set(true);
 		},
 		setError(error: string | null) {
 			update((s) => ({ ...s, error, loading: false, waitingForOAuth: false }));

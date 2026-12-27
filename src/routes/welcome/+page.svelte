@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { auth } from '#lib/stores/auth.ts';
+	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { chatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
 	import { ensureChatEnrolled, isTauri, readBrowserAuth, refreshChatEnrollment } from '#lib/wasm.ts';
 	import {
@@ -128,7 +128,7 @@
 	let guardTimer: ReturnType<typeof setTimeout> | undefined;
 	$effect(() => {
 		clearTimeout(guardTimer);
-		if (user || $auth.loading || $auth.waitingForOAuth) return;
+		if (user || $auth.loading || $auth.waitingForOAuth || !$authRestoreSettled) return;
 		const demo = import.meta.env.DEV && new URLSearchParams(location.search).has('demo');
 		const noSession = !isTauri && !readBrowserAuth()?.did;
 		guardTimer = setTimeout(

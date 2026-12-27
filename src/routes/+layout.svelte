@@ -7,7 +7,7 @@
 	import LiveAnnouncer from '#lib/components/LiveAnnouncer.svelte';
 	import TabBlockedMessage from '#lib/components/TabBlockedMessage.svelte';
 	import ToastHost from '#lib/components/ToastHost.svelte';
-	import { auth } from '#lib/stores/auth.ts';
+	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
@@ -173,8 +173,17 @@
 		}
 	}
 
+	function isOAuthCallbackPath(pathname: string): boolean {
+		return (
+			pathname === '/auth/callback' ||
+			pathname === '/auth/callback/' ||
+			pathname === '/oauth/permission-callback' ||
+			pathname === '/oauth/permission-callback/'
+		);
+	}
+
 	async function bootstrapTabSession() {
-		if (tabSessionBootstrapped) return;
+		if (tabSessionBootstrapped || get(authRestoreSettled)) return;
 		tabSessionBootstrapped = true;
 
 		try {
@@ -186,6 +195,14 @@
 			initError = err instanceof Error ? err.message : String(err);
 		}
 	}
+
+	$effect(() => {
+		const status = tabLockStatus;
+		const pathname = page.url.pathname;
+		if (demoActive || status !== 'granted' || isOAuthCallbackPath(pathname)) return;
+		if (tabSessionBootstrapped || $authRestoreSettled) return;
+		void bootstrapTabSession();
+	});
 
 	onMount(async () => {
 		applyPreferencesToDom();
@@ -246,33 +263,16 @@
 			}
 		}
 
-		// Capture pathname at mount before any callback route redirect occurs.
-		const pathname = window.location.pathname;
-		const mountedOnOAuthCallback =
-			pathname === '/auth/callback' ||
-			pathname === '/auth/callback/' ||
-			pathname === '/oauth/permission-callback' ||
-			pathname === '/oauth/permission-callback/';
-
 		// Gate 9: await exclusive navigator.locks mutex without lock stealing.
 		if (!isTauri) {
 			const { release, ready } = acquireTabLock((status) => {
 				tabLockStatus = status;
-				if (status === 'granted' && !mountedOnOAuthCallback) {
-					void bootstrapTabSession();
-				}
 			});
 			releaseTabLock = release;
 
-			const initialStatus = await ready;
-			if (initialStatus === 'granted' && !mountedOnOAuthCallback) {
-				await bootstrapTabSession();
-			}
+			await ready;
 		} else {
 			tabLockStatus = 'granted';
-			if (!mountedOnOAuthCallback) {
-				await bootstrapTabSession();
-			}
 		}
 	});
 
