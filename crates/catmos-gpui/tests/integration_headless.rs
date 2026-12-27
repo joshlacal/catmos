@@ -1325,3 +1325,55 @@ async fn image_description_survives_missing_image_and_ignores_blank_text(cx: &mu
     );
     assert!(cx.debug_bounds("chat-find-no-results").is_some());
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn offline_enter_preserves_draft_reply_and_photo(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 720.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let room = "demo-lounge";
+    cx.update(|window, cx| {
+        let messages = AppStores::global(cx).messages.clone();
+        let target = messages.read(cx).messages_for(room)[0].clone();
+        messages.update(cx, |m, cx| m.set_reply_target(room.into(), target, cx));
+        composer.update(cx, |view, cx| view.focus_input(window, cx));
+    });
+    cx.simulate_input("Meet at 5?");
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("composer-offline").is_some());
+    cx.update(|window, cx| {
+        composer.update(cx, |view, cx| view.send_current(window, cx));
+        let stores = AppStores::global(cx);
+        assert_eq!(composer.read(cx).text(cx), "Meet at 5?");
+        assert_eq!(
+            stores.prefs.read(cx).draft_for(room).as_deref(),
+            Some("Meet at 5?")
+        );
+        assert!(stores.messages.read(cx).reply_target(room).is_some());
+        composer.update(cx, |view, cx| {
+            view.stage_image_bytes(
+                include_bytes!("../assets/demo/walks.webp").to_vec(),
+                "walks.webp".into(),
+                window,
+                cx,
+            )
+            .unwrap();
+            view.set_alt_text("Snowy park", window, cx);
+            view.focus_input(window, cx);
+        });
+    });
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    cx.update(|window, cx| {
+        let view = composer.read(cx);
+        assert!(view.is_input_focused(window, cx));
+        assert!(view.staged_image().is_some());
+        assert_eq!(view.alt_text(cx), "Snowy park");
+        assert_eq!(view.text(cx), "Meet at 5?");
+        assert!(view.error().is_none());
+    });
+}
