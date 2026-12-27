@@ -56,6 +56,8 @@ pub struct StagedImage {
     pub prepared: PreparedImage,
     pub render_image: Arc<RenderImage>,
     pub file_name: String,
+    // Local review only. Never include the source in PreparedImage or alt text.
+    bluemoji_source: Option<String>,
 }
 
 // Keep unsent photos local to this composer. Never write the image or its
@@ -998,6 +1000,7 @@ impl ComposerView {
             prepared,
             render_image,
             file_name,
+            bluemoji_source: None,
         }) {
             let _ = window.drop_image(prev.render_image);
         }
@@ -1908,21 +1911,11 @@ impl Render for ComposerView {
                 .focus_handle(cx)
                 .is_focused(window);
 
-            root = root.child(
-                div()
-                    .id("composer-staged-image")
-                    .debug_selector(|| "composer-staged-image".into())
-                    .mx_4()
+            let image_row = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(theme.space_3())
-                    .p(theme.space_3())
-                    .rounded_xl()
-                    .bg(pill_bg)
-                    .border_1()
-                    .border_color(hairline)
-                    .shadow(theme.floating_shadow())
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2030,7 +2023,36 @@ impl Render for ComposerView {
                                     .text_color(c.text_secondary)
                                     .child("Esc"),
                             ),
-                    ),
+                    );
+            root = root.child(
+                div()
+                    .id("composer-staged-image")
+                    .debug_selector(|| "composer-staged-image".into())
+                    .mx_4()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2())
+                    .p(theme.space_3())
+                    .rounded_xl()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
+                    .child(image_row)
+                    .when_some(staged.bluemoji_source.as_ref(), |panel, source| {
+                        let label = format!("Source · {source}");
+                        panel.child(
+                            div()
+                                .id("composer-bluemoji-source")
+                                .debug_selector(|| "composer-bluemoji-source".into())
+                                .role(gpui::Role::Label)
+                                .aria_label(label.clone())
+                                .min_w_0()
+                                .text_size(theme.font_size_caption())
+                                .text_color(c.text_secondary)
+                                .child(label),
+                        )
+                    }),
             );
         }
 
@@ -2465,7 +2487,7 @@ mod tests {
         }
     }
 
-    fn sample_png() -> Vec<u8> {
+    pub(super) fn sample_png() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 120, 220, 255]));
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png)
