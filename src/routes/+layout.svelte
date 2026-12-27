@@ -6,6 +6,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import LiveAnnouncer from '#lib/components/LiveAnnouncer.svelte';
 	import TabBlockedMessage from '#lib/components/TabBlockedMessage.svelte';
+	import TabPausedBanner from '#lib/components/TabPausedBanner.svelte';
 	import ToastHost from '#lib/components/ToastHost.svelte';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -13,7 +14,12 @@
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 	import { applyPreferencesToDom, preferences } from '#lib/stores/preferences.ts';
-	import { acquireTabLock, type TabLockStatus } from '#lib/stores/tab-lock.ts';
+	import {
+		acquireTabLock,
+		type TabLockController,
+		type TabLockStatus
+	} from '#lib/stores/tab-lock.ts';
+	import { isLockFreeUtilityRoute, isOAuthCallbackRoute } from '#lib/tab-lock.ts';
 	import {
 		closeCommandPalette,
 		openCommandPalette,
@@ -31,11 +37,17 @@
 	let { children } = $props();
 
 	let tabLockStatus = $state<TabLockStatus>('acquiring');
+	let takingOverTab = $state(false);
+	let takeoverError = $state<string | null>(null);
+	let resumingTab = $state(false);
+	let resumeError = $state<string | null>(null);
 	let initError = $state<string | null>(null);
 	let resettingStorage = $state(false);
 	let resetError = $state<string | null>(null);
 
-	let releaseTabLock: (() => void) | undefined = undefined;
+	let tabLockController: TabLockController | undefined = undefined;
+	let takeoverTimeout: ReturnType<typeof setTimeout> | undefined = undefined;
+	let resumeTimeout: ReturnType<typeof setTimeout> | undefined = undefined;
 	let tabSessionBootstrapped = false;
 	let demoActive = false;
 	let disposed = false;
@@ -52,6 +64,9 @@
 	};
 
 	const isSettingsRoute = $derived(page.url.pathname.startsWith('/settings/'));
+	const isLockFreeRoute = $derived(
+		isLockFreeUtilityRoute(page.url.pathname, Boolean($auth.user))
+	);
 
 	const isApple =
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -173,6 +188,57 @@
 		}
 	}
 
+	function clearHandoffTimers() {
+		if (takeoverTimeout !== undefined) {
+			clearTimeout(takeoverTimeout);
+			takeoverTimeout = undefined;
+		}
+		if (resumeTimeout !== undefined) {
+			clearTimeout(resumeTimeout);
+			resumeTimeout = undefined;
+		}
+	}
+
+	function handleRequestTakeover() {
+		if (takingOverTab) return;
+		takingOverTab = true;
+		takeoverError = null;
+		clearHandoffTimers();
+		if (demoActive) {
+			tabLockStatus = 'granted';
+			takingOverTab = false;
+			return;
+		}
+		tabLockController?.requestTakeover();
+		takeoverTimeout = setTimeout(() => {
+			if (!disposed && tabLockStatus !== 'granted') {
+				takingOverTab = false;
+				takeoverError =
+					'The other tab did not respond yet. Close the other Catbird Chat tab or try again.';
+			}
+		}, 5_000);
+	}
+
+	function handleResumeTab() {
+		if (resumingTab) return;
+		resumingTab = true;
+		resumeError = null;
+		clearHandoffTimers();
+		if (demoActive) {
+			tabLockStatus = 'granted';
+			resumingTab = false;
+			return;
+		}
+		void tabLockController?.resume();
+		resumeTimeout = setTimeout(() => {
+			if (!disposed && tabLockStatus !== 'granted') {
+				resumingTab = false;
+				resumeError =
+					'Could not reclaim the session yet. Close the other Catbird Chat tab or try again.';
+			}
+		}, 5_000);
+	}
+
 	async function bootstrapTabSession() {
 		if (tabSessionBootstrapped) return;
 		tabSessionBootstrapped = true;
@@ -238,6 +304,10 @@
 						tabLockStatus = 'blocked';
 						return;
 					}
+					if (demo.overrideTabLock === 'paused') {
+						tabLockStatus = 'paused';
+						return;
+					}
 					tabLockStatus = 'granted';
 					return;
 				}
@@ -246,31 +316,44 @@
 			}
 		}
 
-		// Capture pathname at mount before any callback route redirect occurs.
-		const pathname = window.location.pathname;
-		const mountedOnOAuthCallback =
-			pathname === '/auth/callback' ||
-			pathname === '/auth/callback/' ||
-			pathname === '/oauth/permission-callback' ||
-			pathname === '/oauth/permission-callback/';
-
-		// Gate 9: await exclusive navigator.locks mutex without lock stealing.
+		// Gate 9: await exclusive navigator.locks mutex without lock stealing,
+		// with cooperative BroadcastChannel hand-off and lock-free utility routes.
 		if (!isTauri) {
-			const { release, ready } = acquireTabLock((status) => {
-				tabLockStatus = status;
-				if (status === 'granted' && !mountedOnOAuthCallback) {
-					void bootstrapTabSession();
+			const controller = acquireTabLock(
+				(status) => {
+					tabLockStatus = status;
+					if (status === 'granted') {
+						clearHandoffTimers();
+						takingOverTab = false;
+						takeoverError = null;
+						resumingTab = false;
+						resumeError = null;
+						if (!isOAuthCallbackRoute(window.location.pathname)) {
+							void bootstrapTabSession();
+						}
+					} else if (status === 'paused') {
+						clearHandoffTimers();
+						takingOverTab = false;
+						resumingTab = false;
+					}
+				},
+				'session',
+				{
+					onYield: async () => {
+						tabSessionBootstrapped = false;
+						await api.suspendWorkerForTabHandoff();
+					}
 				}
-			});
-			releaseTabLock = release;
+			);
+			tabLockController = controller;
 
-			const initialStatus = await ready;
-			if (initialStatus === 'granted' && !mountedOnOAuthCallback) {
+			const initialStatus = await controller.ready;
+			if (initialStatus === 'granted' && !isOAuthCallbackRoute(window.location.pathname)) {
 				await bootstrapTabSession();
 			}
 		} else {
 			tabLockStatus = 'granted';
-			if (!mountedOnOAuthCallback) {
+			if (!isOAuthCallbackRoute(window.location.pathname)) {
 				await bootstrapTabSession();
 			}
 		}
@@ -278,6 +361,7 @@
 
 	onDestroy(() => {
 		disposed = true;
+		clearHandoffTimers();
 		unlistenInviteChanges?.();
 		unlistenTauriChanges?.();
 		if (typeof window !== 'undefined') {
@@ -287,8 +371,8 @@
 		if (typeof document !== 'undefined') {
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
 		}
-		releaseTabLock?.();
-		releaseTabLock = undefined;
+		tabLockController?.release();
+		tabLockController = undefined;
 	});
 	function handleSkipLinkClick(event: MouseEvent) {
 		if (typeof document === 'undefined') return;
@@ -328,9 +412,19 @@
 			</button>
 		</section>
 	</main>
-{:else if tabLockStatus === 'blocked'}
-	<TabBlockedMessage />
-{:else if tabLockStatus === 'acquiring'}
+{:else if !isLockFreeRoute && tabLockStatus === 'blocked'}
+	<TabBlockedMessage
+		onTakeover={handleRequestTakeover}
+		takingOver={takingOverTab}
+		{takeoverError}
+	/>
+{:else if !isLockFreeRoute && tabLockStatus === 'paused'}
+	<TabPausedBanner
+		onResume={handleResumeTab}
+		resuming={resumingTab}
+		{resumeError}
+	/>
+{:else if !isLockFreeRoute && tabLockStatus === 'acquiring'}
 	<main id="main-thread" tabindex="-1" class="status-shell">
 		<div class="acquiring-state" role="status" aria-live="polite">
 			<progress class="catmos-progress acquiring-progress" aria-label="Preparing secure storage"></progress>

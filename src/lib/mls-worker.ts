@@ -2159,6 +2159,16 @@ const api = {
 				unifiedClient = null;
 			}
 			unifiedDeviceId = null;
+			const staticClient = wasm.WasmMlsClient as unknown as {
+				releaseOpfsLock?: () => void;
+			};
+			if (typeof staticClient?.releaseOpfsLock === 'function') {
+				try {
+					staticClient.releaseOpfsLock();
+				} catch {
+					// Ignore release warning if OPFS was never initialized or already released
+				}
+			}
 		})
 };
 

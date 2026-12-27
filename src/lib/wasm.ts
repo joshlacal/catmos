@@ -221,6 +221,36 @@ async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
 }
 
 /**
+ * Cleanly suspend this tab's Dedicated Worker during cooperative tab hand-off:
+ * abort in-flight enrollment, close the unified MLS client (releasing the OPFS
+ * Web Lock), terminate the Worker instance, and mark OAuth for re-restore if
+ * this tab later resumes.
+ */
+export async function suspendWorkerForTabHandoff(): Promise<void> {
+	if (isTauri) return;
+	if (_replenishInterval) {
+		clearInterval(_replenishInterval);
+		_replenishInterval = null;
+	}
+	_replenishGate.reset();
+	resetChatEnrollment();
+	await unsubscribeAllEvents().catch(() => {});
+
+	const w = _worker;
+	try {
+		if (w && typeof w.closeUnifiedClient === 'function') {
+			await withBoundedTimeout(
+				w.closeUnifiedClient().catch(() => undefined),
+				1_500
+			);
+		}
+	} finally {
+		terminateWorkerInstance();
+		_restoreAuthOnNextOpen = true;
+	}
+}
+
+/**
  * A Rust panic leaves the wasm instance poisoned (`unreachable` on every later call), so
  * retrying on it can never succeed. Drop the worker; the next call gets a fresh instance.
  * Returns true when `err` was a trap and the worker was reset.

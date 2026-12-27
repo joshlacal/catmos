@@ -79,7 +79,7 @@ import {
 export interface DemoBootResult {
 	active: boolean;
 	scenario?: string;
-	overrideTabLock?: 'blocked';
+	overrideTabLock?: 'blocked' | 'paused';
 	overrideInitError?: string;
 }
 
@@ -408,6 +408,12 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 			clearBrowserAuth();
 			resetAllDemoStores();
 			return { active: true, scenario, overrideTabLock: 'blocked' };
+		}
+
+		case 'tab-paused': {
+			clearBrowserAuth();
+			resetAllDemoStores();
+			return { active: true, scenario, overrideTabLock: 'paused' };
 		}
 
 		case 'init-error': {
