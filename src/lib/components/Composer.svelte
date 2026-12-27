@@ -69,6 +69,8 @@
 	let isTyping = false;
 	let idleTimer: ReturnType<typeof setTimeout> | null = null;
 	let prevConvoId: string | null = null;
+	let prevAccount: string | undefined;
+	let imageAttempt: symbol | null = null;
 	let prevReplyId: string | null = null;
 	let lastMentionQueryKey = '';
 	const ownedObjectUrls = new Set<string>();
@@ -149,7 +151,16 @@
 		}
 	}
 
+	// Decoding a file can outlive the composer or finish after a round trip
+	// to the same room. Only the original attempt may release its send lock.
+	function cancelImageAttempt() {
+		if (imageAttempt === null) return;
+		imageAttempt = null;
+		sending = false;
+	}
+
 	function clearPendingImage() {
+		cancelImageAttempt();
 		if (pendingImage) {
 			revokeTrackedObjectUrl(pendingImage.previewUrl);
 			pendingImage = null;
@@ -196,9 +207,15 @@
 	// Persist and restore drafts cleanly on conversation switch
 	$effect(() => {
 		const nextConvoId = conversationId;
-		if (nextConvoId !== prevConvoId) {
-			if (prevConvoId) {
-				clearIdleTimer();
+		const account = $auth.user?.did;
+		if (nextConvoId !== prevConvoId || account !== prevAccount) {
+			clearIdleTimer();
+			// Auth switches the draft store before this effect runs. Never
+			// flush the previous user's caption into the incoming account.
+			if (account !== prevAccount) {
+				isTyping = false;
+				prevAccount = account;
+			} else if (prevConvoId) {
 				emitTyping(prevConvoId, false);
 				if (text.trim()) {
 					drafts.setDraft(prevConvoId, text);
@@ -243,6 +260,7 @@
 	// Enforce lock immediately if conversation becomes disabled / quarantined
 	$effect(() => {
 		if (disabled) {
+			clearPendingImage();
 			isDragOver = false;
 			dragCounter = 0;
 			dismissedMentionStart = null;
@@ -325,6 +343,7 @@
 	}
 
 	function handleInput() {
+		if (pendingImage) cancelImageAttempt();
 		isInputFocused = true;
 		syncCursorState();
 		syncTextareaHeight();
@@ -518,7 +537,9 @@
 			altText: ''
 		};
 		isRecordingVoice = false;
-		void tick().then(() => inputEl?.focus());
+		void tick().then(() => {
+			if (pendingImage?.previewUrl === previewUrl && !disabled) inputEl?.focus();
+		});
 	}
 
 	function handleFileChange(event: Event) {
@@ -622,39 +643,60 @@
 		emitTyping(conversationId, false);
 
 		if (staged) {
+			const room = conversationId;
+			const account = $auth.user?.did;
+			if (!account || account !== prevAccount || room !== prevConvoId) return;
+			const replyId = replyTo?.id;
+			const caption = text;
+			const description = staged.altText;
+			const attempt = Symbol();
+			const current = () =>
+				imageAttempt === attempt &&
+				!disabled &&
+				conversationId === room &&
+				$auth.user?.did === account;
+			imageAttempt = attempt;
 			sending = true;
+			// Restore focus now, never after the user has moved elsewhere.
+			if (formEl?.contains(document.activeElement)) inputEl?.focus();
+			let prepared: PreparedImageUpload | undefined;
 			try {
-				const prepared = await prepareImageUpload(staged.file, staged.altText);
+				prepared = await prepareImageUpload(staged.file, description);
+				await tick(); // Flush pending room, reply and lock changes before committing.
+				if (
+					!current() ||
+					pendingImage !== staged ||
+					text !== caption ||
+					staged.altText !== description ||
+					replyTo?.id !== replyId
+				) return;
+
+				// No async gap between validating ownership, consuming the draft
+				// and handing the image to the room's existing retryable bubble.
 				revokeTrackedObjectUrl(staged.previewUrl);
 				pendingImage = null;
 				text = '';
 				cursorPos = 0;
 				hasRangeSelection = false;
 				dismissedMentionStart = null;
-				drafts.clearDraft(conversationId);
-				if (replyTo) {
-					onCancelReply();
-				}
-				await tick();
-				syncTextareaHeight();
-				try {
-					await messages.sendImage(conversationId, trimmed, prepared);
-				} finally {
-					// If sendImage replaced the optimistic bubble cleanly, reclaim its temporary preview URL
-					const currentList = $messages.byConversation.get(conversationId) ?? [];
-					const stillReferenced = currentList.some(
-						(m) => m.image?.localUrl === prepared.previewUrl
-					);
-					if (!stillReferenced) {
-						revokeTrackedObjectUrl(prepared.previewUrl);
-					}
-				}
+				drafts.clearDraft(room);
+				if (replyTo) onCancelReply();
+				void tick().then(() => {
+					if (current()) syncTextareaHeight();
+				});
+				await messages.sendImage(room, trimmed, prepared);
 			} catch (err) {
-				console.error('[catmos] Failed to send image:', err);
-				uploadError = err instanceof Error ? err.message : 'Could not send message.';
+				if (current()) {
+					uploadError = err instanceof Error ? err.message : 'Could not send message.';
+				}
 			} finally {
-				sending = false;
-				inputEl?.focus();
+				// Failed optimistic bubbles still need their preview, even while
+				// a different room is visible. Unused preparations have no owner.
+				const url = prepared?.previewUrl;
+				if (url && !$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
+					revokeTrackedObjectUrl(url);
+				}
+				if (imageAttempt === attempt) cancelImageAttempt();
 			}
 			return;
 		}
@@ -842,17 +884,21 @@
 								type="text"
 								class="pending-alt-input"
 								bind:value={pendingImage.altText}
+								oninput={cancelImageAttempt}
 								placeholder="Add alt text (optional)"
-								disabled={disabled || sending}
+								{disabled}
 							/>
 						</div>
 						<button
 							type="button"
 							class="pending-remove-btn"
-							onclick={clearPendingImage}
+							onclick={() => {
+								clearPendingImage();
+								inputEl?.focus();
+							}}
 							aria-label="Remove image"
 							title="Remove image"
-							disabled={sending}
+							{disabled}
 						>
 							<Icon name="x" size={16} />
 						</button>
