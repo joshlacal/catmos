@@ -1066,6 +1066,12 @@ impl MessageListView {
         if !self.media_cache.claim_image_fetch(&attachment.blob_id) {
             return;
         }
+        // Seeded photos are strictly local, including after cache eviction.
+        if crate::demo::DemoMode::is_active(cx) {
+            self.media_cache
+                .mark_image_failed(attachment.blob_id, "Demo photo unavailable".to_owned());
+            return;
+        }
         let engine = AppStores::global(cx).engine.clone();
         let cache = self.media_cache.clone();
         let blob_id = attachment.blob_id.clone();

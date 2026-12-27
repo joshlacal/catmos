@@ -717,14 +717,54 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             c.bg_container_high
         };
 
+        let description = img_att
+            .alt_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // This message text is available independently of the decrypted image.
+        // Place it first so a Find jump reveals the match even for tall photos.
+        if let Some(text) = description {
+            bubble = bubble.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "image-description-{}",
+                        message.id
+                    )))
+                    .debug_selector(|| format!("image-description-{}", message.id))
+                    // The open button carries the accessible description once
+                    // decoded. Until then, expose the same text independently.
+                    .when(props.cached_image.is_none(), |el| {
+                        el.role(gpui::Role::Image).aria_label(text.to_owned())
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .max_w(px(MAX_INLINE_IMAGE_WIDTH_PX))
+                    .text_size(theme.font_size_caption())
+                    .line_height(px(18.))
+                    .text_color(bubble_fg)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_color(bubble_muted)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(catmos_icon(CatmosIcon::Image, 13., bubble_muted))
+                            .child("Image description"),
+                    )
+                    .child(text.to_owned()),
+            );
+        }
         if let Some(cached) = props.cached_image.clone() {
-            let alt = img_att.alt_text.clone();
             let lightbox_payload = LightboxImage {
                 blob_id: img_att.blob_id.clone(),
                 render_image: Arc::clone(&cached.render_image),
                 raw_bytes: cached.raw_bytes,
                 content_type: cached.content_type,
-                alt_text: alt.clone(),
+                alt_text: description.map(str::to_owned),
                 width: cached.width,
                 height: cached.height,
             };
@@ -733,6 +773,12 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
             bubble = bubble.child(
                 div()
                     .id(SharedString::from(format!("msg-image-{}", img_att.blob_id)))
+                    .debug_selector(|| format!("photo-{}", message.id))
+                    .role(gpui::Role::Button)
+                    .aria_label("Open image")
+                    .when_some(description, |el, alt| {
+                        el.self_center().aria_description(alt.to_owned())
+                    })
                     .relative()
                     .w(px(disp_w))
                     .max_w_full()
@@ -748,22 +794,7 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                         img(cached.render_image)
                             .size_full()
                             .object_fit(ObjectFit::Cover),
-                    )
-                    .when_some(alt.filter(|a| !a.trim().is_empty()), |el, alt_text| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom(theme.space_1())
-                                .left(theme.space_1())
-                                .px(theme.space_2())
-                                .py(theme.space_fine())
-                                .rounded(theme.radius_xs())
-                                .bg(with_alpha(c.bg_app, 0.80))
-                                .text_size(theme.font_size_caption())
-                                .text_color(c.text_primary)
-                                .child(format!("ALT: {alt_text}")),
-                        )
-                    }),
+                    ),
             );
         } else if let Some(err) = props.image_error.clone() {
             let att_retry = img_att.clone();

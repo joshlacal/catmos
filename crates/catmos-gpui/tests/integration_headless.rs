@@ -1229,3 +1229,99 @@ async fn chat_find_returns_to_same_row_after_older_messages_arrive(cx: &mut Test
     assert!(cx.debug_bounds("msg-bubble-row-30").is_some());
     assert!(!list.read_with(cx, |view, _| view.is_near_bottom()));
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn image_description_from_sidebar_to_narrow_chat_find(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(520.)));
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let (chats, find, inspector) = if cfg!(target_os = "macos") {
+        ("cmd-f", "cmd-alt-f", "cmd-i")
+    } else {
+        ("ctrl-f", "ctrl-alt-f", "ctrl-i")
+    };
+    cx.simulate_keystrokes(chats);
+    cx.simulate_input("Walks");
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    cx.update(|window, cx| {
+        assert!(composer.read(cx).is_input_focused(window, cx));
+        assert_eq!(
+            AppStores::global(cx)
+                .conversations
+                .read(cx)
+                .selected_id
+                .as_deref(),
+            Some("demo-walks")
+        );
+    });
+    cx.simulate_keystrokes(inspector);
+    cx.simulate_keystrokes(find);
+    cx.simulate_input("lamppost");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-1-of-1").is_some());
+    let caption = cx
+        .debug_bounds("image-description-demo-walks-text-1")
+        .unwrap();
+    let image = cx.debug_bounds("photo-demo-walks-text-1").unwrap();
+    let bar = cx.debug_bounds("chat-find-bar").unwrap();
+    assert!(caption.top() >= bar.bottom() && caption.bottom() <= image.top());
+    assert!(caption.left() >= bar.left() && caption.right() <= bar.right());
+    assert!(bar.right() <= gpui::px(400.));
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    cx.update(|window, cx| assert!(composer.read(cx).is_input_focused(window, cx)));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn image_description_survives_missing_image_and_ignores_blank_text(cx: &mut TestAppContext) {
+    use catmos_gpui::views::chat::ChatImageCache;
+
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 960.);
+    let replace = |cx: &mut VisualTestContext, alt: &str| {
+        cx.update(|_, cx| {
+            let stores = AppStores::global(cx).clone();
+            let mut row = stores.messages.read(cx).messages_for("demo-walks")[0].clone();
+            let image = row.image.as_mut().unwrap();
+            image.blob_id = "unavailable".into();
+            image.alt_text = Some(alt.to_owned());
+            ChatImageCache::global_or_init(cx)
+                .mark_image_failed(image.blob_id.clone(), "Unavailable".into());
+            stores
+                .messages
+                .update(cx, |m, cx| m.upsert_message(row, cx));
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("demo-walks".into()), cx));
+        });
+        cx.refresh().unwrap();
+    };
+    replace(cx, "Snowy park");
+    assert!(
+        cx.debug_bounds("image-description-demo-walks-text-1")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("photo-demo-walks-text-1").is_none());
+    let find = if cfg!(target_os = "macos") {
+        "cmd-alt-f"
+    } else {
+        "ctrl-alt-f"
+    };
+    cx.simulate_keystrokes(find);
+    cx.simulate_input("snowy park");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("chat-find-1-of-1").is_some());
+    replace(cx, "  \n ");
+    assert!(
+        cx.debug_bounds("image-description-demo-walks-text-1")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("chat-find-no-results").is_some());
+}

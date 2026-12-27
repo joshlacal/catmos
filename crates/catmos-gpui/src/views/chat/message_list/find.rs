@@ -222,6 +222,8 @@ impl FindSession {
         let button = |id: &'static str, icon, title: &'static str| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(title)
                 .debug_selector(move || id.into())
                 .flex()
                 .flex_shrink_0()
@@ -238,6 +240,8 @@ impl FindSession {
         let index = self.index;
         div()
             .id("chat-find-bar")
+            .role(gpui::Role::Search)
+            .aria_label("Find in loaded messages")
             .debug_selector(|| "chat-find-bar".into())
             .capture_key_down(cx.listener(MessageListView::find_key))
             .flex()
@@ -269,6 +273,7 @@ impl FindSession {
                     .child(
                         div().flex_1().min_w_0().h_full().child(
                             Input::new(&self.input)
+                                .aria_label("Find in loaded messages")
                                 .appearance(false)
                                 .bordered(false)
                                 .focus_bordered(false)
@@ -279,6 +284,9 @@ impl FindSession {
                     .when(searching, |el| {
                         el.child(
                             div()
+                                .id("chat-find-position")
+                                .role(gpui::Role::Status)
+                                .aria_label(status.clone())
                                 .debug_selector(move || {
                                     if count == 0 {
                                         "chat-find-no-results".into()

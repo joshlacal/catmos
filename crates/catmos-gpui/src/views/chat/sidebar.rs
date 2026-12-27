@@ -828,6 +828,20 @@ impl SidebarView {
 
         div()
             .id(SharedString::from(format!("sidebar-convo-{}", convo.id)))
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
+            .when(unread_count > 0, |el| {
+                el.aria_description(format!("{unread_count} unread"))
+            })
+            .when(
+                is_selected
+                    && self
+                        .search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
+                |el| el.aria_active_descendant(),
+            )
             .debug_selector(|| format!("sidebar-convo-{}", convo.id))
             .flex()
             .flex_col()
@@ -1700,6 +1714,7 @@ impl Render for SidebarView {
                         .child(
                             div().flex_1().min_w_0().h_full().child(
                                 Input::new(&self.search_input)
+                                    .aria_label("Find chats")
                                     .appearance(false)
                                     .bordered(false)
                                     .focus_bordered(false)

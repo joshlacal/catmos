@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use catbird_mls::client::{LabyrinthBackupStatus, RegisteredDeviceInfo};
 use catmos_desktop_core::{
-    AudioAttachment, AuthResponse, Conversation, GroupMember, Message, ProfileView,
-    QuarantineStateView, TypingEvent, WsConnectionStatus,
+    AudioAttachment, AuthResponse, Conversation, GroupMember, ImageAttachment, Message,
+    ProfileView, QuarantineStateView, TypingEvent, WsConnectionStatus,
 };
 use chrono::{Duration, Local, NaiveTime, TimeZone, Utc};
 use gpui::App;
@@ -19,7 +19,9 @@ use crate::state::{
     ActiveModal, AppRoute, AppStores, ChatEnrollment, ChatEnrollmentState, SettingsTab,
 };
 use crate::theme::{AccentPalette, ThemeScheme};
-use crate::views::chat::media_cache::{ChatImageCache, bgra_frame_to_render_image};
+use crate::views::chat::media_cache::{
+    CachedChatImage, ChatImageCache, bgra_frame_to_render_image,
+};
 use crate::views::welcome::WelcomeStep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,39 @@ fn demo_photo(cache: &ChatImageCache, name: &str, bytes: &[u8]) -> Option<String
     let size = frame.bgra.len();
     cache.insert_avatar(key.clone(), bgra_frame_to_render_image(frame)?, size);
     Some(key)
+}
+
+// Reuse the bundled winter photo as a real attachment in Weekend Walks.
+// A cache miss would start a blob fetch, so only attach after seeding succeeds.
+fn demo_walk_photo(cache: &ChatImageCache, bytes: &[u8]) -> Option<ImageAttachment> {
+    let frame = catmos_desktop_core::media::decode_image_to_bgra(bytes).ok()?;
+    let blob_id = "demo://images/walks".to_string();
+    let content_type = "image/webp".to_string();
+    let (width, height) = (frame.width, frame.height);
+    let byte_size = frame.bgra.len();
+    cache.insert_image(
+        blob_id.clone(),
+        CachedChatImage {
+            render_image: bgra_frame_to_render_image(frame)?,
+            raw_bytes: bytes.to_vec(),
+            content_type: content_type.clone(),
+            width,
+            height,
+            byte_size,
+        },
+    );
+    Some(ImageAttachment {
+        blob_id,
+        key_b64: String::new(),
+        iv_b64: String::new(),
+        sha256: String::new(),
+        content_type,
+        size: bytes.len(),
+        width,
+        height,
+        alt_text: Some("A person in a dark coat walks down a snowy path. Bare trees arch over the trail and a lamppost stands beside a low fence.".to_owned()),
+        blurhash: None,
+    })
 }
 
 fn demo_text(
@@ -442,6 +477,14 @@ impl DemoConfig {
             let mut history = Vec::new();
             if is_group {
                 members.push(bob_did.clone());
+            }
+            if slug == "walks"
+                && let Some(image) = demo_walk_photo(&cache, bytes)
+            {
+                let mut photo = demo_text(&id, &sender, "", iso_at(date, 16, 19), 1);
+                photo.image = Some(image);
+                photo.message_type = "image".into();
+                history.push(photo);
             }
             if slug == "film" {
                 // A short reply followed by a second bubble from the same sender.
