@@ -24,6 +24,7 @@
 		toggleSidebar,
 		ui
 	} from '#lib/stores/ui.ts';
+	import { workspaceShortcut } from '#lib/workspace-shortcuts.ts';
 	import { focusSkipLinkTarget } from '#lib/skip-link.ts';
 	import * as api from '#lib/wasm.ts';
 	import { isTauri } from '#lib/wasm.ts';
@@ -78,35 +79,22 @@
 	}
 
 	function handleGlobalKeydown(e: KeyboardEvent) {
-		// Never hijack Escape; native <dialog> and [popover] handle Escape directly.
-		if (e.key === 'Escape') return;
-		if (!get(auth).user) return;
-		if (page.url.pathname !== '/') return;
+		if (!get(auth).user || page.url.pathname !== '/') return;
 
-		const hasOpenDialog =
-			typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null;
+		const key = workspaceShortcut(e, isApple, document);
+		if (!key || (key === 'i' && !get(conversations).selectedId)) return;
 
-		if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-			if (hasOpenDialog) return;
-			if (e.key === 'ArrowUp') {
-				e.preventDefault();
-				cycleConversation(-1);
-				return;
-			}
-			if (e.key === 'ArrowDown') {
-				e.preventDefault();
-				cycleConversation(1);
-				return;
-			}
-		}
-
-		const mod = isApple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-		if (!mod || e.altKey) return;
-
-		const key = e.key.toLowerCase();
+		e.preventDefault();
 		switch (key) {
+			case 'consume':
+				return;
+			case 'ArrowUp':
+				cycleConversation(-1);
+				break;
+			case 'ArrowDown':
+				cycleConversation(1);
+				break;
 			case 'k':
-				e.preventDefault();
 				if (get(ui).showCommandPalette) {
 					closeCommandPalette();
 				} else {
@@ -114,25 +102,19 @@
 				}
 				break;
 			case 'n':
-				e.preventDefault();
 				if (get(ui).sidebarCollapsed) {
 					setSidebarCollapsed(false);
 				}
 				openNewConversation();
 				break;
 			case 'b':
-				e.preventDefault();
 				toggleSidebar();
 				break;
 			case ',':
-				e.preventDefault();
 				openSettings();
 				break;
 			case 'i':
-				if (get(conversations).selectedId) {
-					e.preventDefault();
-					toggleInspector();
-				}
+				toggleInspector();
 				break;
 		}
 	}

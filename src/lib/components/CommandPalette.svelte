@@ -457,6 +457,7 @@
 
 <dialog
 	bind:this={dialogEl}
+	data-workspace-toggle="k"
 	class="catmos-dialog command-palette"
 	aria-labelledby="command-palette-title"
 	closedby="any"
