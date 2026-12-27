@@ -6,7 +6,9 @@
 
 mod catalog;
 mod image_delivery;
+mod voice_delivery;
 use image_delivery::Delivery;
+use voice_delivery::VoiceDelivery;
 mod picker;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -111,7 +113,8 @@ pub struct ComposerView {
     voice_recorder: Option<VoiceRecorder>,
     voice_rms_bars: Vec<f32>,
     voice_elapsed_ms: u64,
-    voice_encoding: bool,
+    voice_delivery: Option<VoiceDelivery>,
+    voice_focus: gpui::FocusHandle,
     _voice_poll_task: Option<Task<()>>,
     mention_span: Option<Range<usize>>,
     mention_query: String,
@@ -149,7 +152,7 @@ impl ComposerView {
                 this.removed_photo = None;
                 this.close_picker(window);
                 this.stop_typing_immediately(cx);
-                this.cancel_voice_recording(cx);
+                this.reset_voice(cx);
                 this.clear_mention_state(true);
             }
             cx.notify();
@@ -256,7 +259,8 @@ impl ComposerView {
             voice_recorder: None,
             voice_rms_bars: Vec::new(),
             voice_elapsed_ms: 0,
-            voice_encoding: false,
+            voice_delivery: None,
+            voice_focus: cx.focus_handle(),
             _voice_poll_task: None,
             mention_span: None,
             mention_query: String::new(),
@@ -292,6 +296,10 @@ impl ComposerView {
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice_active() {
+            self.voice_focus.focus(window, cx);
+            return;
+        }
         self.input_state.update(cx, |state, cx| {
             state.focus(window, cx);
         });
@@ -383,7 +391,7 @@ impl ComposerView {
             return;
         }
 
-        if self.is_disabled(cx) || self.voice_recorder.is_some() || self.voice_encoding {
+        if self.is_disabled(cx) || self.voice_active() {
             if self.clear_mention_state(true) {
                 cx.notify();
             }
@@ -523,6 +531,15 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.voice_focus.is_focused(window) {
+            if event.keystroke.key == "escape"
+                && !matches!(self.voice_delivery, Some(VoiceDelivery::Sending(_)))
+            {
+                cx.stop_propagation();
+                self.dismiss_voice(window, cx);
+            }
+            return;
+        }
         // Let attachment shortcuts pass through while suggestions own navigation and acceptance.
         let mods = event.keystroke.modifiers;
         if !self.mention_popup_takes_keys(window, cx) || mods.control || mods.platform || mods.alt {
@@ -700,6 +717,10 @@ impl ComposerView {
         self.staged_image.as_ref()
     }
 
+    fn voice_active(&self) -> bool {
+        self.is_recording_voice() || self.voice_delivery.is_some()
+    }
+
     pub fn is_recording_voice(&self) -> bool {
         self.voice_recorder.is_some()
     }
@@ -772,7 +793,6 @@ impl ComposerView {
             self.attachment_account = owner.map(str::to_owned);
             self.account_revision += 1;
             self.sending = false;
-            self.voice_encoding = false;
             self._typing_idle_task = None;
             self.is_typing_active = false;
             self.last_typing_sent_at = None;
@@ -801,7 +821,7 @@ impl ComposerView {
 
         // Also invalidate file dialogs and picker searches, even on a round trip.
         self.clear_staged_image(window, cx);
-        self.cancel_voice_recording(cx);
+        self.reset_voice(cx);
         self.clear_mention_state(true);
         self.error = None;
         self.active_conversation_id = next_cid.clone();
@@ -960,6 +980,9 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.voice_delivery.is_some() {
+            return Err("Finish the voice message before attaching an image.".into());
+        }
         if self.is_disabled(cx) {
             return Err("Cannot attach images while this conversation is paused.".to_string());
         }
@@ -1301,7 +1324,7 @@ impl ComposerView {
     }
 
     pub fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_disabled(cx) || self.sending || self.picker.is_some() {
+        if self.is_disabled(cx) || self.sending || self.picker.is_some() || self.voice_active() {
             return;
         }
         let Some(cid) = self.active_conversation_id.clone() else {
@@ -1410,8 +1433,7 @@ impl ComposerView {
         if crate::demo::DemoMode::is_active(cx)
             || self.is_disabled(cx)
             || self.sending
-            || self.voice_encoding
-            || self.voice_recorder.is_some()
+            || self.voice_active()
         {
             return;
         }
@@ -1445,6 +1467,7 @@ impl ComposerView {
         self.voice_rms_bars.clear();
         self.voice_elapsed_ms = 0;
         self.voice_recorder = Some(recorder);
+        self.voice_focus.focus(window, cx);
 
         self._voice_poll_task = Some(cx.spawn(async move |this, cx| {
             let poll_interval = Duration::from_millis(RMS_WINDOW_MS);
@@ -1486,96 +1509,6 @@ impl ComposerView {
         }));
         cx.notify();
     }
-
-    pub fn cancel_voice_recording(&mut self, cx: &mut Context<Self>) {
-        self._voice_poll_task = None;
-        if let Some(recorder) = self.voice_recorder.take() {
-            recorder.cancel();
-            self.voice_rms_bars.clear();
-            self.voice_elapsed_ms = 0;
-            cx.notify();
-        }
-    }
-
-    pub fn stop_and_send_voice_recording(&mut self, cx: &mut Context<Self>) {
-        self._voice_poll_task = None;
-        let Some(recorder) = self.voice_recorder.take() else {
-            return;
-        };
-        let Some(cid) = self.active_conversation_id.clone() else {
-            recorder.cancel();
-            return;
-        };
-
-        if self.is_disabled(cx) {
-            recorder.cancel();
-            return;
-        }
-        let account_revision = self.account_revision;
-        self.voice_encoding = true;
-        self.error = None;
-        cx.notify();
-
-        let stores = AppStores::global(cx).clone();
-        let engine = stores.engine.clone();
-        let messages_entity = stores.messages.clone();
-        let convos_entity = stores.conversations.clone();
-        let ui_entity = stores.ui.clone();
-
-        // Always pass raw unencrypted `prepared.opus_data` + `"audio/ogg; codecs=opus"` to
-        // `DesktopEngine::send_voice` (never double-encrypt!).
-        let task = runtime::spawn(cx, async move {
-            let prepared = recorder
-                .stop_and_prepare()
-                .await
-                .map_err(|e| e.to_string())?;
-            engine
-                .send_voice(
-                    cid,
-                    prepared.opus_data,
-                    prepared.duration_ms,
-                    prepared.waveform,
-                    Some(prepared.content_type),
-                    None,
-                )
-                .await
-        });
-
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let _ = this.update(cx, |view, cx| {
-                if !view.accepts_send_result(account_revision, cx) {
-                    return;
-                }
-                view.voice_encoding = false;
-                view.voice_rms_bars.clear();
-                view.voice_elapsed_ms = 0;
-                match outcome {
-                    Ok(Ok(msg)) => {
-                        convos_entity.update(cx, |c, cx| {
-                            c.apply_incoming_message(&msg, true, cx);
-                        });
-                        messages_entity.update(cx, |m, cx| m.upsert_message(msg, cx));
-                    }
-                    Ok(Err(err)) => {
-                        view.error = Some(err.clone());
-                        ui_entity.update(cx, |u, cx| {
-                            u.push_toast(
-                                format!("Voice message failed: {err}"),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    }
-                    Err(join_err) => {
-                        view.error = Some(format!("Voice send cancelled: {join_err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 }
 
 impl Render for ComposerView {
@@ -1590,6 +1523,15 @@ impl Render for ComposerView {
         let stores = AppStores::global(cx).clone();
         let disabled = self.is_disabled(cx);
         let quarantined = self.is_quarantined(cx);
+        // Return to the draft on completion only if the voice row still owns
+        // focus. The user may have started searching or changed conversations.
+        if !self.voice_active() && !disabled && self.voice_focus.is_focused(window) {
+            cx.defer_in(window, |view, window, cx| {
+                if view.voice_focus.is_focused(window) && !view.is_disabled(cx) {
+                    view.focus_input(window, cx);
+                }
+            });
+        }
         let reply_target = self
             .active_conversation_id
             .as_deref()
@@ -1600,7 +1542,7 @@ impl Render for ComposerView {
             && !self.image_needs_review()
             && self.picker.is_none()
             && !self.sending
-            && !self.voice_encoding
+            && !self.voice_active()
             && (!self.input_state.read(cx).value().trim().is_empty()
                 || self.staged_image.is_some());
 
@@ -1667,8 +1609,7 @@ impl Render for ComposerView {
 
         if !disabled
             && !quarantined
-            && self.voice_recorder.is_none()
-            && !self.voice_encoding
+            && !self.voice_active()
             && let Some(popup) = self.render_mention_popup(&theme, cx)
         {
             root = root.child(popup);
@@ -2052,7 +1993,9 @@ impl Render for ComposerView {
         }];
 
         // Detached floating pill bar: VoiceRecorder mode, Quarantined pill, or Standard Composer
-        if self.voice_recorder.is_some() || self.voice_encoding {
+        if let Some(delivery) = self.voice_delivery {
+            root = root.child(self.voice_progress(delivery, &theme, cx));
+        } else if self.voice_recorder.is_some() {
             let elapsed_label = format_duration_ms(self.voice_elapsed_ms);
             let max_label = format_duration_ms(VOICE_MAX_DURATION_MS);
             let bars: Vec<f32> = if self.voice_rms_bars.is_empty() {
@@ -2071,6 +2014,7 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-voice-recorder-bar")
+                    .track_focus(&self.voice_focus)
                     .mx_4()
                     .mb_4()
                     .mt_2()
@@ -2088,6 +2032,9 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-voice-cancel")
+                            .role(gpui::Role::Button)
+                            .aria_label("Cancel voice message")
+                            .aria_keyshortcuts("Escape")
                             .group("composer-voice-cancel-grp")
                             .flex()
                             .items_center()
@@ -2096,8 +2043,8 @@ impl Render for ComposerView {
                             .min_w(min_h)
                             .min_h(min_h)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.cancel_voice_recording(cx);
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.dismiss_voice(window, cx);
                             }))
                             .child(
                                 div()
@@ -2159,6 +2106,8 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-voice-send")
+                            .role(gpui::Role::Button)
+                            .aria_label("Send voice message")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2179,15 +2128,7 @@ impl Render for ComposerView {
                                     .rounded_full()
                                     .bg(theme.bubble_outgoing_gradient())
                                     .shadow(accent_glow)
-                                    .child(catmos_icon(
-                                        if self.voice_encoding {
-                                            CatmosIcon::RefreshCw
-                                        } else {
-                                            CatmosIcon::ArrowUp
-                                        },
-                                        17.0,
-                                        c.on_accent,
-                                    )),
+                                    .child(catmos_icon(CatmosIcon::ArrowUp, 17.0, c.on_accent)),
                             ),
                     ),
             );
@@ -2343,6 +2284,8 @@ impl Render for ComposerView {
                         (!demo).then_some(
                             div()
                                 .id("composer-start-voice")
+                                .role(gpui::Role::Button)
+                                .aria_label("Record voice message")
                                 .group("composer-start-voice-grp")
                                 .flex()
                                 .items_center()
