@@ -22,7 +22,6 @@ struct Attempt {
     account: u64,
     id: u64,
     caption: String,
-    reply: Option<String>,
 }
 
 impl ComposerView {
@@ -63,6 +62,7 @@ impl ComposerView {
             || self.is_disabled(cx)
             || self.picker.is_some()
             || self.image_needs_review()
+            || self.photo_reply_conflict(cx)
         {
             return;
         }
@@ -81,11 +81,6 @@ impl ComposerView {
             account: self.account_revision,
             id: self.attachment_revision,
             caption: self.text(cx),
-            reply: AppStores::global(cx)
-                .messages
-                .read(cx)
-                .reply_target(&room)
-                .map(|m| m.id.clone()),
             room,
         };
         let alt = self.alt_text(cx).trim().to_string();
@@ -167,16 +162,130 @@ impl ComposerView {
             }
         });
         stores.messages.update(cx, |messages, cx| {
-            if let Some(reply) = attempt.reply
-                && messages.reply_target(room).is_some_and(|m| m.id == reply)
-            {
-                messages.clear_reply_target(room, cx);
-            }
+            // A reply picked during the upload belongs to the next draft.
             messages.upsert_message(message.clone(), cx);
         });
         stores.conversations.update(cx, |rooms, cx| {
             rooms.apply_incoming_message(&message, true, cx)
         });
+    }
+
+    // Image captions are plain text. The engine has no image-reply field.
+    // Never hide a reply inside the caption or consume one on image success.
+    pub(super) fn photo_reply_conflict(&self, cx: &App) -> bool {
+        self.staged_image.is_some()
+            && !self.uploading_image()
+            && self.active_conversation_id.as_deref().is_some_and(|room| {
+                AppStores::global(cx)
+                    .messages
+                    .read(cx)
+                    .reply_target(room)
+                    .is_some()
+            })
+    }
+
+    pub(super) fn remove_conflicting_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_disabled(cx) && self.photo_reply_conflict(cx) {
+            self.clear_reply_target(cx);
+            self.focus_input(window, cx);
+        }
+    }
+
+    pub(super) fn photo_reply_choice(
+        &self,
+        theme: &CatbirdTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = "Send a photo or a reply. Your caption stays either way.";
+        let c = theme.colors;
+        let hover = theme.hover_surface();
+        let keys = if cfg!(target_os = "macos") {
+            "⇧Esc"
+        } else {
+            "Shift+Esc"
+        };
+        let actions = [
+            (
+                "remove-photo",
+                "Remove photo",
+                "Esc",
+                "Escape",
+                Self::remove_attachment as fn(&mut Self, &mut Window, &mut Context<Self>),
+            ),
+            (
+                "remove-reply",
+                "Remove reply",
+                keys,
+                "Shift+Escape",
+                Self::remove_conflicting_reply,
+            ),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_1())
+            .text_size(theme.font_size_caption())
+            .text_color(c.text_primary)
+            .child(
+                div()
+                    .id("photo-reply-choice")
+                    .debug_selector(|| "photo-reply-choice".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(text)
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme.space_2())
+                    .children(actions.map(|(id, label, shortcut, keys, remove)| {
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.to_owned())
+                            .role(gpui::Role::Button)
+                            .aria_label(label)
+                            .aria_keyshortcuts(keys)
+                            .flex()
+                            .flex_grow(1.)
+                            .gap(theme.space_1())
+                            .items_center()
+                            .justify_center()
+                            .min_h(theme.min_hit_target())
+                            .px(theme.space_1())
+                            .rounded_xl()
+                            .bg(c.bg_container_high)
+                            .hover(move |s| s.bg(hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.is_disabled(cx) && this.photo_reply_conflict(cx) {
+                                    remove(this, window, cx);
+                                }
+                            }))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(div().text_color(c.text_secondary).child(shortcut))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn preview_photo_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::demo::DemoMode::is_active(cx)
+            && let Some(room) = self.active_conversation_id.clone()
+        {
+            self.set_alt_text("A snowy trail lined with bare trees", window, cx);
+            let messages = AppStores::global(cx).messages.clone();
+            messages.update(cx, |m, cx| {
+                if let Some(message) = m
+                    .messages_for(&room)
+                    .iter()
+                    .find(|m| m.is_own != Some(true))
+                    .cloned()
+                {
+                    m.set_reply_target(room, message, cx);
+                }
+            });
+        }
     }
 
     pub(super) fn image_review_notice(
@@ -292,9 +401,7 @@ mod tests {
     ) -> oneshot::Sender<Result<Message, String>> {
         window.activate_window();
         let stores = AppStores::global(cx).clone();
-        stores.messages.update(cx, |state, cx| {
-            state.set_reply_target("c1".into(), message("reply"), cx)
-        });
+        view.clear_reply_target(cx);
         view.set_text(CAPTION, window, cx);
         view.stage_image_bytes(sample_png(), "walk.png".into(), window, cx)
             .unwrap();
@@ -308,6 +415,10 @@ mod tests {
             async move { rx.await.unwrap() }
         });
         assert!(view.uploading_image());
+        // A new reply may be selected while a photo is already in flight.
+        stores.messages.update(cx, |state, cx| {
+            state.set_reply_target("c1".into(), message("reply"), cx)
+        });
         tx
     }
 
@@ -322,6 +433,69 @@ mod tests {
             async { Err("duplicate".into()) }
         });
         assert!(!duplicate);
+    }
+
+    #[gpui::test]
+    async fn choose_photo_or_reply_before_sending_without_losing_caption_or_undo(
+        cx: &mut TestAppContext,
+    ) {
+        let (_tmp, stores) = composer_fixture(cx);
+        cx.update(|cx| cx.set_global(crate::demo::DemoMode(true)));
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.simulate_resize(gpui::size(px(320.), px(520.)));
+        for (click, caption) in [(false, CAPTION), (true, "")] {
+            visual.update(|window, cx| {
+                window.activate_window();
+                stores.messages.update(cx, |m, cx| {
+                    m.set_reply_target("c1".into(), message("reply"), cx)
+                });
+                composer.update(cx, |view, cx| {
+                    view.set_text(caption, window, cx);
+                    view.stage_image_bytes(sample_png(), "snow.png".into(), window, cx)
+                        .unwrap();
+                    view.set_alt_text(ALT, window, cx);
+                    view.focus_input(window, cx);
+                    assert_blocked(view, window, cx);
+                });
+            });
+            visual.refresh().unwrap();
+            visual.simulate_keystrokes("enter");
+            let remove = visual.debug_bounds("remove-photo").unwrap();
+            assert!(remove.left() >= px(0.) && remove.right() <= px(320.));
+            if click {
+                visual.simulate_click(remove.center(), gpui::Modifiers::none());
+            } else {
+                visual.simulate_keystrokes("escape");
+            }
+            visual.update(|window, cx| {
+                let view = composer.read(cx);
+                assert_eq!(view.text(cx), caption);
+                assert!(view.staged_image.is_none() && view.is_input_focused(window, cx));
+                assert!(stores.messages.read(cx).reply_target("c1").is_some());
+            });
+            visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            });
+            visual.refresh().unwrap();
+            let reply = visual.debug_bounds("remove-reply").unwrap();
+            assert!(reply.left() >= px(0.) && reply.right() <= px(320.));
+            if click {
+                visual.simulate_click(reply.center(), gpui::Modifiers::none());
+            } else {
+                visual.simulate_keystrokes("shift-escape");
+            }
+            visual.update(|window, cx| {
+                let view = composer.read(cx);
+                assert_eq!(view.text(cx), caption);
+                assert_eq!(view.alt_text(cx), ALT);
+                assert_eq!(view.staged_image().unwrap().prepared.data, sample_png());
+                assert!(!view.sending && view.is_input_focused(window, cx));
+                assert!(stores.messages.read(cx).reply_target("c1").is_none());
+                assert!(stores.messages.read(cx).messages_for("c1").is_empty());
+            });
+        }
     }
 
     #[gpui::test]
@@ -376,7 +550,13 @@ mod tests {
                     stores.messages.read(cx).reply_target("c1").unwrap().id,
                     "reply"
                 );
+                assert_blocked(view, window, cx);
+                view.remove_conflicting_reply(window, cx);
+                assert!(!view.sending && !view.photo_reply_conflict(cx));
                 view.submit_image(window, cx, |_| async { Ok(message("delivered")) });
+                stores.messages.update(cx, |state, cx| {
+                    state.set_reply_target("c1".into(), message("new"), cx)
+                });
             })
         });
         visual.condition(&composer, |view, _| !view.sending).await;
@@ -387,7 +567,10 @@ mod tests {
                     && view.alt_text(cx).is_empty()
                     && view.text(cx).is_empty()
             );
-            assert!(stores.messages.read(cx).reply_target("c1").is_none());
+            assert_eq!(
+                stores.messages.read(cx).reply_target("c1").unwrap().id,
+                "new"
+            );
             assert_eq!(stores.messages.read(cx).messages_for("c1").len(), 1);
         });
     }
@@ -471,13 +654,12 @@ mod tests {
         let tx = visual.update(|window, cx| {
             composer.update(cx, |view, cx| {
                 let tx = pending(view, window, cx);
-                // Even matching room, reply, text and attempt id cannot override a session change.
+                // Even matching room, text and attempt id cannot override a session change.
                 let previous = Attempt {
                     room: "c1".into(),
                     account: old_session,
                     id: view.attachment_revision,
                     caption: CAPTION.into(),
-                    reply: Some("reply".into()),
                 };
                 view.complete_image(previous, Some(message("old")), window, cx);
                 assert!(view.sending && view.uploading_image());
