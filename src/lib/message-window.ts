@@ -68,6 +68,7 @@ function isMessageEquivalent(
 		shallowAttachmentEqual(prev.image, next.image) &&
 		shallowAttachmentEqual(prev.audio, next.audio) &&
 		shallowAttachmentEqual(prev.embed, next.embed) &&
+		shallowAttachmentEqual(prev.reply, next.reply) &&
 		reactionsEqual(prev.reactions, foldedReactions)
 	);
 }

@@ -302,6 +302,35 @@ fn rfc3339_from_ms(ms: i64) -> String {
         .to_rfc3339()
 }
 
+fn extract_reply_reference(plaintext_json: &str) -> Option<ReplyReference> {
+    let value: serde_json::Value = serde_json::from_str(plaintext_json.trim()).ok()?;
+    let reply = value.get("reply")?.as_object()?;
+    let message_id = reply
+        .get("messageId")
+        .or_else(|| reply.get("message_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let sender_did = reply
+        .get("senderDid")
+        .or_else(|| reply.get("sender_did"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let preview = reply
+        .get("preview")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(ReplyReference {
+        message_id,
+        sender_did,
+        preview,
+    })
+}
+
 pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Message {
     if let Some(control) = classify_control_payload(&row.plaintext_json) {
         // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
@@ -367,6 +396,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         content = txt;
     }
 
+    let reply = extract_reply_reference(&row.plaintext_json);
     let audio_attachment = audio.clone();
     Message {
         id: row.message_id,
@@ -388,6 +418,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio_attachment,
         embed: display_embed,
         reaction: None,
+        reply,
     }
 }
 
@@ -413,6 +444,7 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
         audio_attachment: None,
         embed: None,
         reaction: None,
+        reply: None,
     }
 }
 
@@ -508,6 +540,14 @@ pub struct Conversation {
     pub avatar_data_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyReference {
+    pub message_id: String,
+    pub sender_did: String,
+    pub preview: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -537,6 +577,9 @@ pub struct Message {
     /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionRef>,
+    /// Optional top-level reply reference (used by image replies and other rich envelopes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1242,6 +1285,7 @@ pub async fn send_image(
     width: u32,
     height: u32,
     alt_text: Option<String>,
+    reply: Option<ReplyReference>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
     if !content_type.starts_with("image/") {
@@ -1252,6 +1296,7 @@ pub async fn send_image(
     }
     log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
+    let reply_value = reply.and_then(|r| serde_json::to_value(r).ok());
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
     let row = tokio::task::spawn_blocking(move || {
@@ -1264,6 +1309,7 @@ pub async fn send_image(
             width,
             height,
             alt_text,
+            reply_value,
         )
     })
     .await
@@ -1746,14 +1792,19 @@ pub async fn send_reaction(
 
 #[tauri::command]
 pub async fn send_typing(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     is_typing: bool,
 ) -> Result<(), String> {
-    let _ = (conversation_id, is_typing);
-    Err(actionable_error(
-        "Typing is temporarily unavailable: canonical signed typing transport is not wired",
-    ))
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Ok(());
+    }
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.send_typing(&did, &conversation_id, is_typing))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
 }
 
 #[tauri::command]

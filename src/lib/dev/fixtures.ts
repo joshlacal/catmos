@@ -1252,7 +1252,8 @@ export function createDemoWorkerFactory(
 			contentType: string,
 			width: number,
 			height: number,
-			altText?: string
+			altText?: string,
+			reply?: { messageId: string; senderDid: string; preview: string }
 		) => {
 			const blobId = nextMessageId('img-blob');
 			const blob = new Blob([data as BlobPart], { type: contentType });
@@ -1273,6 +1274,7 @@ export function createDemoWorkerFactory(
 				status: 'sent',
 				isOwn: true,
 				messageType: 'image',
+				...(reply ? { reply } : {}),
 				image: {
 					blobId,
 					keyB64: 'ZGVtbw==',

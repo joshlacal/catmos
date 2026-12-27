@@ -21,6 +21,7 @@ export type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent,
 	GroupResetEvent,
 	AuthState,
@@ -56,6 +57,7 @@ import type {
 	ImageAttachment,
 	AudioAttachment,
 	PreparedImageUpload,
+	ReplyReference,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -1678,7 +1680,8 @@ export async function sendImage(
 	contentType: string,
 	width: number,
 	height: number,
-	altText?: string
+	altText?: string,
+	reply?: ReplyReference
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
@@ -1689,11 +1692,21 @@ export async function sendImage(
 			contentType,
 			width,
 			height,
-			altText
+			altText,
+			reply
 		});
 	}
 	const w = getWorker();
-	return w.sendImage(conversationId, content, data, contentType, width, height, altText) as Promise<Message>;
+	return w.sendImage(
+		conversationId,
+		content,
+		data,
+		contentType,
+		width,
+		height,
+		altText,
+		reply
+	) as Promise<Message>;
 }
 
 export async function getMessages(conversationId: string, before?: string, markRead = true): Promise<Message[]> {

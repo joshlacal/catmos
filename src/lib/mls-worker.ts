@@ -364,7 +364,7 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed, reaction } = extractMessageDetails(
+	const { messageType, content, image, audio, embed, reaction, reply } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
 	);
 	const createdMs = Number(row.created_at_ms ?? Date.now());
@@ -381,6 +381,7 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		isOwn,
 		messageType,
 		...(reaction ? { reaction } : {}),
+		...(reply ? { reply } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
 		...(embed ? { embed } : {})
@@ -897,7 +898,8 @@ const api = {
 		contentType: string,
 		width: number,
 		height: number,
-		altText?: string
+		altText?: string,
+		reply?: { messageId: string; senderDid: string; preview: string }
 	) => {
 		await wasmReady;
 		const client = requireUnified();
@@ -907,7 +909,22 @@ const api = {
 			contentType || 'image/jpeg'
 		);
 		const msgId = crypto.randomUUID().toLowerCase();
-		const row = await client.sendMediaAttachmentMessage(
+		const mediaClient = client as unknown as {
+			sendMediaAttachmentMessage: (
+				convoId: string,
+				msgId: string,
+				text: string,
+				uploaded: unknown,
+				width: number | null,
+				height: number | null,
+				altText: string | null,
+				durationMs: number | null,
+				waveform: number[] | null,
+				transcript: string | null,
+				reply?: { messageId: string; senderDid: string; preview: string } | null
+			) => Promise<unknown>;
+		};
+		const row = await mediaClient.sendMediaAttachmentMessage(
 			convoId,
 			msgId,
 			content,
@@ -917,7 +934,8 @@ const api = {
 			altText ?? null,
 			null,
 			null,
-			null
+			null,
+			reply ?? null
 		);
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
@@ -991,15 +1009,30 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const reactionMsgId = crypto.randomUUID().toLowerCase();
-		const payload = JSON.stringify({
-			messageType: 'reaction',
-			reaction: {
-				messageId: msgId,
-				emoji,
-				action: action === 'remove' ? 'remove' : 'add'
-			}
-		});
-		await client.sendMessage(convoId, reactionMsgId, payload);
+		const normalizedAction = action === 'remove' ? 'remove' : 'add';
+		const typedClient = client as unknown as {
+			sendReaction?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				emoji: string,
+				action: string
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendReaction === 'function') {
+			await typedClient.sendReaction(convoId, reactionMsgId, msgId, emoji, normalizedAction);
+		} else {
+			const payload = JSON.stringify({
+				version: 1,
+				messageType: 'reaction',
+				reaction: {
+					messageId: msgId,
+					emoji,
+					action: normalizedAction
+				}
+			});
+			await client.sendMessage(convoId, reactionMsgId, payload);
+		}
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
@@ -1432,8 +1465,13 @@ const api = {
 	demoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role demotion is not supported in Clean-Slate v1');
 	},
-	sendTyping: async (_convoId: string, _isTyping: boolean) => {
-		// Signed ephemeral typing transport is not yet wired in Clean-Slate v1.
+	sendTyping: async (convoId: string, isTyping: boolean) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			sendTyping?: (convoId: string, isTyping: boolean) => Promise<void>;
+		};
+		if (typeof client.sendTyping !== 'function') return;
+		await client.sendTyping(convoId, isTyping);
 	},
 	promoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role promotion is not supported in Clean-Slate v1');

@@ -4,6 +4,7 @@ import type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent
 } from '#lib/tauri.ts';
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
@@ -26,6 +27,7 @@ interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
 	content: string;
 	upload?: PreparedImageUpload;
+	reply?: ReplyReference;
 	audioData?: Uint8Array;
 	durationMs?: number;
 	waveform?: number[];
@@ -367,7 +369,12 @@ function createMessagesStore() {
 				{ kind: 'text', content }
 			);
 		},
-		async sendImage(conversationId: string, content: string, upload: PreparedImageUpload) {
+		async sendImage(
+			conversationId: string,
+			content: string,
+			upload: PreparedImageUpload,
+			reply?: ReplyReference
+		) {
 			const optimistic: Message = {
 				id: `temp-image-${crypto.randomUUID()}`,
 				conversationId,
@@ -378,6 +385,7 @@ function createMessagesStore() {
 				status: 'sending',
 				isOwn: true,
 				messageType: 'image',
+				...(reply ? { reply } : {}),
 				image: {
 					blobId: '',
 					keyB64: '',
@@ -401,9 +409,10 @@ function createMessagesStore() {
 						upload.contentType,
 						upload.width,
 						upload.height,
-						upload.altText
+						upload.altText,
+						reply
 					),
-				{ kind: 'image', content, upload }
+				{ kind: 'image', content, upload, reply }
 			);
 		},
 		async sendVoice(
@@ -461,7 +470,7 @@ function createMessagesStore() {
 			updateRoom(conversationId, (rows) => rows.filter((r) => r.id !== messageId));
 
 			if (payload?.kind === 'image' && payload.upload) {
-				await this.sendImage(conversationId, payload.content, payload.upload);
+				await this.sendImage(conversationId, payload.content, payload.upload, payload.reply);
 			} else if (payload?.kind === 'voice' && payload.audioData) {
 				await this.sendVoice(
 					conversationId,

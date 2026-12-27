@@ -82,12 +82,8 @@
 		return `composer-mention-option-${index}`;
 	}
 
-	// The image API takes a plain caption. A text reply envelope would
-	// display as literal JSON on clients expecting a separate reply target.
-	const needsChoice = $derived(Boolean(replyTo && pendingImage));
-	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
 	const canSend = $derived(
-		!disabled && !sending && !needsChoice && (text.trim().length > 0 || pendingImage !== null)
+		!disabled && !sending && (text.trim().length > 0 || pendingImage !== null)
 	);
 
 	// Strictly local mention candidates from the active encrypted group roster (zero network calls)
@@ -215,8 +211,8 @@
 		if (!targetConvoId) return;
 		if (isTyping === next) return;
 		isTyping = next;
-		api.sendTyping(targetConvoId, next).catch(() => {
-			// Best-effort typing signal
+		api.sendTyping(targetConvoId, next).catch((err) => {
+			console.debug('[catmos] Best-effort typing signal failed:', err);
 		});
 	}
 
@@ -296,7 +292,6 @@
 	// Focus composer input when entering reply mode
 	$effect(() => {
 		const nextReplyId = replyTo?.id ?? null;
-		if (needsChoice) cancelImageAttempt();
 		if (nextReplyId && nextReplyId !== prevReplyId && !disabled) {
 			const session = composerSession;
 			void tick().then(() => {
@@ -655,6 +650,27 @@
 		stageImageFile(file);
 	}
 
+	function buildReplyReference(target: Message) {
+		const replyPreview =
+			extractMessagePreview(target.content) ||
+			(target.image
+				? 'Photo'
+				: (target.audio ?? target.audioAttachment)
+					? 'Voice message'
+					: target.embed?.type === 'post'
+						? 'Shared post'
+						: target.embed?.type === 'link'
+							? 'Shared link'
+							: target.embed?.type === 'gif'
+								? 'GIF'
+								: '');
+		return {
+			messageId: target.id,
+			senderDid: stripDidFragment(target.senderDid) || target.senderDid,
+			preview: replyPreview.slice(0, 120)
+		};
+	}
+
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
 		if (!canSend) return;
@@ -672,6 +688,7 @@
 			if (!account || account !== prevAccount || room !== prevConvoId) return;
 			const caption = text;
 			const description = staged.altText;
+			const stagedReply = replyTo;
 			const attempt = Symbol();
 			const current = () =>
 				imageAttempt === attempt &&
@@ -691,13 +708,15 @@
 					pendingImage !== staged ||
 					text !== caption ||
 					staged.altText !== description ||
-					replyTo
+					(replyTo?.id ?? null) !== (stagedReply?.id ?? null)
 				) return;
 
+				const replyRef = stagedReply ? buildReplyReference(stagedReply) : undefined;
 				// No async gap between validating ownership, consuming the draft
 				// and handing the image to the room's existing retryable bubble.
 				revokeTrackedObjectUrl(staged.previewUrl);
 				pendingImage = null;
+				if (stagedReply) onCancelReply();
 				text = '';
 				cursorPos = 0;
 				hasRangeSelection = false;
@@ -706,7 +725,7 @@
 				void tick().then(() => {
 					if (current()) syncTextareaHeight();
 				});
-				await messages.sendImage(room, trimmed, prepared);
+				await messages.sendImage(room, trimmed, prepared, replyRef);
 			} catch (err) {
 				if (current()) {
 					uploadError = err instanceof Error ? err.message : 'Could not send message.';
@@ -725,26 +744,9 @@
 
 		let payload = trimmed;
 		if (replyTo) {
-			const replyPreview =
-				extractMessagePreview(replyTo.content) ||
-				(replyTo.image
-					? 'Photo'
-					: (replyTo.audio ?? replyTo.audioAttachment)
-						? 'Voice message'
-						: replyTo.embed?.type === 'post'
-							? 'Shared post'
-							: replyTo.embed?.type === 'link'
-								? 'Shared link'
-								: replyTo.embed?.type === 'gif'
-									? 'GIF'
-									: '');
 			payload = JSON.stringify({
 				text: trimmed,
-				reply: {
-					messageId: replyTo.id,
-					senderDid: stripDidFragment(replyTo.senderDid) || replyTo.senderDid,
-					preview: replyPreview.slice(0, 120)
-				}
+				reply: buildReplyReference(replyTo)
 			});
 			onCancelReply();
 		}
@@ -893,7 +895,7 @@
 		{:else}
 			<div class="composer-dock" class:has-top-strip={Boolean(replyTo || pendingImage)}>
 				{#if replyTo}
-					<ReplyPreview message={replyTo} onCancel={needsChoice ? undefined : removeReply} />
+					<ReplyPreview message={replyTo} onCancel={removeReply} />
 				{/if}
 
 				{#if pendingImage}
@@ -911,37 +913,20 @@
 								class="pending-alt-input"
 								bind:value={pendingImage.altText}
 								oninput={cancelImageAttempt}
-								aria-describedby={choiceHint}
 								placeholder="Add alt text (optional)"
 								{disabled}
 							/>
 						</div>
-						{#if !needsChoice}
-							<button
-								type="button"
-								class="pending-remove-btn"
-								onclick={removePhoto}
-								aria-label="Remove image"
-								title="Remove image"
-								{disabled}
-							>
-								<Icon name="x" size={16} />
-							</button>
-						{/if}
-					</div>
-				{/if}
-
-				{#if needsChoice}
-					<div class="photo-choice">
-						<p id="composer-photo-choice" role="status">
-							Send a photo or a reply. Your caption stays either way.
-						</p>
-						<div class="choice-actions">
-							<button type="button" onclick={removePhoto}>Remove photo</button>
-							<button type="button" onclick={removeReply} aria-keyshortcuts="Escape">
-								Remove reply
-							</button>
-						</div>
+						<button
+							type="button"
+							class="pending-remove-btn"
+							onclick={removePhoto}
+							aria-label="Remove image"
+							title="Remove image"
+							{disabled}
+						>
+							<Icon name="x" size={16} />
+						</button>
 					</div>
 				{/if}
 
@@ -1000,7 +985,6 @@
 						rows="1"
 						disabled={disabled}
 						aria-disabled={disabled}
-						aria-describedby={choiceHint}
 						role="combobox"
 						aria-autocomplete="list"
 						aria-haspopup="listbox"
@@ -1014,7 +998,6 @@
 						class="composer-btn send-btn"
 						disabled={!canSend}
 						aria-label="Send message"
-						aria-describedby={choiceHint}
 						title="Send message"
 					>
 						<Icon name="send" size={17} />
@@ -1156,42 +1139,6 @@
 	}
 
 	/* Pre-send staged attachment preview strip (docked inside composer-dock) */
-	.photo-choice {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--space-1) var(--space-3);
-		padding: var(--space-2) var(--space-3);
-		border-block-end: 1px solid var(--border);
-		font-size: var(--text-sm);
-	}
-
-	.photo-choice p {
-		flex: 1 1 16rem;
-		margin: 0;
-	}
-
-	.choice-actions {
-		display: flex;
-		flex: 1 1 auto;
-		flex-wrap: wrap;
-		gap: var(--space-2);
-	}
-
-	.choice-actions button {
-		flex: 1 0 auto;
-		min-block-size: max(2.75rem, var(--touch-min));
-		padding-inline: var(--space-2);
-		border: 1px solid var(--border-input);
-		border-radius: var(--radius-sm);
-		color: var(--text-primary);
-		background: var(--bg-input);
-	}
-
-	.choice-actions button:hover {
-		background: var(--bg-hover);
-	}
-
 	.pending-attachment {
 		display: flex;
 		align-items: center;
