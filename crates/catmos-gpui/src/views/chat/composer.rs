@@ -6,6 +6,7 @@
 
 mod catalog;
 mod picker;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -57,6 +58,17 @@ pub struct StagedImage {
     pub file_name: String,
 }
 
+// Keep unsent photos local to this composer. Never write the image or its
+// description to preferences, and never evict another room's work silently.
+const PHOTO_DRAFT_BYTES: usize = 32 * 1024 * 1024;
+const PHOTO_DRAFT_LIMIT: usize = 32;
+const PREVIEW_EDGE: u32 = 192;
+
+struct PhotoDraft {
+    image: StagedImage,
+    description: String,
+}
+
 fn normalize_did(did: &str) -> String {
     let bare = did.split('#').next().unwrap_or(did).trim();
     normalize_account_did(bare).unwrap_or_else(|_| bare.to_string())
@@ -68,6 +80,7 @@ pub struct ComposerView {
     input_state: Entity<TextareaState>,
     alt_text_input: Entity<InputState>,
     staged_image: Option<StagedImage>,
+    photo_drafts: HashMap<String, PhotoDraft>,
     picker: Option<picker::Picker>,
     // Invalidate outstanding file dialogs even on a round trip back to the same chat.
     attachment_revision: u64,
@@ -132,6 +145,7 @@ impl ComposerView {
             let did = auth.read(cx).current_did();
             if did != this.attachment_account.as_deref() {
                 this.attachment_account = did.map(str::to_owned);
+                this.photo_drafts.clear();
                 this.clear_staged_image(window, cx);
             }
             this.refresh_mention_suggestions(window, cx);
@@ -209,6 +223,7 @@ impl ComposerView {
             input_state,
             alt_text_input,
             staged_image: None,
+            photo_drafts: HashMap::new(),
             picker: None,
             attachment_revision: 0,
             attachment_account: stores.auth.read(cx).current_did().map(str::to_owned),
@@ -698,11 +713,19 @@ impl ComposerView {
     }
 
     fn sync_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_cid = AppStores::global(cx)
-            .conversations
-            .read(cx)
-            .selected_id
-            .clone();
+        let stores = AppStores::global(cx);
+        let conversations = stores.conversations.read(cx);
+        let next_cid = conversations.selected_id.clone();
+        let still_joined = |cid: &str| conversations.items.iter().any(|room| room.id == cid);
+        let same_account = self.attachment_account.is_some()
+            && self.attachment_account.as_deref() == stores.auth.read(cx).current_did();
+        self.photo_drafts
+            .retain(|cid, _| same_account && still_joined(cid));
+        let keep_photo = same_account
+            && self
+                .active_conversation_id
+                .as_deref()
+                .is_some_and(still_joined);
         if next_cid == self.active_conversation_id {
             return;
         }
@@ -718,13 +741,36 @@ impl ComposerView {
             let prefs = AppStores::global(cx).prefs.clone();
             prefs.update(cx, |p, cx| p.save_draft(&prev_cid, draft_val, cx));
             self.emit_typing_for(&prev_cid, false, cx);
+            if keep_photo && let Some(image) = self.staged_image.take() {
+                // Keep just the thumbnail and validated bytes, not a GPU texture.
+                let _ = window.drop_image(image.render_image.clone());
+                self.photo_drafts.insert(
+                    prev_cid,
+                    PhotoDraft {
+                        image,
+                        description: self.alt_text(cx),
+                    },
+                );
+            }
         }
 
+        // Also invalidate file dialogs and picker searches, even on a round trip.
         self.clear_staged_image(window, cx);
         self.cancel_voice_recording(cx);
         self.clear_mention_state(true);
         self.error = None;
         self.active_conversation_id = next_cid.clone();
+        if let Some(photo) = next_cid
+            .as_ref()
+            .and_then(|cid| self.photo_drafts.remove(cid))
+        {
+            self.staged_image = Some(photo.image);
+            self.alt_text_input.update(cx, |state, cx| {
+                let end = photo.description.len();
+                state.set_value(photo.description, window, cx);
+                state.set_selected_range(end..end, cx);
+            });
+        }
 
         let restored = next_cid
             .as_deref()
@@ -740,7 +786,11 @@ impl ComposerView {
             .unwrap_or_else(|| "Message…".to_string());
         self.input_state.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
+            // set_value leaves the caret at byte zero after an empty chat.
+            // Resume at the end without triggering typing or saving again.
+            let end = restored.len();
             state.set_value(restored, window, cx);
+            state.set_selected_range(end..end, cx);
         });
         {
             let input = self.input_state.read(cx);
@@ -870,7 +920,35 @@ impl ComposerView {
         }
         let prepared =
             prepare_outbound_image(&raw, IMAGE_PLAINTEXT_MAX_BYTES).map_err(|e| e.to_string())?;
-        let bgra = decode_image_to_bgra(&prepared.data).map_err(|e| e.to_string())?;
+        let parked_bytes: usize = self
+            .photo_drafts
+            .values()
+            .map(|draft| draft.image.prepared.data.len())
+            .sum();
+        if self.photo_drafts.len() >= PHOTO_DRAFT_LIMIT
+            || parked_bytes + prepared.data.len() > PHOTO_DRAFT_BYTES
+        {
+            return Err(
+                "Photo drafts are full. Remove an unsent photo in another chat first.".into(),
+            );
+        }
+
+        // A full-size decoded photo can exceed 150 MB. Retain a small preview
+        // for the composer and leave the prepared upload bytes untouched.
+        let mut bgra = decode_image_to_bgra(&prepared.data).map_err(|e| e.to_string())?;
+        if bgra.width.max(bgra.height) > PREVIEW_EDGE {
+            let pixels = bgra
+                .into_rgba_image()
+                .ok_or("Invalid staged image dimensions.")?;
+            let thumb = image::DynamicImage::ImageRgba8(pixels)
+                .thumbnail(PREVIEW_EDGE, PREVIEW_EDGE)
+                .into_rgba8();
+            bgra = catmos_desktop_core::media::BgraFrame {
+                width: thumb.width(),
+                height: thumb.height(),
+                bgra: thumb.into_raw(),
+            };
+        }
         let render_image = bgra_frame_to_render_image(bgra)
             .ok_or_else(|| "Invalid staged image dimensions.".to_string())?;
 
@@ -2237,6 +2315,144 @@ mod tests {
         });
 
         (tmp, stores)
+    }
+
+    #[gpui::test]
+    async fn photo_drafts_follow_their_room_without_reopening_the_source(cx: &mut TestAppContext) {
+        let (_tmp, stores) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(512, 256, image::Rgba([20, 120, 220, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let original = bytes.into_inner();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.set_text("Caption 🐈", window, cx);
+                view.stage_image_bytes(original.clone(), "a.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Description A", window, cx);
+            });
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c2".into()), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                assert_eq!(view.text(cx), "");
+                assert!(view.staged_image().is_none() && view.alt_text(cx).is_empty());
+                view.stage_image_bytes(sample_png(), "b.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Description B", window, cx);
+            });
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c1".into()), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                assert_eq!(view.text(cx), "Caption 🐈");
+                assert_eq!(view.cursor_offset(cx), "Caption 🐈".len());
+                assert_eq!(view.alt_text(cx), "Description A");
+                assert_eq!(view.alt_text_input.read(cx).cursor(), "Description A".len());
+                let photo = view.staged_image().unwrap();
+                assert_eq!(photo.file_name, "a.png");
+                assert_eq!(photo.prepared.data, original);
+                assert_eq!(photo.prepared.width, 512);
+                assert_eq!(photo.render_image.size(0).width.0, PREVIEW_EDGE as i32);
+                view.remove_attachment(window, cx);
+            });
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c2".into()), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.staged_image().unwrap().file_name, "b.png");
+            assert_eq!(view.alt_text(cx), "Description B");
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c1".into()), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert!(view.staged_image().is_none() && view.alt_text(cx).is_empty());
+            assert_eq!(view.text(cx), "Caption 🐈");
+        });
+    }
+
+    #[gpui::test]
+    async fn full_photo_drafts_do_not_evict_or_replace_an_existing_photo(cx: &mut TestAppContext) {
+        let (_tmp, _stores) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.stage_image_bytes(sample_png(), "original.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Keep this", window, cx);
+                for index in 0..PHOTO_DRAFT_LIMIT {
+                    view.photo_drafts.insert(
+                        format!("other-{index}"),
+                        PhotoDraft {
+                            image: view.staged_image().unwrap().clone(),
+                            description: index.to_string(),
+                        },
+                    );
+                }
+                let result =
+                    view.stage_image_bytes(sample_png(), "replacement.png".into(), window, cx);
+                assert!(result.unwrap_err().contains("Photo drafts are full"));
+                assert_eq!(view.staged_image().unwrap().file_name, "original.png");
+                assert_eq!(view.alt_text(cx), "Keep this");
+                assert_eq!(view.photo_drafts.len(), PHOTO_DRAFT_LIMIT);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn photo_drafts_are_forgotten_on_room_removal_and_account_reset(cx: &mut TestAppContext) {
+        let (_tmp, stores) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        for reset_account in [false, true] {
+            visual.update(|window, cx| {
+                composer.update(cx, |view, cx| {
+                    view.stage_image_bytes(sample_png(), "private.png".into(), window, cx)
+                        .unwrap();
+                    view.set_alt_text("Private", window, cx);
+                });
+                stores
+                    .conversations
+                    .update(cx, |c, cx| c.select(Some("c2".into()), cx));
+            });
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                assert_eq!(composer.read(cx).photo_drafts.len(), 1);
+                if reset_account {
+                    stores.auth.update(cx, |a, cx| a.reset(cx));
+                } else {
+                    stores.conversations.update(cx, |c, cx| {
+                        c.set_conversations(vec![convo("c2", "Two")], cx)
+                    });
+                }
+            });
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                assert!(composer.read(cx).photo_drafts.is_empty());
+                stores.conversations.update(cx, |c, cx| {
+                    c.set_conversations(vec![convo("c1", "One"), convo("c2", "Two")], cx);
+                    c.select(Some("c1".into()), cx);
+                });
+            });
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                let view = composer.read(cx);
+                assert!(view.staged_image().is_none() && view.alt_text(cx).is_empty());
+            });
+        }
     }
 
     #[gpui::test]
