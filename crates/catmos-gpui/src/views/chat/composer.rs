@@ -5,6 +5,8 @@
 //! bar with live 50 ms RMS waveform + elapsed timer + raw Ogg/Opus `send_voice`.
 
 mod catalog;
+mod image_delivery;
+use image_delivery::Delivery;
 mod picker;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -58,6 +60,7 @@ pub struct StagedImage {
     pub file_name: String,
     // Local review only. Never include the source in PreparedImage or alt text.
     bluemoji_source: Option<String>,
+    delivery: Delivery,
 }
 
 // Keep unsent photos local to this composer. Never write the image or its
@@ -742,7 +745,7 @@ impl ComposerView {
     }
 
     pub fn is_disabled(&self, cx: &App) -> bool {
-        !self.current_draft(cx) || self.is_quarantined(cx)
+        !self.current_draft(cx) || self.is_quarantined(cx) || self.uploading_image()
     }
 
     fn sync_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1003,6 +1006,7 @@ impl ComposerView {
             render_image,
             file_name,
             bluemoji_source: None,
+            delivery: Delivery::Ready,
         }) {
             let _ = window.drop_image(prev.render_image);
         }
@@ -1045,6 +1049,9 @@ impl ComposerView {
     }
 
     fn remove_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.uploading_image() {
+            return;
+        }
         let Some(image) = self.staged_image.take() else {
             return;
         };
@@ -1123,7 +1130,23 @@ impl ComposerView {
         } else {
             std::mem::take(&mut mods.control)
         };
-        if shortcut && mods.shift && key.key == "e" && !mods.alt && !mods.control && !mods.platform
+        if shortcut
+            && mods.shift
+            && key.key == "r"
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
+            && self.image_needs_review()
+        {
+            if !event.is_held {
+                self.acknowledge_image(window, cx);
+            }
+        } else if shortcut
+            && mods.shift
+            && key.key == "e"
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
         {
             if !event.is_held {
                 self.toggle_picker(window, cx);
@@ -1291,12 +1314,28 @@ impl ComposerView {
             return;
         }
 
-        let account_revision = self.account_revision;
-        let raw_text = self.input_state.read(cx).value().to_string();
-        let trimmed = raw_text.trim().to_string();
-        let staged = self.staged_image.take();
+        if self.staged_image.is_some() {
+            let engine = AppStores::global(cx).engine.clone();
+            self.submit_image(window, cx, move |request| async move {
+                let prepared = request.prepared;
+                engine
+                    .send_image(
+                        request.room,
+                        request.caption,
+                        prepared.data,
+                        prepared.content_type,
+                        prepared.width,
+                        prepared.height,
+                        request.description,
+                    )
+                    .await
+            });
+            return;
+        }
 
-        if trimmed.is_empty() && staged.is_none() {
+        let account_revision = self.account_revision;
+        let trimmed = self.text(cx).trim().to_string();
+        if trimmed.is_empty() {
             return;
         }
 
@@ -1318,7 +1357,6 @@ impl ComposerView {
                 .update(cx, |m, cx| m.clear_reply_target(&cid, cx));
         }
 
-        let alt_text = self.alt_text_input.read(cx).value().trim().to_string();
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.alt_text_input
@@ -1328,70 +1366,6 @@ impl ComposerView {
         let messages_entity = stores.messages.clone();
         let convos_entity = stores.conversations.clone();
         let ui_entity = stores.ui.clone();
-
-        if let Some(staged_img) = staged {
-            if self
-                .alt_text_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            {
-                self.focus_input(window, cx);
-            }
-            let _ = window.drop_image(staged_img.render_image);
-            self.sending = true;
-            cx.notify();
-
-            let prepared = staged_img.prepared;
-            let alt = (!alt_text.is_empty()).then_some(alt_text);
-            let task = runtime::spawn(cx, async move {
-                engine
-                    .send_image(
-                        cid,
-                        trimmed,
-                        prepared.data,
-                        prepared.content_type,
-                        prepared.width,
-                        prepared.height,
-                        alt,
-                    )
-                    .await
-            });
-
-            cx.spawn(async move |this, cx| {
-                let outcome = task.await;
-                let _ = this.update(cx, |view, cx| {
-                    if !view.accepts_send_result(account_revision, cx) {
-                        return;
-                    }
-                    view.sending = false;
-                    match outcome {
-                        Ok(Ok(msg)) => {
-                            convos_entity.update(cx, |c, cx| {
-                                c.apply_incoming_message(&msg, true, cx);
-                            });
-                            messages_entity.update(cx, |m, cx| m.upsert_message(msg, cx));
-                        }
-                        Ok(Err(err)) => {
-                            view.error = Some(err.clone());
-                            ui_entity.update(cx, |u, cx| {
-                                u.push_toast(
-                                    format!("Image send failed: {err}"),
-                                    ToastKind::Error,
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(join_err) => {
-                            view.error = Some(format!("Image send cancelled: {join_err}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
 
         let payload = match reply_target.as_ref() {
             Some(target) => format_reply_payload(&trimmed, target),
@@ -1623,6 +1597,7 @@ impl Render for ComposerView {
         let own_norm = stores.auth.read(cx).current_did().map(normalize_did);
         let demo = crate::demo::DemoMode::is_active(cx);
         let can_send = !disabled
+            && !self.image_needs_review()
             && self.picker.is_none()
             && !self.sending
             && !self.voice_encoding
@@ -1703,6 +1678,9 @@ impl Render for ComposerView {
             root = root.child(panel);
         }
 
+        if self.image_needs_review() && !disabled {
+            root = root.child(self.image_review_notice(&theme, cx));
+        }
         // Inline error notice
         if let Some(err) = self.error.clone() {
             root = root.child(
@@ -1917,6 +1895,13 @@ impl Render for ComposerView {
                 .focus_handle(cx)
                 .is_focused(window);
 
+            let attachment_hint = if self.uploading_image() {
+                "Sending…"
+            } else if description_focused {
+                "Tab to message"
+            } else {
+                "Shift+Tab to edit"
+            };
             let image_row = div()
                     .flex()
                     .flex_row()
@@ -1957,7 +1942,7 @@ impl Render for ComposerView {
                                     .text_ellipsis()
                                     .child(staged.file_name.clone()),
                             )
-                            .child(Input::new(&self.alt_text_input).on_paste(move |item, _window, cx| {
+                            .child(Input::new(&self.alt_text_input).disabled(disabled).on_paste(move |item, _window, cx| {
                                 if clipboard::external_paths(item).next().is_none() {
                                     return false;
                                 }
@@ -1983,14 +1968,10 @@ impl Render for ComposerView {
                                             .text_ellipsis()
                                             .child(details),
                                     )
-                                    .child(div().flex_shrink_0().child(if description_focused {
-                                        "Tab to message"
-                                    } else {
-                                        "Shift+Tab to edit"
-                                    })),
+                                    .child(div().flex_shrink_0().child(attachment_hint)),
                             ),
                     )
-                    .child(
+                    .when(!self.uploading_image(), |panel| panel.child(
                         div()
                             .id("composer-staged-image-remove")
                             .role(gpui::Role::Button)
@@ -2029,7 +2010,7 @@ impl Render for ComposerView {
                                     .text_color(c.text_secondary)
                                     .child("Esc"),
                             ),
-                    );
+                    ));
             root = root.child(
                 div()
                     .id("composer-staged-image")
@@ -2424,7 +2405,11 @@ impl Render for ComposerView {
                             div()
                                 .id("composer-send")
                                 .role(gpui::Role::Button)
-                                .aria_label(if self.staged_image.is_some() {
+                                .aria_label(if self.uploading_image() {
+                                    "Sending image"
+                                } else if self.image_needs_review() {
+                                    "Check this chat before sending again"
+                                } else if self.staged_image.is_some() {
                                     "Send image"
                                 } else {
                                     "Send message"
@@ -2435,10 +2420,13 @@ impl Render for ComposerView {
                                 .flex_shrink_0()
                                 .min_w(min_h)
                                 .min_h(min_h)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.send_current(window, cx);
-                                }))
+                                .when(can_send, |button| {
+                                    button.cursor_pointer().on_click(cx.listener(
+                                        |this, _ev, window, cx| {
+                                            this.send_current(window, cx);
+                                        },
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .flex()

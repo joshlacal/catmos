@@ -291,6 +291,10 @@ pub fn open_main_window(
                                 cx,
                             )
                             .expect("bundled demo image");
+                            if std::env::var("CATMOS_GPUI_DEMO_IMAGE_FAILURE").as_deref() == Ok("1")
+                            {
+                                view.preview_image_failure(window, cx);
+                            }
                         });
                     }
                 });
