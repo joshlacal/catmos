@@ -567,6 +567,54 @@ fn show_demo(cx: &mut VisualTestContext, screen: DemoScreen, width: f32) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+async fn unread_sidebar_filters_search_and_recovers_after_the_last_chat(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspace, 960.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let sidebar = workspace.read_with(cx, |ws, _| ws.sidebar().clone());
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.refresh().unwrap();
+    };
+
+    click(cx, "sidebar-unread");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_none());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    assert!(cx.debug_bounds("msg-bubble-demo-m1").is_some());
+    cx.update(|window, cx| {
+        sidebar.update(cx, |view, cx| view.set_filter_query("Lounge", window, cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_none());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-show-all");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-unread");
+    click(cx, "sidebar-clear-search");
+    click(cx, "sidebar-convo-demo-alice");
+    assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_none());
+    assert!(cx.debug_bounds("msg-bubble-demo-alice-text-1").is_some());
+    click(cx, "sidebar-convo-demo-ops");
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_none());
+    click(cx, "sidebar-show-all");
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-alice").is_some());
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.total_unread(), 0);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-ops"));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 async fn group_labels_render_above_the_first_bubble_and_stay_out_of_dms(cx: &mut TestAppContext) {
     use gpui::{Modifiers, px, size};
 
@@ -906,4 +954,100 @@ async fn workspace_split_pane_widths_clamp_and_render_with_vibrancy(cx: &mut Tes
         stores.conversations.update(cx, |c, cx| c.select(None, cx));
     });
     visual_cx.refresh().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn sidebar_keys_find_open_and_reset_on_account_change(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+    let composer = workspace.read_with(cx, |ws, _| ws.composer().clone());
+    let (find, toggle) = if cfg!(target_os = "macos") {
+        ("cmd-f", "cmd-shift-f")
+    } else {
+        ("ctrl-f", "ctrl-shift-f")
+    };
+
+    assert!(cx.debug_bounds("sidebar-search-pill").is_none());
+    cx.simulate_keystrokes(find);
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-search-pill").is_some());
+    cx.simulate_input("Lounge");
+    cx.simulate_keystrokes(toggle);
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-show-all").is_some());
+    assert!(cx.debug_bounds("sidebar-clear-search").is_some());
+    cx.simulate_keystrokes("escape down");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-lounge"));
+        assert_eq!(conversations.total_unread(), 7);
+    });
+    cx.simulate_keystrokes("up enter");
+    cx.refresh().unwrap();
+    cx.update(|window, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-alice"));
+        assert_eq!(conversations.total_unread(), 5);
+        assert!(composer.read(cx).is_input_focused(window, cx));
+    });
+
+    cx.simulate_keystrokes(find);
+    cx.simulate_input("Lounge");
+    cx.update(|_, cx| {
+        let auth = AppStores::global(cx).auth.clone();
+        auth.update(cx, |a, cx| a.set_waiting_for_oauth(false, cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-clear-search").is_some());
+    cx.update(|_, cx| {
+        let auth = AppStores::global(cx).auth.clone();
+        auth.update(cx, |a, cx| a.set_user(sample_user(), cx));
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-convo-demo-ops").is_some());
+    cx.update(|_, cx| {
+        assert!(
+            AppStores::global(cx)
+                .conversations
+                .read(cx)
+                .filter_query
+                .is_empty()
+        )
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn opening_a_paused_chat_at_minimum_width_keeps_the_notice_in_the_chat(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Inspector, 720.);
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(520.)));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-f"
+    } else {
+        "ctrl-shift-f"
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("down enter");
+    cx.refresh().unwrap();
+    let notice = cx.debug_bounds("composer-quarantined-notice").unwrap();
+    let text = cx.debug_bounds("composer-quarantined-text").unwrap();
+    assert!(notice.left() > cx.debug_bounds("sidebar-search-pill").unwrap().right());
+    assert!(text.left() >= notice.left() && text.right() <= notice.right());
+    // The search box must give up focus even though this chat has no editor.
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let conversations = AppStores::global(cx).conversations.read(cx);
+        assert_eq!(conversations.selected_id.as_deref(), Some("demo-ops"));
+        assert_eq!(conversations.total_unread(), 2);
+    });
 }
