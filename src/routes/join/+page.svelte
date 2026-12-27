@@ -656,7 +656,7 @@
 						{#if preview.restrictedByAllowlist}
 							<span class="join-meta-item join-meta-item--accent">
 								<Icon name="shield" size={13} />
-								<span>Private invite list</span>
+								<span>Private invite link</span>
 							</span>
 						{/if}
 					</div>
