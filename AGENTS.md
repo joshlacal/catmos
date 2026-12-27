@@ -11,6 +11,8 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 npm run check                                    # svelte-kit sync, svelte-check, and service-worker tsc
 npm test                                         # Node TypeScript test suite (tests/*.spec.ts)
+npx playwright install chromium                  # install headless Chromium for browser suites (once)
+npm run test:browser                             # Playwright browser suites (tests/browser/*.mjs)
 ctl run --slot cargo -- npm run check:rust       # locked cargo check in src-tauri
 npm run build                                    # generate brand tokens and build static frontend
 ctl run --slot cargo -- npm run tauri:build      # verify qualified inputs and bundle desktop app

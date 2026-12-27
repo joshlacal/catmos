@@ -30,6 +30,22 @@ Tauri starts its own frontend dev server. When rebuilding brand tokens with Pkl 
 
 For a release build, check out the qualified sibling revisions and run `npm run build:wasm` before bundling. See [AGENTS.md](AGENTS.md#build-and-check) for verification and Cargo-slot commands.
 
+## Browser integration tests
+
+Run the headless Chromium browser integration suites (`tests/browser/browser-session-callbacks.mjs`, `tests/browser/browser-session-chains.mjs`, `tests/browser/browser_key_vault.mjs`, and `tests/browser/gateway-admission.mjs`) directly from `catmos`:
+
+```sh
+npm ci
+npx playwright install chromium
+npm run test:browser
+```
+
+To run the gateway runtime fixture suite against a live synthetic gateway manifest, point `CATBIRD_MLS_WEB_PKG` at a built `catbird-mls-web/pkg` directory (defaults to `../catbird-mls-web/pkg`):
+
+```sh
+CATBIRD_MLS_WEB_PKG=../catbird-mls-web/pkg node tests/browser/gateway-runtime.mjs /absolute/gateway/manifest.json
+```
+
 ## Block permissions
 
 Desktop, browser, and CLI builds share the registered Catmos OAuth client (`https://catmos.catbird.blue/oauth/client-metadata.json`) and request OAuth permission to both create and delete `app.bsky.graph.block` records (`create_block`, `delete_block`, and `list_own_blocks` across Tauri and WASM). Existing sessions retain the scopes granted when they signed in; sessions authorized before unblock parity that only hold block-creation permission must re-authorize once before removing a block.

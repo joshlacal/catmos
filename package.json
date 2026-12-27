@@ -22,9 +22,11 @@
     "check:windows": "cd src-tauri && cargo check --target x86_64-pc-windows-msvc",
     "build:wasm": "bash ../catbird-mls-web/build.sh",
     "build:wasm:dev": "bash ../catbird-mls-web/build-dev.sh",
-    "test": "node --experimental-strip-types --test tests/*.spec.ts"
+    "test": "node --experimental-strip-types --test tests/*.spec.ts",
+    "test:browser": "node tests/browser/browser-session-callbacks.mjs && node tests/browser/browser-session-chains.mjs && node tests/browser/browser_key_vault.mjs && node tests/browser/gateway-admission.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@sveltejs/adapter-static": "4.0.0",
     "@sveltejs/kit": "3.1.0",
     "@sveltejs/vite-plugin-svelte": "7.3.1",

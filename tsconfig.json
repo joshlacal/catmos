@@ -25,6 +25,7 @@
   ],
   "exclude": [
     "src/service-worker/**",
-    "src/lib/wasm-pkg/**"
+    "src/lib/wasm-pkg/**",
+    "tests/browser/**"
   ]
 }
