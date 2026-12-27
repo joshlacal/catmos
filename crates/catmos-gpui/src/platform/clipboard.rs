@@ -145,7 +145,12 @@ pub fn read_image(cx: &App) -> Option<ClipboardImagePayload> {
 
 /// Reads the first image entry from the OS clipboard and normalizes it to PNG bytes.
 pub fn read_image_as_png(cx: &App) -> Result<Option<Vec<u8>>, String> {
-    let Some(payload) = read_image(cx) else {
+    cx.read_from_clipboard()
+        .map_or(Ok(None), |item| image_as_png(&item))
+}
+
+pub(crate) fn image_as_png(item: &ClipboardItem) -> Result<Option<Vec<u8>>, String> {
+    let Some(payload) = extract_image_from_item(item) else {
         return Ok(None);
     };
     if payload.format == ImageFormat::Png {
@@ -178,13 +183,14 @@ pub fn read_external_paths(cx: &App) -> Vec<PathBuf> {
     let Some(item) = cx.read_from_clipboard() else {
         return Vec::new();
     };
-    item.entries()
-        .iter()
-        .flat_map(|entry| match entry {
-            ClipboardEntry::ExternalPaths(paths) => paths.paths().to_vec(),
-            _ => Vec::new(),
-        })
-        .collect()
+    external_paths(&item).cloned().collect()
+}
+
+pub(crate) fn external_paths(item: &ClipboardItem) -> impl Iterator<Item = &PathBuf> {
+    item.entries().iter().flat_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => paths.paths(),
+        _ => &[],
+    })
 }
 
 #[cfg(test)]

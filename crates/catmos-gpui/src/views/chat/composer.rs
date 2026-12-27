@@ -985,8 +985,8 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let bytes = std::fs::read(path)
+            .map_err(|_| "Couldn’t read this file. Choose another image.".to_string())?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1165,7 +1165,20 @@ impl ComposerView {
         if self.is_disabled(cx) {
             return false;
         }
-        match clipboard::read_image_as_png(cx) {
+        cx.read_from_clipboard()
+            .is_some_and(|item| self.paste_item(&item, window, cx))
+    }
+
+    fn paste_item(
+        &mut self,
+        item: &gpui::ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_disabled(cx) {
+            return false;
+        }
+        match clipboard::image_as_png(item) {
             Ok(Some(png_bytes)) => {
                 if let Err(err) =
                     self.stage_image_bytes(png_bytes, "pasted-image.png".to_string(), window, cx)
@@ -1183,11 +1196,19 @@ impl ComposerView {
             }
         }
 
-        let paths = clipboard::read_external_paths(cx);
-        for path in paths {
-            if self.stage_image_path(&path, window, cx).is_ok() {
-                return true;
+        // GPUI falls back to inserting local paths as text when a file paste
+        // propagates. Consume the file list even if no image could be staged.
+        let mut failure = None;
+        for path in clipboard::external_paths(item) {
+            match self.stage_image_path(path, window, cx) {
+                Ok(()) => return true,
+                Err(err) => failure = Some(err),
             }
+        }
+        if let Some(err) = failure {
+            self.error = Some(err);
+            cx.notify();
+            return true;
         }
         false
     }
@@ -1628,6 +1649,9 @@ impl Render for ComposerView {
             root = root.child(
                 div()
                     .id("composer-error-banner")
+                    .debug_selector(|| "composer-error-banner".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(err.clone())
                     .mx_4()
                     .flex()
                     .flex_row()
@@ -1649,6 +1673,8 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-error-dismiss")
+                            .role(gpui::Role::Button)
+                            .aria_label("Dismiss error")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1825,6 +1851,7 @@ impl Render for ComposerView {
                 staged.prepared.height,
                 (staged.prepared.data.len() as f32 / 1024.0).max(1.0)
             );
+            let weak_description = cx.weak_entity();
             let description_focused = self
                 .alt_text_input
                 .read(cx)
@@ -1881,7 +1908,16 @@ impl Render for ComposerView {
                                     .text_ellipsis()
                                     .child(staged.file_name.clone()),
                             )
-                            .child(Input::new(&self.alt_text_input))
+                            .child(Input::new(&self.alt_text_input).on_paste(move |item, _window, cx| {
+                                if clipboard::external_paths(item).next().is_none() {
+                                    return false;
+                                }
+                                let _ = weak_description.update(cx, |view, cx| {
+                                    view.error = Some("Paste text here. To attach a photo, paste it in the message.".into());
+                                    cx.notify();
+                                });
+                                true
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -2280,11 +2316,9 @@ impl Render for ComposerView {
                                 .appearance(false)
                                 .bordered(false)
                                 .disabled(disabled)
-                                .on_paste(move |_item, window, cx| {
+                                .on_paste(move |item, window, cx| {
                                     weak_paste
-                                        .update(cx, |this, cx| {
-                                            this.paste_image_from_clipboard(window, cx)
-                                        })
+                                        .update(cx, |this, cx| this.paste_item(item, window, cx))
                                         .unwrap_or(false)
                                 }),
                         ),
@@ -2620,6 +2654,152 @@ mod tests {
             assert!(view.staged_image().is_none() && view.alt_text(cx).is_empty());
             assert_eq!(view.text(cx), "Caption 🐈");
         });
+    }
+
+    const PASTE: &str = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+
+    #[gpui::test]
+    async fn file_paste_rejected_by_photo_limit_preserves_the_room_draft(cx: &mut TestAppContext) {
+        let (tmp, stores) = composer_fixture(cx);
+        let path = tmp.path().join("replacement.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.set_text("Keep my caption", window, cx);
+                view.stage_image_bytes(sample_png(), "original.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Blue square", window, cx);
+                for index in 0..PHOTO_DRAFT_LIMIT {
+                    view.photo_drafts.insert(
+                        format!("other-{index}"),
+                        PhotoDraft {
+                            image: view.staged_image().unwrap().clone(),
+                            description: index.to_string(),
+                        },
+                    );
+                }
+                view.focus_input(window, cx);
+                view.input_state
+                    .update(cx, |state, cx| state.set_selected_range(8..15, cx));
+            });
+            cx.write_to_clipboard(gpui::ClipboardItem::from(
+                gpui::ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![path])),
+            ));
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes(PASTE);
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "Keep my caption");
+            assert_eq!(view.input_state.read(cx).selected_range(), 8..15);
+            assert!(view.is_input_focused(window, cx));
+            assert!(view.error().unwrap().contains("Photo drafts are full"));
+            assert_eq!(view.staged_image().unwrap().file_name, "original.png");
+            assert_eq!(view.alt_text(cx), "Blue square");
+            assert_eq!(
+                stores.prefs.read(cx).draft_for("c1").as_deref(),
+                Some("Keep my caption")
+            );
+        });
+        for id in ["c2", "c1"] {
+            visual.update(|_, cx| {
+                stores
+                    .conversations
+                    .update(cx, |rooms, cx| rooms.select(Some(id.into()), cx));
+            });
+            visual.run_until_parked();
+        }
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "Keep my caption");
+            assert_eq!(view.staged_image().unwrap().file_name, "original.png");
+            assert_eq!(view.alt_text(cx), "Blue square");
+        });
+    }
+
+    #[gpui::test]
+    async fn file_paste_handles_unreadable_files_and_keeps_plain_text_paste(
+        cx: &mut TestAppContext,
+    ) {
+        let (tmp, _stores) = composer_fixture(cx);
+        let missing = tmp.path().join("private-missing.png");
+        let valid = tmp.path().join("valid.png");
+        std::fs::write(&valid, sample_png()).unwrap();
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("Caption: ", 9, window, cx);
+            });
+            // Finder can supply both a file and a text representation of its path.
+            let mut item = gpui::ClipboardItem::new_string(missing.display().to_string());
+            item.entries
+                .push(gpui::ClipboardEntry::ExternalPaths(ExternalPaths(
+                    smallvec::smallvec![missing.clone()],
+                )));
+            cx.write_to_clipboard(item);
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes(PASTE);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("composer-error-banner").is_some());
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "Caption: ");
+            assert!(view.staged_image().is_none());
+            assert!(!view.error().unwrap().contains("private-missing"));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("example.png".into()));
+        });
+        visual.simulate_keystrokes(PASTE);
+        visual.update(|_, cx| {
+            assert_eq!(composer.read(cx).text(cx), "Caption: example.png");
+            cx.write_to_clipboard(gpui::ClipboardItem::from(
+                gpui::ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![
+                    missing, valid
+                ])),
+            ));
+        });
+        visual.simulate_keystrokes(PASTE);
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "Caption: example.png");
+            assert_eq!(view.staged_image().unwrap().file_name, "valid.png");
+            assert!(view.error().is_none());
+            assert!(
+                view.alt_text_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+
+        // A second Paste lands in the description, which receives focus after staging.
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| view.set_alt_text("Blue sky", window, cx));
+        });
+        visual.simulate_keystrokes(PASTE);
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.alt_text(cx), "Blue sky");
+            assert!(view.error().unwrap().contains("Paste text"));
+            assert_eq!(view.staged_image().unwrap().file_name, "valid.png");
+            assert_eq!(view.text(cx), "Caption: example.png");
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("Clouds".into()));
+        });
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        visual.simulate_keystrokes(PASTE);
+        visual.update(|_, cx| assert_eq!(composer.read(cx).alt_text(cx), "Clouds"));
     }
 
     #[gpui::test]
