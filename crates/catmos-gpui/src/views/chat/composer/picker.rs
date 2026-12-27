@@ -115,6 +115,7 @@ impl ComposerView {
         {
             return;
         }
+        self.removed_photo = None;
         self.attachment_revision += 1;
         self.clear_mention_state(true);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search Bluemoji"));
