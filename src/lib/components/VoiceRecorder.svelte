@@ -215,6 +215,8 @@
 			}, 100);
 		} catch (err) {
 			releaseMediaResources();
+			// A permission prompt can outlive this recorder and its room.
+			if (cancelled) return;
 			const msg = describeMediaError(err);
 			errorMessage = msg;
 			onError?.(msg);

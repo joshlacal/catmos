@@ -10,7 +10,7 @@
 		onCancel
 	}: {
 		message: Message;
-		onCancel: () => void;
+		onCancel?: () => void;
 	} = $props();
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
@@ -57,15 +57,17 @@
 		<span class="reply-sender">Replying to {senderName}</span>
 		<span class="reply-text">{previewText}</span>
 	</div>
-	<button
-		type="button"
-		class="reply-cancel"
-		onclick={onCancel}
-		aria-label="Cancel reply"
-		title="Cancel reply (Esc)"
-	>
-		<Icon name="x" size={15} />
-	</button>
+	{#if onCancel}
+		<button
+			type="button"
+			class="reply-cancel"
+			onclick={onCancel}
+			aria-label="Cancel reply"
+			title="Cancel reply (Esc)"
+		>
+			<Icon name="x" size={15} />
+		</button>
+	{/if}
 </div>
 
 <style>
