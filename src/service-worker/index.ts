@@ -2,6 +2,7 @@ import { assets, immutable } from '$app/manifest';
 import { version } from '$app/env';
 import { self } from '$app/service-worker';
 import { isUsableAsset } from './cache-policy';
+import { handleNotificationClick } from './notification-click';
 
 const CACHE_NAME = `catmos-cache-${version}`;
 
@@ -149,5 +150,11 @@ self.addEventListener('fetch', (event) => {
             r && isUsableAsset(url.pathname, r) ? r : new Response('Offline', { status: 503 })
           )
       )
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.waitUntil(
+    handleNotificationClick(event, self.clients, self.location.origin, self.registration.scope)
   );
 });

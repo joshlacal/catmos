@@ -1,25 +1,219 @@
 /**
- * Browser notification support for Catbird Chat.
- * Only active in browser mode (not Tauri).
+ * Runtime notification adapter for Catbird Chat.
+ * - Tauri desktop: routes alerts through `@tauri-apps/plugin-notification` and checks
+ *   window focus via `@tauri-apps/api/window` so unfocused desktop windows still emit alerts.
+ * - Browser / PWA: routes alerts through the active Service Worker registration when
+ *   available (falling back to `new Notification(...)`) and handles click messages posted
+ *   back by the Service Worker.
  */
 import { isSameAccountDid } from '#lib/did.ts';
 import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import { extractMessagePreview } from '#lib/stores/conversations.ts';
 import { getNotificationPrefs, isMuted } from '#lib/stores/preferences.ts';
 
-function isTauri(): boolean {
+export const NOTIFICATION_CLICK_MESSAGE_TYPE = 'catmos:notification-click';
+
+export type NotificationPermissionState = NotificationPermission | 'unsupported';
+
+export interface TauriNotificationActionEvent {
+	actionId?: string;
+	notification?: {
+		extra?: Record<string, unknown>;
+	} | null;
+}
+
+export interface TauriNotificationOptions {
+	title: string;
+	body: string;
+	group?: string;
+	autoCancel?: boolean;
+	extra?: Record<string, unknown>;
+}
+
+export interface TauriNotificationRuntime {
+	isPermissionGranted(): Promise<boolean>;
+	requestPermission(): Promise<NotificationPermission>;
+	sendNotification(options: TauriNotificationOptions): void | Promise<void>;
+	onAction(
+		cb: (event: TauriNotificationActionEvent) => void
+	): Promise<{ unregister(): Promise<void> }>;
+	isWindowFocused(): Promise<boolean>;
+	focusWindow(): Promise<void>;
+}
+
+interface NotificationRuntimeOverrides {
+	isTauri?: () => boolean;
+	tauri?: TauriNotificationRuntime;
+}
+
+let runtimeOverrides: NotificationRuntimeOverrides | null = null;
+let permissionRequested = false;
+let tauriDenied = false;
+let selectConversationHandler: ((convoId: string) => void) | null = null;
+let tauriActionUnlisten: (() => Promise<void>) | null = null;
+let tauriActionAttaching: Promise<void> | null = null;
+let tauriListenerGeneration = 0;
+let swMessageListenerAttached = false;
+
+function isTauriRuntime(): boolean {
+	if (runtimeOverrides?.isTauri) {
+		return runtimeOverrides.isTauri();
+	}
 	return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-let permissionRequested = false;
-let selectConversationHandler: ((convoId: string) => void) | null = null;
+async function getTauriRuntime(): Promise<TauriNotificationRuntime> {
+	if (runtimeOverrides?.tauri) {
+		return runtimeOverrides.tauri;
+	}
+	const [notifPlugin, windowApi] = await Promise.all([
+		import('@tauri-apps/plugin-notification'),
+		import('@tauri-apps/api/window')
+	]);
+	return {
+		isPermissionGranted: () => notifPlugin.isPermissionGranted(),
+		requestPermission: () => notifPlugin.requestPermission(),
+		sendNotification: (options) => notifPlugin.sendNotification(options),
+		onAction: (cb) => notifPlugin.onAction(cb),
+		isWindowFocused: () => windowApi.getCurrentWindow().isFocused(),
+		focusWindow: async () => {
+			const win = windowApi.getCurrentWindow();
+			await win.unminimize().catch(() => {});
+			await win.show().catch(() => {});
+			await win.setFocus().catch(() => {});
+		}
+	};
+}
+
+function handleServiceWorkerMessage(event: MessageEvent): void {
+	const data = event.data as { type?: unknown; convoId?: unknown } | null | undefined;
+	if (!data || data.type !== NOTIFICATION_CLICK_MESSAGE_TYPE) return;
+	if (typeof data.convoId === 'string' && data.convoId.trim()) {
+		selectConversationHandler?.(data.convoId.trim());
+	}
+}
+
+function attachServiceWorkerMessageListener(): void {
+	if (swMessageListenerAttached) return;
+	if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+	if (typeof navigator.serviceWorker.addEventListener !== 'function') return;
+	navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+	swMessageListenerAttached = true;
+}
+
+function detachServiceWorkerMessageListener(): void {
+	if (!swMessageListenerAttached) return;
+	swMessageListenerAttached = false;
+	if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+	if (typeof navigator.serviceWorker.removeEventListener !== 'function') return;
+	navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+}
+
+async function ensureTauriActionListener(): Promise<void> {
+	if (!isTauriRuntime()) return;
+	if (tauriActionUnlisten) return;
+	if (tauriActionAttaching) {
+		await tauriActionAttaching;
+		return;
+	}
+
+	const gen = tauriListenerGeneration;
+	tauriActionAttaching = (async () => {
+		try {
+			const runtime = await getTauriRuntime();
+			const listener = await runtime.onAction((event) => {
+				const rawConvoId = event?.notification?.extra?.convoId;
+				const convoId =
+					typeof rawConvoId === 'string' && rawConvoId.trim() ? rawConvoId.trim() : null;
+				void runtime.focusWindow().catch(() => {});
+				if (convoId) {
+					selectConversationHandler?.(convoId);
+				}
+			});
+			if (gen !== tauriListenerGeneration) {
+				await listener.unregister().catch(() => {});
+				return;
+			}
+			tauriActionUnlisten = () => listener.unregister();
+		} catch {
+			// Notification click listener unavailable; alerts can still be dispatched.
+		} finally {
+			tauriActionAttaching = null;
+		}
+	})();
+
+	await tauriActionAttaching;
+}
+
+function detachTauriActionListener(): void {
+	tauriListenerGeneration += 1;
+	const unlisten = tauriActionUnlisten;
+	tauriActionUnlisten = null;
+	if (unlisten) {
+		void unlisten().catch(() => {});
+	}
+}
 
 export function setNotificationSelectHandler(fn: ((convoId: string) => void) | null): void {
 	selectConversationHandler = fn;
+	if (fn) {
+		if (isTauriRuntime()) {
+			void ensureTauriActionListener();
+		} else {
+			attachServiceWorkerMessageListener();
+		}
+	} else {
+		detachTauriActionListener();
+		detachServiceWorkerMessageListener();
+	}
 }
 
-export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-	if (isTauri() || typeof window === 'undefined' || !('Notification' in window)) {
+export async function getNotificationPermission(): Promise<NotificationPermissionState> {
+	if (isTauriRuntime()) {
+		try {
+			const runtime = await getTauriRuntime();
+			if (await runtime.isPermissionGranted()) {
+				tauriDenied = false;
+				return 'granted';
+			}
+			if (
+				tauriDenied ||
+				(typeof window !== 'undefined' &&
+					'Notification' in window &&
+					window.Notification.permission === 'denied')
+			) {
+				return 'denied';
+			}
+			return 'default';
+		} catch {
+			return 'unsupported';
+		}
+	}
+
+	if (typeof window === 'undefined' || !('Notification' in window)) {
+		return 'unsupported';
+	}
+	return Notification.permission;
+}
+
+export async function requestNotificationPermission(): Promise<NotificationPermissionState> {
+	if (isTauriRuntime()) {
+		try {
+			const runtime = await getTauriRuntime();
+			if (await runtime.isPermissionGranted()) {
+				tauriDenied = false;
+				return 'granted';
+			}
+			permissionRequested = true;
+			const result = await runtime.requestPermission();
+			tauriDenied = result === 'denied';
+			return result;
+		} catch {
+			return 'unsupported';
+		}
+	}
+
+	if (typeof window === 'undefined' || !('Notification' in window)) {
 		return 'unsupported';
 	}
 	if (Notification.permission === 'granted' || Notification.permission === 'denied') {
@@ -30,15 +224,49 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
 }
 
 async function ensurePermission(): Promise<boolean> {
-	if (isTauri() || typeof window === 'undefined' || !('Notification' in window)) return false;
-	if (Notification.permission === 'granted') return true;
-	if (Notification.permission === 'denied') return false;
+	const current = await getNotificationPermission();
+	if (current === 'granted') return true;
+	if (current === 'denied' || current === 'unsupported') return false;
 	if (!permissionRequested) {
-		permissionRequested = true;
-		const result = await Notification.requestPermission();
+		const result = await requestNotificationPermission();
 		return result === 'granted';
 	}
 	return false;
+}
+
+async function shouldSuppressNotification(): Promise<boolean> {
+	if (isTauriRuntime()) {
+		if (typeof document !== 'undefined' && document.hidden) {
+			return false;
+		}
+		try {
+			const runtime = await getTauriRuntime();
+			return await runtime.isWindowFocused();
+		} catch {
+			return typeof document !== 'undefined' ? !document.hidden : false;
+		}
+	}
+
+	if (typeof document === 'undefined') return true;
+	return !document.hidden;
+}
+
+async function getActiveServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
+	if (typeof navigator === 'undefined' || !navigator.serviceWorker) return null;
+	if (typeof navigator.serviceWorker.getRegistration !== 'function') return null;
+	try {
+		const registration = await navigator.serviceWorker.getRegistration();
+		if (
+			registration &&
+			registration.active &&
+			typeof registration.showNotification === 'function'
+		) {
+			return registration;
+		}
+	} catch {
+		// Fall back to the window Notification constructor below.
+	}
+	return null;
 }
 
 export interface NotifyOptions {
@@ -53,9 +281,11 @@ export async function notifyIncomingMessage(
 	convoId: string,
 	options?: NotifyOptions
 ): Promise<void> {
-	if (isTauri() || typeof document === 'undefined') return;
-	if (!document.hidden) return;
-	if (options?.senderDid && options?.currentUserDid && isSameAccountDid(options.senderDid, options.currentUserDid)) {
+	if (
+		options?.senderDid &&
+		options?.currentUserDid &&
+		isSameAccountDid(options.senderDid, options.currentUserDid)
+	) {
 		return;
 	}
 	if (isMuted(convoId)) return;
@@ -65,20 +295,61 @@ export async function notifyIncomingMessage(
 	const prefs = getNotificationPrefs();
 	if (!prefs.enabled) return;
 
+	if (await shouldSuppressNotification()) return;
+
 	const allowed = await ensurePermission();
 	if (!allowed) return;
 
-	const cleanPreview = extractMessagePreview(preview);
+	const title = sender || 'Catbird Chat';
+	const cleanPreview = prefs.showPreview ? extractMessagePreview(preview) : '';
 	const body = prefs.showPreview
 		? cleanPreview.length > 100
 			? `${cleanPreview.slice(0, 97)}...`
 			: cleanPreview || 'New encrypted message'
 		: 'New encrypted message';
 
-	const notification = new Notification(sender || 'Catbird Chat', {
+	if (isTauriRuntime()) {
+		if (options?.onSelectConversation && !selectConversationHandler) {
+			selectConversationHandler = options.onSelectConversation;
+		}
+		await ensureTauriActionListener();
+		try {
+			const runtime = await getTauriRuntime();
+			await runtime.sendNotification({
+				title,
+				body,
+				group: `catmos-${convoId}`,
+				autoCancel: true,
+				extra: { convoId }
+			});
+		} catch {
+			// Best-effort OS notification dispatch.
+		}
+		return;
+	}
+
+	const registration = await getActiveServiceWorkerRegistration();
+	if (registration) {
+		try {
+			await registration.showNotification(title, {
+				body,
+				tag: `catmos-${convoId}`,
+				icon: '/favicon.png',
+				data: { convoId }
+			});
+			return;
+		} catch {
+			// Fall back to direct Notification if the service worker rejects.
+		}
+	}
+
+	if (typeof window === 'undefined' || !('Notification' in window)) return;
+
+	const notification = new Notification(title, {
 		body,
 		tag: `catmos-${convoId}`,
-		icon: '/favicon.png'
+		icon: '/favicon.png',
+		data: { convoId }
 	});
 
 	notification.onclick = () => {
@@ -86,4 +357,14 @@ export async function notifyIncomingMessage(
 		(options?.onSelectConversation ?? selectConversationHandler)?.(convoId);
 		notification.close();
 	};
+}
+
+/** Test-only hook for injecting Tauri/browser runtime adapters and resetting module state. */
+export function setNotificationRuntimeForTest(overrides: NotificationRuntimeOverrides | null): void {
+	detachTauriActionListener();
+	detachServiceWorkerMessageListener();
+	runtimeOverrides = overrides;
+	permissionRequested = false;
+	tauriDenied = false;
+	selectConversationHandler = null;
 }

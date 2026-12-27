@@ -20,7 +20,11 @@
 		type ThemeScheme,
 		type DensityMode
 	} from '#lib/stores/preferences.ts';
-	import { requestNotificationPermission } from '#lib/notifications.ts';
+	import {
+		getNotificationPermission,
+		requestNotificationPermission,
+		type NotificationPermissionState
+	} from '#lib/notifications.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
@@ -50,7 +54,8 @@
 	let resetConfirmDialogEl: HTMLDialogElement | null = $state(null);
 
 	let activeTab = $state<SettingsTab>('appearance');
-	let notificationPermission = $state<NotificationPermission | 'unsupported'>('default');
+	let notificationPermission = $state<NotificationPermissionState>('default');
+	let permissionCheckSeq = 0;
 	let requestingPermission = $state(false);
 	let copiedDid = $state(false);
 	let copiedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -123,18 +128,25 @@
 		{ id: 'shortcuts', label: 'Shortcuts', icon: 'keyboard' }
 	];
 
-	function readNotificationPermission(): NotificationPermission | 'unsupported' {
-		if (isTauri || typeof window === 'undefined' || !('Notification' in window)) {
-			return 'unsupported';
+	async function refreshNotificationPermission(): Promise<void> {
+		const seq = ++permissionCheckSeq;
+		const status = await getNotificationPermission();
+		if (seq === permissionCheckSeq) {
+			notificationPermission = status;
 		}
-		return Notification.permission;
 	}
+
+	$effect(() => {
+		if (open && activeTab === 'notifications') {
+			void refreshNotificationPermission();
+		}
+	});
 
 	$effect(() => {
 		if (!dialogEl) return;
 		if (open) {
 			activeTab = initialTab;
-			notificationPermission = readNotificationPermission();
+			void refreshNotificationPermission();
 			if (!dialogEl.open) {
 				resetError = '';
 				showResetConfirm = false;
@@ -270,6 +282,10 @@
 		}
 	}
 
+	const notificationsUnavailable = $derived(
+		notificationPermission === 'denied' || notificationPermission === 'unsupported'
+	);
+
 	async function handleEnableNotifications() {
 		if (requestingPermission) return;
 		requestingPermission = true;
@@ -278,10 +294,15 @@
 			notificationPermission = status;
 			if (status === 'granted') {
 				setNotificationsEnabled(true);
-				showToast({ message: 'Browser notifications enabled', tone: 'success' });
+				showToast({
+					message: isTauri ? 'Desktop notifications enabled' : 'Browser notifications enabled',
+					tone: 'success'
+				});
 			} else if (status === 'denied') {
 				showToast({
-					message: 'Notifications are blocked in your browser site settings',
+					message: isTauri
+						? 'Desktop notifications are blocked in your operating system settings'
+						: 'Notifications are blocked in your browser site settings',
 					tone: 'warning'
 				});
 			}
@@ -473,26 +494,36 @@
 							<span class="setting-title">Notification permission</span>
 							<span class="setting-desc">
 								{#if isTauri}
-									Desktop notifications are managed by your operating system settings.
+									{#if notificationPermission === 'granted'}
+										Desktop notifications are allowed for Catbird Chat.
+									{:else if notificationPermission === 'denied'}
+										Desktop notifications are blocked in your operating system settings.
+									{:else if notificationPermission === 'unsupported'}
+										Desktop notifications are unavailable on this system.
+									{:else}
+										Enable desktop notifications to get alerts when Catbird Chat is unfocused.
+									{/if}
 								{:else if notificationPermission === 'granted'}
-									Browser notifications are allowed for Catbird Chat.
+									Browser notifications are allowed. Web and PWA alerts work while Catbird Chat stays
+									open in the background.
 								{:else if notificationPermission === 'denied'}
 									Browser notifications are blocked in your browser site settings.
 								{:else if notificationPermission === 'unsupported'}
-									This browser does not support desktop notifications.
+									This browser does not support notifications.
 								{:else}
-									Enable browser notifications to get alerts when Catbird Chat is in the background.
+									Enable browser notifications to get alerts while Catbird Chat stays open in the
+									background.
 								{/if}
 							</span>
 						</div>
-						{#if !isTauri && notificationPermission === 'default'}
+						{#if notificationPermission === 'default'}
 							<button
 								type="button"
 								class="catmos-btn-secondary"
 								disabled={requestingPermission}
 								onclick={handleEnableNotifications}
 							>
-								Enable browser notifications
+								{isTauri ? 'Enable desktop notifications' : 'Enable browser notifications'}
 							</button>
 						{/if}
 					</div>
@@ -501,7 +532,13 @@
 						<label for="settings-notif-enabled" class="setting-row-text">
 							<span class="setting-title">Enable notifications</span>
 							<span class="setting-desc">
-								Alert you when new messages arrive in unmuted conversations.
+								{#if isTauri}
+									Alert you when new messages arrive in unmuted conversations while the app is
+									unfocused.
+								{:else}
+									Alert you when new messages arrive in unmuted conversations while Catbird Chat
+									remains open in the background.
+								{/if}
 							</span>
 						</label>
 						<input
@@ -510,6 +547,7 @@
 							role="switch"
 							class="catmos-switch"
 							checked={$preferences.notificationsEnabled}
+							disabled={notificationsUnavailable}
 							onchange={(e) => setNotificationsEnabled(e.currentTarget.checked)}
 						/>
 					</div>
@@ -528,7 +566,7 @@
 							role="switch"
 							class="catmos-switch"
 							checked={$preferences.notificationPreviews}
-							disabled={!$preferences.notificationsEnabled}
+							disabled={notificationsUnavailable || !$preferences.notificationsEnabled}
 							onchange={(e) => setNotificationPreviews(e.currentTarget.checked)}
 						/>
 					</div>
