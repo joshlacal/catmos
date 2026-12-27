@@ -689,6 +689,8 @@ pub fn render_message_bubble_row(props: MessageBubbleRenderProps<'_>, cx: &App) 
                 .overflow_hidden()
                 .rounded(theme.radius_md())
                 .bg(quote_bg)
+                .role(gpui::Role::Button)
+                .aria_label(format!("Show original message: {reply_preview}"))
                 .cursor_pointer()
                 .on_click(move |_ev, window, cx| {
                     on_jump(target_id.clone(), window, cx);

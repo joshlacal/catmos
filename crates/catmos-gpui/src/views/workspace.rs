@@ -62,7 +62,6 @@ pub struct WorkspaceView {
     backup_modal: Option<Entity<BackupSettingsView>>,
     last_selected_conversation: Option<String>,
     last_unread_total: u32,
-    last_highlighted_message_id: Option<String>,
     active_resize: Option<ActivePaneResize>,
     _subscriptions: Vec<Subscription>,
 }
@@ -100,7 +99,6 @@ impl WorkspaceView {
 
         let initial_selected = stores.conversations.read(cx).selected_id.clone();
         let initial_unread = stores.conversations.read(cx).total_unread();
-        let initial_highlight = stores.messages.read(cx).highlight_message_id.clone();
         if let Some(tray) = cx.try_global::<TrayController>() {
             tray.set_unread(initial_unread);
         }
@@ -133,18 +131,7 @@ impl WorkspaceView {
             cx.notify();
         });
 
-        let messages_sub = cx.observe(&stores.messages, |this, msgs_entity, cx| {
-            let next_highlight = msgs_entity.read(cx).highlight_message_id.clone();
-            if this.last_highlighted_message_id != next_highlight {
-                this.last_highlighted_message_id = next_highlight.clone();
-                if let Some(msg_id) = next_highlight {
-                    this.message_list.update(cx, |list, cx| {
-                        let _ = list.scroll_to_message(&msg_id, cx);
-                    });
-                }
-            }
-            cx.notify();
-        });
+        let messages_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
 
         Self {
             sidebar,
@@ -159,7 +146,6 @@ impl WorkspaceView {
             backup_modal: None,
             last_selected_conversation: initial_selected,
             last_unread_total: initial_unread,
-            last_highlighted_message_id: initial_highlight,
             active_resize: None,
             _subscriptions: vec![
                 ui_sub,

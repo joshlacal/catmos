@@ -220,6 +220,8 @@ pub struct MessageListView {
     rows: Vec<MessageRowItem>,
     active_conversation_id: Option<String>,
     unread_divider_before_id: HashMap<String, String>,
+    revealed_message: Option<String>,
+    reply_origin: Option<(String, bool)>,
     is_near_bottom: bool,
     new_messages_while_scrolled: u32,
     loading_older: bool,
@@ -273,6 +275,7 @@ impl MessageListView {
             if current != account.as_deref() {
                 account = current.map(str::to_owned);
                 this.find = None;
+                this.reply_origin = None;
             }
             cx.notify();
         });
@@ -294,6 +297,8 @@ impl MessageListView {
             rows: Vec::new(),
             active_conversation_id: None,
             unread_divider_before_id: HashMap::new(),
+            revealed_message: None,
+            reply_origin: None,
             is_near_bottom: true,
             new_messages_while_scrolled: 0,
             loading_older: false,
@@ -395,17 +400,20 @@ impl MessageListView {
 
     /// Highlights `message_id` and scrolls the virtualized list to reveal it.
     pub fn scroll_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) -> bool {
-        // A reply jump or archive result supersedes the local finder.
-        self.find = None;
         let Some(row_idx) = self.rows.iter().position(|row| {
             matches!(row, MessageRowItem::Message { message, .. } if message.id == message_id)
         }) else {
             return false;
         };
 
+        // Only a successful jump supersedes the current search or return point.
+        self.find = None;
+        self.reply_origin = None;
+        self.is_near_bottom = false;
         self.list_state.pause_following_tail();
         self.list_state.scroll_to_reveal_item(row_idx);
         let target = message_id.to_string();
+        self.revealed_message = Some(target.clone());
         let messages = AppStores::global(cx).messages.clone();
         messages.update(cx, |m, cx| m.set_highlight(Some(target.clone()), cx));
 
@@ -424,7 +432,37 @@ impl MessageListView {
         true
     }
 
+    fn follow_quote(&mut self, origin: &str, target: &str, cx: &mut Context<Self>) {
+        let following = self.list_state.is_following_tail();
+        if self.scroll_to_message(target, cx) {
+            self.reply_origin = Some((origin.to_owned(), following));
+        } else {
+            AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                ui.push_toast(
+                    "Original message isn’t loaded in this chat.",
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn back_to_reply(&mut self, cx: &mut Context<Self>) {
+        let Some((origin, following)) = self.reply_origin.take() else {
+            return;
+        };
+        if !self.scroll_to_message(&origin, cx) {
+            AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                ui.push_toast("Reply is no longer available.", ToastKind::Info, cx);
+            });
+            cx.notify();
+        } else if following && self.new_messages_while_scrolled == 0 {
+            self.jump_to_bottom(cx);
+        }
+    }
+
     pub fn jump_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.reply_origin = None;
         self.is_near_bottom = true;
         self.new_messages_while_scrolled = 0;
         self.list_state.set_follow_mode(FollowMode::Tail);
@@ -842,6 +880,7 @@ impl MessageListView {
 
         if conversation_switched {
             self.find = None;
+            self.reply_origin = None;
             self.active_conversation_id = selected_id.clone();
             self.is_near_bottom = true;
             self.new_messages_while_scrolled = 0;
@@ -887,12 +926,6 @@ impl MessageListView {
         let msgs_store = stores.messages.read(cx);
         let msgs: Vec<Message> = msgs_store.messages_for(&cid).to_vec();
         let has_more = msgs_store.has_more(&cid);
-        let prev_msg_count = self
-            .rows
-            .iter()
-            .filter(|r| matches!(r, MessageRowItem::Message { .. }))
-            .count();
-
         let divider_target = self.unread_divider_before_id.get(&cid).map(String::as_str);
         let clusters = cluster_positions_with_divider(&msgs, divider_target);
         let mut next_rows = Vec::with_capacity(msgs.len() + 4);
@@ -947,10 +980,18 @@ impl MessageListView {
             fetch_profiles_if_missing(profile_dids, cx);
         }
 
-        if !self.is_near_bottom && msgs.len() > prev_msg_count {
+        // A page of older history can grow the list while inspecting a quote.
+        // Count only arrivals after the previous tail, even in a mixed update.
+        if !self.is_near_bottom
+            && let Some(last_id) = self.rows.iter().rev().find_map(|row| match row {
+                MessageRowItem::Message { message, .. } => Some(&message.id),
+                _ => None,
+            })
+            && let Some(arrivals) = msgs.iter().rev().position(|msg| &msg.id == last_id)
+        {
             self.new_messages_while_scrolled = self
                 .new_messages_while_scrolled
-                .saturating_add((msgs.len() - prev_msg_count) as u32);
+                .saturating_add(arrivals as u32);
         }
 
         // Preserve scroll anchor & follow state within the same conversation:
@@ -1007,13 +1048,15 @@ impl MessageListView {
             .read(cx)
             .highlight_message_id
             .clone();
-        if self.find.is_none()
-            && let Some(msg_id) = target
-            && let Some(idx) = self.rows.iter().position(|row| {
-                matches!(row, MessageRowItem::Message { message, .. } if message.id == msg_id)
-            })
-        {
-            self.list_state.scroll_to_reveal_item(idx);
+        // The list publishes highlights too. Replaying its own jump would discard
+        // the return point, and unrelated store notifications would steal scroll.
+        // Retry externally requested jumps when their rows finish loading.
+        match target {
+            None => self.revealed_message = None,
+            Some(id) if self.revealed_message.as_ref() != Some(&id) => {
+                self.scroll_to_message(&id, cx);
+            }
+            _ => {}
         }
     }
 
@@ -1375,10 +1418,11 @@ impl MessageListView {
                         }
                     }),
                     on_jump_to_message: Arc::new({
+                        let origin = message.id.clone();
                         let weak = weak.clone();
                         move |msg_id, _w, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.scroll_to_message(&msg_id, cx);
+                                this.follow_quote(&origin, &msg_id, cx);
                             });
                         }
                     }),
@@ -1716,6 +1760,50 @@ impl Render for MessageListView {
             .when_some(self.find.as_ref(), |el, find| {
                 el.child(find.render_bar(window, cx))
             })
+            .when(self.find.is_none() && self.reply_origin.is_some(), |el| {
+                let button = |id: &'static str, label: &'static str, icon| {
+                    div()
+                        .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(theme.space_2())
+                        .min_h(min_h)
+                        .px(theme.space_3())
+                        .rounded_full()
+                        .text_color(c.accent_text)
+                        .text_size(theme.font_size_caption())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
+                        .child(catmos_icon(icon, 15., c.accent_text))
+                        .child(label)
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .px(theme.space_2())
+                        .bg(c.bg_container_high)
+                        .border_b_1()
+                        .border_color(hairline)
+                        .child(
+                            button("reply-back", "Back to reply", CatmosIcon::Reply)
+                                .on_click(cx.listener(|this, _, _, cx| this.back_to_reply(cx))),
+                        )
+                        .child(
+                            button("reply-latest", "Latest", CatmosIcon::ArrowDown)
+                                .when(unread_while_scrolled > 0, |button| {
+                                    button.child(format!("({unread_while_scrolled})"))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.jump_to_bottom(cx))),
+                        ),
+                )
+            })
             .when_some(error, |el, err| {
                 el.child(
                     div()
@@ -1789,11 +1877,16 @@ impl Render for MessageListView {
             })
             // Jump-to-latest floating glass pill with ArrowDown SVG icon
             .when(
-                self.find.is_none() && !self.is_near_bottom && !self.rows.is_empty(),
+                self.find.is_none()
+                    && self.reply_origin.is_none()
+                    && !self.is_near_bottom
+                    && !self.rows.is_empty(),
                 |el| {
                     el.child(
                         div()
                             .id("message-list-jump-bottom")
+                            .role(gpui::Role::Button)
+                            .aria_label("Jump to latest messages")
                             .absolute()
                             .bottom(theme.space_4())
                             .right(theme.space_4())
@@ -2217,6 +2310,89 @@ mod tests {
         visual_cx.update(|_window, cx| {
             assert_eq!(list_view.read(cx).gif_view_count(), 0);
         });
+    }
+
+    #[gpui::test]
+    async fn quote_navigation_preserves_find_on_miss_and_returns_by_id(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let history = |range: std::ops::Range<u64>| {
+            range
+                .map(|seq| make_message(&format!("m-{seq}"), seq, "did:plc:alice", "Message"))
+                .collect::<Vec<_>>()
+        };
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            cx.set_global(AudioPlayerController::new_headless());
+            let stores = AppStores::install(cx, engine);
+            stores
+                .conversations
+                .update(cx, |c, cx| c.select(Some("c1".into()), cx));
+            stores.messages.update(cx, |m, cx| {
+                m.set_messages("c1".into(), history(10..50), false, cx)
+            });
+            stores
+        });
+        let (view, visual) = cx.add_window_view(MessageListView::new);
+        visual.refresh().unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_find(window, cx);
+                v.follow_quote("m-49", "missing", cx);
+                assert!(v.find.is_some());
+                assert!(v.reply_origin.is_none());
+                assert!(
+                    stores
+                        .ui
+                        .read(cx)
+                        .toasts
+                        .last()
+                        .unwrap()
+                        .message
+                        .contains("loaded")
+                );
+                v.follow_quote("m-49", "m-11", cx);
+                assert!(v.find.is_none());
+                assert!(!v.is_near_bottom());
+                assert_eq!(
+                    stores.messages.read(cx).highlight_message_id.as_deref(),
+                    Some("m-11")
+                );
+                v.back_to_reply(cx);
+                assert!(v.is_following_tail());
+                assert!(v.reply_origin.is_none());
+                v.follow_quote("m-49", "m-11", cx);
+            });
+        });
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            stores.messages.update(cx, |m, cx| {
+                m.set_messages("c1".into(), history(5..52), false, cx)
+            });
+        });
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.new_messages_while_scrolled, 2);
+                v.back_to_reply(cx);
+                assert_eq!(
+                    stores.messages.read(cx).highlight_message_id.as_deref(),
+                    Some("m-49")
+                );
+                assert!(!v.is_following_tail());
+                v.follow_quote("m-49", "m-11", cx);
+                v.jump_to_bottom(cx);
+                assert!(v.reply_origin.is_none());
+                assert_eq!(v.new_messages_while_scrolled, 0);
+                v.follow_quote("m-49", "m-11", cx);
+            });
+            stores.conversations.update(cx, |c, cx| c.select(None, cx));
+        });
+        visual.refresh().unwrap();
+        visual.update(|_, cx| assert!(view.read(cx).reply_origin.is_none()));
     }
 
     #[gpui::test]
