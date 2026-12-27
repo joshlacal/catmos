@@ -68,7 +68,9 @@ const PREVIEW_EDGE: u32 = 192;
 const PHOTO_UNDO_WINDOW: Duration = Duration::from_secs(15);
 
 struct RemovedPhoto {
-    revision: u64,
+    // Identifies this removal only. Opening or editing a picker changes the
+    // attachment revision, but must not extend or discard this Undo window.
+    removal_id: u64,
     draft: PhotoDraft,
     _expiry: Task<()>,
 }
@@ -1056,14 +1058,18 @@ impl ComposerView {
         if self.is_disabled(cx) {
             return;
         }
-        let revision = self.attachment_revision;
+        let removal_id = self.attachment_revision;
         self.removed_photo = Some(RemovedPhoto {
-            revision,
+            removal_id,
             draft,
             _expiry: cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(PHOTO_UNDO_WINDOW).await;
                 let _ = this.update(cx, |view, cx| {
-                    if view.attachment_revision == revision {
+                    if view
+                        .removed_photo
+                        .as_ref()
+                        .is_some_and(|photo| photo.removal_id == removal_id)
+                    {
                         view.removed_photo = None;
                         cx.notify();
                     }
@@ -1086,8 +1092,10 @@ impl ComposerView {
         let Some(removed) = self.removed_photo.take() else {
             return;
         };
-        if self.accepts_picker_result(removed.revision, cx) {
+        if !self.sending && !self.is_disabled(cx) && self.staged_image.is_none() {
+            self.close_picker(window);
             self.attachment_revision += 1;
+            self.error = None;
             self.restore_photo(removed.draft, window, cx);
             self.focus_input(window, cx);
         }
@@ -1156,8 +1164,6 @@ impl ComposerView {
             self.focus_input(window, cx);
             cx.notify();
         }
-        self.removed_photo = None;
-        cx.notify();
         self.attachment_revision += 1;
         let revision = self.attachment_revision;
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -2608,6 +2614,71 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn photo_undo_survives_cancelled_pickers_and_failed_replacement(cx: &mut TestAppContext) {
+        let (tmp, _) = composer_fixture(cx);
+        let invalid = tmp.path().join("invalid.png");
+        std::fs::write(&invalid, b"not an image").unwrap();
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        let (open, emoji, undo, redo) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-shift-e", "cmd-z", "cmd-shift-z")
+        } else {
+            ("ctrl-o", "ctrl-shift-e", "ctrl-z", "ctrl-y")
+        };
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| view.focus_input(window, cx));
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes("h i");
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.stage_image_bytes(sample_png(), "original.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Snowy path", window, cx);
+            });
+        });
+        for step in ["bluemoji", "cancel", "invalid"] {
+            visual.simulate_keystrokes("escape");
+            if step == "bluemoji" {
+                visual.simulate_keystrokes(emoji);
+                visual.update(|_, cx| assert!(composer.read(cx).picker.is_some()));
+                visual.simulate_keystrokes("c a t escape");
+            } else {
+                visual.simulate_keystrokes(open);
+                assert!(visual.did_prompt_for_paths());
+                visual.simulate_path_prompt_response(|_| {
+                    (step == "invalid").then(|| vec![invalid.clone()])
+                });
+            }
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                let view = composer.read(cx);
+                assert_eq!(view.error().is_some(), step == "invalid");
+                assert!(
+                    view.picker.is_none() && view.removed_photo.is_some(),
+                    "{step}"
+                );
+            });
+            visual.simulate_keystrokes(undo);
+            visual.update(|_, cx| {
+                let view = composer.read(cx);
+                assert_eq!(view.text(cx), "hi", "{step}");
+                assert_eq!(view.alt_text(cx), "Snowy path", "{step}");
+                assert_eq!(view.staged_image().unwrap().file_name, "original.png");
+                assert!(view.removed_photo.is_none() && view.error().is_none());
+            });
+        }
+        // Once the photo is back, ordinary text undo/redo belongs to the editor.
+        visual.simulate_keystrokes(undo);
+        visual.update(|_, cx| assert_ne!(composer.read(cx).text(cx), "hi"));
+        visual.simulate_keystrokes(redo);
+        visual.update(|_, cx| {
+            assert_eq!(composer.read(cx).text(cx), "hi");
+            assert_eq!(composer.read(cx).alt_text(cx), "Snowy path");
+        });
+    }
+
+    #[gpui::test]
     async fn removed_photo_expires_and_never_crosses_room_or_account_boundaries(
         cx: &mut TestAppContext,
     ) {
@@ -2626,7 +2697,15 @@ mod tests {
             });
             visual.run_until_parked();
             match step {
-                "timeout" => clock.advance_clock(PHOTO_UNDO_WINDOW + Duration::from_secs(1)),
+                "timeout" => {
+                    clock.advance_clock(PHOTO_UNDO_WINDOW - Duration::from_secs(1));
+                    visual.update(|window, cx| {
+                        composer.update(cx, |view, cx| view.toggle_picker(window, cx))
+                    });
+                    visual.simulate_keystrokes("c a t escape");
+                    visual.update(|_, cx| assert!(composer.read(cx).removed_photo.is_some()));
+                    clock.advance_clock(Duration::from_secs(2));
+                }
                 "switch" => {
                     for room in ["c2", "c1"] {
                         visual.update(|_, cx| {
