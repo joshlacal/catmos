@@ -1,0 +1,558 @@
+/* tslint:disable */
+/* eslint-disable */
+/**
+ * The `ReadableStreamType` enum.
+ *
+ * *This API requires the following crate features to be activated: `ReadableStreamType`*
+ */
+
+export type ReadableStreamType = "bytes";
+
+export class IntoUnderlyingByteSource {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    cancel(): void;
+    pull(controller: ReadableByteStreamController): Promise<any>;
+    start(controller: ReadableByteStreamController): void;
+    readonly autoAllocateChunkSize: number;
+    readonly type: ReadableStreamType;
+}
+
+export class IntoUnderlyingSink {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    abort(reason: any): Promise<any>;
+    close(): Promise<any>;
+    write(chunk: any): Promise<any>;
+}
+
+export class IntoUnderlyingSource {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    cancel(): void;
+    pull(controller: ReadableStreamDefaultController): Promise<any>;
+}
+
+/**
+ * Browser Petrel OAuth client backed by IndexedDB + non-extractable WebCrypto DPoP keys.
+ */
+export class WasmAuthClient {
+    free(): void;
+    [Symbol.dispose](): void;
+    checkOptInStatus(did: string, home_ds_did: string, home_ds_endpoint: string, dids: Array<any>): Promise<any>;
+    completeLogin(callback_url: string): Promise<any>;
+    logout(did: string): Promise<void>;
+    constructor(client_id: string | null | undefined, redirect_uri: string | null | undefined, cab_url: string | null | undefined, delivery_service_did: string | null | undefined, secret_dispatch: Function, dpop_key_dispatch: Function);
+    static oauthScope(delivery_service_did: string): string;
+    pdsExchange(did: string, method: string, path: string, headers_js: any, body?: Uint8Array | null, content_type?: string | null): Promise<any>;
+    restoreSession(): Promise<any>;
+    serviceToken(did: string, audience: string, method: string): Promise<string>;
+    startLogin(identifier: string): Promise<string>;
+}
+
+/**
+ * Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
+ */
+export class WasmMlsClient {
+    free(): void;
+    [Symbol.dispose](): void;
+    acceptDirectRequest(request_id: string): Promise<void>;
+    accountDidHash(): string;
+    accountDid(): string;
+    acknowledgeEntriesUpTo(conversation_id: string, up_to_seq: bigint): Promise<void>;
+    acknowledgeRecoveryAttention(): any;
+    acknowledgeRecoveryGeneration(expected_generation: bigint): any;
+    addGroupMembers(conversation_id: string, member_dids_js: any): Promise<any>;
+    advanceReadState(conversation_id: string, candidate_seq: bigint): Promise<any>;
+    approveDeviceWithKey(target_device_id: string, target_signature_public_key: Uint8Array | number[], target_auth_generation: bigint): Promise<void>;
+    approveDevice(target_device_id: string): Promise<void>;
+    /**
+     * Attach Petrel's direct DPoP-bound OAuth session by reference (without consuming the JS handle).
+     */
+    bindPetrelAuth(auth: WasmAuthClient): void;
+    cancelOtcPairing(): void;
+    clearCircleAclTombstone(circle_id: string, member_did: string): Promise<any>;
+    clearPetrelAuth(): void;
+    close(): void;
+    completeLiveOtcPairing(six_digit_code: string): Promise<any>;
+    createGroup(conversation_id: string, sequencer_did: string, member_dids_js: any, title?: string | null, description?: string | null): Promise<any>;
+    /**
+     * Create a zero-trust cryptographic group invite link (`Spec §5.2`, `§5.4`).
+     */
+    createInviteLink(input_js: any): Promise<any>;
+    createRecoveryCodeLive(): Promise<string>;
+    declineDirectRequest(request_id: string): Promise<void>;
+    /**
+     * Fail-closed `D-3` account deletion: purges `OwnerMailbox`, `mailboxKeys` PDS records,
+     * `mls-ds` `deleteAccountData`, and owned conversation Space records BEFORE wiping local OPFS.
+     */
+    deleteAccountData(): Promise<void>;
+    deviceId(): string;
+    downloadConversationAttachment(locator: string, symmetric_key: Uint8Array | number[], iv: Uint8Array | number[], expected_sha256?: Uint8Array | number[] | null): Promise<Uint8Array>;
+    enableLabyrinthLive(): Promise<any>;
+    /**
+     * Enroll this Web Worker device after enforcing `I15` Spaces gate, minting `0x0010`
+     * (`MLKEM768-X25519` / `AES-128-GCM`) KeyPackages (`C33` >= 35d direct-request + <= 30d recovery),
+     * publishing `ADR-009` `blue.catbird.chat.device` + `blue.catbird.chat.declaration` + `mls-ds`
+     * `enrollDevice` outside `WasmAccountDb::write_tx` (`I6`), and initializing Labyrinth (`D4`).
+     */
+    enrollDevice(pds_supports_spaces: boolean, granted_scopes_js: any): Promise<any>;
+    /**
+     * Evaluate `I15` Spaces capability and Labyrinth OAuth scopes.
+     */
+    evaluateSpacesEligibility(pds_supports_spaces: boolean, granted_scopes_js: any): any;
+    flushLabyrinthQueue(): Promise<number>;
+    fulfillPendingGroupLeaves(): Promise<number>;
+    getCircleOwnerState(circle_id: string): Promise<any>;
+    getGroupMetadata(conversation_id: string): any;
+    getReadState(conversation_id: string): Promise<any>;
+    homeDsDid(): string;
+    homeDsEndpoint(): string;
+    /**
+     * Consume a live `subscribeEvents` frame (`WP-1`): when `messageAvailableEvent` carries an
+     * inline `#applicationEntry` (`<= 32 KiB`) at `local_synced_seq + 1`, verifies the outer
+     * `CATBIRD-CHAT-MESSAGE\0` Ed25519 signature + `I13` sequencer receipt and decrypts/persists
+     * in **0 HTTP RTTs** (falling back to `getEntries` on sequence gap or omitted entry).
+     */
+    ingestLiveEvent(event_json: string): Promise<any>;
+    initiateOtcPairing(): Promise<any>;
+    isDevicePendingApproval(): boolean;
+    /**
+     * `true` while `mls-ds` holds this device but its PDS records are not written yet: call
+     * `enrollDevice` again (now or after a reload) until it clears.
+     */
+    isDeviceRecordPending(): boolean;
+    issuedSiblingLeafApproval(target_device_id: string): string | undefined;
+    labyrinthStatus(): any;
+    leaveConversation(conversation_id: string): Promise<any>;
+    listCircleOwnerStates(): Promise<any>;
+    /**
+     * Batched sidebar projection returning plain structured-clone-ready objects (`f64` timestamps,
+     * hex `group_id`, cached epoch member DIDs, group metadata, and latest message) in a single
+     * WASM call instead of `1 + 3*N` boundary crossings and OpenMLS group deserializations.
+     */
+    listConversationsDetailed(before_updated_ms: bigint | null | undefined, limit: number): any;
+    listConversations(before_updated_ms: bigint | null | undefined, limit: number): any;
+    listDevices(): Promise<any>;
+    /**
+     * List group invite links as an active admin, hydrating shareable `inviteUrl`s from
+     * local storage and `OwnerMailbox` (`Spec §5.3`).
+     */
+    listInviteLinks(conversation_id: string, include_revoked: boolean): Promise<any>;
+    /**
+     * List pending `approvalRequired` join requests for a group as an active admin (`D1`).
+     */
+    listJoinRequests(conversation_id: string): Promise<any>;
+    listMembers(conversation_id: string): any;
+    listMessages(conversation_id: string, before_seq: bigint | null | undefined, limit: number): any;
+    /**
+     * List this account's own `approvalRequired` join requests from its home DS (`D1`).
+     */
+    listOwnJoinRequests(include_resolved: boolean): Promise<any>;
+    listPasskeyBundlesForRpId(rp_id: string): Promise<any>;
+    listPendingOtcSessions(): Promise<any>;
+    listReadStates(): Promise<any>;
+    listRequests(consent_filter?: string | null): any;
+    /**
+     * Returns `true` when opening this client detected and automatically wiped an unsupported
+     * pre-cutover OPFS database (e.g. a pre-`2026-12-pq0010` / `0x004D` database), signaling
+     * the host app to rotate browser device state and re-enroll cleanly.
+     */
+    localStateWasReset(): boolean;
+    mergeCircleOwnerState(update_js: any): Promise<any>;
+    /**
+     * Initialize persistent OPFS storage (`multipleciphers-opfs-sahpool`) in this Dedicated Worker
+     * before opening `catbird-mls/<did_hash>.db` (`I8`).
+     */
+    static openAsync(account_did: string, device_id: string, home_ds_did: string, home_ds_endpoint: string, pds_endpoint: string, db_key_hex: string): Promise<WasmMlsClient>;
+    /**
+     * Open or create `catbird-mls/<did_hash>.db` inside the Dedicated Worker's OPFS SAH pool (`I8`).
+     */
+    constructor(account_did: string, device_id: string, home_ds_did: string, home_ds_endpoint: string, pds_endpoint: string, db_key_hex: string);
+    pdsEndpoint(): string;
+    pollOtcPairing(six_digit_code: string): Promise<any>;
+    /**
+     * Mint an account-scoped `blue.catbird.chat.getSubscriptionTicket` ticket for `subscribeEvents`.
+     */
+    prepareSubscriptionTicket(): Promise<any>;
+    /**
+     * Fetch and locally decrypt an invite link's public preview (`Spec §5.2`, `I14`).
+     */
+    previewInviteLink(raw_url_or_fragment: string): Promise<any>;
+    proposePeerRepin(peer_did: string): Promise<any>;
+    /**
+     * Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores (`acf_0664d674`).
+     */
+    static purgeLegacyCredentialDatabases(prefix?: string | null): Promise<void>;
+    putCircleOwnerState(state_js: any, swap_record_cid?: string | null): Promise<string>;
+    /**
+     * Redeem a group invite link on the caller's home delivery service (`D1`, `O13`, `Spec §5.4`).
+     */
+    redeemInviteLink(raw_url_or_fragment: string): Promise<any>;
+    registerPasskeyPrfLive(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[], rp_id?: string | null): Promise<any>;
+    /**
+     * Enforce `D3` (`M-F01`) admin-only member removal derived strictly from the stored verified
+     * roster (`acf_5ce94929`; `_is_admin` is retained at the WASM boundary for ABI compatibility
+     * and ignored so JS callers cannot spoof admin privileges).
+     */
+    removeGroupMember(_is_admin: boolean, conversation_id: string, target_did: string): Promise<void>;
+    repinPeer(peer_did: string, confirmed_head: Uint8Array | number[]): Promise<void>;
+    replenishKeyPackages(count: number): Promise<number>;
+    /**
+     * Delete the closed per-account OPFS database (`catbird-mls/<did_hash>.db`) so the host app
+     * can perform a clean-slate reset after detecting an unsupported pre-cutover generation
+     * (for example, a pre-`2026-12-pq0010` / `0x004D` database).
+     */
+    static resetLocalDatabase(account_did: string): Promise<void>;
+    /**
+     * Approve or reject a pending `approvalRequired` join request (`Spec §5.4`, `§5.5`).
+     */
+    resolveJoinRequest(conversation_id: string, join_request_id: string, approve: boolean): Promise<any>;
+    respondOtcPairing(session_id_hex: string, six_digit_code?: string | null): Promise<void>;
+    restoreWithPasskeyPrf(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[]): Promise<any>;
+    restoreWithRecoveryCodeLive(code: string): Promise<any>;
+    retireCurrentDevice(): Promise<void>;
+    revokeDevice(target_device_id: string): Promise<any>;
+    /**
+     * Revoke an active group invite link (`Spec §5.4`, `I14`).
+     */
+    revokeInviteLink(conversation_id: string, invite_link_id: string): Promise<void>;
+    revokeLabyrinthDevice(target_device_id: string): Promise<any>;
+    sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null): Promise<any>;
+    sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
+    /**
+     * Inject or refresh the legacy bearer session token for live XRPC dispatches.
+     */
+    setAuthToken(token?: string | null): void;
+    /**
+     * Publish an MLS-authenticated policy change. The control message itself never enters
+     * history backup, while its sequenced setting applies to later messages.
+     */
+    setHistoryBackupEnabled(conversation_id: string, enabled: boolean): Promise<any>;
+    /**
+     * Attach Petrel's direct DPoP-bound OAuth session for PDS XRPC and service auth.
+     */
+    setPetrelAuth(auth?: WasmAuthClient | null): void;
+    signSiblingLeafApproval(target_device_id: string, target_signature_public_key: Uint8Array | number[], target_auth_generation: bigint): string;
+    startOtcPairingWithGeneratedCode(): Promise<any>;
+    startOtcPairing(six_digit_code: string): Promise<any>;
+    storeOwnAdmissionProof(proof_json: string): void;
+    /**
+     * Fast active-conversation delta sync (`getEntries` + ack for `conversation_id` only),
+     * falling back to full `sync()` only when `conversation_id` is not yet locally imported.
+     */
+    syncConversation(conversation_id: string): Promise<number>;
+    /**
+     * Preserve a failed sync's inventory outcome for the foreground scheduler. A successful
+     * account read can be followed by a Welcome, control, archive, or individual room error.
+     */
+    syncForPoll(): Promise<number>;
+    /**
+     * Poll signed entries for this device’s joined rooms without starting an account inventory.
+     */
+    syncJoinedConversations(): Promise<number>;
+    sync(): Promise<number>;
+    updateGroupMetadata(conversation_id: string, title: string, description: string): Promise<any>;
+    uploadConversationAttachment(conversation_id: string, plaintext: Uint8Array | number[], mime_type: string): Promise<any>;
+    verifyAndReindexHistory(conversation_id: string): Promise<number>;
+    /**
+     * Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+     * compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token so the next live
+     * `sendMessage` executes in 1 WAN RTT instead of 2 WAN RTTs (`WP-4`).
+     */
+    warmSendServiceAuth(): Promise<boolean>;
+    /**
+     * Withdraw one of this account's own pending `approvalRequired` join requests (`D1`, `O13`).
+     */
+    withdrawJoinRequest(conversation_id: string, sequencer_did: string, join_request_id: string): Promise<any>;
+}
+
+export class WasmQrRendezvousInitiator {
+    free(): void;
+    [Symbol.dispose](): void;
+    acceptKemReply(kem_accept_bytes: Uint8Array | number[]): string;
+    finishHandoff(handoff_frame_bytes: Uint8Array | number[]): any;
+    offerBytes(): Uint8Array;
+    qrPayloadJson(channel_url: string): string;
+    constructor(jkt_new: string, client_id?: string | null, device_label?: string | null);
+}
+
+export class WasmQrRendezvousResponder {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(qr_json: string, offer_bytes: Uint8Array | number[]);
+    checkCode(): string;
+    deviceLabel(): string | undefined;
+    kemAcceptBytes(): Uint8Array;
+    requestedJkt(): string;
+    sealConfirmedHandoff(entered_check_code: string, bundle_js: any): Uint8Array;
+}
+
+/**
+ * Active Catbird Chat local storage data generation stamp (`2026-12-pq0010`).
+ */
+export function catbird_mls_chat_data_generation(): string;
+
+export function catbird_mls_check_opt_in_status(dids: Array<any>): Promise<any>;
+
+/**
+ * Active Catbird Chat MLS cipher suite name (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`).
+ */
+export function catbird_mls_ciphersuite_name(): string;
+
+export function catbird_mls_clear_auth(): void;
+
+export function catbird_mls_clear_signer_bridge(): void;
+
+export function catbird_mls_get_profiles(dids: Array<any>): Promise<any>;
+
+export function catbird_mls_has_signer_bridge(): boolean;
+
+export function catbird_mls_ping(): string;
+
+export function catbird_mls_prepare_signed_request(operation: string, request_json: string): Promise<any>;
+
+export function catbird_mls_prepare_unsigned_request(operation: string, request_json: string): any;
+
+export function catbird_mls_search_users(query: string): Promise<any>;
+
+export function catbird_mls_set_auth(_did: string, token: string): void;
+
+export function catbird_mls_set_signer_bridge(callback: Function, key: any, actor_did: string, device_id: string, dpop_jkt: string, public_key: Uint8Array, auth_generation?: bigint | null): void;
+
+export function init(): void;
+
+/**
+ * Parse and strictly validate a `#fragment` invite link URL or raw canonical fragment (`Spec §5.1`).
+ *
+ * Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
+ * `blue.catbird://join#...`, or a bare canonical base64url fragment without exposing `inviteSecret`.
+ */
+export function parseInviteLinkUrl(raw_url_or_fragment: string): any;
+
+export function parseQrRendezvousPayload(qr_json: string): any;
+
+/**
+ * Verify `MANIFEST.sha256` and raw SHA-256 digests of all 50 `T7-GOLDEN-50` transcripts inside WASM (`C5`).
+ */
+export function verifyGoldenManifest(manifest_raw: string, entries_js: any): any;
+
+/**
+ * Cryptographically verify a `T7-GOLDEN-50` transcript JSON inside compiled WASM (`C5`),
+ * including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x0010`
+ * artifact decoding, and unified `WasmAccountDb<SqliteConn>` SQLite round-trip projection.
+ */
+export function verifyGoldenTranscriptJson(raw_json: string): any;
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+
+export interface InitOutput {
+    readonly memory: WebAssembly.Memory;
+    readonly __wbg_intounderlyingbytesource_free: (a: number, b: number) => void;
+    readonly __wbg_intounderlyingsink_free: (a: number, b: number) => void;
+    readonly __wbg_intounderlyingsource_free: (a: number, b: number) => void;
+    readonly __wbg_wasmauthclient_free: (a: number, b: number) => void;
+    readonly __wbg_wasmmlsclient_free: (a: number, b: number) => void;
+    readonly __wbg_wasmqrrendezvousinitiator_free: (a: number, b: number) => void;
+    readonly __wbg_wasmqrrendezvousresponder_free: (a: number, b: number) => void;
+    readonly catbird_mls_chat_data_generation: () => [number, number];
+    readonly catbird_mls_check_opt_in_status: (a: any) => any;
+    readonly catbird_mls_ciphersuite_name: () => [number, number];
+    readonly catbird_mls_clear_auth: () => [number, number];
+    readonly catbird_mls_clear_signer_bridge: () => void;
+    readonly catbird_mls_get_profiles: (a: any) => any;
+    readonly catbird_mls_has_signer_bridge: () => number;
+    readonly catbird_mls_ping: () => [number, number];
+    readonly catbird_mls_prepare_signed_request: (a: number, b: number, c: number, d: number) => any;
+    readonly catbird_mls_prepare_unsigned_request: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly catbird_mls_search_users: (a: number, b: number) => any;
+    readonly catbird_mls_set_auth: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly catbird_mls_set_signer_bridge: (a: any, b: any, c: number, d: number, e: number, f: number, g: number, h: number, i: any, j: number, k: bigint) => [number, number];
+    readonly init: () => void;
+    readonly intounderlyingbytesource_autoAllocateChunkSize: (a: number) => number;
+    readonly intounderlyingbytesource_cancel: (a: number) => void;
+    readonly intounderlyingbytesource_pull: (a: number, b: any) => any;
+    readonly intounderlyingbytesource_start: (a: number, b: any) => void;
+    readonly intounderlyingbytesource_type: (a: number) => number;
+    readonly intounderlyingsink_abort: (a: number, b: any) => any;
+    readonly intounderlyingsink_close: (a: number) => any;
+    readonly intounderlyingsink_write: (a: number, b: any) => any;
+    readonly intounderlyingsource_cancel: (a: number) => void;
+    readonly intounderlyingsource_pull: (a: number, b: any) => any;
+    readonly parseInviteLinkUrl: (a: number, b: number) => [number, number, number];
+    readonly parseQrRendezvousPayload: (a: number, b: number) => [number, number, number];
+    readonly verifyGoldenManifest: (a: number, b: number, c: any) => [number, number, number];
+    readonly verifyGoldenTranscriptJson: (a: number, b: number) => [number, number, number];
+    readonly wasmauthclient_checkOptInStatus: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => any;
+    readonly wasmauthclient_completeLogin: (a: number, b: number, c: number) => any;
+    readonly wasmauthclient_logout: (a: number, b: number, c: number) => any;
+    readonly wasmauthclient_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: any, j: any) => [number, number, number];
+    readonly wasmauthclient_oauthScope: (a: number, b: number) => [number, number];
+    readonly wasmauthclient_pdsExchange: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number) => any;
+    readonly wasmauthclient_restoreSession: (a: number) => any;
+    readonly wasmauthclient_serviceToken: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmauthclient_startLogin: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_acceptDirectRequest: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_accountDid: (a: number) => [number, number];
+    readonly wasmmlsclient_accountDidHash: (a: number) => [number, number];
+    readonly wasmmlsclient_acknowledgeEntriesUpTo: (a: number, b: number, c: number, d: bigint) => any;
+    readonly wasmmlsclient_acknowledgeRecoveryAttention: (a: number) => [number, number, number];
+    readonly wasmmlsclient_acknowledgeRecoveryGeneration: (a: number, b: bigint) => [number, number, number];
+    readonly wasmmlsclient_addGroupMembers: (a: number, b: number, c: number, d: any) => any;
+    readonly wasmmlsclient_advanceReadState: (a: number, b: number, c: number, d: bigint) => any;
+    readonly wasmmlsclient_approveDevice: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_approveDeviceWithKey: (a: number, b: number, c: number, d: number, e: number, f: bigint) => any;
+    readonly wasmmlsclient_bindPetrelAuth: (a: number, b: number) => void;
+    readonly wasmmlsclient_cancelOtcPairing: (a: number) => [number, number];
+    readonly wasmmlsclient_clearCircleAclTombstone: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_clearPetrelAuth: (a: number) => void;
+    readonly wasmmlsclient_close: (a: number) => void;
+    readonly wasmmlsclient_completeLiveOtcPairing: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_createGroup: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number, j: number) => any;
+    readonly wasmmlsclient_createInviteLink: (a: number, b: any) => any;
+    readonly wasmmlsclient_createRecoveryCodeLive: (a: number) => any;
+    readonly wasmmlsclient_declineDirectRequest: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_deleteAccountData: (a: number) => any;
+    readonly wasmmlsclient_deviceId: (a: number) => [number, number];
+    readonly wasmmlsclient_downloadConversationAttachment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
+    readonly wasmmlsclient_enableLabyrinthLive: (a: number) => any;
+    readonly wasmmlsclient_enrollDevice: (a: number, b: number, c: any) => any;
+    readonly wasmmlsclient_evaluateSpacesEligibility: (a: number, b: number, c: any) => [number, number, number];
+    readonly wasmmlsclient_flushLabyrinthQueue: (a: number) => any;
+    readonly wasmmlsclient_fulfillPendingGroupLeaves: (a: number) => any;
+    readonly wasmmlsclient_getCircleOwnerState: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_getGroupMetadata: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmmlsclient_getReadState: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_homeDsDid: (a: number) => [number, number];
+    readonly wasmmlsclient_homeDsEndpoint: (a: number) => [number, number];
+    readonly wasmmlsclient_ingestLiveEvent: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_initiateOtcPairing: (a: number) => any;
+    readonly wasmmlsclient_isDevicePendingApproval: (a: number) => [number, number, number];
+    readonly wasmmlsclient_isDeviceRecordPending: (a: number) => [number, number, number];
+    readonly wasmmlsclient_issuedSiblingLeafApproval: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmmlsclient_labyrinthStatus: (a: number) => [number, number, number];
+    readonly wasmmlsclient_leaveConversation: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_listCircleOwnerStates: (a: number) => any;
+    readonly wasmmlsclient_listConversations: (a: number, b: number, c: bigint, d: number) => [number, number, number];
+    readonly wasmmlsclient_listConversationsDetailed: (a: number, b: number, c: bigint, d: number) => [number, number, number];
+    readonly wasmmlsclient_listDevices: (a: number) => any;
+    readonly wasmmlsclient_listInviteLinks: (a: number, b: number, c: number, d: number) => any;
+    readonly wasmmlsclient_listJoinRequests: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_listMembers: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmmlsclient_listMessages: (a: number, b: number, c: number, d: number, e: bigint, f: number) => [number, number, number];
+    readonly wasmmlsclient_listOwnJoinRequests: (a: number, b: number) => any;
+    readonly wasmmlsclient_listPasskeyBundlesForRpId: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_listPendingOtcSessions: (a: number) => any;
+    readonly wasmmlsclient_listReadStates: (a: number) => any;
+    readonly wasmmlsclient_listRequests: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmmlsclient_localStateWasReset: (a: number) => number;
+    readonly wasmmlsclient_mergeCircleOwnerState: (a: number, b: any) => any;
+    readonly wasmmlsclient_open: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number];
+    readonly wasmmlsclient_openAsync: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => any;
+    readonly wasmmlsclient_pdsEndpoint: (a: number) => [number, number];
+    readonly wasmmlsclient_pollOtcPairing: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_prepareSubscriptionTicket: (a: number) => any;
+    readonly wasmmlsclient_previewInviteLink: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_proposePeerRepin: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_purgeLegacyCredentialDatabases: (a: number, b: number) => any;
+    readonly wasmmlsclient_putCircleOwnerState: (a: number, b: any, c: number, d: number) => any;
+    readonly wasmmlsclient_redeemInviteLink: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_registerPasskeyPrfLive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_removeGroupMember: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
+    readonly wasmmlsclient_repinPeer: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_replenishKeyPackages: (a: number, b: number) => any;
+    readonly wasmmlsclient_resetLocalDatabase: (a: number, b: number) => any;
+    readonly wasmmlsclient_resolveJoinRequest: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
+    readonly wasmmlsclient_respondOtcPairing: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_restoreWithPasskeyPrf: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_restoreWithRecoveryCodeLive: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_retireCurrentDevice: (a: number) => any;
+    readonly wasmmlsclient_revokeDevice: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_revokeInviteLink: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_revokeLabyrinthDevice: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number) => any;
+    readonly wasmmlsclient_sendMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_setAuthToken: (a: number, b: number, c: number) => void;
+    readonly wasmmlsclient_setHistoryBackupEnabled: (a: number, b: number, c: number, d: number) => any;
+    readonly wasmmlsclient_setPetrelAuth: (a: number, b: number) => void;
+    readonly wasmmlsclient_signSiblingLeafApproval: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number, number, number];
+    readonly wasmmlsclient_startOtcPairing: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_startOtcPairingWithGeneratedCode: (a: number) => any;
+    readonly wasmmlsclient_storeOwnAdmissionProof: (a: number, b: number, c: number) => [number, number];
+    readonly wasmmlsclient_sync: (a: number) => any;
+    readonly wasmmlsclient_syncConversation: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_syncForPoll: (a: number) => any;
+    readonly wasmmlsclient_syncJoinedConversations: (a: number) => any;
+    readonly wasmmlsclient_updateGroupMetadata: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_uploadConversationAttachment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_verifyAndReindexHistory: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_warmSendServiceAuth: (a: number) => any;
+    readonly wasmmlsclient_withdrawJoinRequest: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmqrrendezvousinitiator_acceptKemReply: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmqrrendezvousinitiator_finishHandoff: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmqrrendezvousinitiator_offerBytes: (a: number) => [number, number, number, number];
+    readonly wasmqrrendezvousinitiator_qrPayloadJson: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmqrrendezvousinitiator_start: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wasmqrrendezvousresponder_accept_offer: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wasmqrrendezvousresponder_checkCode: (a: number) => [number, number, number, number];
+    readonly wasmqrrendezvousresponder_deviceLabel: (a: number) => [number, number, number, number];
+    readonly wasmqrrendezvousresponder_kemAcceptBytes: (a: number) => [number, number, number, number];
+    readonly wasmqrrendezvousresponder_requestedJkt: (a: number) => [number, number, number, number];
+    readonly wasmqrrendezvousresponder_sealConfirmedHandoff: (a: number, b: number, c: number, d: any) => [number, number, number, number];
+    readonly rust_sqlite_wasm_host_epoch_timestamp_in_ms: (a: number) => number;
+    readonly rust_sqlite_wasm_host_sleep: (a: bigint, b: number) => void;
+    readonly rust_sqlite_wasm_host_random: (a: number, b: number) => number;
+    readonly rust_sqlite_wasm_abort: () => void;
+    readonly rust_sqlite_wasm_assert_fail: (a: number, b: number, c: number, d: number) => void;
+    readonly rust_sqlite_wasm_calloc: (a: number, b: number) => number;
+    readonly rust_sqlite_wasm_malloc: (a: number) => number;
+    readonly rust_sqlite_wasm_free: (a: number) => void;
+    readonly rust_sqlite_wasm_getentropy: (a: number, b: number) => number;
+    readonly rust_sqlite_wasm_host_fill_entropy: (a: number, b: number) => number;
+    readonly rust_sqlite_wasm_host_localtime: (a: bigint, b: number) => number;
+    readonly rust_sqlite_wasm_localtime: (a: number) => number;
+    readonly rust_sqlite_wasm_realloc: (a: number, b: number) => number;
+    readonly sqlite3_os_end: () => number;
+    readonly sqlite3_os_init: () => number;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___js_sys_ad01a51e496907ed___Function_fn_wasm_bindgen_8b0bf9fb9f55df72___JsValue_____wasm_bindgen_8b0bf9fb9f55df72___sys__Undefined___js_sys_ad01a51e496907ed___Function_fn_wasm_bindgen_8b0bf9fb9f55df72___JsValue_____wasm_bindgen_8b0bf9fb9f55df72___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_8b0bf9fb9f55df72___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue__wasm_bindgen_8b0bf9fb9f55df72___JsValue__true_: (a: number, b: number, c: any) => any;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___web_sys_bc5514b5eb1e9fee___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke_______true_: (a: number, b: number) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_start: () => void;
+}
+
+export type SyncInitInput = BufferSource | WebAssembly.Module;
+
+/**
+ * Instantiates the given `module`, which can either be bytes or
+ * a precompiled `WebAssembly.Module`.
+ *
+ * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+ *
+ * @returns {InitOutput}
+ */
+export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+
+/**
+ * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
+ * for everything else, calls `WebAssembly.instantiate` directly.
+ *
+ * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+ *
+ * @returns {Promise<InitOutput>}
+ */
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;

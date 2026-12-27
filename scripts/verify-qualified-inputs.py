@@ -59,4 +59,16 @@ for relative, digest in pins["sha256"].items():
     value = hashlib.sha256(path.read_bytes()).hexdigest()
     if value != digest:
         sys.exit(f"{relative} differs from the qualified artifact")
+
+fallback_dts_source = "../catbird-mls-web/pkg/catbird_mls_web.d.ts"
+fallback_dts_relative = "src/lib/types/catbird-mls-web.d.ts"
+fallback_dts_path = root / fallback_dts_relative
+if not fallback_dts_path.is_file():
+    sys.exit(f"{fallback_dts_relative} is missing; run `npm run sync:wasm-types`")
+fallback_dts_value = hashlib.sha256(fallback_dts_path.read_bytes()).hexdigest()
+if fallback_dts_value != pins["sha256"][fallback_dts_source]:
+    sys.exit(
+        f"{fallback_dts_relative} differs from the qualified {fallback_dts_source} artifact; "
+        "run `npm run sync:wasm-types`"
+    )
 print("Verified the desktop Rust sources, WASM package and package-manager locks.")
