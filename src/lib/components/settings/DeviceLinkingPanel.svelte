@@ -389,7 +389,7 @@
 					<QrScannerPanel
 						disabled={!optedIn || busy}
 						onPayload={handleScannedQrPayload}
-						placeholder="Paste QR payload ({'{\"v\":1,...}'}) or catbird-pair://v1?s=...&c=..."
+						placeholder={'Paste QR payload ({"v":1,...}) or catbird-pair://v1?s=...&c=...'}
 					/>
 				</div>
 			{/if}
@@ -431,7 +431,9 @@
 						bind:value={otcResponderSessionId}
 						disabled={!optedIn || busy}
 					/>
-					<label class="visually-hidden" for="otc-responder-code-input">6-digit approval code</label>
+					<label class="visually-hidden" for="otc-responder-code-input">
+						6-digit approval code
+					</label>
 					<input
 						id="otc-responder-code-input"
 						type="text"

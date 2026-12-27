@@ -66,7 +66,7 @@
 	const userHandle = $derived(
 		$auth.user?.handle && !$auth.user.handle.startsWith('did:')
 			? $auth.user.handle
-			: activeDid ?? 'account'
+			: (activeDid ?? 'account')
 	);
 
 	let pdsSupportsSpaces = $state(false);
@@ -484,7 +484,8 @@
 		errorBanner = null;
 		try {
 			const canonicalDid = requireAuthenticatedDid();
-			const { rpId, allowCredentialIds } = await checkMatchingPasskeyBundlesForRestore(canonicalDid);
+			const { rpId, allowCredentialIds } =
+				await checkMatchingPasskeyBundlesForRestore(canonicalDid);
 			const { credentialId, prfOutput32 } = await performPasskeyPrfAssertion({
 				did: canonicalDid,
 				rpId,
@@ -519,9 +520,7 @@
 			await setWitnessEndpoint(activeDid, clean);
 			witnessReport = await crossCheckWitness(activeDid);
 			void securityAlerts.refreshDevicesAndWitness(activeDid);
-			statusBanner = clean
-				? 'Witness endpoint saved and checked.'
-				: 'Witness endpoint cleared.';
+			statusBanner = clean ? 'Witness endpoint saved and checked.' : 'Witness endpoint cleared.';
 		} catch (err) {
 			errorBanner = plainBackupMessage(err);
 		} finally {
@@ -665,7 +664,9 @@
 				ML-KEM-768 device linking.
 			</p>
 			<form class="inline-form form-divider" onsubmit={handleSaveWitnessEndpoint}>
-				<label for="witness-endpoint-input">Witness endpoint (optional read-only cross-check)</label>
+				<label for="witness-endpoint-input">
+					Witness endpoint (optional read-only cross-check)
+				</label>
 				<div class="input-row">
 					<input
 						id="witness-endpoint-input"

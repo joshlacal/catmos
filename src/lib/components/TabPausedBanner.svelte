@@ -39,7 +39,10 @@
 			onclick={() => onResume?.()}
 		>
 			{#if resuming}
-				<progress class="catmos-progress resume-progress" aria-label="Resuming Catbird Chat in this tab"></progress>
+				<progress
+					class="catmos-progress resume-progress"
+					aria-label="Resuming Catbird Chat in this tab"
+				></progress>
 				<span>Resuming in this tab...</span>
 			{:else}
 				<span>Resume in this tab</span>

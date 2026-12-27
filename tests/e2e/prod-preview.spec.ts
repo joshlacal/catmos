@@ -24,11 +24,11 @@ test.describe('Production preview smoke test (vite preview over build/)', () => 
 	}) => {
 		const pageErrors: string[] = [];
 		const consoleErrors: string[] = [];
-		const cspViolations: Array<{
+		type CspViolation = {
 			violatedDirective: string;
 			effectiveDirective: string;
 			blockedURI: string;
-		}> = [];
+		};
 
 		await page.addInitScript(() => {
 			(window as unknown as Record<string, unknown>).__catmosCspViolations = [];
@@ -71,11 +71,9 @@ test.describe('Production preview smoke test (vite preview over build/)', () => 
 		// 1. Verify SvelteKit client hydration mounted the layout and applied preferences
 		await expect(page.locator('a.skip-link')).toBeAttached();
 		await expect(page.locator('#main-thread')).toBeVisible({ timeout: 15_000 });
-		await page.waitForFunction(
-			() => Boolean(document.documentElement.dataset.theme),
-			null,
-			{ timeout: 10_000 }
-		);
+		await page.waitForFunction(() => Boolean(document.documentElement.dataset.theme), null, {
+			timeout: 10_000
+		});
 
 		// 2. Verify compiled <meta http-equiv="content-security-policy"> matches src/lib/csp.ts
 		const metaCsp = await page
@@ -111,7 +109,10 @@ test.describe('Production preview smoke test (vite preview over build/)', () => 
 			expect(actualTokens.length, `Missing CSP directive ${directive}`).toBeGreaterThan(0);
 			for (const token of expectedTokens as readonly string[]) {
 				const formatted =
-					token === 'self' || token === 'none' || token === 'unsafe-inline' || token === 'wasm-unsafe-eval'
+					token === 'self' ||
+					token === 'none' ||
+					token === 'unsafe-inline' ||
+					token === 'wasm-unsafe-eval'
 						? `'${token}'`
 						: token;
 				expect(actualTokens, `Directive ${directive} missing ${formatted}`).toContain(formatted);
@@ -128,8 +129,7 @@ test.describe('Production preview smoke test (vite preview over build/)', () => 
 
 		// 4. Verify zero runtime CSP violations, page errors, and console errors
 		const recordedViolations = await page.evaluate(
-			() =>
-				(window as unknown as Record<string, typeof cspViolations>).__catmosCspViolations ?? []
+			() => (window as unknown as Record<string, CspViolation[]>).__catmosCspViolations ?? []
 		);
 		expect(recordedViolations, 'Runtime CSP violations detected').toEqual([]);
 		expect(pageErrors, 'Uncaught pageerror in production preview').toEqual([]);
@@ -141,7 +141,9 @@ test.describe('Production preview smoke test (vite preview over build/)', () => 
 		const buildHeadersPath = path.join(REPO_ROOT, 'build/_headers');
 
 		const staticHeaders = fs.readFileSync(staticHeadersPath, 'utf8');
-		expect(fs.existsSync(buildHeadersPath), 'Expected build/_headers in static build output').toBe(true);
+		expect(fs.existsSync(buildHeadersPath), 'Expected build/_headers in static build output').toBe(
+			true
+		);
 		const buildHeaders = fs.readFileSync(buildHeadersPath, 'utf8');
 		expect(buildHeaders).toBe(staticHeaders);
 

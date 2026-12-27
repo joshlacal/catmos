@@ -99,10 +99,7 @@ describe('chat delivery service refusals', () => {
 		});
 
 		assert.equal(logs.length, 1);
-		assert.deepEqual(
-			(logs[0][1] as { context: string; error: unknown }).context,
-			'invite-link'
-		);
+		assert.deepEqual((logs[0][1] as { context: string; error: unknown }).context, 'invite-link');
 		assert.equal((logs[0][1] as { error: unknown }).error, typeErr);
 
 		const revoked = describeInviteLinkError(new Error('InviteLinkRevoked'));

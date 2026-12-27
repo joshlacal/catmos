@@ -30,7 +30,11 @@ describe('welcome plan', () => {
 		]);
 	});
 	it('protected account skips protect', () => {
-		assert.deepEqual(computePlan({ state: 'active', protected: true }), ['hello', 'people', 'done']);
+		assert.deepEqual(computePlan({ state: 'active', protected: true }), [
+			'hello',
+			'people',
+			'done'
+		]);
 	});
 	it('needs_restore restores before finding people', () => {
 		assert.deepEqual(computePlan({ state: 'needs_restore' }), [
@@ -98,7 +102,10 @@ describe('misc formatting', () => {
 		assert.equal(formatPairingCode('12'), '12');
 	});
 	it('finds a host in a message', () => {
-		assert.equal(hostFromMessage('The server pds.example.social has no spaces'), 'pds.example.social');
+		assert.equal(
+			hostFromMessage('The server pds.example.social has no spaces'),
+			'pds.example.social'
+		);
 		assert.equal(hostFromMessage('nothing here'), null);
 		assert.equal(hostFromMessage(undefined), null);
 	});

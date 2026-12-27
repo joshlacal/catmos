@@ -18,15 +18,6 @@
       ]
     }
   },
-  "include": [
-    "src",
-    "tests",
-    "*.ts",
-    "*.js"
-  ],
-  "exclude": [
-    "src/service-worker/**",
-    "src/lib/wasm-pkg/**",
-    "tests/browser/**"
-  ]
+  "include": ["src", "tests", "*.ts", "*.js"],
+  "exclude": ["src/service-worker/**", "src/lib/wasm-pkg/**", "tests/browser/**"]
 }

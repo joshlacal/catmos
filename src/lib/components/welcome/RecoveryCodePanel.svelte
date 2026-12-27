@@ -7,11 +7,8 @@
 		recoveryFileName
 	} from './welcome-flow.ts';
 
-	let {
-		code,
-		handle,
-		onContinue
-	}: { code: string; handle: string; onContinue: () => void } = $props();
+	let { code, handle, onContinue }: { code: string; handle: string; onContinue: () => void } =
+		$props();
 
 	let saved = $state(false);
 	let status = $state('');
@@ -60,8 +57,8 @@
 	</div>
 	<p class="wl-note" role="status" aria-live="polite">{status}</p>
 	<p class="wl-note">
-		Keep it somewhere private, like a password manager. We can't show it again, and we can't
-		recover it for you.
+		Keep it somewhere private, like a password manager. We can't show it again, and we can't recover
+		it for you.
 	</p>
 	<label class="wl-check">
 		<input type="checkbox" bind:checked={saved} />

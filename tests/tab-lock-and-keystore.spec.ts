@@ -63,8 +63,7 @@ class FakeNavigatorLocks {
 		maybeCallback?: (lock: { name: string } | null) => Promise<T>
 	): Promise<T> {
 		const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback;
-		const callback =
-			typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
+		const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
 		this.requestedOptions.push({ name, options });
 
 		if (options.steal === true) {
@@ -204,11 +203,19 @@ describe('Gate 9 Web Worker tab-lock and non-extractable WebCrypto keystore', ()
 		// Verify zero hex/base64 DB keys remain in sessionStorage or localStorage
 		for (let i = 0; i < sessionStore.length; i++) {
 			const k = sessionStore.key(i)!;
-			assert.equal(/mls_db_key|content_root_key/i.test(k), false, `leaked key in sessionStorage: ${k}`);
+			assert.equal(
+				/mls_db_key|content_root_key/i.test(k),
+				false,
+				`leaked key in sessionStorage: ${k}`
+			);
 		}
 		for (let i = 0; i < localStore.length; i++) {
 			const k = localStore.key(i)!;
-			assert.equal(/mls_db_key|content_root_key/i.test(k), false, `leaked key in localStorage: ${k}`);
+			assert.equal(
+				/mls_db_key|content_root_key/i.test(k),
+				false,
+				`leaked key in localStorage: ${k}`
+			);
 		}
 	});
 
@@ -251,30 +258,22 @@ describe('Gate 9 Web Worker tab-lock and non-extractable WebCrypto keystore', ()
 		let tab1YieldCount = 0;
 		let tab2YieldCount = 0;
 
-		const tab1 = acquireTabLockStore(
-			(s) => tab1Statuses.push(s),
-			'session',
-			{
-				tabId: 'tab-1',
-				channelFactory,
-				onYield: async () => {
-					tab1YieldCount += 1;
-				}
+		const tab1 = acquireTabLockStore((s) => tab1Statuses.push(s), 'session', {
+			tabId: 'tab-1',
+			channelFactory,
+			onYield: async () => {
+				tab1YieldCount += 1;
 			}
-		);
+		});
 		assert.equal(await tab1.ready, 'granted');
 
-		const tab2 = acquireTabLockStore(
-			(s) => tab2Statuses.push(s),
-			'session',
-			{
-				tabId: 'tab-2',
-				channelFactory,
-				onYield: async () => {
-					tab2YieldCount += 1;
-				}
+		const tab2 = acquireTabLockStore((s) => tab2Statuses.push(s), 'session', {
+			tabId: 'tab-2',
+			channelFactory,
+			onYield: async () => {
+				tab2YieldCount += 1;
 			}
-		);
+		});
 		assert.equal(await tab2.ready, 'blocked');
 		assert.equal(tab1YieldCount, 0);
 

@@ -172,7 +172,12 @@
 	const filteredConversations = $derived.by(() => {
 		const q = filterQuery.trim().toLowerCase();
 		return sortedConversations.filter((convo) => {
-			if (activeFilter === 'requests' && convo.directRequest?.consent !== 'incomingPending' && convo.directRequest?.consent !== 'openingUnavailable') return false;
+			if (
+				activeFilter === 'requests' &&
+				convo.directRequest?.consent !== 'incomingPending' &&
+				convo.directRequest?.consent !== 'openingUnavailable'
+			)
+				return false;
 			if (activeFilter === 'unread' && convo.unreadCount <= 0) return false;
 			if (activeFilter === 'direct' && convo.isGroup) return false;
 			if (activeFilter === 'groups' && !convo.isGroup) return false;
@@ -446,7 +451,8 @@
 
 	{#if enrollState === 'enrolling'}
 		<p class="sidebar-banner" role="status">
-			<progress class="catmos-progress banner-progress" aria-label="Setting up encryption"></progress>
+			<progress class="catmos-progress banner-progress" aria-label="Setting up encryption"
+			></progress>
 			Setting up encryption…
 		</p>
 	{:else if enrollState === 'error'}
@@ -512,11 +518,7 @@
 			<div class="sidebar-state">
 				<p class="state-title">No conversations yet</p>
 				<p class="state-desc">Start a chat with someone you follow on Bluesky.</p>
-				<button
-					type="button"
-					class="state-secondary-link"
-					onclick={() => onOpenSettings('backup')}
-				>
+				<button type="button" class="state-secondary-link" onclick={() => onOpenSettings('backup')}>
 					Backup and restore
 				</button>
 			</div>
@@ -609,11 +611,10 @@
 			<h1 id="leave-confirm-title">Leave {leavingConvoTitle}?</h1>
 			<p class="confirm-copy">
 				{#if leavingConvo.isGroup}
-					You will stop receiving messages from this group. An admin will need to invite you
-					again to rejoin.
+					You will stop receiving messages from this group. An admin will need to invite you again
+					to rejoin.
 				{:else}
-					You will leave this encrypted conversation and remove it from your inbox on this
-					device.
+					You will leave this encrypted conversation and remove it from your inbox on this device.
 				{/if}
 			</p>
 			{#if leaveError}
@@ -639,7 +640,8 @@
 					onclick={confirmLeaveConversation}
 				>
 					{#if leaving}
-						<progress class="catmos-progress btn-progress" aria-label="Leaving conversation"></progress>
+						<progress class="catmos-progress btn-progress" aria-label="Leaving conversation"
+						></progress>
 						<span>Leaving...</span>
 					{:else}
 						<span>Leave conversation</span>

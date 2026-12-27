@@ -28,14 +28,8 @@ export type TabLockChannelMessage =
 
 export interface BroadcastChannelLike {
 	postMessage(message: TabLockChannelMessage): void;
-	addEventListener(
-		type: 'message',
-		listener: (event: { data: unknown }) => void
-	): void;
-	removeEventListener(
-		type: 'message',
-		listener: (event: { data: unknown }) => void
-	): void;
+	addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+	removeEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
 	close(): void;
 }
 

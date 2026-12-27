@@ -17,7 +17,9 @@ export function deriveBackupEnrollmentFlags(
 ): BackupEnrollmentFlags {
 	const enrollState = enrollment.state;
 	const needsAttention =
-		enrollState === 'error' || enrollState === 'needs_restore' || enrollState.startsWith('blocked_');
+		enrollState === 'error' ||
+		enrollState === 'needs_restore' ||
+		enrollState.startsWith('blocked_');
 	const protectionBlocked =
 		enrollState === 'needs_restore' ||
 		devicePendingApproval ||

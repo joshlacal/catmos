@@ -170,14 +170,9 @@ export interface GroupMetadataView {
 // `commands::QuarantineStateView`.
 
 export type QuarantineReasonTag =
-	| 'peer_bad_commit'
-	| 'multi_peer_bad_commits'
-	| 'repeated_framing_failures';
+	'peer_bad_commit' | 'multi_peer_bad_commits' | 'repeated_framing_failures';
 
-export type QuarantineExitTag =
-	| 'peer_commit_succeeded'
-	| 'server_reset'
-	| 'user_confirmed_reset';
+export type QuarantineExitTag = 'peer_commit_succeeded' | 'server_reset' | 'user_confirmed_reset';
 
 export interface QuarantineEnteredEvent {
 	convoId: string;
@@ -255,10 +250,7 @@ export interface InviteLinkPreviewInfo {
 	restrictedByAllowlist: boolean;
 }
 
-export type RedeemInviteLinkOutcome =
-	| 'joinedAwaitingLeaf'
-	| 'joinRequested'
-	| 'alreadyParticipant';
+export type RedeemInviteLinkOutcome = 'joinedAwaitingLeaf' | 'joinRequested' | 'alreadyParticipant';
 
 export interface JoinRequestInfo {
 	joinRequestId: string;

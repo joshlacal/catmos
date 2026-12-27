@@ -78,7 +78,8 @@ export async function deleteBlockViaPdsExchange(
 		};
 		const records = data.records ?? [];
 		for (const rec of records) {
-			const subj = typeof rec.value?.subject === 'string' ? stripDidFragment(rec.value.subject) : '';
+			const subj =
+				typeof rec.value?.subject === 'string' ? stripDidFragment(rec.value.subject) : '';
 			if (subj === cleanTarget && typeof rec.uri === 'string') {
 				matchedRkeys.push(extractBlockRecordKey(rec.uri));
 			}

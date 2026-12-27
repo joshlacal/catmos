@@ -6,7 +6,7 @@ function memoryStorage() {
 	const data = new Map<string, string>();
 	return {
 		getItem: (k: string) => data.get(k) ?? null,
-		setItem: (k: string, v: string) => void data.set(k, v),
+		setItem: (k: string, v: string) => void data.set(k, v)
 	};
 }
 
@@ -33,7 +33,7 @@ test('never claims for other errors or without storage', () => {
 		getItem: () => {
 			throw new Error('denied');
 		},
-		setItem: () => {},
+		setItem: () => {}
 	};
 	assert.equal(claimChunkReload('Importing a module script failed.', throwing), false);
 });

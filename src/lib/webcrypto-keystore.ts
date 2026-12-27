@@ -206,11 +206,7 @@ export async function deleteAccountKeyStoreEntries(
 	if (!normalized) return;
 
 	await withAccountKeyStoreLock(normalized, async () => {
-		const keys = [
-			`kek:${normalized}`,
-			`wrapped:db:${normalized}`,
-			`wrapped:content:${normalized}`
-		];
+		const keys = [`kek:${normalized}`, `wrapped:db:${normalized}`, `wrapped:content:${normalized}`];
 		const db = await openKeyStoreDb();
 		if (!db) {
 			for (const k of keys) memoryKeyStoreFallback.delete(k);
@@ -291,7 +287,8 @@ export async function purgeBrowserOAuthIdb(legacySanitizedDid?: string): Promise
 		req.onsuccess = () => resolve(req.result);
 		req.onerror = () =>
 			reject(req.error ?? new Error('Failed to open catmos-oauth-v1 IndexedDB for purge'));
-		req.onblocked = () => reject(new Error('Opening catmos-oauth-v1 IndexedDB for purge was blocked'));
+		req.onblocked = () =>
+			reject(new Error('Opening catmos-oauth-v1 IndexedDB for purge was blocked'));
 	});
 
 	if (db) {
@@ -341,7 +338,10 @@ function base64ToBytes(b64: string): Uint8Array {
  * Encrypt per-account draft JSON under the account's non-extractable WebCrypto `CryptoKey`
  * (`kek:<didHash>`) with domain-separated AAD (`acf_cc8a4d01`).
  */
-export async function encryptAccountDraftsJson(did: string, plaintextJson: string): Promise<string> {
+export async function encryptAccountDraftsJson(
+	did: string,
+	plaintextJson: string
+): Promise<string> {
 	const didHash = await accountDidHashHex(did);
 	return withAccountKeyStoreLock(didHash, async () => {
 		const kek = await getOrCreateAccountWrappingKey(didHash);
@@ -434,11 +434,10 @@ async function getOrCreateAccountWrappingKey(didHash: string): Promise<CryptoKey
 		return existing;
 	}
 
-	const freshKek = await crypto.subtle.generateKey(
-		{ name: 'AES-GCM', length: 256 },
-		false,
-		['encrypt', 'decrypt']
-	);
+	const freshKek = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+		'encrypt',
+		'decrypt'
+	]);
 	const committed = await storePutIfAbsent<CryptoKey>(kekId, freshKek);
 	if (!isNonExtractableAesGcmKey(committed)) {
 		throw new Error(`Committed CryptoKey at ${kekId} failed non-extractable validation`);

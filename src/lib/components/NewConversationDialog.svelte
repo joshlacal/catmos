@@ -181,9 +181,7 @@
 			const directCount = splitPlan.direct.length;
 			const scopedCount = splitPlan.scopedLink.length;
 			if (scopedCount > 0) {
-				return directCount > 0
-					? 'Create group & invite link'
-					: 'Create group & get private link';
+				return directCount > 0 ? 'Create group & invite link' : 'Create group & get private link';
 			}
 		}
 		return 'Create group';
@@ -255,7 +253,11 @@
 					onCreated?.(existingId);
 					return;
 				}
-				const created = await conversations.createGroup('', [recipientDid], introText.trim() || undefined);
+				const created = await conversations.createGroup(
+					'',
+					[recipientDid],
+					introText.trim() || undefined
+				);
 				creating = false;
 				closeWithReset(dialogEl, 'created');
 				showToast({ message: `Sent a message request to ${recipientName}`, tone: 'success' });
@@ -279,15 +281,14 @@
 
 			// Compute authoritative Smart Split plan if members are selected
 			const plan =
-				groupMembers.length > 0
-					? await resolveSmartSplitPlan($auth.user?.did, groupMembers)
-					: null;
+				groupMembers.length > 0 ? await resolveSmartSplitPlan($auth.user?.did, groupMembers) : null;
 
 			const directDids = plan ? plan.direct.map((c) => c.did) : [];
 			const scopedCandidates = plan ? plan.scopedLink : [];
 			const scopedDids = scopedCandidates.map((c) => c.did);
 			if (groupMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
-				membersError = 'Select someone who accepts invites, or remove the contacts to create an empty group.';
+				membersError =
+					'Select someone who accepts invites, or remove the contacts to create an empty group.';
 				creating = false;
 				return;
 			}
@@ -333,16 +334,18 @@
 			// Case 2: >=1 scoped invite link recipients -> mint allowedDids-scoped open link (+14d, maxUses = count)
 			if (scopedDids.length > 0) {
 				const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
-				const scopedLink = await api.createInviteLink({
-					conversationId: created.id,
-					mode: 'open',
-					allowedDids: scopedDids,
-					maxUses: scopedDids.length,
-					expiresAt,
-					previewTitle: effectiveTitle,
-					previewDescription: trimmedDesc ?? null,
-					inviterHandle: inviterHandle ?? null
-				}).catch(() => null);
+				const scopedLink = await api
+					.createInviteLink({
+						conversationId: created.id,
+						mode: 'open',
+						allowedDids: scopedDids,
+						maxUses: scopedDids.length,
+						expiresAt,
+						previewTitle: effectiveTitle,
+						previewDescription: trimmedDesc ?? null,
+						inviterHandle: inviterHandle ?? null
+					})
+					.catch(() => null);
 				creating = false;
 				if (!scopedLink?.inviteUrl) {
 					closeWithReset(dialogEl, 'created');
@@ -417,8 +420,8 @@
 						{/if}
 						Share this private link with
 						{handoff.scopedRecipients.length}
-						{handoff.scopedRecipients.length === 1 ? 'person' : 'people'} — only they can redeem
-						it, and it expires in 14 days.
+						{handoff.scopedRecipients.length === 1 ? 'person' : 'people'} — only they can redeem it, and
+						it expires in 14 days.
 					</p>
 				</div>
 			</div>
@@ -553,7 +556,12 @@
 				{#if mode === 'direct' && selectedMembers.length > 0 && !conversations.findDirectConversation(selectedMembers[0].did)}
 					<div class="field-group">
 						<label class="field-label" for="direct-intro">First message (optional)</label>
-						<textarea class="field-input" id="direct-intro" bind:value={introText} placeholder="👋" rows="2"></textarea>
+						<textarea
+							class="field-input"
+							id="direct-intro"
+							bind:value={introText}
+							placeholder="👋"
+							rows="2"></textarea>
 					</div>
 				{/if}
 
@@ -685,7 +693,8 @@
 					data-testid="new-convo-submit"
 				>
 					{#if creating}
-						<progress class="catmos-progress btn-progress" aria-label="Creating conversation"></progress>
+						<progress class="catmos-progress btn-progress" aria-label="Creating conversation"
+						></progress>
 						<span>Creating...</span>
 					{:else}
 						<span>{mode === 'direct' ? 'Start chat' : groupPrimaryCta}</span>

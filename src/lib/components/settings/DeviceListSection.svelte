@@ -127,8 +127,7 @@
 	<form method="dialog" class="revoke-dialog-form">
 		<h3 id="revoke-dialog-title" class="dialog-title">Remove this device?</h3>
 		<p class="dialog-copy">
-			This device will stop reading new backups. We change your backup keys so it can't get back
-			in.
+			This device will stop reading new backups. We change your backup keys so it can't get back in.
 		</p>
 		<div class="dialog-actions">
 			<button type="submit" value="cancel" class="catmos-btn-secondary">Cancel</button>

@@ -156,7 +156,7 @@ function createConversationsStore() {
 			const accountRevision = loadRevision;
 			const rows = await api.listDirectRequests();
 			if (revision !== requestRevision || accountRevision !== loadRevision) return;
-			update(s => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
+			update((s) => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
 		},
 		select(id: string | null) {
 			update((s) => ({ ...s, selectedId: id }));
@@ -174,9 +174,7 @@ function createConversationsStore() {
 			const conversation = await api.createGroup(name, memberDids, description);
 			update((s) => ({
 				...s,
-				items: s.items.some((c) => c.id === conversation.id)
-					? s.items
-					: [conversation, ...s.items],
+				items: s.items.some((c) => c.id === conversation.id) ? s.items : [conversation, ...s.items],
 				selectedId: conversation.id,
 				error: null
 			}));
@@ -266,9 +264,7 @@ export const selectedConversation = derived(
 
 export function affectedConversationsFor(did: string): Conversation[] {
 	const state = get(conversations);
-	return state.items.filter((c) =>
-		c.members.some((memberDid) => isSameAccountDid(memberDid, did))
-	);
+	return state.items.filter((c) => c.members.some((memberDid) => isSameAccountDid(memberDid, did)));
 }
 
 export async function blockAndLeave(targetDid: string): Promise<string[]> {

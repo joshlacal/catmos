@@ -11,11 +11,8 @@
 	} from '#lib/backup-actions.ts';
 	import { formatPairingCode } from './welcome-flow.ts';
 
-	let {
-		did,
-		onDone,
-		onCancel
-	}: { did: string; onDone: () => void; onCancel: () => void } = $props();
+	let { did, onDone, onCancel }: { did: string; onDone: () => void; onCancel: () => void } =
+		$props();
 
 	let offer = $state<DevicePairingOffer | null>(null);
 	let error = $state('');
@@ -110,7 +107,11 @@
 	{#if offer}
 		{#if offer.pairingUri}
 			<div class="pair-qr">
-				<QrCodeSvg value={offer.pairingUri} size={196} label="Scan with your existing Catbird device to link" />
+				<QrCodeSvg
+					value={offer.pairingUri}
+					size={196}
+					label="Scan with your existing Catbird device to link"
+				/>
 			</div>
 		{/if}
 		<p class="pair-code" aria-label="Your pairing code: {offer.code.split('').join(' ')}">

@@ -70,9 +70,7 @@ describe('Sidebar local filter vs. global search separation', () => {
 	it('places the global search trigger in sidebar-header-actions instead of nesting <kbd> in .filter-input-wrap', () => {
 		const sidebar = readSrc('lib/components/Sidebar.svelte');
 
-		const filterWrapMatch = sidebar.match(
-			/<div class="filter-input-wrap">([\s\S]*?)<\/div>/
-		);
+		const filterWrapMatch = sidebar.match(/<div class="filter-input-wrap">([\s\S]*?)<\/div>/);
 		assert.ok(filterWrapMatch, 'expected .filter-input-wrap in Sidebar.svelte');
 		assert.equal(
 			filterWrapMatch[1].includes('<kbd>'),
@@ -113,14 +111,18 @@ describe('Offline composer guard with draft preservation', () => {
 		assert.match(
 			page,
 			/offline=\{\$connection\.state === 'offline'\}/,
-			'+page.svelte must pass offline={$connection.state === \'offline\'} to Composer'
+			"+page.svelte must pass offline={$connection.state === 'offline'} to Composer"
 		);
 
 		const composer = readSrc('lib/components/Composer.svelte');
 		assert.match(composer, /offline\s*=\s*false/);
 		assert.match(composer, /const sendBlocked = \$derived\(disabled \|\| offline\)/);
 		assert.match(composer, /id="composer-offline-hint"/);
-		assert.match(composer, /disabled=\{disabled\}/, 'textarea disabled prop must remain tied only to disabled, not offline');
+		assert.match(
+			composer,
+			/disabled=\{disabled\}/,
+			'textarea disabled prop must remain tied only to disabled, not offline'
+		);
 		assert.match(composer, /drafts\.setDraft\(conversationId, text\)/);
 	});
 });
@@ -186,7 +188,12 @@ describe('Plain-language quarantine recovery and collapsed diagnostics', () => {
 	});
 
 	it('removes protocol jargon from QuarantineBanner and ConversationInspector and puts raw tags/DIDs in collapsed diagnostics', () => {
-		const forbidden = ['encrypted epoch', 'invalid commits', 'framing failure burst', 'Reason code'];
+		const forbidden = [
+			'encrypted epoch',
+			'invalid commits',
+			'framing failure burst',
+			'Reason code'
+		];
 		for (const file of [
 			'lib/stores/quarantine.ts',
 			'lib/components/QuarantineBanner.svelte',
@@ -194,11 +201,7 @@ describe('Plain-language quarantine recovery and collapsed diagnostics', () => {
 		]) {
 			const content = readSrc(file);
 			for (const phrase of forbidden) {
-				assert.equal(
-					content.includes(phrase),
-					false,
-					`${file} must not contain "${phrase}"`
-				);
+				assert.equal(content.includes(phrase), false, `${file} must not contain "${phrase}"`);
 			}
 		}
 
@@ -236,9 +239,7 @@ describe('Voice recorder duration cap and staged composer preview', () => {
 		assert.match(composer, /revokeTrackedObjectUrl\(pendingVoice\.previewUrl\)/);
 
 		// handleVoiceRecorded must stage rather than immediately calling messages.sendVoice
-		const onRecordedBody = composer.match(
-			/function handleVoiceRecorded\([\s\S]*?\n\t\}/
-		);
+		const onRecordedBody = composer.match(/function handleVoiceRecorded\([\s\S]*?\n\t\}/);
 		assert.ok(onRecordedBody, 'expected handleVoiceRecorded function in Composer.svelte');
 		assert.equal(
 			onRecordedBody[0].includes('messages.sendVoice'),

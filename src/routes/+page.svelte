@@ -115,7 +115,12 @@
 			await conversations.load();
 		} catch {
 			if ($auth.user?.did === account) {
-				showToast({ message: accept ? 'Could not accept the request. Try again.' : 'Could not decline the request. Try again.', tone: 'error' });
+				showToast({
+					message: accept
+						? 'Could not accept the request. Try again.'
+						: 'Could not decline the request. Try again.',
+					tone: 'error'
+				});
 			}
 		} finally {
 			resolvingRequest = null;
@@ -127,9 +132,7 @@
 		currentConversation ? ($quarantine[currentConversation.id] ?? null) : null
 	);
 	const currentMessages = $derived(
-		currentConversation
-			? ($messages.byConversation.get(currentConversation.id) ?? [])
-			: []
+		currentConversation ? ($messages.byConversation.get(currentConversation.id) ?? []) : []
 	);
 
 	function isDemoActive(): boolean {
@@ -231,7 +234,7 @@
 	}
 
 	function refreshRequestConsent() {
-		void conversations.refreshDirectRequests().catch(err => {
+		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
 	}
@@ -569,30 +572,27 @@
 		listenForEvent<
 			| 'ConversationsUpdated'
 			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
-		>(
-			'mls://platform-change',
-			(event) => {
-				if (event === 'ConversationsUpdated') {
+		>('mls://platform-change', (event) => {
+			if (event === 'ConversationsUpdated') {
+				refreshRequestConsent();
+				const current = get(selectedConversation);
+				if (current?.awaitingLeaf) void checkWelcome();
+				else void messages.refreshCached(current?.id);
+			} else if (typeof event === 'object' && event !== null) {
+				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					const current = get(selectedConversation);
-					if (current?.awaitingLeaf) void checkWelcome();
-					else void messages.refreshCached(current?.id);
-				} else if (typeof event === 'object' && event !== null) {
-					if (event.MessagesUpdated) {
-						refreshRequestConsent();
-						void messages.refreshLocal(event.MessagesUpdated.conversation_id);
-					}
-					if (
-						event.UnrecognizedOwnDeviceDetected ||
-						event.UnexpectedOwnLeafAdded ||
-						event.PeerDeviceAdded ||
-						event.PeerIdentityKeyChanged
-					) {
-						securityAlerts.applyPlatformChangeEvent(event, get(auth).user?.did);
-					}
+					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+				}
+				if (
+					event.UnrecognizedOwnDeviceDetected ||
+					event.UnexpectedOwnLeafAdded ||
+					event.PeerDeviceAdded ||
+					event.PeerIdentityKeyChanged
+				) {
+					securityAlerts.applyPlatformChangeEvent(event, get(auth).user?.did);
 				}
 			}
-		).then((unlisten) => {
+		}).then((unlisten) => {
 			if (!mounted) {
 				unlisten();
 				return;
@@ -782,7 +782,6 @@
 		};
 	});
 
-
 	$effect(() => {
 		if (!$auth.user || !awaitingWelcome) return;
 		const timer = setInterval(() => void checkWelcome(), 10_000);
@@ -895,8 +894,20 @@
 								{/if}
 								{#if currentConversation.directRequest.consent === 'incomingPending'}
 									<div class="direct-request-actions">
-										<button class="catmos-btn-primary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, true)}>Accept</button>
-										<button class="catmos-btn-secondary" disabled={resolvingRequest !== null} onclick={() => resolvePendingRequest(currentConversation!, false)}>Decline</button>
+										<button
+											class="catmos-btn-primary"
+											disabled={resolvingRequest !== null}
+											onclick={() => resolvePendingRequest(currentConversation!, true)}
+										>
+											Accept
+										</button>
+										<button
+											class="catmos-btn-secondary"
+											disabled={resolvingRequest !== null}
+											onclick={() => resolvePendingRequest(currentConversation!, false)}
+										>
+											Decline
+										</button>
 									</div>
 								{:else if currentConversation.directRequest.consent === 'openingUnavailable'}
 									<p role="status">The first message is unavailable on this device.</p>
@@ -921,8 +932,8 @@
 								disabledReason={awaitingWelcome
 									? 'You can send messages after encryption setup finishes.'
 									: currentQuarantine
-									? 'This conversation is paused until its encryption session is reset.'
-									: null}
+										? 'This conversation is paused until its encryption session is reset.'
+										: null}
 								onCancelReply={() => {
 									replyingTo = null;
 								}}
@@ -934,7 +945,9 @@
 						conversation={currentConversation}
 						open={$ui.showInspector}
 						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => { inviteAdminConversationId = id; }}
+						onInviteAdminChange={(id) => {
+							inviteAdminConversationId = id;
+						}}
 						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
 						onClose={() => setShowInspector(false)}
 						onLeftConversation={handleLeftConversation}

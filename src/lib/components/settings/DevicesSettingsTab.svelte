@@ -35,7 +35,7 @@
 	const userHandle = $derived(
 		$auth.user?.handle && !$auth.user.handle.startsWith('did:')
 			? $auth.user.handle
-			: activeDid ?? 'account'
+			: (activeDid ?? 'account')
 	);
 
 	let optedIn = $state(false);
@@ -262,7 +262,11 @@
 		</div>
 	{/if}
 
-	<section class="settings-card reconnect-card" class:reconnect-card--attention={needsRebind} aria-labelledby="reconnect-device-heading">
+	<section
+		class="settings-card reconnect-card"
+		class:reconnect-card--attention={needsRebind}
+		aria-labelledby="reconnect-device-heading"
+	>
 		<div class="reconnect-row">
 			<div class="reconnect-copy">
 				<h2 id="reconnect-device-heading">This device</h2>

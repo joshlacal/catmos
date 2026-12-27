@@ -11,7 +11,7 @@
  * Consumers: the `+page.svelte` conversation view (banner + composer gate)
  * and the member info panel (paused-since / suspected DIDs surface).
  */
-import { writable, derived } from 'svelte/store';
+import { writable } from 'svelte/store';
 import type {
 	ProfileView,
 	QuarantineState,
@@ -148,7 +148,9 @@ export function buildQuarantineDiagnosticsText(
 	conversationId: string,
 	state: QuarantineState
 ): string {
-	const pausedAt = Number.isFinite(state.sinceMs) ? new Date(state.sinceMs).toISOString() : 'unknown';
+	const pausedAt = Number.isFinite(state.sinceMs)
+		? new Date(state.sinceMs).toISOString()
+		: 'unknown';
 	const devices = state.suspectedDids.length > 0 ? state.suspectedDids.join(', ') : 'none';
 	return [
 		`Conversation ID: ${conversationId}`,

@@ -66,9 +66,7 @@
 	};
 
 	const isSettingsRoute = $derived(page.url.pathname.startsWith('/settings/'));
-	const isLockFreeRoute = $derived(
-		isLockFreeUtilityRoute(page.url.pathname, Boolean($auth.user))
-	);
+	const isLockFreeRoute = $derived(isLockFreeUtilityRoute(page.url.pathname, Boolean($auth.user)));
 
 	const isApple =
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -259,7 +257,10 @@
 			await auth.tryRestore();
 		} catch (err) {
 			console.error('[catmos] session bootstrap failed:', err);
-			initError = describeChatError(err, 'Catbird Chat could not finish starting. Try again.').message;
+			initError = describeChatError(
+				err,
+				'Catbird Chat could not finish starting. Try again.'
+			).message;
 		}
 	}
 
@@ -294,23 +295,28 @@
 			offRequest();
 		};
 		if (isTauri) {
-			void api.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
-				if (typeof event === 'string') return;
-				if (event.InviteLinksUpdated) {
-					api.emitInviteLinksUpdated({ conversationId: event.InviteLinksUpdated.conversation_id });
-				}
-				if (event.JoinRequestsUpdated) {
-					const request = event.JoinRequestsUpdated;
-					api.emitJoinRequestsUpdated({
-						conversationId: request.conversation_id,
-						kind: request.kind,
-						joinRequestId: request.join_request_id
-					});
-				}
-			}).then((unlisten) => {
-				if (disposed) unlisten();
-				else unlistenTauriChanges = unlisten;
-			}).catch((err) => console.warn('[catmos] invite change listener failed:', err));
+			void api
+				.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
+					if (typeof event === 'string') return;
+					if (event.InviteLinksUpdated) {
+						api.emitInviteLinksUpdated({
+							conversationId: event.InviteLinksUpdated.conversation_id
+						});
+					}
+					if (event.JoinRequestsUpdated) {
+						const request = event.JoinRequestsUpdated;
+						api.emitJoinRequestsUpdated({
+							conversationId: request.conversation_id,
+							kind: request.kind,
+							joinRequestId: request.join_request_id
+						});
+					}
+				})
+				.then((unlisten) => {
+					if (disposed) unlisten();
+					else unlistenTauriChanges = unlisten;
+				})
+				.catch((err) => console.warn('[catmos] invite change listener failed:', err));
 		}
 		window.addEventListener('keydown', handleGlobalKeydown);
 		window.addEventListener('online', handleOnline);
@@ -442,7 +448,8 @@
 					onclick={handleResetStorage}
 				>
 					{#if resettingStorage}
-						<progress class="catmos-progress btn-progress" aria-label="Resetting local storage"></progress>
+						<progress class="catmos-progress btn-progress" aria-label="Resetting local storage"
+						></progress>
 						<span>Resetting local storage...</span>
 					{:else}
 						<span>Reset local storage and reload</span>
@@ -458,15 +465,12 @@
 		{takeoverError}
 	/>
 {:else if !isLockFreeRoute && tabLockStatus === 'paused'}
-	<TabPausedBanner
-		onResume={handleResumeTab}
-		resuming={resumingTab}
-		{resumeError}
-	/>
+	<TabPausedBanner onResume={handleResumeTab} resuming={resumingTab} {resumeError} />
 {:else if !isLockFreeRoute && tabLockStatus === 'acquiring'}
 	<main id="main-thread" tabindex="-1" class="status-shell">
 		<div class="acquiring-state" role="status" aria-live="polite">
-			<progress class="catmos-progress acquiring-progress" aria-label="Preparing secure storage"></progress>
+			<progress class="catmos-progress acquiring-progress" aria-label="Preparing secure storage"
+			></progress>
 			<p class="acquiring-label">Preparing secure storage...</p>
 		</div>
 	</main>

@@ -348,7 +348,8 @@
 		if (nextReplyId && nextReplyId !== prevReplyId && !disabled) {
 			const session = composerSession;
 			void tick().then(() => {
-				if (session === composerSession && !disabled && nextReplyId === replyTo?.id) inputEl?.focus();
+				if (session === composerSession && !disabled && nextReplyId === replyTo?.id)
+					inputEl?.focus();
 			});
 		}
 		prevReplyId = nextReplyId;
@@ -641,8 +642,7 @@
 			}
 		}
 		if (!imageFile) {
-			imageFile =
-				Array.from(dt.files ?? []).find((file) => file.type.startsWith('image/')) ?? null;
+			imageFile = Array.from(dt.files ?? []).find((file) => file.type.startsWith('image/')) ?? null;
 		}
 
 		if (imageFile) {
@@ -742,7 +742,8 @@
 					text !== caption ||
 					staged.altText !== description ||
 					replyTo
-				) return;
+				)
+					return;
 
 				// No async gap between validating ownership, consuming the draft
 				// and handing the image to the room's existing retryable bubble.
@@ -981,12 +982,16 @@
 		{:else}
 			<div
 				class="composer-dock"
-				class:has-top-strip={Boolean(replyTo || pendingImage || pendingVoice || (offline && !disabled))}
+				class:has-top-strip={Boolean(
+					replyTo || pendingImage || pendingVoice || (offline && !disabled)
+				)}
 			>
 				{#if offline && !disabled}
 					<div id="composer-offline-hint" class="offline-strip" role="status">
 						<Icon name="wifi-off" size={14} />
-						<span>Offline. Your draft is saved locally and sending will resume when you reconnect.</span>
+						<span>
+							Offline. Your draft is saved locally and sending will resume when you reconnect.
+						</span>
 					</div>
 				{/if}
 
@@ -1101,7 +1106,9 @@
 						class="composer-btn icon-action"
 						onclick={handleStartVoice}
 						aria-label="Record voice message"
-						title={offline ? 'Voice recording is unavailable while offline' : 'Record voice message'}
+						title={offline
+							? 'Voice recording is unavailable while offline'
+							: 'Record voice message'}
 						disabled={sendBlocked || sending || Boolean(pendingImage) || Boolean(pendingVoice)}
 					>
 						<Icon name="mic" size={18} />
@@ -1128,7 +1135,7 @@
 									? 'Add a caption (optional)...'
 									: 'Message...'}
 						rows="1"
-						disabled={disabled}
+						{disabled}
 						aria-disabled={disabled}
 						aria-describedby={inputDescribedBy}
 						role="combobox"
@@ -1136,8 +1143,7 @@
 						aria-haspopup="listbox"
 						aria-expanded={mentionOpen}
 						aria-controls={mentionOpen ? MENTION_LISTBOX_ID : undefined}
-						aria-activedescendant={activeMentionOptionId}
-					></textarea>
+						aria-activedescendant={activeMentionOptionId}></textarea>
 
 					<button
 						type="submit"

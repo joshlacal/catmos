@@ -144,7 +144,8 @@
 				</button>
 			{:else if passkeyOffered && passkeyRpChecked}
 				<p class="wl-note" data-testid="passkey-rpid-mismatch-note">
-					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing from another device or your 40-character recovery code.
+					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing
+					from another device or your 40-character recovery code.
 				</p>
 			{/if}
 			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
@@ -204,7 +205,12 @@
 				<button type="submit" class="catmos-btn-primary" disabled={busy || !code.trim()}>
 					Restore
 				</button>
-				<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={() => goto('choose')}>
+				<button
+					type="button"
+					class="catmos-btn-ghost"
+					disabled={busy}
+					onclick={() => goto('choose')}
+				>
 					Back
 				</button>
 			</div>
@@ -253,7 +259,9 @@
 
 	<div role="status" aria-live="polite">
 		{#if error && mode !== 'pair'}
-			<p class="wl-error" role="alert"><Icon name="alert-triangle" size={16} /> <span>{error}</span></p>
+			<p class="wl-error" role="alert">
+				<Icon name="alert-triangle" size={16} /> <span>{error}</span>
+			</p>
 		{/if}
 	</div>
 </div>

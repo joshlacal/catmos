@@ -2,10 +2,7 @@
 	import '#lib/components/welcome/welcome.css';
 	import Icon from '#lib/components/Icon.svelte';
 	import RecoveryCodePanel from '#lib/components/welcome/RecoveryCodePanel.svelte';
-	import {
-		PROTECTION_UNAVAILABLE_COPY,
-		REPLACE_RECOVERY_CODE_CONFIRM
-	} from '#lib/backup-copy.ts';
+	import { PROTECTION_UNAVAILABLE_COPY, REPLACE_RECOVERY_CODE_CONFIRM } from '#lib/backup-copy.ts';
 	import { isTauri } from '#lib/wasm.ts';
 	import {
 		closeWithReset,

@@ -209,15 +209,22 @@ describe('Restore reset, pairing copy, jargon removal, and /join accessibility c
 
 	it('all pairing and approval copy matches Settings → Devices', () => {
 		const expectedPrefix = 'Settings → Devices';
-		const pairingPanel = readSource('src/lib/components/welcome/PairingPanel.svelte');
-		const authScreen = readSource('src/lib/components/AuthScreen.svelte');
+		const pairingPanel = readSource('src/lib/components/welcome/PairingPanel.svelte').replace(
+			/\s+/g,
+			' '
+		);
+		const authScreen = readSource('src/lib/components/AuthScreen.svelte').replace(/\s+/g, ' ');
 
 		assert.ok(!pairingPanel.includes('Settings → Encrypted backup'));
 		assert.ok(!authScreen.includes('Settings → Encrypted backup'));
 
 		const linkPath = `${expectedPrefix} → Approve another device`;
 		const pairingMatches = pairingPanel.match(/Settings → Devices → Approve another device/g);
-		assert.equal(pairingMatches?.length, 2, 'Both PairingPanel instruction branches must use exact path');
+		assert.equal(
+			pairingMatches?.length,
+			2,
+			'Both PairingPanel instruction branches must use exact path'
+		);
 		assert.ok(authScreen.includes(linkPath), 'AuthScreen QR login panel must use exact path');
 
 		const devicesPath = `${expectedPrefix} → Your devices`;
@@ -256,7 +263,10 @@ describe('Restore reset, pairing copy, jargon removal, and /join accessibility c
 
 	it('/join exposes invite format guidance and handle input enterkeyhint + aria-describedby, and StepHello offers Sign out while busy', () => {
 		const joinPage = readSource('src/routes/join/+page.svelte');
-		assert.match(joinPage, /id="group-invite-link"[\s\S]*?placeholder="https:\/\/catbird\.blue\/join#\.\.\."/);
+		assert.match(
+			joinPage,
+			/id="group-invite-link"[\s\S]*?placeholder="https:\/\/catbird\.blue\/join#\.\.\."/
+		);
 		assert.match(joinPage, /id="group-invite-hint"/);
 		assert.match(joinPage, /id="join-login-handle"[\s\S]*?enterkeyhint="go"/);
 		assert.match(
@@ -267,6 +277,9 @@ describe('Restore reset, pairing copy, jargon removal, and /join accessibility c
 
 		const stepHello = readSource('src/lib/components/welcome/StepHello.svelte');
 		assert.match(stepHello, /onSignOut\??\s*:\s*\(\)\s*=>\s*void/);
-		assert.match(stepHello, /<button type="button" class="catmos-btn-ghost" onclick=\{onSignOut\}>Sign out<\/button>/);
+		assert.match(
+			stepHello,
+			/<button type="button" class="catmos-btn-ghost" onclick=\{onSignOut\}>Sign out<\/button>/
+		);
 	});
 });

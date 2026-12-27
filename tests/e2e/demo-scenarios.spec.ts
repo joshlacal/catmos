@@ -104,15 +104,23 @@ test.describe('Demo harness scenarios (24 offline scenarios)', () => {
 			// Scenario-specific smoke assertions for open dialogs / states
 			if (scenario === 'settings' || scenario === 'search' || scenario === 'new-group') {
 				await expect(page.locator('dialog[open]').first()).toBeVisible();
-			} else if (scenario === 'members' || scenario === 'inspector' || scenario === 'dm-inspector') {
+			} else if (
+				scenario === 'members' ||
+				scenario === 'inspector' ||
+				scenario === 'dm-inspector'
+			) {
 				await expect(page.locator('aside.inspector')).toBeVisible();
 			} else if (scenario === 'init-error') {
-				await expect(page.getByRole('heading', { name: /Could not start Catbird Chat/i })).toBeVisible();
+				await expect(
+					page.getByRole('heading', { name: /Could not start Catbird Chat/i })
+				).toBeVisible();
 			} else if (scenario === 'tab-blocked') {
 				await expect(page.locator('#main-thread')).toContainText(/another tab|open/i);
 			}
 
-			expect(blockedExternalUrls, `Unexpected external network calls in ?demo=${scenario}`).toEqual([]);
+			expect(blockedExternalUrls, `Unexpected external network calls in ?demo=${scenario}`).toEqual(
+				[]
+			);
 			expect(pageErrors, `Uncaught pageerror in ?demo=${scenario}`).toEqual([]);
 			expect(consoleErrors, `Console error in ?demo=${scenario}`).toEqual([]);
 		});

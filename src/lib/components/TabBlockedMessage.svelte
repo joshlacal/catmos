@@ -12,7 +12,12 @@
 </script>
 
 <main id="main-thread" tabindex="-1" class="tab-blocked-shell">
-	<section class="tab-blocked-panel" role="status" aria-live="polite" aria-labelledby="tab-blocked-heading">
+	<section
+		class="tab-blocked-panel"
+		role="status"
+		aria-live="polite"
+		aria-labelledby="tab-blocked-heading"
+	>
 		<span class="tab-blocked-icon squircle" aria-hidden="true">
 			<Icon name="lock" size={26} />
 		</span>
@@ -35,7 +40,10 @@
 			onclick={() => onTakeover?.()}
 		>
 			{#if takingOver}
-				<progress class="catmos-progress takeover-progress" aria-label="Switching Catbird Chat to this tab"></progress>
+				<progress
+					class="catmos-progress takeover-progress"
+					aria-label="Switching Catbird Chat to this tab"
+				></progress>
 				<span>Switching to this tab...</span>
 			{:else}
 				<span>Use Catbird Chat here</span>

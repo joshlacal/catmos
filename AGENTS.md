@@ -9,6 +9,8 @@ Run these commands from the `catmos` repository. Node and npm versions are pinne
 ```sh
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
+npm run lint                                     # ESLint across TS, JS, and Svelte 5 files
+npm run format:check                             # Prettier check across frontend files
 npm run check                                    # svelte-kit sync, svelte-check, and service-worker tsc
 npm test                                         # Node TypeScript test suite (tests/*.spec.ts)
 npx playwright install chromium                  # install headless Chromium for browser suites (once)
@@ -19,6 +21,8 @@ npm run build                                    # generate brand tokens and bui
 npm run test:e2e:prod                            # Playwright production preview smoke test (hydration, CSP, SW)
 ctl run --slot cargo -- npm run tauri:build      # verify qualified inputs and bundle desktop app
 ```
+
+Tracked pre-commit hooks live in `.githooks/pre-commit`. `npm install` activates them automatically via the `prepare` script, or you can enable them manually once per clone with `git config core.hooksPath .githooks`. On commit, the hook runs ESLint and Prettier on staged frontend files and runs `cargo fmt --check` plus `cargo clippy` when `src-tauri/` Rust files change.
 
 For native backend unit and sign-in integration tests (including confidential OAuth + CAB sign-in against Petrel's Swift 6.4.2 test servers when `PETREL_E2E_SERVER_BIN_DIR` is set, as enforced in [.github/workflows/desktop-auth.yml](.github/workflows/desktop-auth.yml)), run from `src-tauri/`:
 

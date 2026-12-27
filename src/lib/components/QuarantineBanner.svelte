@@ -150,12 +150,7 @@
 				</p>
 			</div>
 			{#if capabilities.manualQuarantineReset}
-				<button
-					type="button"
-					class="reset-trigger"
-					onclick={openResetDialog}
-					disabled={resetting}
-				>
+				<button type="button" class="reset-trigger" onclick={openResetDialog} disabled={resetting}>
 					Reset conversation
 				</button>
 			{/if}
@@ -177,7 +172,8 @@
 					<dd>
 						{#if affectedParticipants.length === 0}
 							<span class="details-muted">
-								No specific participant identified. This is usually caused by a temporary connection or app issue.
+								No specific participant identified. This is usually caused by a temporary connection
+								or app issue.
 							</span>
 						{:else}
 							<ul class="suspected-list" role="list">
@@ -216,11 +212,7 @@
 								{/if}
 							</dd>
 						</dl>
-						<button
-							type="button"
-							class="copy-diagnostics-btn"
-							onclick={copyDiagnostics}
-						>
+						<button type="button" class="copy-diagnostics-btn" onclick={copyDiagnostics}>
 							<Icon name="copy" size={14} />
 							<span>Copy diagnostics</span>
 						</button>
@@ -270,12 +262,7 @@
 			>
 				Cancel
 			</button>
-			<button
-				type="button"
-				class="catmos-btn-primary"
-				disabled={resetting}
-				onclick={confirmReset}
-			>
+			<button type="button" class="catmos-btn-primary" disabled={resetting} onclick={confirmReset}>
 				{resetting ? 'Resetting...' : 'Reset conversation'}
 			</button>
 		</div>

@@ -7,10 +7,7 @@ import { get } from 'svelte/store';
 import { openSettings, resetUi, ui, type SettingsTab } from '../src/lib/stores/ui.ts';
 import { plainBackupMessage } from '../src/lib/backup-actions.ts';
 import { deriveBackupEnrollmentFlags } from '../src/lib/components/settings/backup-settings-helpers.ts';
-import {
-	OAUTH_RETURN_TO_KEY,
-	resolveOAuthCallbackDestination
-} from '../src/lib/invite-links.ts';
+import { OAUTH_RETURN_TO_KEY, resolveOAuthCallbackDestination } from '../src/lib/invite-links.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'src');
@@ -44,8 +41,14 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		assert.ok(!conn.includes("openSettings('account')"), 'rebind must not dead-end on account tab');
 
 		const devicesTab = read('lib/components/settings/DevicesSettingsTab.svelte');
-		assert.ok(devicesTab.includes('Reconnect device'), 'Devices tab must expose Reconnect device button');
-		assert.ok(devicesTab.includes('ensureChatEnrolled'), 'Reconnect device must run ensureChatEnrolled');
+		assert.ok(
+			devicesTab.includes('Reconnect device'),
+			'Devices tab must expose Reconnect device button'
+		);
+		assert.ok(
+			devicesTab.includes('ensureChatEnrolled'),
+			'Reconnect device must run ensureChatEnrolled'
+		);
 	});
 
 	it('drives Backup tab protection/restore visibility from chatEnrollment', () => {
@@ -97,7 +100,10 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		];
 		for (const file of files) {
 			const content = read(file);
-			assert.ok(content.includes('plainBackupMessage'), `${file} must import and use plainBackupMessage`);
+			assert.ok(
+				content.includes('plainBackupMessage'),
+				`${file} must import and use plainBackupMessage`
+			);
 			assert.doesNotMatch(
 				content,
 				/errorBanner\s*=\s*err instanceof Error/,
@@ -125,15 +131,28 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 
 	it('has a single fail-closed account deletion flow in SettingsDialog + +page.svelte', () => {
 		const mainPage = read('routes/+page.svelte');
-		const resetFn = mainPage.match(/async function handleResetLocalStorage\(\)\s*\{[^}]*\}/)?.[0] ?? '';
-		assert.ok(resetFn.includes('auth.deleteAccountData'), 'handleResetLocalStorage must call auth.deleteAccountData');
-		assert.ok(!resetFn.includes('auth.logout('), 'handleResetLocalStorage must not call auth.logout()');
+		const resetFn =
+			mainPage.match(/async function handleResetLocalStorage\(\)\s*\{[^}]*\}/)?.[0] ?? '';
+		assert.ok(
+			resetFn.includes('auth.deleteAccountData'),
+			'handleResetLocalStorage must call auth.deleteAccountData'
+		);
+		assert.ok(
+			!resetFn.includes('auth.logout('),
+			'handleResetLocalStorage must not call auth.logout()'
+		);
 
 		const backupRoute = read('routes/settings/backup/+page.svelte');
-		assert.ok(!backupRoute.includes('deleteAccountData'), 'backup route must not duplicate account deletion');
+		assert.ok(
+			!backupRoute.includes('deleteAccountData'),
+			'backup route must not duplicate account deletion'
+		);
 
 		const backupTab = read('lib/components/settings/BackupSettingsTab.svelte');
-		assert.ok(!backupTab.includes('deleteAccountData'), 'BackupSettingsTab must not duplicate account deletion');
+		assert.ok(
+			!backupTab.includes('deleteAccountData'),
+			'BackupSettingsTab must not duplicate account deletion'
+		);
 
 		const settingsDialog = read('lib/components/SettingsDialog.svelte');
 		assert.ok(settingsDialog.includes('Your Bluesky account stays intact.'));

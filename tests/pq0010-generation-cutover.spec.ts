@@ -22,7 +22,10 @@ import {
 	persistBrowserAuth,
 	readBrowserDeviceId
 } from '../src/lib/wasm.ts';
-import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -83,7 +86,9 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 	it('recognizes both WASM and native unsupported local data generation errors', () => {
 		assert.equal(
 			isUnsupportedDataGenerationError(
-				new Error('Unsupported local chat data generation: expected 2026-12-pq0010, found pre-cutover')
+				new Error(
+					'Unsupported local chat data generation: expected 2026-12-pq0010, found pre-cutover'
+				)
 			),
 			true
 		);

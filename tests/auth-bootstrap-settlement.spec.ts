@@ -160,7 +160,11 @@ describe('Auth store settlement and tryRestore deduplication', () => {
 		authRestoreSettled.set(false);
 
 		await assert.rejects(() => auth.deleteAccountData(did), /remote 503/);
-		assert.equal(get(authRestoreSettled), false, 'must fail closed without settling on remote error');
+		assert.equal(
+			get(authRestoreSettled),
+			false,
+			'must fail closed without settling on remote error'
+		);
 		assert.equal(get(auth).user?.did, did);
 
 		remoteFails = false;
@@ -189,7 +193,11 @@ describe('Auth store settlement and tryRestore deduplication', () => {
 		const p1 = auth.tryRestore();
 		const p2 = auth.tryRestore();
 		assert.strictEqual(p1, p2, 'concurrent tryRestore calls must share the same in-flight promise');
-		assert.equal(restoreCalls, 1, 'oauthRestoreSession must be called only once for overlapping calls');
+		assert.equal(
+			restoreCalls,
+			1,
+			'oauthRestoreSession must be called only once for overlapping calls'
+		);
 
 		resolveRestore(null);
 		await Promise.all([p1, p2]);
@@ -212,7 +220,10 @@ describe('Route-reactive bootstrap and /welcome guard invariants', () => {
 			false,
 			'+layout.svelte must not use one-shot mountedOnOAuthCallback'
 		);
-		assert.match(layoutSrc, /\$effect\(\(\)\s*=>\s*\{[\s\S]*?tabLockStatus[\s\S]*?page\.url\.pathname[\s\S]*?bootstrapTabSession\(\)/);
+		assert.match(
+			layoutSrc,
+			/\$effect\(\(\)\s*=>\s*\{[\s\S]*?tabLockStatus[\s\S]*?page\.url\.pathname[\s\S]*?bootstrapTabSession\(\)/
+		);
 		assert.match(layoutSrc, /\/auth\/callback/);
 		assert.match(layoutSrc, /\/oauth\/permission-callback/);
 		assert.match(layoutSrc, /\$authRestoreSettled/);
@@ -223,7 +234,10 @@ describe('Route-reactive bootstrap and /welcome guard invariants', () => {
 			path.join(CATMOS_ROOT, 'src/routes/welcome/+page.svelte'),
 			'utf8'
 		);
-		assert.match(welcomeSrc, /import\s*\{[^}]*authRestoreSettled[^}]*\}\s*from\s*'#lib\/stores\/auth\.ts'/);
+		assert.match(
+			welcomeSrc,
+			/import\s*\{[^}]*authRestoreSettled[^}]*\}\s*from\s*'#lib\/stores\/auth\.ts'/
+		);
 		assert.match(
 			welcomeSrc,
 			/if\s*\(\s*user\s*\|\|\s*\$auth\.loading\s*\|\|\s*\$auth\.waitingForOAuth\s*\|\|\s*!\$authRestoreSettled\s*\)\s*return;/

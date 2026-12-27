@@ -70,22 +70,12 @@
 		</p>
 		<div class="button-row">
 			{#if spacesGate.missingScopes.length > 0}
-				<button
-					type="button"
-					class="catmos-btn-primary"
-					disabled={busy}
-					onclick={onUpgradeScopes}
-				>
+				<button type="button" class="catmos-btn-primary" disabled={busy} onclick={onUpgradeScopes}>
 					Approve backup permission
 				</button>
 			{/if}
 			{#if enrollState === 'error' || enrollState.startsWith('blocked_')}
-				<button
-					type="button"
-					class="catmos-btn-secondary"
-					disabled={busy}
-					onclick={onRetryEnroll}
-				>
+				<button type="button" class="catmos-btn-secondary" disabled={busy} onclick={onRetryEnroll}>
 					Retry
 				</button>
 			{/if}
@@ -117,8 +107,8 @@
 					</span>
 					<span>
 						{#if isProtected}
-							This browser may clear Catbird Chat data if your device runs low on space. Your
-							backup is protected so you can restore your history anytime.
+							This browser may clear Catbird Chat data if your device runs low on space. Your backup
+							is protected so you can restore your history anytime.
 						{:else}
 							{STORAGE_NOT_PERSISTENT_COPY}
 						{/if}

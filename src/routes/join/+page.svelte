@@ -116,9 +116,10 @@
 			// handles both authenticated and public previews. On web before sign-in,
 			// `fetchAndDecryptPublicInvitePreview` decrypts locally with Web Crypto without
 			// requiring an active OAuth session or OPFS client.
-			const result = isDemoActive() || isTauri
-				? await api.previewInviteLink(raw)
-				: await fetchAndDecryptPublicInvitePreview(raw);
+			const result =
+				isDemoActive() || isTauri
+					? await api.previewInviteLink(raw)
+					: await fetchAndDecryptPublicInvitePreview(raw);
 			if (!disposed && revision === previewRevision) preview = result;
 		} catch (err) {
 			if (!disposed && revision === previewRevision) {
@@ -150,7 +151,9 @@
 		did: string,
 		currentPreview: InviteLinkPreviewInfo
 	) {
-		const existingConvo = get(conversations).items.find((c) => c.id === currentPreview.conversationId);
+		const existingConvo = get(conversations).items.find(
+			(c) => c.id === currentPreview.conversationId
+		);
 		if (existingConvo && !existingConvo.awaitingLeaf) {
 			pendingRequest = null;
 			alreadyInGroupId = existingConvo.id;
@@ -323,7 +326,9 @@
 			}
 			stageJoinAfterAuth();
 			await auth.upgradeScopes(
-				enrollment.missingScopes?.length ? enrollment.missingScopes : REQUIRED_LABYRINTH_OAUTH_SCOPES,
+				enrollment.missingScopes?.length
+					? enrollment.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES,
 				'/join'
 			);
 		} catch (e) {
@@ -509,12 +514,9 @@
 			void loadPreview(canonical);
 		} catch (err) {
 			parseError =
-				err instanceof Error
-					? err.message
-					: 'This invite link is malformed or unsupported.';
+				err instanceof Error ? err.message : 'This invite link is malformed or unsupported.';
 			previewLoading = false;
 		}
-
 	}
 
 	onDestroy(() => {
@@ -529,7 +531,9 @@
 
 <svelte:head>
 	<title>
-		{preview?.active && preview.title ? `Join ${preview.title} · Catbird Chat` : 'Join Encrypted Group · Catbird Chat'}
+		{preview?.active && preview.title
+			? `Join ${preview.title} · Catbird Chat`
+			: 'Join Encrypted Group · Catbird Chat'}
 	</title>
 </svelte:head>
 
@@ -550,9 +554,13 @@
 						spellcheck="false"
 						placeholder="https://catbird.blue/join#..."
 						bind:value={enteredInviteLink}
-						oninput={() => { enteredInviteError = null; }}
+						oninput={() => {
+							enteredInviteError = null;
+						}}
 						aria-invalid={Boolean(enteredInviteError)}
-						aria-describedby={enteredInviteError ? 'group-invite-hint group-invite-error' : 'group-invite-hint'}
+						aria-describedby={enteredInviteError
+							? 'group-invite-hint group-invite-error'
+							: 'group-invite-hint'}
 					/>
 					<p class="wl-note" id="group-invite-hint">
 						Paste a link starting with https://catbird.blue/join#
@@ -682,7 +690,9 @@
 
 					<div class="join-meta-row">
 						{#if preview.inviterHandle}
-							<span class="join-meta-item">Invited by @{preview.inviterHandle.replace(/^@/, '')}</span>
+							<span class="join-meta-item">
+								Invited by @{preview.inviterHandle.replace(/^@/, '')}
+							</span>
 						{/if}
 						{#if preview.restrictedByAllowlist}
 							<span class="join-meta-item join-meta-item--accent">
@@ -705,11 +715,7 @@
 							<span>Finish signing in using the browser window that opened.</span>
 						</div>
 						<div class="wl-actions">
-							<button
-								type="button"
-								class="catmos-btn-secondary"
-								onclick={handleCancelSignIn}
-							>
+							<button type="button" class="catmos-btn-secondary" onclick={handleCancelSignIn}>
 								Cancel
 							</button>
 						</div>
@@ -760,7 +766,8 @@
 									data-testid="join-signin-submit"
 								>
 									{#if $auth.loading}
-										<progress class="catmos-progress join-btn-progress" aria-hidden="true"></progress>
+										<progress class="catmos-progress join-btn-progress" aria-hidden="true"
+										></progress>
 										<span>Signing in…</span>
 									{:else}
 										<span>
@@ -779,7 +786,12 @@
 						<span>Setting up encrypted chat for @{user.handle}…</span>
 					</div>
 				{:else if pendingRequest}
-					<div class="join-requested-box" role="status" aria-live="polite" data-testid="join-request-pending">
+					<div
+						class="join-requested-box"
+						role="status"
+						aria-live="polite"
+						data-testid="join-request-pending"
+					>
 						<div class="join-requested-head">
 							<Icon name="clock" size={18} />
 							<strong>Request sent</strong>
@@ -829,7 +841,12 @@
 					</div>
 
 					{#if redeemError}
-						<div class="wl-error" role="alert" data-testid="join-redeem-error" data-error-code={redeemErrorCode ?? ''}>
+						<div
+							class="wl-error"
+							role="alert"
+							data-testid="join-redeem-error"
+							data-error-code={redeemErrorCode ?? ''}
+						>
 							<Icon name="shield-alert" size={16} />
 							<span>{redeemError}</span>
 						</div>

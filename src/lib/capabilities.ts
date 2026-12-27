@@ -55,9 +55,7 @@ export function hasWorkerMethod(worker: unknown, method: string): boolean {
 /**
  * Resolve semantic runtime capabilities from environment and active worker exports.
  */
-export function resolveRuntimeCapabilities(
-	ctx: RuntimeCapabilityContext
-): RuntimeCapabilities {
+export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): RuntimeCapabilities {
 	if (ctx.isTauri) {
 		return {
 			roleManagement: true,

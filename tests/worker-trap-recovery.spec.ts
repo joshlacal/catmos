@@ -25,7 +25,10 @@ import {
 	subscribeConversation,
 	unsubscribeConversation
 } from '../src/lib/wasm.ts';
-import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -161,7 +164,12 @@ describe('Centralized worker trap recovery and error translation', () => {
 		});
 
 		// Subscribe and load initial messages on worker #0
-		await subscribeConversation('room-1', () => {}, () => {}, () => {});
+		await subscribeConversation(
+			'room-1',
+			() => {},
+			() => {},
+			() => {}
+		);
 		const initial = await getMessages('room-1');
 		assert.equal(initial.length, 1);
 		assert.equal(workers.length, 1);
@@ -458,7 +466,10 @@ describe('Centralized worker trap recovery and error translation', () => {
 			path.resolve(testsDir, '../src/lib/components/ConversationInspector.svelte'),
 			'utf8'
 		);
-		assert.match(inspectorSrc, /import\s+\{\s*describeChatError\s*\}\s+from\s+['"]#lib\/chat-errors\.ts['"]/);
+		assert.match(
+			inspectorSrc,
+			/import\s+\{\s*describeChatError\s*\}\s+from\s+['"]#lib\/chat-errors\.ts['"]/
+		);
 		const describeCalls = inspectorSrc.match(/describeChatError\(/g) ?? [];
 		assert.ok(
 			describeCalls.length >= 5,
@@ -475,7 +486,10 @@ describe('Centralized worker trap recovery and error translation', () => {
 			path.resolve(testsDir, '../src/routes/+layout.svelte'),
 			'utf8'
 		);
-		assert.match(layoutSrc, /import\s+\{\s*describeChatError\s*\}\s+from\s+['"]#lib\/chat-errors\.ts['"]/);
+		assert.match(
+			layoutSrc,
+			/import\s+\{\s*describeChatError\s*\}\s+from\s+['"]#lib\/chat-errors\.ts['"]/
+		);
 		assert.doesNotMatch(layoutSrc, /Storage initialization failed/);
 		const retryIdx = layoutSrc.indexOf('onclick={handleRetryInit}');
 		const resetIdx = layoutSrc.indexOf('onclick={handleResetStorage}');

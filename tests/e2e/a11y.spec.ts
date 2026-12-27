@@ -18,14 +18,29 @@ async function bootDemo(page: Page, query: string): Promise<void> {
 	});
 
 	await page.goto(query, { waitUntil: 'domcontentloaded' });
-	await page.waitForFunction(
-		() => document.documentElement.dataset.catmosDemo === 'true',
-		null,
-		{ timeout: 15_000 }
-	);
+	await page.waitForFunction(() => document.documentElement.dataset.catmosDemo === 'true', null, {
+		timeout: 15_000
+	});
+	if (query.includes('demo=welcome')) {
+		await page.waitForFunction(
+			() => document.documentElement.dataset.catmosWelcomeDemo === 'true',
+			null,
+			{ timeout: 10_000 }
+		);
+	}
 }
 
 async function expectNoAxeViolations(page: Page, contextLabel: string): Promise<void> {
+	// Wait for CSS entrance fade-in animations (e.g. `.wl-rise` 280ms opacity transition)
+	// so axe-core evaluates settled foreground/background contrast rather than mid-fade opacity.
+	await page.evaluate(async () => {
+		await Promise.all(
+			document
+				.getAnimations()
+				.filter((anim) => anim.playState === 'running')
+				.map((anim) => anim.finished.catch(() => undefined))
+		);
+	});
 	const results = await new AxeBuilder({
 		page: page as ConstructorParameters<typeof AxeBuilder>[0]['page']
 	})

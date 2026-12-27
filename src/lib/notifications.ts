@@ -360,7 +360,9 @@ export async function notifyIncomingMessage(
 }
 
 /** Test-only hook for injecting Tauri/browser runtime adapters and resetting module state. */
-export function setNotificationRuntimeForTest(overrides: NotificationRuntimeOverrides | null): void {
+export function setNotificationRuntimeForTest(
+	overrides: NotificationRuntimeOverrides | null
+): void {
 	detachTauriActionListener();
 	detachServiceWorkerMessageListener();
 	runtimeOverrides = overrides;

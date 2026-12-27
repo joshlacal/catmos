@@ -97,12 +97,7 @@
 					{busy === 'code' ? 'Creating…' : 'Save a recovery code'}
 				</button>
 			{:else}
-				<button
-					type="button"
-					class="catmos-btn-primary"
-					disabled={busy !== ''}
-					onclick={makeCode}
-				>
+				<button type="button" class="catmos-btn-primary" disabled={busy !== ''} onclick={makeCode}>
 					<Icon name="shield-filled" size={16} />
 					{busy === 'code' ? 'Creating…' : 'Save a recovery code'}
 				</button>

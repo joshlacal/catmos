@@ -171,7 +171,10 @@ describe('GitHub repository ruleset for main', () => {
 
 	it('passes audit-local against checked-in workflows and detects workflow job drift', () => {
 		const out = execFileSync(SCRIPT_PATH, ['audit-local'], { encoding: 'utf8' });
-		assert.match(out, /Desktop backend tests, with sign-in against the Swift OAuth and CAB servers/);
+		assert.match(
+			out,
+			/Desktop backend tests, with sign-in against the Swift OAuth and CAB servers/
+		);
 		assert.match(out, /SvelteKit check and Node tests/);
 		assert.match(out, /Production frontend bundle/);
 
@@ -222,13 +225,15 @@ describe('GitHub repository ruleset for main', () => {
 			assert.notEqual(initialAudit.status, 0);
 
 			// Dry-run previews POST and DELETE without mutating state.
-			const dryRun = spawnSync(
-				SCRIPT_PATH,
-				['apply', '--dry-run', '--repo', 'joshlacal/catmos'],
-				{ env, encoding: 'utf8' }
-			);
+			const dryRun = spawnSync(SCRIPT_PATH, ['apply', '--dry-run', '--repo', 'joshlacal/catmos'], {
+				env,
+				encoding: 'utf8'
+			});
 			assert.equal(dryRun.status, 0);
-			assert.match(dryRun.stdout, /\[dry-run\] gh api --method POST repos\/joshlacal\/catmos\/rulesets/);
+			assert.match(
+				dryRun.stdout,
+				/\[dry-run\] gh api --method POST repos\/joshlacal\/catmos\/rulesets/
+			);
 			assert.match(
 				dryRun.stdout,
 				/\[dry-run\] gh api --method DELETE repos\/joshlacal\/catmos\/branches\/main\/protection/
@@ -258,7 +263,10 @@ describe('GitHub repository ruleset for main', () => {
 				encoding: 'utf8'
 			});
 			assert.equal(secondApply.status, 0, secondApply.stderr);
-			assert.match(readFileSync(callsLog, 'utf8'), /^PUT repos\/joshlacal\/catmos\/rulesets\/201$/m);
+			assert.match(
+				readFileSync(callsLog, 'utf8'),
+				/^PUT repos\/joshlacal\/catmos\/rulesets\/201$/m
+			);
 
 			// Reintroducing classic branch protection is flagged as drift.
 			writeFileSync(classicFile, JSON.stringify({ enabled: true }));

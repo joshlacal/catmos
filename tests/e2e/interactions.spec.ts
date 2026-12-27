@@ -1,6 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 
-async function bootDemo(page: Page, query: string): Promise<{
+async function bootDemo(
+	page: Page,
+	query: string
+): Promise<{
 	pageErrors: string[];
 	consoleErrors: string[];
 }> {
@@ -30,11 +33,9 @@ async function bootDemo(page: Page, query: string): Promise<{
 	});
 
 	await page.goto(query, { waitUntil: 'domcontentloaded' });
-	await page.waitForFunction(
-		() => document.documentElement.dataset.catmosDemo === 'true',
-		null,
-		{ timeout: 15_000 }
-	);
+	await page.waitForFunction(() => document.documentElement.dataset.catmosDemo === 'true', null, {
+		timeout: 15_000
+	});
 
 	return { pageErrors, consoleErrors };
 }
@@ -47,12 +48,18 @@ test.describe('Interactive chat workspace flows', () => {
 		await expect(chatTitle).toHaveText('Core Engineering');
 
 		// Switch to Maya Lin DM from the sidebar
-		await page.getByRole('button', { name: /Maya Lin/i }).first().click();
+		await page
+			.getByRole('button', { name: /Maya Lin/i })
+			.first()
+			.click();
 		await expect(chatTitle).toHaveText('Maya Lin');
 		await expect(page.locator('#main-thread')).toContainText(/Dim/i);
 
 		// Switch to Design Review group
-		await page.getByRole('button', { name: /Design Review/i }).first().click();
+		await page
+			.getByRole('button', { name: /Design Review/i })
+			.first()
+			.click();
 		await expect(chatTitle).toHaveText('Design Review');
 
 		expect(pageErrors).toEqual([]);
@@ -144,7 +151,9 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
-	test('opens command palette, filters conversations, and jumps to selected chat', async ({ page }) => {
+	test('opens command palette, filters conversations, and jumps to selected chat', async ({
+		page
+	}) => {
 		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
 
 		await page.keyboard.press('Control+k');
@@ -193,8 +202,14 @@ test.describe('/welcome onboarding flows', () => {
 		page
 	}) => {
 		const expectations: Array<{ scenario: string; heading: RegExp }> = [
-			{ scenario: 'welcome-restore', heading: /Hi, Alice Mercer|Approve this device|Unlock your chats/i },
-			{ scenario: 'welcome-blocked', heading: /can't store encrypted backups|Spaces|not supported/i },
+			{
+				scenario: 'welcome-restore',
+				heading: /Hi, Alice Mercer|Approve this device|Unlock your chats/i
+			},
+			{
+				scenario: 'welcome-blocked',
+				heading: /can't store encrypted backups|Spaces|not supported/i
+			},
 			{ scenario: 'welcome-scopes', heading: /One more permission/i },
 			{ scenario: 'welcome-protect', heading: /Never lose a conversation/i },
 			{ scenario: 'welcome-done', heading: /You're all set/i }

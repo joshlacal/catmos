@@ -9,10 +9,7 @@
 	 */
 	import { auth } from '#lib/stores/auth.ts';
 	import { securityAlerts } from '#lib/stores/security-alerts.ts';
-	import {
-		approveLabyrinthSiblingDevice,
-		revokeRegisteredLabyrinthDeviceLive
-	} from '#lib/wasm.ts';
+	import { approveLabyrinthSiblingDevice, revokeRegisteredLabyrinthDeviceLive } from '#lib/wasm.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
 	import { openSettings } from '#lib/stores/ui.ts';
 	import { plainBackupMessage } from '#lib/backup-actions.ts';
@@ -24,9 +21,7 @@
 
 	const alertDevices = $derived($securityAlerts.alertDevices);
 	const witnessReport = $derived($securityAlerts.witnessReport);
-	const hasAlerts = $derived(
-		alertDevices.length > 0 || Boolean(witnessReport?.anomalies_detected)
-	);
+	const hasAlerts = $derived(alertDevices.length > 0 || Boolean(witnessReport?.anomalies_detected));
 
 	function statusBadgeLabel(device: LabyrinthDeviceEntryView): string {
 		if (device.status === 'pds_only') return 'PDS-only ghost record';
@@ -113,7 +108,8 @@
 							<span
 								class="security-pill"
 								class:security-pill--danger={device.unrecognized || device.status === 'pds_only'}
-								class:security-pill--warn={device.status === 'pending_approval' && !device.unrecognized}
+								class:security-pill--warn={device.status === 'pending_approval' &&
+									!device.unrecognized}
 							>
 								{statusBadgeLabel(device)}
 							</span>

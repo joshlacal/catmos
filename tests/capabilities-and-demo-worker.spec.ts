@@ -201,16 +201,10 @@ describe('semantic capability gating in UI templates and worker', () => {
 		assert.match(quarantineSrc, /describeInspectorError/);
 		assert.doesNotMatch(quarantineSrc, /\bisTauri\b/);
 
-		const pageSrc = readFileSync(
-			new URL('../src/routes/+page.svelte', import.meta.url),
-			'utf8'
-		);
+		const pageSrc = readFileSync(new URL('../src/routes/+page.svelte', import.meta.url), 'utf8');
 		assert.match(pageSrc, /getRuntimeCapabilities\(\)\.metadataBootstrap/);
 
-		const workerSrc = readFileSync(
-			new URL('../src/lib/mls-worker.ts', import.meta.url),
-			'utf8'
-		);
+		const workerSrc = readFileSync(new URL('../src/lib/mls-worker.ts', import.meta.url), 'utf8');
 		assert.doesNotMatch(workerSrc, /catbird_mls_prepare_voice/);
 		assert.doesNotMatch(workerSrc, /catbird_mls_decode_opus/);
 		assert.match(workerSrc, /typeof bootstrapFn !== 'function'/);

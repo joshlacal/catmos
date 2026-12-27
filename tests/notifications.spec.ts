@@ -382,7 +382,12 @@ describe('Notifications runtime adapter (Tauri desktop + Web/PWA)', () => {
 	});
 
 	it('falls back to window.Notification on web when no Service Worker registration is active', async () => {
-		const created: Array<{ title: string; options?: NotificationOptions; closed: boolean; instance: FakeNotification }> = [];
+		const created: Array<{
+			title: string;
+			options?: NotificationOptions;
+			closed: boolean;
+			instance: FakeNotification;
+		}> = [];
 		let windowFocused = false;
 
 		class FakeNotification {
@@ -549,9 +554,9 @@ describe('Tauri plugin wiring and SettingsDialog notification controls', () => {
 		assert.ok(caps.permissions.includes('core:window:allow-show'));
 		assert.ok(caps.permissions.includes('core:window:allow-unminimize'));
 
-		const pkg = JSON.parse(
-			fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')
-		) as { dependencies: Record<string, string> };
+		const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+			dependencies: Record<string, string>;
+		};
 		assert.match(pkg.dependencies['@tauri-apps/plugin-notification'] ?? '', /^2\./);
 
 		const sw = fs.readFileSync(path.join(REPO_ROOT, 'src/service-worker/index.ts'), 'utf8');
@@ -569,7 +574,7 @@ describe('Tauri plugin wiring and SettingsDialog notification controls', () => {
 			/Desktop notifications are managed by your operating system settings\./
 		);
 		assert.match(settings, /Enable desktop notifications/);
-		assert.match(settings, /while Catbird Chat stays\s+open in the background/);
+		assert.match(settings.replace(/\s+/g, ' '), /while Catbird Chat stays open in the background/);
 		assert.match(settings, /disabled=\{notificationsUnavailable\}/);
 		assert.match(
 			settings,

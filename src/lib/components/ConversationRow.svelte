@@ -61,9 +61,7 @@
 			: (otherProfile?.avatar ?? conversation.avatarDataUrl ?? null)
 	);
 	const avatarId = $derived(
-		conversation.isGroup
-			? conversation.id
-			: stripDidFragment(otherProfile?.did) || conversation.id
+		conversation.isGroup ? conversation.id : stripDidFragment(otherProfile?.did) || conversation.id
 	);
 
 	const timeLabel = $derived(formatSidebarTime(conversation.lastMessageAt));
@@ -121,7 +119,13 @@
 	}
 </script>
 
-<li class="convo-row" class:selected class:muted class:menu-open={menuOpen} oncontextmenu={handleContextMenu}>
+<li
+	class="convo-row"
+	class:selected
+	class:muted
+	class:menu-open={menuOpen}
+	oncontextmenu={handleContextMenu}
+>
 	<button
 		type="button"
 		class="convo-main-btn"

@@ -37,6 +37,12 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Check formatting with Prettier
+        run: npm run format:check
+
       - name: Run Svelte and TypeScript checks
         run: npm run check
 

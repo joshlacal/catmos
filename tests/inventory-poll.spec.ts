@@ -22,10 +22,14 @@ test('overlapping subscriptions share discovery and a failed discovery is retrie
 	const poll = createInventoryPoll(() => 1000);
 	let requests = 0;
 	let reject!: (reason: Error) => void;
-	const client = { sync: () => {
-		requests++;
-		return new Promise<number>((_, fail) => { reject = fail; });
-	} };
+	const client = {
+		sync: () => {
+			requests++;
+			return new Promise<number>((_, fail) => {
+				reject = fail;
+			});
+		}
+	};
 	const first = poll(client, true);
 	const second = poll(client, false);
 	assert.equal(first, second);
@@ -43,7 +47,10 @@ test('periodic room reads coalesce and an explicit discovery follows the running
 	let finish!: (count: number) => void;
 	const client = {
 		sync: async () => ++snapshots,
-		syncJoinedConversations: () => new Promise<number>((resolve) => { finish = resolve; })
+		syncJoinedConversations: () =>
+			new Promise<number>((resolve) => {
+				finish = resolve;
+			})
 	};
 	await poll(client, true);
 	const first = poll(client, true);
@@ -63,8 +70,13 @@ test('an inventory read followed by a room error is paced and the exact error is
 	const failure = Object.assign(new Error('Room sync incomplete'), { inventoryRead: true });
 	const poll = createInventoryPoll(() => time);
 	const client = {
-		sync: async () => { throw Error('expected per-call inventory outcome'); },
-		syncForPoll: async () => { snapshots++; throw failure; },
+		sync: async () => {
+			throw Error('expected per-call inventory outcome');
+		},
+		syncForPoll: async () => {
+			snapshots++;
+			throw failure;
+		},
 		syncJoinedConversations: async () => ++joined
 	};
 	await assert.rejects(poll(client, true), (e: unknown) => e === failure);
@@ -84,9 +96,15 @@ test('failed account authorization remains immediately retryable on a periodic p
 	const poll = createInventoryPoll(() => 1);
 	const client = {
 		sync: async () => 0,
-		syncForPoll: async () => { tries++; throw failure; },
-		syncJoinedConversations: async () => { throw Error('unexpected joined poll'); }
+		syncForPoll: async () => {
+			tries++;
+			throw failure;
+		},
+		syncJoinedConversations: async () => {
+			throw Error('unexpected joined poll');
+		}
 	};
-	for (let i = 0; i < 2; i++) await assert.rejects(poll(client, true), (e: unknown) => e === failure);
+	for (let i = 0; i < 2; i++)
+		await assert.rejects(poll(client, true), (e: unknown) => e === failure);
 	assert.equal(tries, 2);
 });

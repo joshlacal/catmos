@@ -74,7 +74,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		let syncCalls = 0;
 		let listMessagesCalls: Array<{ cid: string; limit: number }> = [];
-		let roomRows: Record<string, Array<{ message_id: string; conversation_id: string; seq: number }>> = {};
+		const roomRows: Record<
+			string,
+			Array<{ message_id: string; conversation_id: string; seq: number }>
+		> = {};
 		let failTicket = false;
 		let failNextIngest = false;
 		let releaseIngest!: () => void;
@@ -189,7 +192,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 1. Subscribing emits 'connecting', never 'connected' before socket.onopen, and avoids 50-row seed read
 		listMessagesCalls = [];
 		const statuses: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => statuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => statuses.push(s)
+		);
 		assert.deepEqual(statuses, ['connecting']);
 		assert.ok(
 			listMessagesCalls.every((c) => c.limit <= 1),
@@ -211,7 +219,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		for (const entry of scheduledIntervals) {
 			if (!entry.cleared) await entry.fn();
 		}
-		assert.equal(syncCalls, 0, 'immediate 3s poll and early background tick must skip while WebSocket is open');
+		assert.equal(
+			syncCalls,
+			0,
+			'immediate 3s poll and early background tick must skip while WebSocket is open'
+		);
 
 		// Advancing 11 more background ticks reaches the 60s slow reconciliation cadence
 		const bgInterval = scheduledIntervals.find((e) => !e.cleared && e.ms === 5_000);
@@ -219,7 +231,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		for (let i = 0; i < 11; i += 1) {
 			await bgInterval.fn();
 		}
-		assert.equal(syncCalls, 1, 'slow 60s reconciliation sync must run even while WebSocket is open');
+		assert.equal(
+			syncCalls,
+			1,
+			'slow 60s reconciliation sync must run even while WebSocket is open'
+		);
 
 		// Live ingest error must trigger catch-up sync instead of silently relying on a gated tick
 		syncCalls = 0;
@@ -239,7 +255,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		// 3. Re-subscribing detaches old socket so late close/error never emits a spurious disconnect
 		const statuses2: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => statuses2.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => statuses2.push(s)
+		);
 		await until(() => sockets.length === 2, 'second WebSocket to open');
 		const sock2 = sockets[1];
 		sock2.onopen?.();
@@ -254,7 +275,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 4. Buffer overflow emits disconnect + runs catch-up sync
 		const overflowStatuses: unknown[] = [];
 		holdFirstIngest = true;
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => overflowStatuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => overflowStatuses.push(s)
+		);
 		await until(() => sockets.length === 3, 'third WebSocket to open');
 		const sock3 = sockets[2];
 		sock3.onopen?.();
@@ -274,7 +300,12 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		// 5. Ticket request failure emits error status instead of swallowing silently
 		failTicket = true;
 		const failStatuses: unknown[] = [];
-		await workerApi.subscribe('room-1', () => {}, () => {}, (s) => failStatuses.push(s));
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			(s) => failStatuses.push(s)
+		);
 		await until(() => failStatuses.length >= 2, 'ticket failure error status');
 		assert.deepEqual(failStatuses, ['connecting', { type: 'error', reason: 'ticket unavailable' }]);
 		workerApi.unsubscribe('room-1');
@@ -313,7 +344,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			{ message_id: 'm5', conversation_id: 'room-ooo', seq: 5 }
 		];
 		await workerApi.syncUnified();
-		assert.deepEqual(receivedIds, ['m10', 'm9'], 'out-of-order lower seq above seed baseline must not be skipped');
+		assert.deepEqual(
+			receivedIds,
+			['m10', 'm9'],
+			'out-of-order lower seq above seed baseline must not be skipped'
+		);
 
 		workerApi.unsubscribe('room-ooo');
 		await workerApi.stopBackgroundTasks();
@@ -354,7 +389,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			writable: true
 		});
 		Object.defineProperty(globalThis, 'clearTimeout', {
-			value: () => {},
+			value: (id?: ReturnType<typeof setTimeout>) => {
+				if (id !== (12345 as unknown as ReturnType<typeof setTimeout>)) {
+					origClearTimeout(id);
+				}
+			},
 			configurable: true,
 			writable: true
 		});
@@ -518,7 +557,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		// 5. Layout wires both visibilitychange and online catch-up recovery; desktop reconnect clears reconnecting
 		const testsDir = path.dirname(fileURLToPath(import.meta.url));
-		const layoutSrc = fs.readFileSync(path.resolve(testsDir, '../src/routes/+layout.svelte'), 'utf8');
+		const layoutSrc = fs.readFileSync(
+			path.resolve(testsDir, '../src/routes/+layout.svelte'),
+			'utf8'
+		);
 		assert.match(layoutSrc, /addEventListener\(['"]visibilitychange['"]/);
 		assert.match(layoutSrc, /addEventListener\(['"]online['"]/);
 		assert.match(layoutSrc, /removeEventListener\(['"]online['"]/);
@@ -560,7 +602,7 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 
 		// Safe no-op before worker is initialized
 		await unsubscribeAllEvents();
-		assert.deepEqual(workerCalls, []);
+		assert.equal(workerCalls.length, 0);
 
 		const received: Message[] = [];
 		const statuses: unknown[] = [];
@@ -570,7 +612,9 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			(s) => statuses.push(s)
 		);
 		assert.deepEqual(workerCalls, [{ method: 'subscribe', convoId: '*' }]);
-		assert.ok(capturedOnMessage && capturedOnStatus);
+		const onMessage = capturedOnMessage as ((m: unknown) => void) | null;
+		const onStatus = capturedOnStatus as ((s: unknown) => void) | null;
+		assert.ok(onMessage && onStatus);
 
 		// Seed conversations store with Room A (selected) and Room B (background)
 		conversations.reset();
@@ -586,9 +630,10 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			senderHandle: 'bob.bsky.social',
 			content: 'Hello from Room B',
 			timestamp: '2026-12-27T12:00:00.000Z',
+			status: 'delivered',
 			sequenceNumber: 2
 		};
-		capturedOnMessage!(bgMsg);
+		onMessage(bgMsg);
 		assert.equal(received.length, 1);
 		conversations.applyMessageActivity(bgMsg.conversationId, {
 			text: bgMsg.content,
@@ -601,7 +646,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 		const roomB = get(conversations).items.find((c) => c.id === 'room-b')!;
 		assert.equal(roomA.unreadCount, 0, 'selected Room A must remain at 0 unread');
 		assert.equal(roomB.unreadCount, 1, 'background Room B must increment unread count');
-		assert.equal(roomB.lastMessage, 'Hello from Room B', 'background Room B must update sidebar preview');
+		assert.equal(
+			roomB.lastMessage,
+			'Hello from Room B',
+			'background Room B must update sidebar preview'
+		);
 
 		// Simulate global WS disconnect & reconnect with NO room selected
 		conversations.select(null);
@@ -618,7 +667,11 @@ describe('WebSocket lifecycle, reconnect state, polling gates, and RPC deduplica
 			writable: true
 		});
 		Object.defineProperty(globalThis, 'clearTimeout', {
-			value: () => {},
+			value: (id?: ReturnType<typeof setTimeout>) => {
+				if (id !== (12345 as unknown as ReturnType<typeof setTimeout>)) {
+					origClearTimeout(id);
+				}
+			},
 			configurable: true,
 			writable: true
 		});

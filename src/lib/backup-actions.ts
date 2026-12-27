@@ -308,7 +308,8 @@ export async function startDevicePairing(did: string): Promise<DevicePairingOffe
 		return {
 			code: started.six_digit_code,
 			formattedCode:
-				started.formatted_code || `${started.six_digit_code.slice(0, 3)} ${started.six_digit_code.slice(3)}`,
+				started.formatted_code ||
+				`${started.six_digit_code.slice(0, 3)} ${started.six_digit_code.slice(3)}`,
 			sessionIdHex: started.session_id_hex,
 			pairingUri: buildPairingUri(started.session_id_hex, started.six_digit_code)
 		};
@@ -348,7 +349,10 @@ export type PollDevicePairingResult =
 	| { status: 'completed'; epochSeq: number };
 
 /** Poll OwnerMailbox once for a responder reply to the active live OTC session. */
-export async function pollDevicePairing(did: string, code: string): Promise<PollDevicePairingResult> {
+export async function pollDevicePairing(
+	did: string,
+	code: string
+): Promise<PollDevicePairingResult> {
 	const raw: OtcPairingPollOutcomeView = await pollOtcPairing(did, code.trim());
 	if (raw === 'WaitingForApproval') return { status: 'waiting' };
 	if (raw === 'Expired') return { status: 'expired' };

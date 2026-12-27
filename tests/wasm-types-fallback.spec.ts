@@ -30,9 +30,9 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		assert.ok(dts.includes('export function verifyGoldenTranscriptJson('));
 		assert.ok(dts.includes('export default function __wbg_init'));
 
-		const pkg = JSON.parse(
-			fs.readFileSync(path.join(CATMOS_ROOT, 'package.json'), 'utf8')
-		) as { scripts?: Record<string, string> };
+		const pkg = JSON.parse(fs.readFileSync(path.join(CATMOS_ROOT, 'package.json'), 'utf8')) as {
+			scripts?: Record<string, string>;
+		};
 		const syncScript = pkg.scripts?.['sync:wasm-types'] ?? '';
 		assert.ok(syncScript.includes('../catbird-mls-web/pkg/catbird_mls_web.d.ts'));
 		assert.ok(syncScript.includes('src/lib/types/catbird-mls-web.d.ts'));
