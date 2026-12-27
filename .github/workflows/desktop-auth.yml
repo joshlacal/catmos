@@ -79,40 +79,10 @@ jobs:
         with:
           path: catmos
           persist-credentials: false
-      - name: Resolve sibling commits
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash catmos/scripts/sibling-refs.sh '${{ matrix.siblings }}' >> "$GITHUB_ENV"
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: ./catmos/.github/actions/checkout-siblings
         with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REF }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REF }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: joshlacal/catbird-mls
-          ref: ${{ env.CATBIRD_MLS_REF }}
-          path: catbird-mls
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REF }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REF }}
-          path: labyrinth
-          persist-credentials: false
+          mode: ${{ matrix.siblings }}
+          github-token: ${{ github.token }}
       - name: Build the Swift test servers
         run: |
           swift build --package-path Petrel/Server --product petrel-oauth-server-example

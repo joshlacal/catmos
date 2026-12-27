@@ -53,6 +53,7 @@ commits_behind() {
 }
 
 pins=$(sed -n '/"sources"/,/}/p' "$root/scripts/qualified-inputs.json" |
+  tr -d '\r' |
   sed -nE 's/^ *"([^"]+)": *"([0-9a-f]{40})",?$/\1 \2/p')
 test -n "$pins"
 

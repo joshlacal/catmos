@@ -1,0 +1,173 @@
+name: Cross-platform Rust check
+
+# Fast compile-only checks for macOS, Windows, and Android targets on every pull
+# request so platform-conditional Rust code and target-specific Cargo
+# dependencies cannot regress undetected.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-check-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_NET_RETRY: '10'
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+
+jobs:
+  macos:
+    name: macOS compile check
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - uses: ./catmos/.github/actions/checkout-siblings
+        with:
+          mode: pinned
+          github-token: ${{ github.token }}
+
+      - name: Install Rust toolchain
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            catmos/src-tauri/target
+          key: cross-platform-check-${{ runner.os }}-aarch64-apple-darwin-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}
+          restore-keys: |
+            cross-platform-check-${{ runner.os }}-aarch64-apple-darwin-
+
+      - name: Check macOS targets
+        working-directory: catmos/src-tauri
+        run: cargo check --locked --all-targets
+
+  windows:
+    name: Windows compile check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - uses: ./catmos/.github/actions/checkout-siblings
+        with:
+          mode: pinned
+          github-token: ${{ github.token }}
+
+      - name: Install Rust toolchain
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            catmos/src-tauri/target
+          key: cross-platform-check-${{ runner.os }}-x86_64-pc-windows-msvc-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}
+          restore-keys: |
+            cross-platform-check-${{ runner.os }}-x86_64-pc-windows-msvc-
+
+      - name: Check Windows targets
+        working-directory: catmos/src-tauri
+        run: cargo check --locked --all-targets
+
+  android:
+    name: Android compile check (aarch64-linux-android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - uses: ./catmos/.github/actions/checkout-siblings
+        with:
+          mode: pinned
+          github-token: ${{ github.token }}
+
+      - name: Install Rust toolchain and Android target
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Configure Android NDK LLVM toolchain in PATH
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK_DIR" ]]; then
+            SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            if [[ -d "$SDK_DIR/ndk" ]]; then
+              NDK_DIR="$(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | tail -n 1 || true)"
+            fi
+          fi
+          if [[ -z "${NDK_DIR:-}" || ! -d "$NDK_DIR" ]]; then
+            echo "Android NDK not found on runner." >&2
+            exit 1
+          fi
+          TOOLCHAIN_BIN="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -mindepth 2 -maxdepth 2 -type d -name bin | head -n 1 || true)"
+          if [[ -z "${TOOLCHAIN_BIN:-}" || ! -d "$TOOLCHAIN_BIN" ]]; then
+            echo "Android NDK LLVM toolchain bin directory not found in: $NDK_DIR" >&2
+            exit 1
+          fi
+          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            catmos/src-tauri/target
+          key: cross-platform-check-${{ runner.os }}-aarch64-linux-android-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}
+          restore-keys: |
+            cross-platform-check-${{ runner.os }}-aarch64-linux-android-
+
+      - name: Check Android target
+        working-directory: catmos
+        run: bash scripts/check-android.sh
