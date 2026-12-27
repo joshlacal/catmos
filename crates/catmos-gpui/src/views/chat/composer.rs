@@ -23,7 +23,7 @@ use gpui::{
     Styled, StyledImage, Subscription, Task, Window, deferred, div, img, point,
     prelude::FluentBuilder as _, px,
 };
-use gpui_kit::base::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp};
+use gpui_kit::base::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Undo};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -63,6 +63,13 @@ pub struct StagedImage {
 const PHOTO_DRAFT_BYTES: usize = 32 * 1024 * 1024;
 const PHOTO_DRAFT_LIMIT: usize = 32;
 const PREVIEW_EDGE: u32 = 192;
+const PHOTO_UNDO_WINDOW: Duration = Duration::from_secs(15);
+
+struct RemovedPhoto {
+    revision: u64,
+    draft: PhotoDraft,
+    _expiry: Task<()>,
+}
 
 struct PhotoDraft {
     image: StagedImage,
@@ -81,6 +88,7 @@ pub struct ComposerView {
     alt_text_input: Entity<InputState>,
     staged_image: Option<StagedImage>,
     photo_drafts: HashMap<String, PhotoDraft>,
+    removed_photo: Option<RemovedPhoto>,
     picker: Option<picker::Picker>,
     // Invalidate outstanding file dialogs even on a round trip back to the same chat.
     attachment_revision: u64,
@@ -130,6 +138,7 @@ impl ComposerView {
         let msgs_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
         let quarantine_sub = cx.observe_in(&stores.quarantine, window, |this, _, window, cx| {
             if this.is_disabled(cx) {
+                this.removed_photo = None;
                 this.close_picker(window);
                 this.stop_typing_immediately(cx);
                 this.cancel_voice_recording(cx);
@@ -224,6 +233,7 @@ impl ComposerView {
             alt_text_input,
             staged_image: None,
             photo_drafts: HashMap::new(),
+            removed_photo: None,
             picker: None,
             attachment_revision: 0,
             attachment_account: stores.auth.read(cx).current_did().map(str::to_owned),
@@ -764,12 +774,7 @@ impl ComposerView {
             .as_ref()
             .and_then(|cid| self.photo_drafts.remove(cid))
         {
-            self.staged_image = Some(photo.image);
-            self.alt_text_input.update(cx, |state, cx| {
-                let end = photo.description.len();
-                state.set_value(photo.description, window, cx);
-                state.set_selected_range(end..end, cx);
-            });
+            self.restore_photo(photo, window, cx);
         }
 
         let restored = next_cid
@@ -815,6 +820,8 @@ impl ComposerView {
     }
 
     fn handle_text_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Once the caption changes, Undo belongs to the text editor again.
+        self.removed_photo = None;
         let Some(cid) = self.active_conversation_id.clone() else {
             return;
         };
@@ -952,6 +959,7 @@ impl ComposerView {
         let render_image = bgra_frame_to_render_image(bgra)
             .ok_or_else(|| "Invalid staged image dimensions.".to_string())?;
 
+        self.removed_photo = None;
         self.cancel_voice_recording(cx);
         self.close_picker(window);
         self.attachment_revision += 1;
@@ -989,6 +997,7 @@ impl ComposerView {
     }
 
     pub fn clear_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.removed_photo = None;
         self.close_picker(window);
         self.attachment_revision += 1;
         if let Some(prev) = self.staged_image.take() {
@@ -1000,8 +1009,55 @@ impl ComposerView {
     }
 
     fn remove_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(image) = self.staged_image.take() else {
+            return;
+        };
+        let _ = window.drop_image(image.render_image.clone());
+        let draft = PhotoDraft {
+            image,
+            description: self.alt_text(cx),
+        };
         self.clear_staged_image(window, cx);
         self.focus_input(window, cx);
+        if self.is_disabled(cx) {
+            return;
+        }
+        let revision = self.attachment_revision;
+        self.removed_photo = Some(RemovedPhoto {
+            revision,
+            draft,
+            _expiry: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PHOTO_UNDO_WINDOW).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.attachment_revision == revision {
+                        view.removed_photo = None;
+                        cx.notify();
+                    }
+                });
+            }),
+        });
+        cx.notify();
+    }
+
+    fn restore_photo(&mut self, photo: PhotoDraft, window: &mut Window, cx: &mut Context<Self>) {
+        self.staged_image = Some(photo.image);
+        self.alt_text_input.update(cx, |state, cx| {
+            let end = photo.description.len();
+            state.set_value(photo.description, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+    }
+
+    fn undo_remove_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(removed) = self.removed_photo.take() else {
+            return;
+        };
+        if self.accepts_picker_result(removed.revision, cx) {
+            self.attachment_revision += 1;
+            self.restore_photo(removed.draft, window, cx);
+            self.focus_input(window, cx);
+        }
+        cx.notify();
     }
 
     fn attachment_key(
@@ -1071,6 +1127,8 @@ impl ComposerView {
             self.focus_input(window, cx);
             cx.notify();
         }
+        self.removed_photo = None;
+        cx.notify();
         self.attachment_revision += 1;
         let revision = self.attachment_revision;
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1177,6 +1235,7 @@ impl ComposerView {
             return;
         }
 
+        self.removed_photo = None;
         self.attachment_revision += 1;
         self.error = None;
         self.clear_mention_state(true);
@@ -1500,6 +1559,15 @@ impl Render for ComposerView {
             .w_full()
             .bg(theme.chat_canvas_bg())
             .font_family(theme.primary_font_family())
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                if this.removed_photo.is_some()
+                    && this.is_input_focused(window, cx)
+                    && !this.input_state.read(cx).is_composing()
+                {
+                    this.undo_remove_photo(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if this.mention_popup_takes_keys(window, cx) {
                     this.move_mention_selection_up(cx);
@@ -1697,6 +1765,56 @@ impl Render for ComposerView {
                             ),
                     ),
             );
+        }
+
+        if self.removed_photo.is_some() && !disabled {
+            let shortcut = if cfg!(target_os = "macos") {
+                "⌘Z"
+            } else {
+                "Ctrl+Z"
+            };
+            root =
+                root.child(
+                    div()
+                        .mx_4()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pl(theme.space_3())
+                        .pr(theme.space_1())
+                        .rounded_xl()
+                        .bg(theme.modal_surface_bg())
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child(
+                            div()
+                                .id("composer-remove-status")
+                                .role(gpui::Role::Status)
+                                .aria_label("Image removed")
+                                .child("Image removed"),
+                        )
+                        .child(
+                            div()
+                                .id("composer-undo-remove")
+                                .debug_selector(|| "composer-undo-remove".into())
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Undo image removal ({shortcut})"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(min_h)
+                                .px(theme.space_3())
+                                .rounded_full()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_primary)
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.undo_remove_photo(window, cx)
+                                }))
+                                .child(format!("Undo  {shortcut}")),
+                        ),
+                );
         }
 
         // Borrow the prepared payload. A render must not copy up to 10 MB per keystroke.
@@ -2315,6 +2433,121 @@ mod tests {
         });
 
         (tmp, stores)
+    }
+
+    #[gpui::test]
+    async fn undo_photo_removal_restores_description_then_yields_to_text_undo(
+        cx: &mut TestAppContext,
+    ) {
+        let (_tmp, _) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.simulate_resize(gpui::size(px(320.), px(520.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| view.focus_input(window, cx));
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes("h i");
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                view.stage_image_bytes(sample_png(), "photo.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Blue 🟦", window, cx);
+            });
+        });
+        visual.simulate_keystrokes("escape");
+        visual.refresh().unwrap();
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        visual.simulate_keystrokes(undo);
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(view.is_input_focused(window, cx));
+            assert_eq!(view.text(cx), "hi");
+            assert_eq!(view.alt_text(cx), "Blue 🟦");
+            assert_eq!(view.staged_image().unwrap().prepared.data, sample_png());
+            assert!(view.removed_photo.is_none());
+        });
+        visual.simulate_keystrokes("escape");
+        visual.refresh().unwrap();
+        let button = visual.debug_bounds("composer-undo-remove").unwrap();
+        assert!(button.right() <= px(320.));
+        visual.simulate_click(button.center(), gpui::Modifiers::none());
+        visual.update(|_, cx| {
+            assert_eq!(
+                composer.read(cx).staged_image().unwrap().file_name,
+                "photo.png"
+            );
+            assert_eq!(composer.read(cx).alt_text(cx), "Blue 🟦");
+        });
+        visual.simulate_keystrokes("escape t");
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_eq!(view.text(cx), "hit");
+            assert!(view.removed_photo.is_none());
+        });
+        visual.simulate_keystrokes(undo);
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert_ne!(view.text(cx), "hit");
+            assert!(view.staged_image().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn removed_photo_expires_and_never_crosses_room_or_account_boundaries(
+        cx: &mut TestAppContext,
+    ) {
+        let clock = cx.executor();
+        let (_tmp, stores) = composer_fixture(cx);
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        for step in ["timeout", "switch", "replace", "account"] {
+            visual.update(|window, cx| {
+                composer.update(cx, |view, cx| {
+                    view.stage_image_bytes(sample_png(), "photo.png".into(), window, cx)
+                        .unwrap();
+                    view.set_alt_text("Private", window, cx);
+                    view.remove_attachment(window, cx);
+                    assert!(view.removed_photo.is_some());
+                });
+            });
+            visual.run_until_parked();
+            match step {
+                "timeout" => clock.advance_clock(PHOTO_UNDO_WINDOW + Duration::from_secs(1)),
+                "switch" => {
+                    for room in ["c2", "c1"] {
+                        visual.update(|_, cx| {
+                            stores
+                                .conversations
+                                .update(cx, |c, cx| c.select(Some(room.into()), cx))
+                        });
+                        visual.run_until_parked();
+                    }
+                }
+                "replace" => visual.update(|window, cx| {
+                    composer.update(cx, |view, cx| {
+                        view.stage_image_bytes(sample_png(), "new.png".into(), window, cx)
+                            .unwrap();
+                    })
+                }),
+                _ => visual.update(|_, cx| stores.auth.update(cx, |a, cx| a.reset(cx))),
+            }
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                composer.update(cx, |view, cx| {
+                    assert!(view.removed_photo.is_none(), "{step}");
+                    view.undo_remove_photo(window, cx);
+                    assert!(view.alt_text(cx).is_empty());
+                    assert_eq!(
+                        view.staged_image().map(|img| img.file_name.as_str()),
+                        (step == "replace").then_some("new.png")
+                    );
+                });
+            });
+        }
     }
 
     #[gpui::test]
