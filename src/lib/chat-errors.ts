@@ -7,6 +7,8 @@
  * text and says what happened and what the person can do about it.
  */
 
+import { isWasmTrap, WASM_TRAP_MESSAGE } from './wasm-recovery.ts';
+
 export type ConversationKind = 'direct' | 'group';
 
 export interface ChatErrorDescription {
@@ -17,7 +19,13 @@ export interface ChatErrorDescription {
 	retryable: boolean;
 }
 
-const RETRYABLE_CODES = new Set(['RelationshipPolicyUnavailable', 'CapacityUnavailable', 'RateLimited']);
+const RETRYABLE_CODES = new Set([
+	'RelationshipPolicyUnavailable',
+	'CapacityUnavailable',
+	'RateLimited'
+]);
+
+const INTERNAL_PREFIX_RE = /^(?:Internal error|Invalid state|Invalid input):\s*/i;
 
 function rawMessage(err: unknown): string {
 	if (typeof err === 'string') return err;
@@ -59,8 +67,18 @@ export function chatErrorCode(err: unknown): string | null {
 		'InviteLinkNotFound',
 		'InviteLinkLimitReached',
 		'DevicePendingApproval',
+		'DeviceLimitReached',
 		'JoinRequestNotFound',
-		'DirectParticipantMutationForbidden'
+		'DirectParticipantMutationForbidden',
+		'RelationshipPolicyUnavailable',
+		'CapacityUnavailable',
+		'RateLimited',
+		'MessagesDisabled',
+		'GroupInvitesDisabled',
+		'NotFollowedByRecipient',
+		'InvitationLimitReached',
+		'RecipientNotReady',
+		'ConversationAlreadyExists'
 	];
 	for (const code of knownDirectCodes) {
 		if (text.includes(code)) return code;
@@ -90,6 +108,8 @@ function inviteErrorMessageForCode(code: string): string | null {
 			return 'This group already has the maximum of 10 active invite links. Revoke an unused link first.';
 		case 'DevicePendingApproval':
 			return 'Approve this device from another device or unlock your encrypted backup before joining.';
+		case 'DeviceLimitReached':
+			return 'Your account has reached the maximum number of active chat devices. Remove an unused device in Backup settings first.';
 		case 'JoinRequestNotFound':
 			return 'This join request is no longer pending.';
 		case 'DirectParticipantMutationForbidden':
@@ -106,12 +126,15 @@ function inviteErrorMessageForCode(code: string): string | null {
 
 /** Plain-language description for invite-link and join-request errors. */
 export function describeInviteLinkError(err: unknown): ChatErrorDescription {
+	if (isWasmTrap(err)) {
+		return { code: null, message: WASM_TRAP_MESSAGE, retryable: true };
+	}
 	const code = chatErrorCode(err);
 	if (code) {
 		const message = inviteErrorMessageForCode(code);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^(?:Internal error|Invalid state|Invalid input):\s*/i, '');
+	const raw = rawMessage(err).replace(INTERNAL_PREFIX_RE, '');
 	return {
 		code,
 		message: raw || 'Could not complete this invite link action.',
@@ -148,6 +171,12 @@ function messageForCode(code: string, kind: ConversationKind): string | null {
 				: "One of these people isn't on Catbird Chat yet.";
 		case 'ConversationAlreadyExists':
 			return 'This conversation already exists. Reload to see it.';
+		case 'GroupFull':
+			return 'Groups can have up to 100 members.';
+		case 'DevicePendingApproval':
+			return 'Approve this device from another device or unlock your encrypted backup before starting a chat.';
+		case 'DeviceLimitReached':
+			return 'Your account has reached the maximum number of active chat devices. Remove an unused device in Backup settings first.';
 		default:
 			return null;
 	}
@@ -158,12 +187,15 @@ export function describeCreateConversationError(
 	err: unknown,
 	kind: ConversationKind
 ): ChatErrorDescription {
+	if (isWasmTrap(err)) {
+		return { code: null, message: WASM_TRAP_MESSAGE, retryable: true };
+	}
 	const code = chatErrorCode(err);
 	if (code) {
 		const message = messageForCode(code, kind);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^Internal error:\s*/, '');
+	const raw = rawMessage(err).replace(INTERNAL_PREFIX_RE, '');
 	return {
 		code,
 		message: raw || 'Could not create conversation.',
