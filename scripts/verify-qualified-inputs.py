@@ -31,6 +31,60 @@ def check_sources(name, revision):
 for name, revision in pins["sources"].items():
     check_sources(name, revision)
 
+
+def check_web_provenance():
+    provenance_path = root.parent / "catbird-mls-web/tests/fixtures/chat-artifact-provenance.json"
+    if not provenance_path.is_file():
+        sys.exit(f"Missing catbird-mls-web provenance fixture: {provenance_path}")
+    provenance = json.loads(provenance_path.read_text())
+    wasm_pkg = provenance.get("wasmPackage")
+    if not isinstance(wasm_pkg, dict):
+        sys.exit(f"{provenance_path} is missing wasmPackage metadata")
+    if provenance.get("coreRevision") != wasm_pkg.get("coreRevision"):
+        sys.exit(
+            f"{provenance_path} coreRevision ({provenance.get('coreRevision')}) "
+            f"differs from wasmPackage.coreRevision ({wasm_pkg.get('coreRevision')})"
+        )
+    sibling_fields = {
+        "catbird-mls": "coreRevision",
+        "catbird-atproto": "catbirdAtprotoRevision",
+        "labyrinth": "labyrinthRevision",
+        "Petrel": "petrelRevision",
+        "PetrelCatbird": "petrelCatbirdRevision",
+    }
+    for repo, field in sibling_fields.items():
+        local_rev = pins["sources"].get(repo)
+        web_rev = wasm_pkg.get(field)
+        if local_rev != web_rev:
+            sys.exit(
+                f"qualified-inputs.json {repo} ({local_rev}) diverges from "
+                f"../catbird-mls-web/tests/fixtures/chat-artifact-provenance.json {field} ({web_rev})"
+            )
+    web_files = wasm_pkg.get("files")
+    if not isinstance(web_files, dict) or not web_files:
+        sys.exit(f"{provenance_path} is missing wasmPackage.files digests")
+    prefix = "../catbird-mls-web/pkg/"
+    local_wasm = {
+        k.removeprefix(prefix): v
+        for k, v in pins["sha256"].items()
+        if k.startswith(prefix)
+    }
+    if set(local_wasm.keys()) != set(web_files.keys()):
+        sys.exit(
+            f"qualified-inputs.json WASM file set ({sorted(local_wasm)}) diverges from "
+            f"../catbird-mls-web/tests/fixtures/chat-artifact-provenance.json ({sorted(web_files)})"
+        )
+    for filename, web_digest in sorted(web_files.items()):
+        local_digest = local_wasm[filename]
+        if local_digest != web_digest:
+            sys.exit(
+                f"qualified-inputs.json WASM digest for {filename} ({local_digest}) diverges from "
+                f"../catbird-mls-web/tests/fixtures/chat-artifact-provenance.json ({web_digest})"
+            )
+
+
+check_web_provenance()
+
 # Path dependencies have no repository identity in Cargo.lock. Check the selected
 # manifests from the same desktop graph that the Tauri build will compile.
 metadata = json.loads(run(root / "src-tauri", "cargo", "metadata", "--locked", "--format-version", "1"))
