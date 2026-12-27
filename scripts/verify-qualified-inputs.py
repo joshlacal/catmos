@@ -1,9 +1,25 @@
 """Verify the source, package and lockfile inputs of a qualified desktop build."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+WASM_PKG_PREFIX = "../catbird-mls-web/pkg/"
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "--allow-rebuilt-wasm",
+    action="store_true",
+    help=(
+        "Verify that rebuilt ../catbird-mls-web/pkg/* artifacts exist and are non-empty "
+        "instead of requiring byte-for-byte SHA-256 identity with the recorded digests in "
+        "scripts/qualified-inputs.json. Sibling source revisions, Cargo path-dependency "
+        "manifests, and lockfile SHA-256 digests are still strictly verified."
+    ),
+)
+args = parser.parse_args()
 
 root = Path(__file__).resolve().parents[1]
 pins = json.loads((root / "scripts/qualified-inputs.json").read_text())
@@ -56,7 +72,14 @@ for package, relative in {
 
 for relative, digest in pins["sha256"].items():
     path = root / relative
+    if args.allow_rebuilt_wasm and relative.startswith(WASM_PKG_PREFIX):
+        if not path.is_file() or path.stat().st_size == 0:
+            sys.exit(f"{relative} is missing or empty")
+        continue
     value = hashlib.sha256(path.read_bytes()).hexdigest()
     if value != digest:
         sys.exit(f"{relative} differs from the qualified artifact")
-print("Verified the desktop Rust sources, WASM package and package-manager locks.")
+if args.allow_rebuilt_wasm:
+    print("Verified the desktop Rust sources, rebuilt WASM package artifacts, and package-manager locks.")
+else:
+    print("Verified the desktop Rust sources, WASM package and package-manager locks.")

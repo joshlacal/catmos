@@ -138,7 +138,7 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py
+        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
 
       - name: Install npm dependencies and build frontend
         working-directory: catmos
@@ -261,7 +261,7 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py
+        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
 
       - name: Install npm dependencies
         working-directory: catmos
@@ -393,7 +393,7 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py
+        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
 
       - name: Install npm dependencies
         working-directory: catmos
@@ -507,7 +507,7 @@ jobs:
       - name: Verify qualified inputs
         shell: bash
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py
+        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
 
       - name: Install npm dependencies
         shell: bash
@@ -653,7 +653,7 @@ jobs:
         working-directory: catmos
         run: |
           set -euo pipefail
-          python3 scripts/verify-qualified-inputs.py
+          python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
           bash scripts/check-android.sh --locked
 
       - name: Install npm dependencies

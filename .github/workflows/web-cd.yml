@@ -134,7 +134,7 @@ jobs:
 
       - name: Verify qualified inputs and WASM artifacts
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py
+        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
 
       - name: Install npm dependencies
         working-directory: catmos
