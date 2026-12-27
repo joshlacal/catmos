@@ -4,6 +4,8 @@
 //! alt-text (file picker / drag-and-drop / clipboard paste), and inline `VoiceRecorder`
 //! bar with live 50 ms RMS waveform + elapsed timer + raw Ogg/Opus `send_voice`.
 
+mod catalog;
+mod picker;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +68,7 @@ pub struct ComposerView {
     input_state: Entity<TextareaState>,
     alt_text_input: Entity<InputState>,
     staged_image: Option<StagedImage>,
+    picker: Option<picker::Picker>,
     // Invalidate outstanding file dialogs even on a round trip back to the same chat.
     attachment_revision: u64,
     attachment_account: Option<String>,
@@ -112,8 +115,9 @@ impl ComposerView {
             }
         });
         let msgs_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
-        let quarantine_sub = cx.observe(&stores.quarantine, |this, _, cx| {
+        let quarantine_sub = cx.observe_in(&stores.quarantine, window, |this, _, window, cx| {
             if this.is_disabled(cx) {
+                this.close_picker(window);
                 this.stop_typing_immediately(cx);
                 this.cancel_voice_recording(cx);
                 this.clear_mention_state(true);
@@ -180,6 +184,7 @@ impl ComposerView {
         );
 
         let release_in_sub = cx.on_release_in(window, |this, window, cx| {
+            this.close_picker(window);
             this.stop_typing_immediately(cx);
             if let Some(recorder) = this.voice_recorder.take() {
                 recorder.cancel();
@@ -189,6 +194,9 @@ impl ComposerView {
             }
         });
         let release_app_sub = cx.on_release(|this, cx| {
+            if let Some(picker) = this.picker.take() {
+                picker.release(cx);
+            }
             if let Some(recorder) = this.voice_recorder.take() {
                 recorder.cancel();
             }
@@ -201,6 +209,7 @@ impl ComposerView {
             input_state,
             alt_text_input,
             staged_image: None,
+            picker: None,
             attachment_revision: 0,
             attachment_account: stores.auth.read(cx).current_did().map(str::to_owned),
             active_conversation_id: None,
@@ -866,6 +875,7 @@ impl ComposerView {
             .ok_or_else(|| "Invalid staged image dimensions.".to_string())?;
 
         self.cancel_voice_recording(cx);
+        self.close_picker(window);
         self.attachment_revision += 1;
         if let Some(prev) = self.staged_image.replace(StagedImage {
             prepared,
@@ -901,6 +911,7 @@ impl ComposerView {
     }
 
     pub fn clear_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_picker(window);
         self.attachment_revision += 1;
         if let Some(prev) = self.staged_image.take() {
             let _ = window.drop_image(prev.render_image);
@@ -936,7 +947,14 @@ impl ComposerView {
         } else {
             std::mem::take(&mut mods.control)
         };
-        if shortcut && !mods.modified() && key.key == "o" {
+        if shortcut && mods.shift && key.key == "e" && !mods.alt && !mods.control && !mods.platform
+        {
+            if !event.is_held {
+                self.toggle_picker(window, cx);
+            }
+        } else if self.picker.is_some() && key.key == "escape" && !key.modifiers.modified() {
+            self.toggle_picker(window, cx);
+        } else if shortcut && !mods.modified() && key.key == "o" {
             self.open_image_picker(window, cx);
         } else if self.staged_image.is_some() {
             let shift = std::mem::take(&mut mods.shift);
@@ -969,6 +987,11 @@ impl ComposerView {
     pub fn open_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disabled(cx) || self.sending {
             return;
+        }
+        if self.picker.is_some() {
+            self.close_picker(window);
+            self.focus_input(window, cx);
+            cx.notify();
         }
         self.attachment_revision += 1;
         let revision = self.attachment_revision;
@@ -1055,7 +1078,7 @@ impl ComposerView {
     }
 
     pub fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_disabled(cx) || self.sending {
+        if self.is_disabled(cx) || self.sending || self.picker.is_some() {
             return;
         }
         let Some(cid) = self.active_conversation_id.clone() else {
@@ -1384,6 +1407,7 @@ impl Render for ComposerView {
         let own_norm = stores.auth.read(cx).current_did().map(normalize_did);
         let demo = crate::demo::DemoMode::is_active(cx);
         let can_send = !disabled
+            && self.picker.is_none()
             && !self.sending
             && !self.voice_encoding
             && (!self.input_state.read(cx).value().trim().is_empty()
@@ -1448,6 +1472,10 @@ impl Render for ComposerView {
             && let Some(popup) = self.render_mention_popup(&theme, cx)
         {
             root = root.child(popup);
+        }
+
+        if let Some(panel) = self.render_picker(&theme, cx) {
+            root = root.child(panel);
         }
 
         // Inline error notice
@@ -1970,6 +1998,52 @@ impl Render for ComposerView {
                                     .child(catmos_icon(CatmosIcon::Image, 18.0, icon_fg)),
                             ),
                     )
+                    .when(self.staged_image.is_none(), |pill| {
+                        pill.child(
+                            div()
+                                .id("composer-bluemoji")
+                                .role(gpui::Role::Button)
+                                .aria_label("Bluemoji image picker")
+                                .aria_expanded(self.picker.is_some())
+                                .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                    "Meta+Shift+E"
+                                } else {
+                                    "Control+Shift+E"
+                                })
+                                .debug_selector(|| "composer-bluemoji".into())
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .w(min_h)
+                                .h(min_h)
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(if cfg!(target_os = "macos") {
+                                        "Bluemoji (⇧⌘E)"
+                                    } else {
+                                        "Bluemoji (Ctrl+Shift+E)"
+                                    })
+                                    .build(window, cx)
+                                })
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.toggle_picker(window, cx)
+                                    }),
+                                )
+                                .child(catmos_icon(
+                                    CatmosIcon::Smile,
+                                    18.,
+                                    if self.picker.is_some() {
+                                        c.accent
+                                    } else {
+                                        icon_fg
+                                    },
+                                )),
+                        )
+                    })
                     .children(
                         (!demo).then_some(
                             div()
@@ -2130,7 +2204,7 @@ mod tests {
         }
     }
 
-    fn composer_fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, AppStores) {
+    pub(super) fn composer_fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, AppStores) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));

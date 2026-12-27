@@ -12,6 +12,7 @@ bytes.workspace = true
 catbird_mls.workspace = true
 catmos-desktop-core = { path = "../catmos-desktop-core" }
 chrono.workspace = true
+cid = "0.11.4"
 cpal = "0.18.2"
 dirs.workspace = true
 futures = "0.3"
