@@ -325,7 +325,9 @@ impl ComposerView {
     /// Whether the popup owns navigation keys. The composer root captures them for every child,
     /// so they must pass through when another input (e.g. alt text) has focus.
     fn mention_popup_takes_keys(&self, window: &Window, cx: &App) -> bool {
-        self.is_mention_popup_open() && self.is_input_focused(window, cx)
+        self.is_mention_popup_open()
+            && self.is_input_focused(window, cx)
+            && !self.input_state.read(cx).is_composing()
     }
 
     pub fn mention_suggestions(&self) -> &[MentionCandidate] {
@@ -511,13 +513,10 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.mention_popup_takes_keys(window, cx) {
-            self.attachment_key(event, window, cx);
-            return;
-        }
+        // Let attachment shortcuts pass through while suggestions own navigation and acceptance.
         let mods = event.keystroke.modifiers;
-        if mods.control || mods.platform || mods.alt {
-            return;
+        if !self.mention_popup_takes_keys(window, cx) || mods.control || mods.platform || mods.alt {
+            return self.attachment_key(event, window, cx);
         }
         match event.keystroke.key.as_str() {
             "up" if !mods.shift => {
@@ -540,7 +539,7 @@ impl ComposerView {
                 cx.stop_propagation();
                 self.dismiss_mentions(cx);
             }
-            _ => {}
+            _ => self.attachment_key(event, window, cx),
         }
     }
 
@@ -2161,6 +2160,11 @@ impl Render for ComposerView {
                             .id("composer-attach-image")
                             .role(gpui::Role::Button)
                             .aria_label("Attach image")
+                            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                "Meta+O"
+                            } else {
+                                "Control+O"
+                            })
                             .tooltip(|window, cx| {
                                 Tooltip::new(if cfg!(target_os = "macos") {
                                     "Attach image (⌘O)"
@@ -2366,7 +2370,7 @@ mod tests {
     use catmos_desktop_core::{
         AuthResponse, BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, Message,
     };
-    use gpui::{TestAppContext, WindowAppearance};
+    use gpui::{EntityInputHandler, TestAppContext, WindowAppearance};
     use std::collections::HashMap;
     use std::io::Cursor;
 
@@ -3182,6 +3186,115 @@ mod tests {
                 .map(|m| m.handle.as_str())
                 .collect();
             assert_eq!(handles, vec!["outsider.bsky.social"]);
+        });
+    }
+
+    #[gpui::test]
+    async fn attachment_shortcuts_work_while_completing_a_mention(cx: &mut TestAppContext) {
+        let (_tmp, stores) = composer_fixture(cx);
+        let alice = "did:plc:alice0000000000000000000";
+        cx.update(|cx| {
+            stores.profiles.update(cx, |profiles, cx| {
+                profiles.upsert_many(
+                    vec![test_profile(alice, "alice.bsky.social", Some("Alice"))],
+                    cx,
+                );
+            });
+            let mut room = convo("c1", "One");
+            room.members.push(alice.to_string());
+            stores.conversations.update(cx, |rooms, cx| {
+                rooms.set_conversations(vec![room], cx);
+                rooms.select(Some("c1".into()), cx);
+            });
+        });
+        let (composer, visual) = cx.add_window_view(ComposerView::new);
+        visual.update(|window, cx| {
+            window.activate_window();
+            composer.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.set_text_and_cursor("Hi @ali", 7, window, cx);
+            });
+        });
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        let (open, emoji) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-shift-e")
+        } else {
+            ("ctrl-o", "ctrl-shift-e")
+        };
+        // A platform preedit can itself match a mention. Shortcuts must not steal its focus.
+        visual.update(|window, cx| {
+            let input = composer.read(cx).input_state.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(Some(4..7), "ali", Some(3..3), window, cx);
+            });
+        });
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(view.is_mention_popup_open());
+            assert!(!view.mention_popup_takes_keys(window, cx));
+        });
+        visual.simulate_keystrokes(emoji);
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(view.is_input_focused(window, cx));
+            assert!(view.picker.is_none());
+            let input = view.input_state.clone();
+            assert!(input.read(cx).is_composing());
+            input.update(cx, |state, cx| state.unmark_text(window, cx));
+        });
+        visual.update(|_, cx| assert!(composer.read(cx).is_mention_popup_open()));
+        visual.simulate_keystrokes(open);
+        assert!(
+            visual.did_prompt_for_paths(),
+            "mention popup blocked image chooser"
+        );
+        visual.simulate_path_prompt_response(|_| None);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(composer.read(cx).text(cx), "Hi @ali");
+            assert!(composer.read(cx).is_mention_popup_open());
+        });
+        visual.simulate_keystrokes(emoji);
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(view.picker.is_some(), "mention popup blocked Bluemoji");
+            assert!(!view.is_input_focused(window, cx));
+            assert!(!view.is_mention_popup_open());
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            composer.update(cx, |view, cx| {
+                assert_eq!(view.text(cx), "Hi @ali");
+                view.stage_image_bytes(sample_png(), "photo.png".into(), window, cx)
+                    .unwrap();
+                view.set_alt_text("Blue square", window, cx);
+                view.focus_input(window, cx);
+            });
+        });
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        visual.update(|_, cx| assert!(composer.read(cx).is_mention_popup_open()));
+        visual.simulate_keystrokes("shift-tab");
+        visual.update(|window, cx| {
+            let view = composer.read(cx);
+            assert!(
+                view.alt_text_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(view.alt_text(cx), "Blue square");
+            assert_eq!(view.text(cx), "Hi @ali");
+        });
+        visual.simulate_keystrokes("tab");
+        visual.update(|_, cx| assert!(composer.read(cx).is_mention_popup_open()));
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| {
+            let view = composer.read(cx);
+            assert!(!view.is_mention_popup_open());
+            assert!(view.staged_image().is_some());
+            assert_eq!(view.text(cx), "Hi @ali");
         });
     }
 
