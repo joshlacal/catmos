@@ -8,7 +8,7 @@
       "PetrelCatbird": "c6ef07a1e5e0d489df9057087aa44c936a6aa878"
     },
     "sha256": {
-      "Cargo.lock": "993e2f6e459b4fa8d0aaac1806c35677e3d27f77e4279df6b362871c2892f587"
+      "Cargo.lock": "1bff0885e16956bfb21f997ba986940614000a01a7cab86f26fee394fc73b411"
     }
   },
   "web": {

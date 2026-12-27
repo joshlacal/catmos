@@ -1674,6 +1674,7 @@ dependencies = [
  "catbird_mls",
  "catmos-desktop-core",
  "chrono",
+ "cid",
  "cpal",
  "dirs 7.0.0",
  "futures",

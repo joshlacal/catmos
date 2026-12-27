@@ -139,6 +139,10 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
                 shortcut: "⇧⌘F",
             },
             ShortcutEntry {
+                label: "Bluemoji in Message Field",
+                shortcut: "⇧⌘E",
+            },
+            ShortcutEntry {
                 label: "Command Palette",
                 shortcut: "⌘K",
             },
@@ -180,6 +184,10 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
             ShortcutEntry {
                 label: "Toggle Unread Chats",
                 shortcut: "Ctrl+Shift+F",
+            },
+            ShortcutEntry {
+                label: "Bluemoji in Message Field",
+                shortcut: "Ctrl+Shift+E",
             },
             ShortcutEntry {
                 label: "Command Palette",
@@ -324,10 +332,10 @@ mod tests {
 
         let mac_sheet = shortcut_cheatsheet(OperatingSystem::Mac);
         let linux_sheet = shortcut_cheatsheet(OperatingSystem::Linux);
-        for shortcut in ["⌘F", "⌥⌘F", "⇧⌘F", "⌘K"] {
+        for shortcut in ["⌘F", "⌥⌘F", "⇧⌘F", "⇧⌘E", "⌘K"] {
             assert!(mac_sheet.iter().any(|e| e.shortcut == shortcut));
         }
-        for shortcut in ["Ctrl+F", "Ctrl+Alt+F", "Ctrl+Shift+F"] {
+        for shortcut in ["Ctrl+F", "Ctrl+Alt+F", "Ctrl+Shift+F", "Ctrl+Shift+E"] {
             assert!(linux_sheet.iter().any(|e| e.shortcut == shortcut));
         }
         assert!(linux_sheet.iter().any(|e| e.shortcut == "Ctrl+K"));
