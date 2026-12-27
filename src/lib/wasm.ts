@@ -1010,144 +1010,6 @@ export async function stopBackgroundRecovery(): Promise<void> {
 }
 
 /**
- * Install a browser-owned non-exporting Ed25519 signer for canonical chat
- * preparation. The CryptoKey is passed to the worker as a structured-clone
- * handle and never converted to private key bytes. WASM receives only the
- * public binding and a callback that returns a 64-byte signature.
- */
-export async function installBrowserSigner(params: {
-	actorDid: string;
-	deviceId: string;
-	dpopJkt: string;
-	publicKey: Uint8Array;
-	key: CryptoKey;
-	authGeneration?: number;
-}): Promise<void> {
-	if (isTauri) {
-		throw new Error('browser signer is unsupported in Tauri runtime');
-	}
-	const w = getWorker();
-	await w.setSignerBridge(
-		params.actorDid,
-		params.deviceId,
-		params.dpopJkt,
-		params.publicKey,
-		params.key,
-		params.authGeneration
-	);
-}
-
-/** Prepare an unsigned generated clean-chat request without returning auth. */
-export async function prepareUnsignedRequest(
-	operation: string,
-	requestJson: string
-): Promise<unknown> {
-	if (isTauri) throw new Error('browser unsigned preparation is unsupported in Tauri runtime');
-	return getWorker().prepareUnsignedRequest(operation, requestJson);
-}
-
-export interface PreparedGatewayRequest {
-	operation: string;
-	method: string;
-	path: string;
-	body?: string;
-}
-
-export interface GatewayResponse {
-	status: number;
-	contentType?: string | null;
-	body: string;
-}
-
-/** Prepare a signed generated clean-chat request through the worker WASM. */
-export async function prepareSignedRequest(
-	operation: string,
-	requestJson: string
-): Promise<unknown> {
-	if (isTauri) throw new Error('browser signed preparation is unsupported in Tauri runtime');
-	return getWorker().prepareSignedRequest(operation, requestJson);
-}
-
-/**
- * Submit an exact WASM-prepared request over the opaque session transport.
- * Fenced to the active session DID; verifies that session has not switched.
- */
-export async function submitPreparedRequest(
-	prepared: PreparedGatewayRequest,
-	expectedDid?: string
-): Promise<GatewayResponse> {
-	if (isTauri) {
-		throw new Error('submitPreparedRequest is a browser transport; desktop routes via Rust');
-	}
-	const saved = readBrowserAuth();
-	if (!saved) {
-		throw new Error('Not authenticated');
-	}
-	if (expectedDid && saved.did !== expectedDid) {
-		throw new Error('Session changed: prepared request actor DID does not match current session');
-	}
-
-	const pathWithoutQuery = prepared.path.split('?')[0] ?? '';
-	const nsid = pathWithoutQuery.startsWith('/xrpc/')
-		? pathWithoutQuery.slice('/xrpc/'.length)
-		: '';
-	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
-
-	if (!isDirectChatDs) {
-		const w = getWorker();
-		const bodyBytes = prepared.body ? new TextEncoder().encode(prepared.body) : null;
-		const resp = await w.oauthPdsExchange(
-			saved.did,
-			prepared.method,
-			prepared.path,
-			[],
-			bodyBytes,
-			prepared.body ? 'application/json' : null,
-			getBrowserOAuthConfig()
-		);
-		const current = readBrowserAuth();
-		if (!current || current.did !== saved.did) {
-			throw new Error('Session changed during request execution');
-		}
-		return {
-			status: resp.status,
-			contentType: resp.contentType ?? null,
-			body: new TextDecoder().decode(resp.body)
-		};
-	}
-
-	const url = `${HOME_DS_URL}${prepared.path}`;
-	const authToken = await mintChatServiceAuthToken(saved.did, nsid);
-	const headers: Record<string, string> = {
-		Authorization: `Bearer ${authToken}`
-	};
-	if (prepared.body) {
-		headers['Content-Type'] = 'application/json';
-	}
-
-	const resp = await fetch(url, {
-		method: prepared.method,
-		headers,
-		body: prepared.body
-	});
-
-	// Re-verify session has not changed while request was in-flight
-	const current = readBrowserAuth();
-	if (!current || current.did !== saved.did) {
-		throw new Error('Session changed during request execution');
-	}
-
-	const bodyText = await resp.text();
-	const contentType = resp.headers.get('content-type');
-
-	return {
-		status: resp.status,
-		contentType,
-		body: bodyText
-	};
-}
-
-/**
  * Clear auth credentials from the WASM MLS module.
  */
 export async function clearAuth(): Promise<void> {
@@ -2091,21 +1953,9 @@ export async function resetGroup(
 	if (isTauri) {
 		return tauriInvoke('reset_group', { conversationId, reason });
 	}
-	const saved = readBrowserAuth();
-	if (!saved) throw new Error('Not authenticated');
-	const requestJson = JSON.stringify({
-		convoId: conversationId,
-		reason: reason ?? undefined
-	});
-	const prepared = (await prepareSignedRequest(
-		'requestReset',
-		requestJson
-	)) as PreparedGatewayRequest;
-	const resp = await submitPreparedRequest(prepared, saved.did);
-	if (resp.status < 200 || resp.status >= 300) {
-		throw new Error(`Reset group failed: ${resp.status} ${resp.body}`);
-	}
-	return resp.body ? JSON.parse(resp.body) : {};
+	void conversationId;
+	void reason;
+	throw new Error("Group reset isn't needed. Use Verify and re-index in Backup settings instead");
 }
 
 // ---------------------------------------------------------------------------

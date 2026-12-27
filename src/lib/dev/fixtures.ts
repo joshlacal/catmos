@@ -1012,20 +1012,6 @@ export function createDemoWorkerFactory(
 		init: async () => {},
 		setAuth: () => {},
 		clearAuth: () => {},
-		setSignerBridge: async () => {},
-		hasSignerBridge: () => true,
-		prepareUnsignedRequest: (operation: string) => ({
-			operation,
-			method: 'POST',
-			path: `/xrpc/blue.catbird.chat.${operation}`,
-			body: '{}'
-		}),
-		prepareSignedRequest: async (operation: string, requestJson: string) => ({
-			operation,
-			method: 'POST',
-			path: `/xrpc/blue.catbird.chat.${operation}`,
-			body: requestJson
-		}),
 		setContentRootKey: async () => {},
 		clearContentRootKey: async () => {},
 		setup: async () => {},
