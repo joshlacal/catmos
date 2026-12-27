@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PairingPanel from './PairingPanel.svelte';
 	import {
@@ -13,7 +14,8 @@
 		passkeyOffered,
 		approverAvailable = true,
 		onNext,
-		onSignOut
+		onSignOut,
+		onResetAccount
 	}: {
 		did: string;
 		passkeyOffered: boolean;
@@ -21,15 +23,18 @@
 		approverAvailable?: boolean;
 		onNext: () => void;
 		onSignOut?: () => void;
+		onResetAccount?: () => Promise<void> | void;
 	} = $props();
 
-	type Mode = 'choose' | 'code' | 'pair';
+	type Mode = 'choose' | 'code' | 'pair' | 'reset';
 	let mode = $state<Mode>('choose');
-	let busy = $state(false);
+	let busyKind = $state<'' | 'restore' | 'reset'>('');
+	const busy = $derived(busyKind !== '');
 	let error = $state('');
 	let code = $state('');
 	let passkeyRpChecked = $state(false);
 	let hasMatchingRpPasskey = $state(false);
+	let cancelResetBtn = $state<HTMLButtonElement | null>(null);
 
 	$effect(() => {
 		const activeDid = did;
@@ -51,7 +56,7 @@
 	});
 
 	async function run(fn: () => Promise<unknown>) {
-		busy = true;
+		busyKind = 'restore';
 		error = '';
 		try {
 			await fn();
@@ -59,13 +64,32 @@
 		} catch (e) {
 			error = plainBackupMessage(e);
 		} finally {
-			busy = false;
+			busyKind = '';
+		}
+	}
+
+	async function confirmReset() {
+		if (!onResetAccount || busy) return;
+		busyKind = 'reset';
+		error = '';
+		try {
+			await onResetAccount();
+		} catch (e) {
+			error = plainBackupMessage(
+				e,
+				'Could not delete your encrypted backup. Check your connection and try again.'
+			);
+		} finally {
+			busyKind = '';
 		}
 	}
 
 	function goto(next: Mode) {
 		mode = next;
 		error = '';
+		if (next === 'reset') {
+			void tick().then(() => cancelResetBtn?.focus());
+		}
 	}
 </script>
 
@@ -88,8 +112,13 @@
 
 	{#if busy}
 		<div class="wl-progress" role="status" aria-live="polite">
-			<progress class="catmos-progress" aria-label="Restoring"></progress>
-			<span>Restoring your chats…</span>
+			<progress
+				class="catmos-progress"
+				aria-label={busyKind === 'reset' ? 'Deleting account data' : 'Restoring'}
+			></progress>
+			<span>
+				{busyKind === 'reset' ? 'Deleting encrypted account data…' : 'Restoring your chats…'}
+			</span>
 		</div>
 	{/if}
 
@@ -123,20 +152,32 @@
 				<span>Enter recovery code<small>The 40-character code you saved</small></span>
 				<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 			</button>
+			{#if !approverAvailable && onResetAccount}
+				<button
+					type="button"
+					class="wl-choice"
+					disabled={busy}
+					data-testid="restore-start-fresh-btn"
+					onclick={() => goto('reset')}
+				>
+					<Icon name="refresh" size={18} />
+					<span>
+						Start fresh
+						<small>Delete encrypted chat history and backups to set up again</small>
+					</span>
+					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
+				</button>
+			{/if}
 			{#if onSignOut}
-				{#if approverAvailable}
-					<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={onSignOut}>
-						Sign out
-					</button>
-				{:else}
-					<button type="button" class="wl-choice" disabled={busy} onclick={onSignOut}>
-						<Icon name="refresh" size={18} />
-						<span
-							>Start fresh<small>Never set up a backup? Sign out, then sign back in</small></span
-						>
-						<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
-					</button>
-				{/if}
+				<button
+					type="button"
+					class="catmos-btn-ghost"
+					disabled={busy}
+					data-testid="restore-sign-out-btn"
+					onclick={onSignOut}
+				>
+					Sign out
+				</button>
 			{/if}
 		</div>
 	{:else if mode === 'code'}
@@ -168,13 +209,62 @@
 				</button>
 			</div>
 		</form>
+	{:else if mode === 'reset'}
+		<div
+			class="wl-step"
+			role="region"
+			aria-labelledby="restore-reset-title"
+			data-testid="restore-reset-confirm"
+		>
+			<div class="wl-head">
+				<h2 id="restore-reset-title" class="wl-reset-title">
+					Delete encrypted chat data and start fresh?
+				</h2>
+				<p class="wl-lede">
+					This permanently deletes your encrypted chat history, backups, and keys on this device,
+					then signs you out. Your Bluesky account stays intact.
+				</p>
+			</div>
+			<div class="wl-actions">
+				<button
+					type="button"
+					class="catmos-btn-danger"
+					disabled={busy}
+					data-testid="restore-reset-confirm-btn"
+					onclick={confirmReset}
+				>
+					{busyKind === 'reset' ? 'Deleting…' : 'Delete data and start fresh'}
+				</button>
+				<button
+					bind:this={cancelResetBtn}
+					type="button"
+					class="catmos-btn-secondary"
+					disabled={busy}
+					data-testid="restore-reset-cancel-btn"
+					onclick={() => goto('choose')}
+				>
+					Cancel
+				</button>
+			</div>
+		</div>
 	{:else}
 		<PairingPanel {did} onDone={onNext} onCancel={() => goto('choose')} />
 	{/if}
 
 	<div role="status" aria-live="polite">
 		{#if error && mode !== 'pair'}
-			<p class="wl-error"><Icon name="alert-triangle" size={16} /> <span>{error}</span></p>
+			<p class="wl-error" role="alert"><Icon name="alert-triangle" size={16} /> <span>{error}</span></p>
 		{/if}
 	</div>
 </div>
+
+<style>
+	.wl-reset-title {
+		font-family: var(--font-display);
+		font-size: 1.125rem;
+		font-weight: 700;
+		line-height: 1.25;
+		color: var(--text-primary);
+		margin: 0;
+	}
+</style>

@@ -31,8 +31,8 @@
 				Your Bluesky server can't store encrypted backups yet
 			</h1>
 			<p class="wl-lede">
-				Catbird Chat keeps your history in ATProto Spaces on your own server. Yours{hostNote}
-				doesn't support Spaces yet. Once it does, sign in again and you're good to go.
+				Catbird Chat stores your encrypted backup on your Bluesky account's server. Yours{hostNote}
+				doesn't support encrypted backups yet. Once it does, sign in again and you're good to go.
 			</p>
 		</div>
 		<div class="wl-actions">

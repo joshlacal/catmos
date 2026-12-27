@@ -385,15 +385,41 @@
 		}
 	}
 
+	async function handleResetAccount() {
+		if (!user) return;
+		// Preserve `catmos_pending_invite_link` across account reset so the user returns to the same invite flow.
+		const preserved = rawInviteInput;
+		await auth.deleteAccountData(user.did);
+		if (preserved) {
+			try {
+				savePendingInviteLink(preserved);
+			} catch {
+				// Ignore storage error
+			}
+		}
+		ownRequestsLoadedFor = '';
+		pendingRequest = null;
+		alreadyInGroupId = null;
+		forceInlineRestore = false;
+		redeemError = null;
+		redeemErrorCode = null;
+	}
+
 	function handlePasteInvite(event: SubmitEvent) {
 		event.preventDefault();
+		if (!enteredInviteLink.trim()) {
+			enteredInviteError =
+				'Paste a Catbird group invite link (for example, https://catbird.blue/join#...).';
+			return;
+		}
 		try {
 			const decoded = decodeInviteLinkInput(enteredInviteLink);
 			enteredInviteLink = '';
 			enteredInviteError = null;
 			window.location.hash = decoded.fragment;
 		} catch {
-			enteredInviteError = 'Enter a Catbird group invite link.';
+			enteredInviteError =
+				'That does not look like a valid Catbird group invite link. Paste the full link starting with https://catbird.blue/join#.';
 		}
 	}
 
@@ -522,11 +548,15 @@
 						class="wl-input"
 						autocomplete="off"
 						spellcheck="false"
+						placeholder="https://catbird.blue/join#..."
 						bind:value={enteredInviteLink}
 						oninput={() => { enteredInviteError = null; }}
 						aria-invalid={Boolean(enteredInviteError)}
-						aria-describedby={enteredInviteError ? 'group-invite-error' : undefined}
+						aria-describedby={enteredInviteError ? 'group-invite-hint group-invite-error' : 'group-invite-hint'}
 					/>
+					<p class="wl-note" id="group-invite-hint">
+						Paste a link starting with https://catbird.blue/join#
+					</p>
 					{#if enteredInviteError}
 						<p class="wl-error" id="group-invite-error" role="alert">{enteredInviteError}</p>
 					{/if}
@@ -623,6 +653,7 @@
 				approverAvailable={enrollment.approverAvailable ?? true}
 				onNext={handleRestoreCompleted}
 				onSignOut={handleSignOut}
+				onResetAccount={handleResetAccount}
 			/>
 		{:else}
 			<div class="wl-step wl-rise" data-testid="join-preview-card">
@@ -696,6 +727,7 @@
 									autocorrect="off"
 									autocapitalize="none"
 									spellcheck="false"
+									enterkeyhint="go"
 									placeholder="alice.bsky.social"
 									bind:value={identifier}
 									oninput={() => {
@@ -703,9 +735,10 @@
 										if ($auth.error) auth.clearError();
 									}}
 									aria-invalid={loginValidationError ? 'true' : 'false'}
+									aria-describedby={loginValidationError ? 'join-login-handle-error' : undefined}
 								/>
 								{#if loginValidationError}
-									<p class="wl-error" role="alert">
+									<p id="join-login-handle-error" class="wl-error" role="alert">
 										<Icon name="alert-triangle" size={16} />
 										<span>{loginValidationError}</span>
 									</p>
@@ -825,7 +858,7 @@
 
 				<p class="join-e2ee-note">
 					<Icon name="shield-filled" size={13} />
-					<span>End-to-end encrypted with MLS · Preview decrypted locally</span>
+					<span>End-to-end encrypted · Preview decrypted locally</span>
 				</p>
 			</div>
 		{/if}

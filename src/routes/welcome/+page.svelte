@@ -90,6 +90,12 @@
 		}
 	}
 
+	async function resetAccount() {
+		if (!user) return;
+		await auth.deleteAccountData(user.did);
+		await goto('/');
+	}
+
 	async function upgrade() {
 		upgradeBusy = true;
 		blockedError = '';
@@ -195,6 +201,7 @@
 					name={displayName}
 					busy={!classified}
 					onNext={advanceFromHello}
+					onSignOut={signOut}
 				/>
 			{:else if step === 'people'}
 				<StepPeople did={user.did} onNext={advance} />
@@ -216,6 +223,7 @@
 					approverAvailable={enrollment.approverAvailable ?? true}
 					onNext={advance}
 					onSignOut={signOut}
+					onResetAccount={resetAccount}
 				/>
 			{:else}
 				<StepDone onStart={finish} />

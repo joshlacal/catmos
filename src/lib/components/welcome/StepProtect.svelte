@@ -64,8 +64,8 @@
 	<div class="wl-head">
 		<h1 class="wl-title" tabindex="-1" data-step-heading>Never lose a conversation</h1>
 		<p class="wl-lede">
-			Your chats are backed up to your own Bluesky account with ATProto Spaces, end-to-end
-			encrypted. Only your devices can unlock them.
+			Your chats are backed up to your own Bluesky account, end-to-end encrypted. Only your devices
+			can unlock them.
 		</p>
 	</div>
 
