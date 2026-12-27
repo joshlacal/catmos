@@ -15,6 +15,7 @@ actions!(
         OpenSettings,
         ToggleSidebar,
         ToggleUnreadChats,
+        FindInChat,
         ToggleInspector,
         QuitApp,
         CloseWindow,
@@ -37,6 +38,7 @@ pub fn build_key_bindings_for_os(os: DesktopOs) -> Vec<KeyBinding> {
     match os {
         OperatingSystem::Mac => vec![
             KeyBinding::new("cmd-f", Search, None),
+            KeyBinding::new("cmd-alt-f", FindInChat, None),
             KeyBinding::new("cmd-shift-f", ToggleUnreadChats, None),
             KeyBinding::new("cmd-k", OpenCommandPalette, None),
             KeyBinding::new("cmd-n", NewConversation, None),
@@ -50,6 +52,7 @@ pub fn build_key_bindings_for_os(os: DesktopOs) -> Vec<KeyBinding> {
         ],
         _ => vec![
             KeyBinding::new("ctrl-f", Search, None),
+            KeyBinding::new("ctrl-alt-f", FindInChat, None),
             KeyBinding::new("ctrl-shift-f", ToggleUnreadChats, None),
             KeyBinding::new("ctrl-k", OpenCommandPalette, None),
             KeyBinding::new("ctrl-n", NewConversation, None),
@@ -102,6 +105,7 @@ pub fn build_app_menus(os: DesktopOs) -> Vec<Menu> {
 
     let view_menu = Menu::new("View").items([
         MenuItem::action("Find Chats", Search),
+        MenuItem::action("Find in Chat", FindInChat),
         MenuItem::action("Toggle Unread Chats", ToggleUnreadChats),
         MenuItem::separator(),
         MenuItem::action("Toggle Sidebar", ToggleSidebar),
@@ -125,6 +129,10 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
             ShortcutEntry {
                 label: "Find Chats",
                 shortcut: "⌘F",
+            },
+            ShortcutEntry {
+                label: "Find in Chat",
+                shortcut: "⌥⌘F",
             },
             ShortcutEntry {
                 label: "Toggle Unread Chats",
@@ -164,6 +172,10 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
             ShortcutEntry {
                 label: "Find Chats",
                 shortcut: "Ctrl+F",
+            },
+            ShortcutEntry {
+                label: "Find in Chat",
+                shortcut: "Ctrl+Alt+F",
             },
             ShortcutEntry {
                 label: "Toggle Unread Chats",
@@ -312,10 +324,10 @@ mod tests {
 
         let mac_sheet = shortcut_cheatsheet(OperatingSystem::Mac);
         let linux_sheet = shortcut_cheatsheet(OperatingSystem::Linux);
-        for shortcut in ["⌘F", "⇧⌘F", "⌘K"] {
+        for shortcut in ["⌘F", "⌥⌘F", "⇧⌘F", "⌘K"] {
             assert!(mac_sheet.iter().any(|e| e.shortcut == shortcut));
         }
-        for shortcut in ["Ctrl+F", "Ctrl+Shift+F"] {
+        for shortcut in ["Ctrl+F", "Ctrl+Alt+F", "Ctrl+Shift+F"] {
             assert!(linux_sheet.iter().any(|e| e.shortcut == shortcut));
         }
         assert!(linux_sheet.iter().any(|e| e.shortcut == "Ctrl+K"));
