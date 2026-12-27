@@ -1340,6 +1340,7 @@
 {:else}
 	<dialog
 		bind:this={drawerDialog}
+		data-workspace-toggle="i"
 		class="catmos-dialog catmos-dialog--drawer inspector-drawer"
 		aria-label="Conversation details"
 		closedby="any"
