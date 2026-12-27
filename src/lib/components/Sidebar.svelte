@@ -33,7 +33,7 @@
 		onToggleCollapse,
 		onRequestSignOut
 	}: {
-		onSelectConversation?: (convoId: string) => void;
+		onSelectConversation?: (convoId: string, event?: MouseEvent) => void;
 		onOpenNewConversation: () => void;
 		onOpenCommandPalette: () => void;
 		onOpenSettings: (tab?: SettingsTab) => void;
@@ -212,9 +212,9 @@
 		announce('Conversation filters cleared');
 	}
 
-	function handleSelect(convoId: string) {
+	function handleSelect(convoId: string, event?: MouseEvent) {
 		if (onSelectConversation) {
-			onSelectConversation(convoId);
+			onSelectConversation(convoId, event);
 		} else {
 			conversations.select(convoId);
 		}

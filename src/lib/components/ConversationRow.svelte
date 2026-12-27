@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { conversationRowId } from '#lib/conversation-focus.ts';
 	import type { Conversation, ProfileView } from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
@@ -37,7 +38,7 @@
 		draftText?: string;
 		otherProfile?: ProfileView | null;
 		displayName: string;
-		onSelect: (convoId: string) => void;
+		onSelect: (convoId: string, event: MouseEvent) => void;
 		onMarkRead: (convoId: string) => void;
 		onTogglePin: (convoId: string) => void;
 		onToggleMute: (convoId: string) => void;
@@ -124,9 +125,10 @@
 <li class="convo-row" class:selected class:muted class:menu-open={menuOpen} oncontextmenu={handleContextMenu}>
 	<button
 		type="button"
+		id={conversationRowId(conversation.id)}
 		class="convo-main-btn"
 		aria-current={selected ? 'true' : undefined}
-		onclick={() => onSelect(conversation.id)}
+		onclick={(event) => onSelect(conversation.id, event)}
 	>
 		<Avatar
 			src={avatarSrc}
@@ -438,6 +440,11 @@
 		.convo-row.menu-open .convo-more-btn {
 			opacity: 1;
 			pointer-events: auto;
+		}
+
+		/* Keep the keyboard action clear of the timestamp and unread count. */
+		.convo-row:focus-within .convo-main-btn {
+			padding-inline-end: calc(max(1.75rem, var(--touch-min)) + 1rem);
 		}
 
 		.convo-row:hover .convo-time,
