@@ -19,7 +19,7 @@
 		conversation: Conversation;
 		sidebarCollapsed?: boolean;
 		showInspector?: boolean;
-		onBack: () => void;
+		onBack: (event: MouseEvent) => void;
 		onExpandSidebar: () => void;
 		onOpenSearch: () => void;
 		onToggleInspector: () => void;
@@ -85,9 +85,11 @@
 	<div class="chat-header-left">
 		<button
 			type="button"
+			id="conversation-back"
 			class="header-nav-btn mobile-back-btn"
 			onclick={onBack}
 			aria-label="Back to conversations"
+			aria-describedby="conversation-title"
 			title="Back to conversations"
 		>
 			<Icon name="chevron-left" size={20} />
@@ -114,7 +116,7 @@
 		/>
 
 		<div class="chat-header-info">
-			<h1 class="chat-title">{title}</h1>
+			<h1 id="conversation-title" class="chat-title">{title}</h1>
 			<p class="chat-meta">
 				<span class="encryption-status">
 					<Icon name="shield-filled" size={12} class="encryption-shield" />
@@ -319,6 +321,7 @@
 		}
 
 		.mobile-back-btn {
+			outline-offset: 0;
 			display: inline-flex;
 		}
 

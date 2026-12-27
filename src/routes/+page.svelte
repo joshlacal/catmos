@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
+	import { focusConversationPane } from '#lib/conversation-focus.ts';
 	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
 	import AuthScreen from '#lib/components/AuthScreen.svelte';
@@ -202,17 +203,35 @@
 		}
 	}
 
-	function handleSelectConvo(convoId: string) {
+	// Native button activations from a keyboard or assistive technology have
+	// detail 0. Pointer clicks and notification-driven navigation keep their focus.
+	async function restoreConversationFocus(
+		event: MouseEvent | undefined,
+		direction: 'forward' | 'backward',
+		convoId: string | null
+	) {
+		if (event?.detail !== 0 || !convoId) return;
+		await tick();
+		const expectedId = direction === 'forward' ? convoId : null;
+		if ($conversations.selectedId === expectedId) {
+			focusConversationPane(document, direction, convoId);
+		}
+	}
+
+	function handleSelectConvo(convoId: string, event?: MouseEvent) {
 		if ($conversations.selectedId === convoId) return;
 		runMobileNavigationTransition('forward', () => {
 			conversations.select(convoId);
+			void restoreConversationFocus(event, 'forward', convoId);
 		});
 	}
 
-	function handleMobileBack() {
+	function handleMobileBack(event: MouseEvent) {
+		const convoId = $conversations.selectedId;
 		runMobileNavigationTransition('backward', () => {
 			setShowInspector(false);
 			conversations.select(null);
+			void restoreConversationFocus(event, 'backward', convoId);
 		});
 	}
 
