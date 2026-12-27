@@ -8,6 +8,7 @@
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
@@ -77,10 +78,6 @@
 
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let searchSeq = 0;
-
-	const isMac =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
-	const shortcutMod = isMac ? '⌘' : 'Ctrl+';
 
 	function resetPaletteState() {
 		if (debounceTimer) {
@@ -162,7 +159,7 @@
 			id: 'action-new-convo',
 			label: 'New conversation',
 			keywords: 'new chat message group create start',
-			shortcut: `${shortcutMod}N`,
+			shortcut: formatShortcut('N'),
 			icon: 'plus',
 			run: () => onOpenNewConversation()
 		},
@@ -170,7 +167,7 @@
 			id: 'action-settings',
 			label: 'Open settings',
 			keywords: 'settings preferences theme appearance notifications account',
-			shortcut: `${shortcutMod},`,
+			shortcut: formatShortcut(','),
 			icon: 'settings',
 			run: () => onOpenSettings()
 		},
@@ -178,7 +175,7 @@
 			id: 'action-inspector',
 			label: 'Toggle conversation details',
 			keywords: 'inspector info details members security encryption',
-			shortcut: `${shortcutMod}I`,
+			shortcut: formatShortcut('I'),
 			icon: 'info',
 			run: () => onToggleInspector()
 		}

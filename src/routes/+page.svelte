@@ -64,6 +64,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
 		useDialogLightDismiss,
@@ -871,6 +872,7 @@
 								conversationId={currentConversation.id}
 								replyTo={replyingTo}
 								disabled={awaitingWelcome || Boolean(currentQuarantine)}
+								offline={$connection.state === 'offline'}
 								disabledReason={awaitingWelcome
 									? 'You can send messages after encryption setup finishes.'
 									: currentQuarantine
@@ -902,7 +904,7 @@
 								class="catmos-btn-ghost expand-sidebar-btn"
 								onclick={toggleSidebar}
 								aria-label="Show sidebar"
-								title="Show sidebar"
+								title={`Show sidebar (${formatShortcut('B')})`}
 							>
 								<Icon name="sidebar" size={18} />
 								<span>Conversations</span>

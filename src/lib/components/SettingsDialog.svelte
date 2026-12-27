@@ -21,6 +21,7 @@
 		type DensityMode
 	} from '#lib/stores/preferences.ts';
 	import { requestNotificationPermission } from '#lib/notifications.ts';
+	import { formatShortcut, isApplePlatform } from '#lib/utils/shortcuts.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
@@ -112,9 +113,7 @@
 		}
 	});
 
-	const isMac =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
-	const shortcutMod = isMac ? '⌘' : 'Ctrl+';
+	const isMac = isApplePlatform();
 
 	const tabs: ReadonlyArray<{ id: SettingsTab; label: string; icon: IconName }> = [
 		{ id: 'appearance', label: 'Appearance', icon: 'contrast' },
@@ -204,11 +203,11 @@
 	];
 
 	const shortcutsList = $derived([
-		{ keys: `${shortcutMod}K`, label: 'Open quick switcher and search' },
-		{ keys: `${shortcutMod}N`, label: 'Start a new conversation' },
-		{ keys: `${shortcutMod}B`, label: 'Show or hide the sidebar' },
-		{ keys: `${shortcutMod},`, label: 'Open settings' },
-		{ keys: `${shortcutMod}I`, label: 'Toggle conversation details' },
+		{ keys: formatShortcut('K', isMac), label: 'Open quick switcher and search' },
+		{ keys: formatShortcut('N', isMac), label: 'Start a new conversation' },
+		{ keys: formatShortcut('B', isMac), label: 'Show or hide the sidebar' },
+		{ keys: formatShortcut(',', isMac), label: 'Open settings' },
+		{ keys: formatShortcut('I', isMac), label: 'Toggle conversation details' },
 		{
 			keys: isMac ? '⌥↑ / ⌥↓' : 'Alt+Up / Alt+Down',
 			label: 'Move to previous or next conversation'

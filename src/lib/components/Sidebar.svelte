@@ -16,6 +16,7 @@
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import BrandMark from './BrandMark.svelte';
@@ -49,10 +50,6 @@
 	let leaving = $state(false);
 	let leaveError = $state('');
 	let leaveDialogEl: HTMLDialogElement | null = $state(null);
-
-	const isMac =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
-	const shortcutMod = isMac ? '⌘' : 'Ctrl+';
 
 	const PROTECT_DISMISS_KEY = 'catmos.protectReminderDismissed';
 	let protectDismissed = $state(readProtectDismissed());
@@ -303,7 +300,7 @@
 				aria-label="Hide sidebar"
 				aria-controls="sidebar"
 				aria-expanded="true"
-				title={`Hide sidebar (${shortcutMod}B)`}
+				title={`Hide sidebar (${formatShortcut('B')})`}
 			>
 				<Icon name="sidebar" size={18} />
 			</button>
@@ -316,10 +313,19 @@
 		<div class="sidebar-header-actions">
 			<button
 				type="button"
+				class="icon-btn"
+				onclick={onOpenCommandPalette}
+				aria-label="Search conversations and messages"
+				title={`Quick search (${formatShortcut('K')})`}
+			>
+				<Icon name="search" size={17} />
+			</button>
+			<button
+				type="button"
 				class="icon-btn icon-btn--new"
 				onclick={onOpenNewConversation}
 				aria-label="New conversation"
-				title={`New conversation (${shortcutMod}N)`}
+				title={`New conversation (${formatShortcut('N')})`}
 			>
 				<Icon name="plus" size={17} />
 			</button>
@@ -352,16 +358,6 @@
 					aria-label="Clear filter text"
 				>
 					<Icon name="x" size={14} />
-				</button>
-			{:else}
-				<button
-					type="button"
-					class="filter-kbd-btn"
-					onclick={onOpenCommandPalette}
-					aria-label="Search conversations and messages"
-					title={`Quick search (${shortcutMod}K)`}
-				>
-					<kbd>{shortcutMod}K</kbd>
 				</button>
 			{/if}
 		</div>
@@ -574,7 +570,7 @@
 				class="icon-btn"
 				onclick={() => onOpenSettings('appearance')}
 				aria-label="Settings"
-				title={`Settings (${shortcutMod},)`}
+				title={`Settings (${formatShortcut(',')})`}
 			>
 				<Icon name="settings" size={18} />
 			</button>
@@ -842,37 +838,6 @@
 
 	.filter-input::-webkit-search-cancel-button {
 		-webkit-appearance: none;
-	}
-
-	.filter-kbd-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-block-size: max(1.625rem, var(--touch-min));
-		padding-inline: var(--space-2);
-		margin-inline-end: 4px;
-		border-radius: var(--radius-full);
-		color: var(--text-muted);
-		transition:
-			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
-	}
-
-	.filter-kbd-btn:hover {
-		background: var(--bg-hover);
-		color: var(--text-primary);
-	}
-
-	.filter-kbd-btn kbd {
-		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		font-weight: 600;
-		letter-spacing: 0.01em;
-		padding: 1px 6px;
-		border-radius: var(--radius-full);
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
-		color: inherit;
 	}
 
 	.filter-clear-btn {

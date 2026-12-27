@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
-	import type { Message, PreparedImageUpload } from '#lib/wasm.ts';
+	import type { AudioAttachment, Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
@@ -21,7 +21,11 @@
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import ReplyPreview from './ReplyPreview.svelte';
-	import VoiceRecorder, { type RecordedVoicePayload } from './VoiceRecorder.svelte';
+	import VoicePlayer from './VoicePlayer.svelte';
+	import VoiceRecorder, {
+		MAX_VOICE_DURATION_MS,
+		type RecordedVoicePayload
+	} from './VoiceRecorder.svelte';
 
 	const TYPING_IDLE_MS = 3000;
 	const MAX_BLOB_BYTES = 10 * 1024 * 1024;
@@ -33,22 +37,34 @@
 		altText: string;
 	}
 
+	interface PendingVoice {
+		data: Uint8Array;
+		contentType: string;
+		durationMs: number;
+		waveform: number[];
+		previewUrl: string;
+		audio: AudioAttachment;
+	}
+
 	let {
 		conversationId,
 		replyTo = null,
 		disabled = false,
+		offline = false,
 		disabledReason = null,
 		onCancelReply
 	}: {
 		conversationId: string;
 		replyTo?: Message | null;
 		disabled?: boolean;
+		offline?: boolean;
 		disabledReason?: string | null;
 		onCancelReply: () => void;
 	} = $props();
 
 	let text = $state('');
 	let pendingImage = $state<PendingImage | null>(null);
+	let pendingVoice = $state<PendingVoice | null>(null);
 	let isRecordingVoice = $state(false);
 	let sending = $state(false);
 	let uploadError = $state<string | null>(null);
@@ -86,8 +102,16 @@
 	// display as literal JSON on clients expecting a separate reply target.
 	const needsChoice = $derived(Boolean(replyTo && pendingImage));
 	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
+	const offlineHint = $derived(offline && !disabled ? 'composer-offline-hint' : undefined);
+	const inputDescribedBy = $derived(
+		[choiceHint, offlineHint].filter(Boolean).join(' ') || undefined
+	);
+	const sendBlocked = $derived(disabled || offline);
 	const canSend = $derived(
-		!disabled && !sending && !needsChoice && (text.trim().length > 0 || pendingImage !== null)
+		!sendBlocked &&
+			!sending &&
+			!needsChoice &&
+			(text.trim().length > 0 || pendingImage !== null || pendingVoice !== null)
 	);
 
 	// Strictly local mention candidates from the active encrypted group roster (zero network calls)
@@ -174,15 +198,29 @@
 		}
 	}
 
+	function clearPendingVoice() {
+		if (pendingVoice) {
+			revokeTrackedObjectUrl(pendingVoice.previewUrl);
+			pendingVoice = null;
+		}
+	}
+
 	function resetComposerSession() {
 		composerSession = Symbol();
 		sending = false;
 		isRecordingVoice = false;
 		clearPendingImage();
+		clearPendingVoice();
 	}
 
 	function removePhoto() {
 		clearPendingImage();
+		inputEl?.focus();
+	}
+
+	function removeVoice() {
+		clearPendingVoice();
+		announce('Voice recording discarded');
 		inputEl?.focus();
 	}
 
@@ -293,6 +331,16 @@
 		}
 	});
 
+	// Stop typing notifications and active drag state if connection goes offline
+	$effect(() => {
+		if (offline) {
+			isDragOver = false;
+			dragCounter = 0;
+			clearIdleTimer();
+			emitTyping(conversationId, false);
+		}
+	});
+
 	// Focus composer input when entering reply mode
 	$effect(() => {
 		const nextReplyId = replyTo?.id ?? null;
@@ -350,7 +398,7 @@
 		isInputFocused = true;
 		dismissedMentionStart = null;
 		syncCursorState();
-		if (!disabled && conversationId) {
+		if (!sendBlocked && conversationId) {
 			void api.warmSendServiceAuth(conversationId);
 		}
 	}
@@ -375,6 +423,7 @@
 		if (conversationId) {
 			drafts.setDraft(conversationId, text);
 		}
+		if (offline) return;
 		if (!text.trim()) {
 			clearIdleTimer();
 			emitTyping(conversationId, false);
@@ -427,7 +476,7 @@
 		if (event.key === 'Enter' && !event.shiftKey) {
 			event.preventDefault();
 			if (event.isComposing || event.keyCode === 229) return;
-			if (!disabled) {
+			if (!sendBlocked) {
 				formEl?.requestSubmit();
 			}
 		}
@@ -548,13 +597,14 @@
 	}
 
 	function stageImageFile(file: File) {
-		if (disabled) return;
+		if (sendBlocked) return;
 		if (!file.type.startsWith('image/')) {
 			uploadError = 'Please choose an image file.';
 			return;
 		}
 		uploadError = null;
 		clearPendingImage();
+		clearPendingVoice();
 		const previewUrl = createTrackedObjectUrl(file);
 		pendingImage = {
 			file,
@@ -571,12 +621,12 @@
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0];
 		input.value = '';
-		if (disabled || !file) return;
+		if (sendBlocked || !file) return;
 		stageImageFile(file);
 	}
 
 	function handlePaste(event: ClipboardEvent) {
-		if (disabled) return;
+		if (sendBlocked) return;
 		const dt = event.clipboardData;
 		if (!dt) return;
 
@@ -615,7 +665,7 @@
 	}
 
 	function handleDragEnter(event: DragEvent) {
-		if (disabled) return;
+		if (sendBlocked) return;
 		event.preventDefault();
 		dragCounter += 1;
 		if (hasImageTransfer(event.dataTransfer)) {
@@ -624,7 +674,7 @@
 	}
 
 	function handleDragLeave(event: DragEvent) {
-		if (disabled) return;
+		if (sendBlocked) return;
 		event.preventDefault();
 		dragCounter -= 1;
 		if (dragCounter <= 0) {
@@ -634,7 +684,7 @@
 	}
 
 	function handleDragOver(event: DragEvent) {
-		if (disabled) return;
+		if (sendBlocked) return;
 		event.preventDefault();
 		if (event.dataTransfer) {
 			event.dataTransfer.dropEffect = 'copy';
@@ -645,7 +695,7 @@
 		event.preventDefault();
 		dragCounter = 0;
 		isDragOver = false;
-		if (disabled || !event.dataTransfer) return;
+		if (sendBlocked || !event.dataTransfer) return;
 
 		const file = Array.from(event.dataTransfer.files).find(
 			(candidate) =>
@@ -675,7 +725,7 @@
 			const attempt = Symbol();
 			const current = () =>
 				imageAttempt === attempt &&
-				!disabled &&
+				!sendBlocked &&
 				conversationId === room &&
 				$auth.user?.did === account;
 			imageAttempt = attempt;
@@ -723,6 +773,13 @@
 			return;
 		}
 
+		if (pendingVoice && !trimmed) {
+			await sendPendingVoice();
+			return;
+		}
+
+		if (!trimmed) return;
+
 		let payload = trimmed;
 		if (replyTo) {
 			const replyPreview =
@@ -768,27 +825,57 @@
 	}
 
 	function handleStartVoice() {
-		if (disabled || sending) return;
+		if (sendBlocked || sending || pendingVoice) return;
 		uploadError = null;
 		clearPendingImage();
 		isRecordingVoice = true;
 	}
 
-	async function handleVoiceRecorded(payload: RecordedVoicePayload) {
+	function handleVoiceRecorded(payload: RecordedVoicePayload) {
 		if (!isRecordingVoice || disabled) return;
 		isRecordingVoice = false;
+		uploadError = null;
+		clearPendingVoice();
+		const blob = new Blob([payload.data as BlobPart], { type: payload.contentType });
+		const previewUrl = createTrackedObjectUrl(blob);
+		const audio: AudioAttachment = {
+			blobId: previewUrl,
+			key: new Uint8Array(),
+			iv: new Uint8Array(),
+			sha256: '',
+			contentType: payload.contentType,
+			size: payload.data.byteLength,
+			durationMs: payload.durationMs,
+			waveform: payload.waveform
+		};
+		pendingVoice = {
+			...payload,
+			previewUrl,
+			audio
+		};
+		announce('Voice message ready to review. Play, discard, or send.');
+	}
+
+	async function sendPendingVoice() {
+		const staged = pendingVoice;
+		if (!staged || sendBlocked || sending) return;
 		const session = composerSession;
+		const room = conversationId;
 		sending = true;
 		uploadError = null;
 		try {
 			await messages.sendVoice(
-				conversationId,
-				payload.data,
-				payload.durationMs,
-				payload.waveform,
-				payload.contentType
+				room,
+				staged.data,
+				staged.durationMs,
+				staged.waveform,
+				staged.contentType
 			);
-			if (session === composerSession) announce('Voice message sent');
+			if (session === composerSession) {
+				clearPendingVoice();
+				announce('Voice message sent');
+				inputEl?.focus();
+			}
 		} catch (err) {
 			if (session !== composerSession) return;
 			const msg = err instanceof Error ? err.message : 'Could not send voice message.';
@@ -827,7 +914,7 @@
 	role="region"
 	aria-label="Message composer"
 >
-	{#if isDragOver && !disabled}
+	{#if isDragOver && !sendBlocked}
 		<div class="drop-zone-overlay" aria-hidden="true">
 			<Icon name="paperclip" size={20} />
 			<span>Drop image to attach</span>
@@ -884,6 +971,7 @@
 		{#if isRecordingVoice && !disabled}
 			<VoiceRecorder
 				autoStart={true}
+				maxDurationMs={MAX_VOICE_DURATION_MS}
 				onRecorded={handleVoiceRecorded}
 				onCancel={() => {
 					isRecordingVoice = false;
@@ -891,9 +979,49 @@
 				onError={handleVoiceError}
 			/>
 		{:else}
-			<div class="composer-dock" class:has-top-strip={Boolean(replyTo || pendingImage)}>
+			<div
+				class="composer-dock"
+				class:has-top-strip={Boolean(replyTo || pendingImage || pendingVoice || (offline && !disabled))}
+			>
+				{#if offline && !disabled}
+					<div id="composer-offline-hint" class="offline-strip" role="status">
+						<Icon name="wifi-off" size={14} />
+						<span>Offline. Your draft is saved locally and sending will resume when you reconnect.</span>
+					</div>
+				{/if}
+
 				{#if replyTo}
 					<ReplyPreview message={replyTo} onCancel={needsChoice ? undefined : removeReply} />
+				{/if}
+
+				{#if pendingVoice}
+					<div class="pending-voice" role="region" aria-label="Staged voice message preview">
+						<div class="pending-voice-player">
+							<VoicePlayer audio={pendingVoice.audio} isOwnMessage={false} />
+						</div>
+						<div class="pending-voice-actions">
+							<button
+								type="button"
+								class="pending-remove-btn"
+								onclick={removeVoice}
+								disabled={sending}
+								aria-label="Discard voice message"
+								title="Discard voice message"
+							>
+								<Icon name="trash" size={16} />
+							</button>
+							<button
+								type="button"
+								class="composer-btn send-btn pending-voice-send-btn"
+								onclick={sendPendingVoice}
+								disabled={sendBlocked || sending}
+								aria-label="Send voice message"
+								title={offline ? 'Sending is paused while offline' : 'Send voice message'}
+							>
+								<Icon name="send" size={16} />
+							</button>
+						</div>
+					</div>
 				{/if}
 
 				{#if pendingImage}
@@ -954,7 +1082,7 @@
 						tabindex="-1"
 						aria-hidden="true"
 						onchange={handleFileChange}
-						disabled={disabled || sending}
+						disabled={sendBlocked || sending || Boolean(pendingVoice)}
 					/>
 
 					<button
@@ -962,8 +1090,8 @@
 						class="composer-btn icon-action"
 						onclick={() => fileInputEl?.click()}
 						aria-label="Attach image"
-						title="Attach image"
-						disabled={disabled || sending}
+						title={offline ? 'Attaching images is unavailable while offline' : 'Attach image'}
+						disabled={sendBlocked || sending || Boolean(pendingVoice)}
 					>
 						<Icon name="paperclip" size={18} />
 					</button>
@@ -973,8 +1101,8 @@
 						class="composer-btn icon-action"
 						onclick={handleStartVoice}
 						aria-label="Record voice message"
-						title="Record voice message"
-						disabled={disabled || sending || Boolean(pendingImage)}
+						title={offline ? 'Voice recording is unavailable while offline' : 'Record voice message'}
+						disabled={sendBlocked || sending || Boolean(pendingImage) || Boolean(pendingVoice)}
 					>
 						<Icon name="mic" size={18} />
 					</button>
@@ -994,13 +1122,15 @@
 						onpaste={handlePaste}
 						placeholder={disabled
 							? (disabledReason ?? 'Sending is disabled in this conversation.')
-							: pendingImage
-								? 'Add a caption (optional)...'
-								: 'Message...'}
+							: offline
+								? 'Write a draft (saved locally)...'
+								: pendingImage
+									? 'Add a caption (optional)...'
+									: 'Message...'}
 						rows="1"
 						disabled={disabled}
 						aria-disabled={disabled}
-						aria-describedby={choiceHint}
+						aria-describedby={inputDescribedBy}
 						role="combobox"
 						aria-autocomplete="list"
 						aria-haspopup="listbox"
@@ -1014,8 +1144,8 @@
 						class="composer-btn send-btn"
 						disabled={!canSend}
 						aria-label="Send message"
-						aria-describedby={choiceHint}
-						title="Send message"
+						aria-describedby={inputDescribedBy}
+						title={offline ? 'Sending is paused while offline' : 'Send message'}
 					>
 						<Icon name="send" size={17} />
 					</button>
@@ -1254,6 +1384,47 @@
 	.pending-remove-btn:hover:not(:disabled) {
 		background: var(--bg-hover);
 		color: var(--text-primary);
+	}
+
+	.offline-strip {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding-block: var(--space-2);
+		padding-inline: var(--space-3);
+		background: var(--warning-bg);
+		color: var(--warning-text);
+		border-block-end: 1px solid var(--border);
+		font-size: var(--text-xs);
+		font-weight: 500;
+		line-height: 1.35;
+	}
+
+	.pending-voice {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding-block: var(--space-2);
+		padding-inline: var(--space-3);
+		background: color-mix(in oklab, var(--bg-surface) 60%, transparent);
+		border-block-end: 1px solid var(--border);
+	}
+
+	.pending-voice-player {
+		flex: 1;
+		min-inline-size: 0;
+	}
+
+	.pending-voice-actions {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1);
+		flex-shrink: 0;
+	}
+
+	.pending-voice-send-btn {
+		min-inline-size: max(2rem, var(--touch-min));
+		min-block-size: max(2rem, var(--touch-min));
 	}
 
 	.composer-error {

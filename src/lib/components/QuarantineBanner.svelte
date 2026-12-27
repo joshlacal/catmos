@@ -5,8 +5,12 @@
 	 * unverified commits or framing failures.
 	 */
 	import { confirmManualReset, type QuarantineState } from '#lib/wasm.ts';
-	import { quarantineReasonCopy } from '#lib/stores/quarantine.ts';
-	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import {
+		buildQuarantineDiagnosticsText,
+		quarantineReasonCopy,
+		resolveQuarantineParticipants
+	} from '#lib/stores/quarantine.ts';
+	import { profiles } from '#lib/stores/profiles.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import {
 		closeWithReset,
@@ -59,6 +63,28 @@
 		return `${sidebar}, ${clock}`;
 	});
 
+	const affectedParticipants = $derived(
+		quarantineState
+			? resolveQuarantineParticipants($profiles.cache, quarantineState.suspectedDids)
+			: []
+	);
+
+	async function copyDiagnostics() {
+		if (!quarantineState) return;
+		const text = buildQuarantineDiagnosticsText(conversationId, quarantineState);
+		try {
+			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+				await navigator.clipboard.writeText(text);
+				showToast({ message: 'Diagnostics copied.', tone: 'success' });
+				announce('Diagnostics copied to clipboard');
+				return;
+			}
+			throw new Error('Clipboard unavailable');
+		} catch {
+			showToast({ message: 'Could not copy diagnostics.', tone: 'error' });
+		}
+	}
+
 	function openResetDialog() {
 		resetError = null;
 		if (resetDialog && !resetDialog.open) {
@@ -91,7 +117,7 @@
 			closeWithReset(resetDialog, 'confirmed');
 			onResetComplete?.();
 			showToast({
-				message: 'Conversation encryption reset requested.',
+				message: 'Conversation reset requested.',
 				tone: 'success'
 			});
 		} catch (err) {
@@ -113,7 +139,8 @@
 			<div class="banner-copy">
 				<p class="banner-title">Conversation paused</p>
 				<p class="banner-subtitle">
-					A participant's device sent messages that could not be verified.
+					Some messages could not be verified, so messaging is paused to protect this chat.
+					Resetting starts a fresh secure session while keeping your message history.
 				</p>
 			</div>
 			<button
@@ -129,37 +156,68 @@
 		<details class="banner-details">
 			<summary class="details-summary">
 				<Icon name="chevron-right" size={14} class="details-chevron" />
-				<span>Technical details</span>
+				<span>What happened</span>
 			</summary>
 			<div class="details-body">
 				<p class="reason-copy">{quarantineReasonCopy(quarantineState.reasonTag)}</p>
 				<dl class="details-grid">
-					<dt>Reason code</dt>
-					<dd><code class="mono">{quarantineState.reasonTag}</code></dd>
 					{#if pausedSinceLabel}
 						<dt>Paused since</dt>
 						<dd class="tabular-nums">{pausedSinceLabel}</dd>
 					{/if}
-					<dt>Suspected devices</dt>
+					<dt>Affected participants</dt>
 					<dd>
-						{#if quarantineState.suspectedDids.length === 0}
+						{#if affectedParticipants.length === 0}
 							<span class="details-muted">
-								None identified. Likely a framing failure burst.
+								No specific participant identified. This is usually caused by a temporary connection or app issue.
 							</span>
 						{:else}
 							<ul class="suspected-list" role="list">
-								{#each quarantineState.suspectedDids as did (did)}
+								{#each affectedParticipants as participant (participant.key)}
 									<li class="suspected-item">
-										<span class="suspected-name">
-											{resolveProfileName($profiles.cache, did)}
-										</span>
-										<code class="mono">{did}</code>
+										<span class="suspected-name">{participant.name}</span>
+										{#if participant.handle}
+											<span class="suspected-handle">{participant.handle}</span>
+										{/if}
 									</li>
 								{/each}
 							</ul>
 						{/if}
 					</dd>
 				</dl>
+
+				<details class="diagnostics-details">
+					<summary class="diagnostics-summary">
+						<Icon name="chevron-right" size={13} class="details-chevron" />
+						<span>Advanced diagnostics</span>
+					</summary>
+					<div class="diagnostics-body">
+						<dl class="details-grid">
+							<dt>Diagnostic tag</dt>
+							<dd><code class="mono">{quarantineState.reasonTag}</code></dd>
+							<dt>Device IDs</dt>
+							<dd>
+								{#if quarantineState.suspectedDids.length === 0}
+									<span class="details-muted">None recorded</span>
+								{:else}
+									<ul class="suspected-list" role="list">
+										{#each quarantineState.suspectedDids as did (did)}
+											<li><code class="mono">{did}</code></li>
+										{/each}
+									</ul>
+								{/if}
+							</dd>
+						</dl>
+						<button
+							type="button"
+							class="copy-diagnostics-btn"
+							onclick={copyDiagnostics}
+						>
+							<Icon name="copy" size={14} />
+							<span>Copy diagnostics</span>
+						</button>
+					</div>
+				</details>
 			</div>
 		</details>
 	</section>
@@ -176,14 +234,14 @@
 	<div class="dialog-inner">
 		<h1 id="quarantine-reset-title" class="dialog-title">Reset this conversation?</h1>
 		<p class="dialog-description">
-			Resetting creates a new encrypted epoch for all current members so messaging can resume.
-			Previous messages remain in your local history.
+			Resetting starts a fresh secure session for everyone in this chat so messaging can resume.
+			Your previous messages stay in your local history.
 		</p>
 
 		{#if resetting}
 			<div class="dialog-busy">
 				<progress class="catmos-progress" aria-label="Resetting conversation"></progress>
-				<span>Resetting encryption session...</span>
+				<span>Resetting conversation...</span>
 			</div>
 		{/if}
 
@@ -379,6 +437,72 @@
 	.suspected-name {
 		font-weight: 600;
 		color: var(--text-primary);
+	}
+
+	.suspected-handle {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+	}
+
+	.diagnostics-details {
+		margin-block-start: var(--space-1);
+		padding-block-start: var(--space-2);
+		border-block-start: 1px dashed var(--border);
+	}
+
+	.diagnostics-summary {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		min-block-size: max(1.75rem, var(--touch-min));
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-secondary);
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.diagnostics-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.diagnostics-summary :global(.details-chevron) {
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.diagnostics-details[open] > .diagnostics-summary :global(.details-chevron) {
+		transform: rotate(90deg);
+	}
+
+	.diagnostics-summary:hover {
+		color: var(--text-primary);
+		text-decoration: underline;
+	}
+
+	.diagnostics-body {
+		margin-block-start: var(--space-2);
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
+	}
+
+	.copy-diagnostics-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		min-block-size: max(2rem, var(--touch-min));
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-strong);
+		background: var(--bg-surface);
+		color: var(--text-primary);
+		font-size: var(--text-xs);
+		font-weight: 600;
+	}
+
+	.copy-diagnostics-btn:hover {
+		background: var(--bg-hover);
 	}
 
 	.mono {
