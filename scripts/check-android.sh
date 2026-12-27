@@ -3,17 +3,36 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
-if [[ ! -d "$SDK_ROOT" ]]; then
-	echo "Android SDK not found at: $SDK_ROOT" >&2
+SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+if [[ -z "$SDK_ROOT" ]]; then
+	if [[ "$(uname -s)" == "Darwin" ]]; then
+		candidates=("$HOME/Library/Android/sdk")
+	else
+		candidates=(
+			"/usr/local/lib/android/sdk"
+			"$HOME/Android/Sdk"
+			"/opt/android-sdk"
+		)
+	fi
+	for candidate in "${candidates[@]}"; do
+		if [[ -d "$candidate" ]]; then
+			SDK_ROOT="$candidate"
+			break
+		fi
+	done
+fi
+
+if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+	echo "Android SDK not found${SDK_ROOT:+ at: $SDK_ROOT}" >&2
 	echo "Set ANDROID_SDK_ROOT or ANDROID_HOME to your SDK path." >&2
 	exit 1
 fi
 
-NDK_DIR="${ANDROID_NDK_HOME:-${NDK_HOME:-}}"
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-${NDK_HOME:-}}}}"
 if [[ -z "$NDK_DIR" ]]; then
 	if [[ -d "$SDK_ROOT/ndk" ]]; then
-		NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+		NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V 2>/dev/null || find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort)"
+		NDK_DIR="$(printf '%s\n' "$NDK_DIR" | tail -n 1)"
 	fi
 fi
 

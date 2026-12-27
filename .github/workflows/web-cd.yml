@@ -1,0 +1,319 @@
+name: Web CD
+
+# Builds the qualified SvelteKit + WASM web bundle against the sibling commits
+# pinned in scripts/qualified-inputs.json, generates build/deploy-provenance.json,
+# deploys pull requests to a Cloudflare Pages preview branch (`preview` environment),
+# and deploys `main` to Cloudflare Pages production (`production` environment)
+# with GitHub build provenance attestation.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-cd-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  PKL_VERSION: '0.33.2'
+  PKL_LINUX_AMD64_SHA256: 'bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce'
+  WASM_PACK_VERSION: '0.14.0'
+
+jobs:
+  build-web:
+    name: Build and verify web bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      catmos_head: ${{ steps.provenance.outputs.catmos_head }}
+      mls_web_rev: ${{ steps.provenance.outputs.mls_web_rev }}
+      wasm_sha256: ${{ steps.provenance.outputs.wasm_sha256 }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install checksum-pinned pkl
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/pkl" \
+            "https://github.com/apple/pkl/releases/download/${PKL_VERSION}/pkl-linux-amd64"
+          echo "${PKL_LINUX_AMD64_SHA256}  $RUNNER_TEMP/pkl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/pkl"
+          mkdir -p "$RUNNER_TEMP/pkl-bin"
+          mv "$RUNNER_TEMP/pkl" "$RUNNER_TEMP/pkl-bin/pkl"
+          echo "$RUNNER_TEMP/pkl-bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add llvm-tools
+
+      - id: wasm-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: catbird-mls-web/pkg
+          key: catmos-web-cd-wasm-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls-web
+          shared-key: catmos-web-cd-wasm
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        name: Build catbird-mls-web WASM package
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          cargo install --locked --version "${WASM_PACK_VERSION}" wasm-pack
+          bash build.sh
+
+      - name: Verify qualified inputs and WASM artifacts
+        working-directory: catmos
+        run: python3 scripts/verify-qualified-inputs.py
+
+      - name: Install npm dependencies
+        working-directory: catmos
+        run: npm ci
+
+      - name: Build production SvelteKit bundle
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          NODE_ENV: production
+        run: npm run build
+
+      - id: provenance
+        name: Generate deploy-provenance.json
+        run: |
+          set -euo pipefail
+          CATMOS_HEAD="$(git -C catmos rev-parse HEAD)"
+          MLS_WEB_REV="$(git -C catbird-mls-web rev-parse HEAD)"
+          WASM_SHA256="$(sha256sum catbird-mls-web/pkg/catbird_mls_web_bg.wasm | awk '{print $1}')"
+          WASM_JS_SHA256="$(sha256sum catbird-mls-web/pkg/catbird_mls_web.js | awk '{print $1}')"
+
+          python3 - catmos/build/deploy-provenance.json catmos/scripts/qualified-inputs.json \
+            "$CATMOS_HEAD" "$MLS_WEB_REV" "$WASM_SHA256" "$WASM_JS_SHA256" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          out_path, pins_path, catmos_head, mls_web_rev, wasm_sha256, wasm_js_sha256 = sys.argv[1:]
+          sources = json.loads(Path(pins_path).read_text()).get("sources", {})
+          Path(out_path).write_text(
+              json.dumps(
+                  {
+                      "catmosHead": catmos_head,
+                      "catbirdMlsWebRev": mls_web_rev,
+                      "catbirdMlsRev": sources.get("catbird-mls"),
+                      "labyrinthRev": sources.get("labyrinth"),
+                      "petrelRev": sources.get("Petrel"),
+                      "petrelCatbirdRev": sources.get("PetrelCatbird"),
+                      "catbirdAtprotoRev": sources.get("catbird-atproto"),
+                      "wasmBgSha256": wasm_sha256,
+                      "wasmJsSha256": wasm_js_sha256,
+                  },
+                  indent=2,
+              )
+              + "\n"
+          )
+          PY
+
+          echo "catmos_head=${CATMOS_HEAD}" >> "$GITHUB_OUTPUT"
+          echo "mls_web_rev=${MLS_WEB_REV}" >> "$GITHUB_OUTPUT"
+          echo "wasm_sha256=${WASM_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload built web bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: catmos-web-build
+          path: catmos/build
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy-preview:
+    name: Deploy PR preview to Cloudflare Pages
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: build-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    environment:
+      name: preview
+      url: ${{ steps.deploy.outputs.deployment-url }}
+    steps:
+      - name: Download built web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: catmos-web-build
+          path: build
+
+      - name: Verify deploy-provenance.json
+        run: test -s build/deploy-provenance.json && jq -e '.catmosHead and .wasmBgSha256' build/deploy-provenance.json > /dev/null
+
+      - id: deploy
+        name: Deploy preview to Cloudflare Pages
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: >-
+            pages deploy build
+            --project-name=catmos
+            --branch=pr-${{ github.event.pull_request.number }}
+            --commit-hash=${{ needs.build-web.outputs.catmos_head }}
+            --commit-message="catmos=${{ needs.build-web.outputs.catmos_head }} catbird-mls-web=${{ needs.build-web.outputs.mls_web_rev }} wasm_sha256=${{ needs.build-web.outputs.wasm_sha256 }}"
+
+      - name: Comment preview URL on pull request
+        if: steps.deploy.outputs.deployment-url != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
+          CATMOS_HEAD: ${{ needs.build-web.outputs.catmos_head }}
+          WASM_SHA256: ${{ needs.build-web.outputs.wasm_sha256 }}
+        with:
+          script: |
+            const marker = '<!-- catmos-web-preview -->';
+            const body = [
+              marker,
+              '### Cloudflare Pages Preview',
+              '',
+              `- **Preview URL:** ${process.env.PREVIEW_URL}`,
+              `- **Commit:** \`${process.env.CATMOS_HEAD}\``,
+              `- **WASM SHA-256:** \`${process.env.WASM_SHA256}\``,
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+  deploy-production:
+    name: Attest and deploy production to Cloudflare Pages
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: build-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.deployment-url }}
+    steps:
+      - name: Download built web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: catmos-web-build
+          path: build
+
+      - name: Verify deploy-provenance.json and package release archive
+        run: |
+          set -euo pipefail
+          test -s build/deploy-provenance.json
+          jq -e '.catmosHead and .catbirdMlsWebRev and .wasmBgSha256 and .wasmJsSha256' build/deploy-provenance.json > /dev/null
+          tar -czf "catmos-web-${{ needs.build-web.outputs.catmos_head }}.tar.gz" -C build .
+          sha256sum "catmos-web-${{ needs.build-web.outputs.catmos_head }}.tar.gz" > SHA256SUMS.txt
+
+      - name: Attest web bundle build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            catmos-web-${{ needs.build-web.outputs.catmos_head }}.tar.gz
+            build/deploy-provenance.json
+
+      - id: deploy
+        name: Deploy production to Cloudflare Pages
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: >-
+            pages deploy build
+            --project-name=catmos
+            --branch=main
+            --commit-hash=${{ needs.build-web.outputs.catmos_head }}
+            --commit-message="catmos=${{ needs.build-web.outputs.catmos_head }} catbird-mls-web=${{ needs.build-web.outputs.mls_web_rev }} wasm_sha256=${{ needs.build-web.outputs.wasm_sha256 }}"
