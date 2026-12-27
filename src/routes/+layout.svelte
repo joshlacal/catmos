@@ -25,6 +25,7 @@
 		ui
 	} from '#lib/stores/ui.ts';
 	import { focusSkipLinkTarget } from '#lib/skip-link.ts';
+	import { describeChatError } from '#lib/chat-errors.ts';
 	import * as api from '#lib/wasm.ts';
 	import { isTauri } from '#lib/wasm.ts';
 
@@ -32,6 +33,7 @@
 
 	let tabLockStatus = $state<TabLockStatus>('acquiring');
 	let initError = $state<string | null>(null);
+	let retryingInit = $state(false);
 	let resettingStorage = $state(false);
 	let resetError = $state<string | null>(null);
 
@@ -161,21 +163,24 @@
 	}
 
 	async function handleResetStorage() {
-		if (resettingStorage) return;
+		if (resettingStorage || retryingInit) return;
 		resettingStorage = true;
 		resetError = null;
 		try {
 			await auth.logout();
 			window.location.reload();
 		} catch (err) {
-			resetError = err instanceof Error ? err.message : String(err);
+			console.error('[catmos] local storage reset failed:', err);
+			resetError = describeChatError(err, 'Could not reset local storage.').message;
 			resettingStorage = false;
 		}
 	}
 
-	async function bootstrapTabSession() {
-		if (tabSessionBootstrapped) return;
+	async function bootstrapTabSession(force = false) {
+		if (tabSessionBootstrapped && !force) return;
 		tabSessionBootstrapped = true;
+		initError = null;
+		resetError = null;
 
 		try {
 			// The encrypted client is opened exactly once, by `ensureChatEnrolled`, which the auth
@@ -183,7 +188,17 @@
 			await auth.tryRestore();
 		} catch (err) {
 			console.error('[catmos] session bootstrap failed:', err);
-			initError = err instanceof Error ? err.message : String(err);
+			initError = describeChatError(err, 'Catbird Chat could not finish starting. Try again.').message;
+		}
+	}
+
+	async function handleRetryInit() {
+		if (retryingInit || resettingStorage) return;
+		retryingInit = true;
+		try {
+			await bootstrapTabSession(true);
+		} finally {
+			retryingInit = false;
 		}
 	}
 
@@ -230,7 +245,10 @@
 					demoActive = true;
 					document.documentElement.dataset.catmosDemo = 'true';
 					if (demo.overrideInitError) {
-						initError = demo.overrideInitError;
+						initError = describeChatError(
+							demo.overrideInitError,
+							'Catbird Chat could not finish starting. Try again.'
+						).message;
 						tabLockStatus = 'granted';
 						return;
 					}
@@ -306,26 +324,42 @@
 			<span class="status-icon squircle" aria-hidden="true">
 				<Icon name="shield-alert" size={26} />
 			</span>
-			<h1 id="init-error-heading" class="status-heading">Storage initialization failed</h1>
+			<h1 id="init-error-heading" class="status-heading">Could not start Catbird Chat</h1>
 			<p class="status-message">{initError}</p>
 
 			{#if resetError}
 				<p class="reset-error" role="alert">{resetError}</p>
 			{/if}
 
-			<button
-				type="button"
-				class="catmos-btn-danger reset-btn"
-				disabled={resettingStorage}
-				onclick={handleResetStorage}
-			>
-				{#if resettingStorage}
-					<progress class="catmos-progress btn-progress" aria-label="Resetting local storage"></progress>
-					<span>Resetting local storage...</span>
-				{:else}
-					<span>Reset local storage and reload</span>
-				{/if}
-			</button>
+			<div class="status-actions">
+				<button
+					type="button"
+					class="catmos-btn-primary retry-btn"
+					disabled={retryingInit || resettingStorage}
+					onclick={handleRetryInit}
+				>
+					{#if retryingInit}
+						<progress class="catmos-progress btn-progress" aria-label="Retrying startup"></progress>
+						<span>Retrying...</span>
+					{:else}
+						<span>Retry</span>
+					{/if}
+				</button>
+
+				<button
+					type="button"
+					class="catmos-btn-danger reset-btn"
+					disabled={retryingInit || resettingStorage}
+					onclick={handleResetStorage}
+				>
+					{#if resettingStorage}
+						<progress class="catmos-progress btn-progress" aria-label="Resetting local storage"></progress>
+						<span>Resetting local storage...</span>
+					{:else}
+						<span>Reset local storage and reload</span>
+					{/if}
+				</button>
+			</div>
 		</section>
 	</main>
 {:else if tabLockStatus === 'blocked'}
@@ -413,8 +447,16 @@
 		word-break: break-word;
 	}
 
-	.reset-btn {
+	.status-actions {
 		margin-block-start: var(--space-2);
+		inline-size: 100%;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.retry-btn,
+	.reset-btn {
 		inline-size: 100%;
 		min-block-size: 2.75rem;
 	}

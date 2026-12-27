@@ -43,6 +43,8 @@ export interface Message {
 	content: string;
 	timestamp: string;
 	status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+	/** Plain-language failure reason shown next to Retry / Remove when `status === 'failed'`. */
+	errorReason?: string;
 	isOwn?: boolean;
 	messageType?: 'text' | 'image' | 'voice' | 'event' | 'reaction' | 'control';
 	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */

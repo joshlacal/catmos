@@ -30,6 +30,7 @@
 		isSameAccountDid,
 		stripDidFragment
 	} from '#lib/did.ts';
+	import { describeChatError } from '#lib/chat-errors.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import {
@@ -308,8 +309,9 @@
 			}
 		} catch (err) {
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+			console.warn('[catmos] Failed to load group members:', err);
 			members = [];
-			membersError = err instanceof Error ? err.message : 'Could not load group members.';
+			membersError = describeChatError(err, 'Could not load group members.').message;
 		} finally {
 			if (seq === loadMembersSeq) {
 				membersLoading = false;
@@ -419,8 +421,8 @@
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			metadataError = message || 'Could not update group details.';
+			console.warn('[catmos] Failed to update group details:', err);
+			metadataError = describeChatError(err, 'Could not update group details.').message;
 			announce(metadataError, 'assertive');
 		} finally {
 			savingMetadata = false;
@@ -676,8 +678,8 @@
 				});
 			}
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Action could not be completed.';
+			console.warn('[catmos] Inspector action failed:', err);
+			const resolvedMessage = describeChatError(err, 'Action could not be completed.').message;
 			confirmError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');
@@ -730,8 +732,8 @@
 			closeWithReset(reportDialog, 'confirmed');
 			showToast({ message: `Reported ${target.name} as spam.`, tone: 'success' });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			reportError = message || 'Could not submit spam report.';
+			console.warn('[catmos] Spam report failed:', err);
+			reportError = describeChatError(err, 'Could not submit spam report.').message;
 			announce(reportError, 'assertive');
 		} finally {
 			reportBusy = false;
@@ -794,8 +796,8 @@
 				tone: 'success'
 			});
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const resolvedMessage = message || 'Could not add members.';
+			console.warn('[catmos] Adding group members failed:', err);
+			const resolvedMessage = describeChatError(err, 'Could not add members.').message;
 			addMembersError = resolvedMessage;
 			actionError = resolvedMessage;
 			announce(resolvedMessage, 'assertive');

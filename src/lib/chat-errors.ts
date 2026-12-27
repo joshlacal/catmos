@@ -7,6 +7,9 @@
  * text and says what happened and what the person can do about it.
  */
 
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE } from './scope-refusal.ts';
+import { isWasmTrap, WASM_TRAP_MESSAGE } from './wasm-recovery.ts';
+
 export type ConversationKind = 'direct' | 'group';
 
 export interface ChatErrorDescription {
@@ -17,7 +20,14 @@ export interface ChatErrorDescription {
 	retryable: boolean;
 }
 
-const RETRYABLE_CODES = new Set(['RelationshipPolicyUnavailable', 'CapacityUnavailable', 'RateLimited']);
+const RETRYABLE_CODES = new Set([
+	'RelationshipPolicyUnavailable',
+	'CapacityUnavailable',
+	'RateLimited',
+	'ServiceUnavailable',
+	'Timeout',
+	'EpochMismatch'
+]);
 
 function rawMessage(err: unknown): string {
 	if (typeof err === 'string') return err;
@@ -26,6 +36,44 @@ function rawMessage(err: unknown): string {
 		if (typeof message === 'string') return message;
 	}
 	return '';
+}
+
+function extractHttpStatus(text: string): number | null {
+	const match = /(?:returned\s+HTTP|HTTP|failed:)\s+(\d{3})\b/i.exec(text);
+	if (!match) return null;
+	const status = Number(match[1]);
+	return Number.isFinite(status) ? status : null;
+}
+
+function looksLikeRawTechnicalError(text: string): boolean {
+	if (!text) return true;
+	if (text.length > 200) return true;
+	return (
+		/\b(?:GET|POST|PUT|DELETE|PATCH)\s+\S+/i.test(text) ||
+		/\breturned\s+HTTP\b/i.test(text) ||
+		/\bHTTP\s+\d{3}\b/i.test(text) ||
+		/\/xrpc\//i.test(text) ||
+		/[{}]/.test(text) ||
+		/\b(?:blue\.catbird|com\.atproto|app\.bsky)\.[a-z0-9._-]+/i.test(text) ||
+		/\b(?:MLSError|StorageError|ApiError|WasmError|RuntimeError|TypeError|ReferenceError|SyntaxError|DOMException)\b/.test(
+			text
+		) ||
+		/^(?:Internal error|Invalid state|Invalid input|Error|Failed):/i.test(text) ||
+		/\bpanicked\b|\b0x[0-9a-f]{4,}\b|\n\s*at\s+/i.test(text) ||
+		/\b(?:failed|error):\s*\d{3}\b/i.test(text)
+	);
+}
+
+function isNetworkErrorText(text: string): boolean {
+	return /\b(?:failed to fetch|load failed|network\s*error|network\s*down|err_network|econnrefused|econnreset|enotfound|offline|timed?\s*out|timeout|aborted)\b/i.test(
+		text
+	);
+}
+
+function isStorageErrorText(text: string): boolean {
+	return /\b(?:opfs|indexeddb|idb|sqlite|sqlcipher|quotaexceeded|storage\s+unavailable|access\s+handle)\b/i.test(
+		text
+	);
 }
 
 /** The protocol error code carried by a delivery service refusal, if any. */
@@ -60,12 +108,184 @@ export function chatErrorCode(err: unknown): string | null {
 		'InviteLinkLimitReached',
 		'DevicePendingApproval',
 		'JoinRequestNotFound',
-		'DirectParticipantMutationForbidden'
+		'DirectParticipantMutationForbidden',
+		'LastAdminCannotLeave',
+		'RateLimited',
+		'CapacityUnavailable',
+		'RelationshipPolicyUnavailable',
+		'MessagesDisabled',
+		'GroupInvitesDisabled',
+		'NotFollowedByRecipient',
+		'InvitationLimitReached',
+		'RecipientNotReady',
+		'ConversationAlreadyExists',
+		'ConversationNotFound',
+		'NotMember',
+		'MessageTooLarge',
+		'EpochMismatch',
+		'Unauthorized',
+		'Forbidden'
 	];
 	for (const code of knownDirectCodes) {
 		if (text.includes(code)) return code;
 	}
 	return null;
+}
+
+function generalMessageForCode(code: string): string | null {
+	switch (code) {
+		case 'RateLimited':
+			return 'Too many requests in a short time. Wait a moment, then try again.';
+		case 'CapacityUnavailable':
+		case 'RelationshipPolicyUnavailable':
+		case 'ServiceUnavailable':
+			return 'The chat service is temporarily busy. Try again in a moment.';
+		case 'BlockedRelationship':
+			return 'This action is blocked because of a block between accounts.';
+		case 'RemovedFromConversation':
+			return 'You are no longer a member of this conversation.';
+		case 'NotMember':
+			return 'You are not a member of this conversation.';
+		case 'ConversationNotFound':
+			return 'This conversation could not be found.';
+		case 'GroupFull':
+			return 'This group has reached its maximum size of 100 members.';
+		case 'LastAdminCannotLeave':
+			return 'Promote another member to admin before leaving this group.';
+		case 'DevicePendingApproval':
+			return 'Approve this device from another device or unlock your encrypted backup first.';
+		case 'MessageTooLarge':
+			return 'This message is too large to send.';
+		case 'EpochMismatch':
+			return 'The group encryption state is updating. Try again in a moment.';
+		case 'MessagesDisabled':
+			return 'This person is not accepting new chats on Catbird.';
+		case 'GroupInvitesDisabled':
+			return 'This person is not accepting group invitations on Catbird.';
+		case 'NotFollowedByRecipient':
+			return 'This person only accepts chats from people they follow.';
+		case 'RecipientNotReady':
+			return "This person isn't on Catbird Chat yet.";
+		case 'Unauthorized':
+			return 'Your session expired. Sign in again to continue.';
+		case 'Forbidden':
+			return 'You do not have permission to perform this action.';
+		default:
+			return null;
+	}
+}
+
+function messageForHttpStatus(status: number): { message: string; retryable: boolean } | null {
+	if (status === 429) {
+		return {
+			message: 'Too many requests in a short time. Wait a moment, then try again.',
+			retryable: true
+		};
+	}
+	if (status === 401) {
+		return {
+			message: 'Your session expired. Sign in again to continue.',
+			retryable: false
+		};
+	}
+	if (status === 403) {
+		return {
+			message: 'You do not have permission to perform this action.',
+			retryable: false
+		};
+	}
+	if (status === 404) {
+		return {
+			message: 'The requested chat item could not be found.',
+			retryable: false
+		};
+	}
+	if (status === 408 || status === 502 || status === 503 || status === 504) {
+		return {
+			message: 'The chat service is temporarily unavailable. Try again in a moment.',
+			retryable: true
+		};
+	}
+	if (status >= 500) {
+		return {
+			message: 'The chat service ran into a temporary error. Try again in a moment.',
+			retryable: true
+		};
+	}
+	return null;
+}
+
+/**
+ * Unified plain-language error translator for chat operations, worker traps,
+ * delivery service refusals, network failures, and startup errors.
+ * Never returns raw HTTP, JSON, or Rust error text.
+ */
+export function describeChatError(
+	err: unknown,
+	fallback = 'Something went wrong. Try again.'
+): ChatErrorDescription {
+	if (isWasmTrap(err)) {
+		return {
+			code: 'WasmTrap',
+			message: WASM_TRAP_MESSAGE,
+			retryable: true
+		};
+	}
+	if (isScopeRefusal(err)) {
+		return {
+			code: 'InsufficientPermissions',
+			message: SCOPE_REFUSAL_MESSAGE,
+			retryable: false
+		};
+	}
+
+	const code = chatErrorCode(err);
+	if (code) {
+		const mapped = generalMessageForCode(code);
+		if (mapped) {
+			return { code, message: mapped, retryable: RETRYABLE_CODES.has(code) };
+		}
+	}
+
+	const raw = rawMessage(err).trim();
+	const status = extractHttpStatus(raw);
+	if (status !== null) {
+		const byStatus = messageForHttpStatus(status);
+		if (byStatus) {
+			return { code, message: byStatus.message, retryable: byStatus.retryable };
+		}
+	}
+
+	if (raw && isNetworkErrorText(raw)) {
+		return {
+			code,
+			message: 'Could not reach Catbird Chat. Check your connection and try again.',
+			retryable: true
+		};
+	}
+
+	if (raw && isStorageErrorText(raw)) {
+		return {
+			code,
+			message: 'Could not access local encrypted storage on this browser.',
+			retryable: true
+		};
+	}
+
+	const stripped = raw.replace(/^(?:Internal error|Invalid state|Invalid input):\s*/i, '').trim();
+	if (stripped && !looksLikeRawTechnicalError(stripped)) {
+		return {
+			code,
+			message: stripped,
+			retryable: false
+		};
+	}
+
+	return {
+		code,
+		message: fallback,
+		retryable: false
+	};
 }
 
 function inviteErrorMessageForCode(code: string): string | null {
@@ -106,17 +326,15 @@ function inviteErrorMessageForCode(code: string): string | null {
 
 /** Plain-language description for invite-link and join-request errors. */
 export function describeInviteLinkError(err: unknown): ChatErrorDescription {
+	if (isWasmTrap(err)) {
+		return { code: 'WasmTrap', message: WASM_TRAP_MESSAGE, retryable: true };
+	}
 	const code = chatErrorCode(err);
 	if (code) {
 		const message = inviteErrorMessageForCode(code);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^(?:Internal error|Invalid state|Invalid input):\s*/i, '');
-	return {
-		code,
-		message: raw || 'Could not complete this invite link action.',
-		retryable: false
-	};
+	return describeChatError(err, 'Could not complete this invite link action.');
 }
 
 function messageForCode(code: string, kind: ConversationKind): string | null {
@@ -158,15 +376,13 @@ export function describeCreateConversationError(
 	err: unknown,
 	kind: ConversationKind
 ): ChatErrorDescription {
+	if (isWasmTrap(err)) {
+		return { code: 'WasmTrap', message: WASM_TRAP_MESSAGE, retryable: true };
+	}
 	const code = chatErrorCode(err);
 	if (code) {
 		const message = messageForCode(code, kind);
 		if (message) return { code, message, retryable: RETRYABLE_CODES.has(code) };
 	}
-	const raw = rawMessage(err).replace(/^Internal error:\s*/, '');
-	return {
-		code,
-		message: raw || 'Could not create conversation.',
-		retryable: false
-	};
+	return describeChatError(err, 'Could not create conversation.');
 }

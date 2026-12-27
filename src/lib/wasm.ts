@@ -158,6 +158,7 @@ let _workerFactory: (() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(
 export function __setWorkerFactoryForTests(
 	factory: (() => { worker: Remote<WorkerApi>; rawWorker?: { terminate(): void } }) | null
 ): void {
+	_activeSubscriptions.clear();
 	terminateWorkerInstance();
 	_workerFactory = factory;
 }
@@ -181,6 +182,8 @@ function terminateWorkerInstance(): void {
 	_lastClientOpenResetLocalState = false;
 	_openUnifiedClientDid = null;
 	_openUnifiedClientWorker = null;
+	_openUnifiedClientPromise = null;
+	_subscriptionsWorker = null;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -211,6 +214,101 @@ let _pendingGenerationResetDid: string | null = null;
 /** Fast-path cache for the currently open unified browser client on `_worker`. */
 let _openUnifiedClientDid: string | null = null;
 let _openUnifiedClientWorker: Remote<WorkerApi> | null = null;
+let _openUnifiedClientPromise: {
+	did: string;
+	worker: Remote<WorkerApi> | null;
+	promise: Promise<Remote<WorkerApi>>;
+} | null = null;
+
+interface ActiveConversationSubscription {
+	onMessage?: (msg: unknown) => void;
+	onEvent?: (event: unknown) => void;
+	onStatus?: (status: unknown) => void;
+	cursor?: string;
+}
+
+/** Active browser conversation subscriptions preserved across worker trap restarts. */
+const _activeSubscriptions = new Map<string, ActiveConversationSubscription>();
+let _subscriptionsWorker: Remote<WorkerApi> | null = null;
+
+async function restoreActiveSubscriptions(w: Remote<WorkerApi>): Promise<void> {
+	if (_activeSubscriptions.size === 0 || _subscriptionsWorker === w) return;
+	_subscriptionsWorker = w;
+	for (const [conversationId, sub] of Array.from(_activeSubscriptions.entries())) {
+		if (_worker !== w || !_activeSubscriptions.has(conversationId)) return;
+		try {
+			await w.subscribe(
+				conversationId,
+				proxy(sub.onMessage ?? (() => {})),
+				proxy(sub.onEvent ?? (() => {})),
+				proxy(sub.onStatus ?? (() => {})),
+				sub.cursor
+			);
+		} catch (err) {
+			if (resetWorkerAfterWasmTrap(err)) {
+				throw err;
+			}
+			console.warn(
+				`[catmos] Failed to re-establish subscription for conversation ${conversationId}:`,
+				err
+			);
+		}
+	}
+}
+
+type WorkerCallMode = 'client' | 'auth' | 'raw';
+
+interface WorkerCallOptions {
+	mode?: WorkerCallMode;
+	did?: string;
+	skipTrapReset?: boolean;
+}
+
+/**
+ * Centralized browser worker call gateway.
+ *
+ * Ensures OAuth restoration (`ensureWorkerAuthRestored`) and unified client opening
+ * (`ensureUnifiedBrowserClientOpen`) after a worker restart, and immediately terminates
+ * the poisoned worker via `resetWorkerAfterWasmTrap` whenever any worker call throws a
+ * WebAssembly trap. Never auto-retries the failed call.
+ */
+async function callWorker<T>(
+	fn: (w: Remote<WorkerApi>) => Promise<T> | T,
+	options?: WorkerCallOptions
+): Promise<T> {
+	const mode: WorkerCallMode = options?.mode ?? 'client';
+	try {
+		let w: Remote<WorkerApi>;
+		if (options?.did) {
+			w = await ensureUnifiedBrowserClientOpen(options.did);
+		} else if (mode === 'client') {
+			const saved = readBrowserAuth();
+			if (_restoreAuthOnNextOpen) {
+				if (saved?.did) {
+					w = await ensureUnifiedBrowserClientOpen(saved.did);
+				} else {
+					w = getWorker();
+					await ensureWorkerAuthRestored(w);
+				}
+			} else if (saved?.did && (!_worker || _openUnifiedClientWorker !== _worker)) {
+				w = await ensureUnifiedBrowserClientOpen(saved.did);
+			} else {
+				w = getWorker();
+			}
+		} else if (mode === 'auth') {
+			w = getWorker();
+			await ensureWorkerAuthRestored(w);
+		} else {
+			w = getWorker();
+		}
+		return await fn(w);
+	} catch (err) {
+		if (!options?.skipTrapReset) {
+			resetWorkerAfterWasmTrap(err);
+		}
+		throw err;
+	}
+}
 
 async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
 	if (!_restoreAuthOnNextOpen) return;
@@ -337,10 +435,13 @@ async function loadOrCreateContentRootKey(userDid: string): Promise<Uint8Array> 
  */
 async function installContentRootKey(did: string): Promise<void> {
 	const key = await loadOrCreateContentRootKey(did);
-	const w = getWorker();
-	await (
-		w as unknown as { setContentRootKey: (k: Uint8Array) => Promise<void> }
-	).setContentRootKey(key);
+	await callWorker(
+		(w) =>
+			(w as unknown as { setContentRootKey: (k: Uint8Array) => Promise<void> }).setContentRootKey(
+				key
+			),
+		{ mode: 'raw' }
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -632,12 +733,10 @@ export async function purgeAccountOpfsDatabase(
 }
 
 async function mintChatServiceAuthToken(did: string, lxm: string): Promise<string> {
-	const w = getWorker();
-	const token = await w.oauthServiceToken(
-		did,
-		HOME_DS_SERVICE_AUDIENCE,
-		lxm,
-		getBrowserOAuthConfig()
+	const token = await callWorker(
+		(w) =>
+			w.oauthServiceToken(did, HOME_DS_SERVICE_AUDIENCE, lxm, getBrowserOAuthConfig()),
+		{ mode: 'auth' }
 	);
 	if (typeof token !== 'string' || !token.trim()) {
 		throw new Error(`getServiceAuth(${lxm}) returned an empty service token`);
@@ -684,8 +783,9 @@ export async function initWasm(did?: string): Promise<void> {
 			await ensureUnifiedBrowserClientOpen(resolvedDid);
 			_workerDid = resolvedDid;
 		} catch (err) {
+			const wasTrap = isWasmTrap(err);
 			terminateWorkerInstance();
-			if (isUnsupportedDataGenerationError(err)) {
+			if (isUnsupportedDataGenerationError(err) || wasTrap) {
 				// The replacement worker starts without an OAuth session; restore it before probing/enrolling.
 				_restoreAuthOnNextOpen = true;
 			}
@@ -821,8 +921,10 @@ export async function startLogin(identifier: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('start_login', { identifier });
 	}
-	const w = getWorker();
-	const authorizeUrl = await w.oauthStartLogin(identifier, getBrowserOAuthConfig());
+	const authorizeUrl = await callWorker(
+		(w) => w.oauthStartLogin(identifier, getBrowserOAuthConfig()),
+		{ mode: 'raw' }
+	);
 	window.location.href = authorizeUrl;
 }
 
@@ -854,16 +956,18 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 	const saved = readBrowserAuth();
 	if (!saved) return 'unknown';
 	try {
-		const w = getWorker();
-		await ensureWorkerAuthRestored(w);
-		const resp = await w.oauthPdsExchange(
-			saved.did,
-			'GET',
-			'/xrpc/com.atproto.space.getSpace',
-			[],
-			null,
-			null,
-			getBrowserOAuthConfig()
+		const resp = await callWorker(
+			(w) =>
+				w.oauthPdsExchange(
+					saved.did,
+					'GET',
+					'/xrpc/com.atproto.space.getSpace',
+					[],
+					null,
+					null,
+					getBrowserOAuthConfig()
+				),
+			{ mode: 'auth' }
 		);
 		let errCode = '';
 		try {
@@ -918,8 +1022,10 @@ export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthSt
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
-	const w = getWorker();
-	const signedIn = await w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig());
+	const signedIn = await callWorker(
+		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		{ mode: 'raw' }
+	);
 	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
 	const handle = signedIn.handle?.trim() || did;
@@ -963,8 +1069,7 @@ export async function setAuth(did: string, token: string): Promise<void> {
 	try {
 		persistBrowserAuth(did, token);
 		await initWasm(did);
-		const w = getWorker();
-		await w.setAuth(did, token);
+		await callWorker((w) => w.setAuth(did, token), { mode: 'raw' });
 		// Install the per-DID content root key after auth so the field-level
 		// encryption layer is bound before any subsequent message flow.
 		await installContentRootKey(did);
@@ -991,22 +1096,20 @@ export async function setAuth(did: string, token: string): Promise<void> {
 /** Run one deferred reset/history recovery pass in the browser worker. */
 export async function runDeferredRecovery(): Promise<unknown> {
 	if (isTauri) throw new Error('deferred recovery is owned by the Tauri orchestrator');
-	const w = getWorker();
-	return w.runDeferredRecovery();
+	return callWorker((w) => w.runDeferredRecovery());
 }
 
 /** Start the crate-owned browser recovery timer after setup/auth. */
 export async function startBackgroundRecovery(intervalMs = 30_000): Promise<void> {
 	if (isTauri) return;
-	const w = getWorker();
-	await w.startBackgroundTasks(intervalMs);
+	await callWorker((w) => w.startBackgroundTasks(intervalMs));
 }
 
 /** Stop the crate-owned browser recovery timer before logout/tenant switch. */
 export async function stopBackgroundRecovery(): Promise<void> {
 	if (isTauri) return;
-	const w = getWorker();
-	await w.stopBackgroundTasks();
+	if (!_worker) return;
+	await callWorker((w) => w.stopBackgroundTasks(), { mode: 'raw' });
 }
 
 /**
@@ -1026,14 +1129,17 @@ export async function installBrowserSigner(params: {
 	if (isTauri) {
 		throw new Error('browser signer is unsupported in Tauri runtime');
 	}
-	const w = getWorker();
-	await w.setSignerBridge(
-		params.actorDid,
-		params.deviceId,
-		params.dpopJkt,
-		params.publicKey,
-		params.key,
-		params.authGeneration
+	await callWorker(
+		(w) =>
+			w.setSignerBridge(
+				params.actorDid,
+				params.deviceId,
+				params.dpopJkt,
+				params.publicKey,
+				params.key,
+				params.authGeneration
+			),
+		{ mode: 'raw' }
 	);
 }
 
@@ -1043,7 +1149,7 @@ export async function prepareUnsignedRequest(
 	requestJson: string
 ): Promise<unknown> {
 	if (isTauri) throw new Error('browser unsigned preparation is unsupported in Tauri runtime');
-	return getWorker().prepareUnsignedRequest(operation, requestJson);
+	return callWorker((w) => w.prepareUnsignedRequest(operation, requestJson));
 }
 
 export interface PreparedGatewayRequest {
@@ -1065,7 +1171,7 @@ export async function prepareSignedRequest(
 	requestJson: string
 ): Promise<unknown> {
 	if (isTauri) throw new Error('browser signed preparation is unsupported in Tauri runtime');
-	return getWorker().prepareSignedRequest(operation, requestJson);
+	return callWorker((w) => w.prepareSignedRequest(operation, requestJson));
 }
 
 /**
@@ -1094,16 +1200,19 @@ export async function submitPreparedRequest(
 	const isDirectChatDs = nsid.startsWith('blue.catbird.chat.') || nsid.startsWith('blue.catbird.partridge.');
 
 	if (!isDirectChatDs) {
-		const w = getWorker();
 		const bodyBytes = prepared.body ? new TextEncoder().encode(prepared.body) : null;
-		const resp = await w.oauthPdsExchange(
-			saved.did,
-			prepared.method,
-			prepared.path,
-			[],
-			bodyBytes,
-			prepared.body ? 'application/json' : null,
-			getBrowserOAuthConfig()
+		const resp = await callWorker(
+			(w) =>
+				w.oauthPdsExchange(
+					saved.did,
+					prepared.method,
+					prepared.path,
+					[],
+					bodyBytes,
+					prepared.body ? 'application/json' : null,
+					getBrowserOAuthConfig()
+				),
+			{ mode: 'auth' }
 		);
 		const current = readBrowserAuth();
 		if (!current || current.did !== saved.did) {
@@ -1152,6 +1261,7 @@ export async function submitPreparedRequest(
  */
 export async function clearAuth(): Promise<void> {
 	if (isTauri) return;
+	_activeSubscriptions.clear();
 	clearBrowserAuth();
 	if (!_worker) return;
 	const w = _worker;
@@ -1182,8 +1292,10 @@ export async function tryRestoreSession(): Promise<AuthState | null> {
 		};
 	}
 	try {
-		const w = getWorker();
-		const signedIn = await w.oauthRestoreSession(getBrowserOAuthConfig());
+		const signedIn = await callWorker(
+			(w) => w.oauthRestoreSession(getBrowserOAuthConfig()),
+			{ mode: 'raw', skipTrapReset: true }
+		);
 		_restoreAuthOnNextOpen = false;
 		if (!signedIn) {
 			clearBrowserAuth();
@@ -1281,6 +1393,7 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 
 	const activeDid = stripDidFragment(readBrowserAuth()?.did ?? _workerDid ?? '');
 	const sanitizedDid = activeDid ? sanitizeDid(activeDid) : undefined;
+	_activeSubscriptions.clear();
 
 	// Clear key package replenishment interval before tearing down Worker
 	if (_replenishInterval) {
@@ -1295,7 +1408,7 @@ export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	// can ever leave a restorable browser OAuth session.
 	try {
 		try {
-			const w = _worker ?? (activeDid ? getWorker() : null);
+			const w = _worker ?? (activeDid ? await callWorker((worker) => worker, { mode: 'raw', skipTrapReset: true }) : null);
 			if (w) {
 				await withBoundedTimeout(
 					(async () => {
@@ -1437,6 +1550,7 @@ export async function deleteAccountData(
 			_replenishInterval = null;
 		}
 		_replenishGate.reset();
+		_activeSubscriptions.clear();
 		terminateWorkerInstance();
 
 		forgetChatEnrollment(targetDid);
@@ -1464,7 +1578,7 @@ export async function deleteAccountData(
 let _replenishInterval: ReturnType<typeof setInterval> | null = null;
 
 const _replenishGate = createReplenishGate({
-	run: async () => (await getWorker().replenishKeyPackages()) as number | void
+	run: async () => (await callWorker((w) => w.replenishKeyPackages())) as number | void
 });
 
 /**
@@ -1501,7 +1615,7 @@ interface DirectRequestRow {
 export async function listDirectRequests(): Promise<DirectRequestRow[]> {
 	return isTauri
 		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
-		: await getWorker().listDirectRequests() as DirectRequestRow[];
+		: ((await callWorker((w) => w.listDirectRequests())) as DirectRequestRow[]);
 }
 
 export function projectDirectRequests(items: Conversation[], rows: DirectRequestRow[]): Conversation[] {
@@ -1549,16 +1663,16 @@ export async function resolveDirectRequest(requestId: string, accept: boolean): 
 	if (isTauri) {
 		return tauriInvoke(accept ? 'accept_direct_request' : 'decline_direct_request', { requestId });
 	}
-	const worker = getWorker();
-	if (accept) await worker.acceptDirectRequest(requestId);
-	else await worker.declineDirectRequest(requestId);
+	await callWorker((worker) =>
+		accept ? worker.acceptDirectRequest(requestId) : worker.declineDirectRequest(requestId)
+	);
 }
 
 export async function getConversations(sync = true): Promise<Conversation[]> {
 	const [items, requests] = await Promise.all([
 		isTauri
 			? tauriInvoke<Conversation[]>('get_conversations')
-			: (getWorker().listConversations(sync) as Promise<Conversation[]>),
+			: (callWorker((w) => w.listConversations(sync)) as Promise<Conversation[]>),
 		listDirectRequests()
 	]);
 	return projectDirectRequests(items, requests);
@@ -1574,7 +1688,9 @@ export async function createGroup(
 		item = await tauriInvoke<Conversation>('create_group', { name, memberDids, description });
 	} else {
 		await replenishKeyPackages();
-		item = await getWorker().createConversation(name, memberDids, description) as Conversation;
+		item = (await callWorker((w) =>
+			w.createConversation(name, memberDids, description)
+		)) as Conversation;
 	}
 	if (name.trim() || memberDids.length !== 1) return item;
 	const items = projectDirectRequests([item], await listDirectRequests());
@@ -1591,22 +1707,26 @@ export async function subscribeConversation(
 	if (isTauri) {
 		return tauriInvoke('subscribe_conversation', { conversationId, cursor });
 	}
-	const w = getWorker();
-	await w.subscribe(
-		conversationId,
-		proxy(onMessage ?? (() => {})),
-		proxy(onEvent ?? (() => {})),
-		proxy(onStatus ?? (() => {})),
-		cursor
-	);
+	await callWorker(async (w) => {
+		_activeSubscriptions.set(conversationId, { onMessage, onEvent, onStatus, cursor });
+		await w.subscribe(
+			conversationId,
+			proxy(onMessage ?? (() => {})),
+			proxy(onEvent ?? (() => {})),
+			proxy(onStatus ?? (() => {})),
+			cursor
+		);
+		_subscriptionsWorker = w;
+	});
 }
 
 export async function unsubscribeConversation(conversationId: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('unsubscribe_conversation', { conversationId });
 	}
-	const w = getWorker();
-	await w.unsubscribe(conversationId);
+	_activeSubscriptions.delete(conversationId);
+	if (!_worker) return;
+	await callWorker((w) => w.unsubscribe(conversationId), { mode: 'raw' });
 }
 
 /**
@@ -1652,9 +1772,16 @@ export async function warmSendServiceAuth(conversationId?: string): Promise<bool
 			return ok;
 		}
 		if (!_worker) return false;
-		const dyn = _worker as unknown as { warmSendServiceAuth?: () => Promise<boolean> };
-		if (typeof dyn.warmSendServiceAuth !== 'function') return false;
-		const ok = Boolean(await dyn.warmSendServiceAuth());
+		const ok = Boolean(
+			await callWorker(
+				async (w) => {
+					const dyn = w as unknown as { warmSendServiceAuth?: () => Promise<boolean> };
+					if (typeof dyn.warmSendServiceAuth !== 'function') return false;
+					return dyn.warmSendServiceAuth();
+				},
+				{ mode: 'raw' }
+			)
+		);
 		if (ok) _lastWarmSendAuthMs = Date.now();
 		return ok;
 	} catch {
@@ -1667,8 +1794,7 @@ export async function sendMessage(conversationId: string, content: string): Prom
 	if (isTauri) {
 		return tauriInvoke('send_message', { conversationId, content });
 	}
-	const w = getWorker();
-	return w.sendMessage(conversationId, content) as Promise<Message>;
+	return callWorker((w) => w.sendMessage(conversationId, content)) as Promise<Message>;
 }
 
 export async function sendImage(
@@ -1692,16 +1818,16 @@ export async function sendImage(
 			altText
 		});
 	}
-	const w = getWorker();
-	return w.sendImage(conversationId, content, data, contentType, width, height, altText) as Promise<Message>;
+	return callWorker((w) =>
+		w.sendImage(conversationId, content, data, contentType, width, height, altText)
+	) as Promise<Message>;
 }
 
 export async function getMessages(conversationId: string, before?: string, markRead = true): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	const w = getWorker();
-	return w.getMessages(conversationId, before, markRead) as Promise<Message[]>;
+	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -1774,13 +1900,14 @@ export async function getImageAttachment(
 	}
 	return withAttachmentFetchSlot(async () => {
 		if (!isTauri && image.blobId.startsWith('demo:')) {
-			const w = getWorker();
-			return w.getImageAttachment(
-				image.blobId,
-				image.keyB64,
-				image.ivB64,
-				image.sha256,
-				sanitizeRasterImageMime(image.contentType)
+			return callWorker((w) =>
+				w.getImageAttachment(
+					image.blobId,
+					image.keyB64,
+					image.ivB64,
+					image.sha256,
+					sanitizeRasterImageMime(image.contentType)
+				)
 			) as Promise<string>;
 		}
 		const keyBytes = decodeBase64Bytes(image.keyB64);
@@ -1805,8 +1932,7 @@ export async function fetchNewMessages(conversationId: string): Promise<Message[
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	const w = getWorker();
-	return w.fetchNewMessages(conversationId) as Promise<Message[]>;
+	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
 }
 
 export async function sendReaction(
@@ -1819,24 +1945,23 @@ export async function sendReaction(
 	if (isTauri) {
 		return tauriInvoke('send_reaction', { conversationId, messageId, emoji, action });
 	}
-	const w = getWorker();
-	return w.sendReaction(conversationId, messageId, emoji, action) as Promise<void>;
+	return callWorker((w) =>
+		w.sendReaction(conversationId, messageId, emoji, action)
+	) as Promise<void>;
 }
 
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('send_typing', { conversationId, isTyping });
 	}
-	const w = getWorker();
-	return w.sendTyping(conversationId, isTyping) as Promise<void>;
+	return callWorker((w) => w.sendTyping(conversationId, isTyping)) as Promise<void>;
 }
 
 export async function updateCursor(conversationId: string, cursor: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('update_cursor', { conversationId, cursor });
 	}
-	const w = getWorker();
-	return w.updateCursor(conversationId, cursor) as Promise<void>;
+	return callWorker((w) => w.updateCursor(conversationId, cursor)) as Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,32 +1972,28 @@ export async function addGroupMembers(conversationId: string, memberDids: string
 	if (isTauri) {
 		return tauriInvoke('add_group_members', { conversationId, memberDids });
 	}
-	const w = getWorker();
-	return w.addGroupMembers(conversationId, memberDids) as Promise<void>;
+	return callWorker((w) => w.addGroupMembers(conversationId, memberDids)) as Promise<void>;
 }
 
 export async function getGroupMembers(conversationId: string): Promise<GroupMember[]> {
 	if (isTauri) {
 		return tauriInvoke('get_group_members', { conversationId });
 	}
-	const w = getWorker();
-	return w.getMembers(conversationId) as Promise<GroupMember[]>;
+	return callWorker((w) => w.getMembers(conversationId)) as Promise<GroupMember[]>;
 }
 
 export async function promoteMember(conversationId: string, targetDid: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('promote_member', { conversationId, targetDid });
 	}
-	const w = getWorker();
-	return w.promoteMember(conversationId, targetDid) as Promise<void>;
+	return callWorker((w) => w.promoteMember(conversationId, targetDid)) as Promise<void>;
 }
 
 export async function demoteMember(conversationId: string, targetDid: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('demote_member', { conversationId, targetDid });
 	}
-	const w = getWorker();
-	return w.demoteMember(conversationId, targetDid) as Promise<void>;
+	return callWorker((w) => w.demoteMember(conversationId, targetDid)) as Promise<void>;
 }
 
 export async function removeGroupMember(
@@ -1882,8 +2003,7 @@ export async function removeGroupMember(
 	if (isTauri) {
 		return tauriInvoke('remove_group_member', { conversationId, targetDid });
 	}
-	const w = getWorker();
-	return w.removeParticipants(conversationId, targetDid) as Promise<void>;
+	return callWorker((w) => w.removeParticipants(conversationId, targetDid)) as Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1894,16 +2014,14 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	const w = getWorker();
-	return w.getProfiles(dids) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
 	if (isTauri) {
 		return tauriInvoke('search_users', { query });
 	}
-	const w = getWorker();
-	return w.searchUsers(query) as Promise<SearchResult[]>;
+	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
 export async function searchMessages(query: string): Promise<SearchHit[]> {
@@ -1946,13 +2064,14 @@ export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
 		return tauriInvoke('check_opt_in_status', { dids });
 	}
 	const saved = readBrowserAuth();
-	const w = getWorker();
-	return w.checkOptInStatus(dids, {
-		did: saved?.did,
-		homeDsDid: HOME_DS_DID,
-		homeDsEndpoint: HOME_DS_URL,
-		oauthConfig: getBrowserOAuthConfig()
-	}) as Promise<OptInStatus[]>;
+	return callWorker((w) =>
+		w.checkOptInStatus(dids, {
+			did: saved?.did,
+			homeDsDid: HOME_DS_DID,
+			homeDsEndpoint: HOME_DS_URL,
+			oauthConfig: getBrowserOAuthConfig()
+		})
+	) as Promise<OptInStatus[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1965,8 +2084,7 @@ export async function getGroupMetadata(
 	if (isTauri) {
 		return tauriInvoke('get_group_metadata', { conversationId });
 	}
-	const w = getWorker();
-	const result = await w.getGroupMetadata(conversationId);
+	const result = await callWorker((w) => w.getGroupMetadata(conversationId));
 	if (!result) return null;
 	const parsed = typeof result === 'string' ? JSON.parse(result) : result;
 	// MLS metadata cutover: WASM now returns `title` / `avatarBytesBase64`;
@@ -1997,10 +2115,11 @@ export async function bootstrapGroupMetadata(
 		// Desktop already bootstraps inline via Rust. JS no-op.
 		return null;
 	}
-	const w = getWorker();
-	const result = await (w as unknown as {
-		bootstrapGroupMetadata: (g: string) => Promise<unknown>;
-	}).bootstrapGroupMetadata(groupIdHex);
+	const result = await callWorker((w) =>
+		(w as unknown as {
+			bootstrapGroupMetadata: (g: string) => Promise<unknown>;
+		}).bootstrapGroupMetadata(groupIdHex)
+	);
 	return result as never;
 }
 
@@ -2015,18 +2134,18 @@ export async function republishMetadataAfterReset(
 	if (isTauri) {
 		return null;
 	}
-	const w = getWorker();
-	return (w as unknown as {
-		republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-	}).republishMetadataAfterReset(newGroupIdHex, resetGeneration);
+	return callWorker((w) =>
+		(w as unknown as {
+			republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
+		}).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
+	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('leave_conversation', { conversationId });
 	}
-	const w = getWorker();
-	return w.leaveConversation(conversationId) as Promise<void>;
+	return callWorker((w) => w.leaveConversation(conversationId)) as Promise<void>;
 }
 
 export async function updateGroupMetadata(
@@ -2059,24 +2178,25 @@ export async function updateGroupMetadata(
 	// locators per upload. We pass it through as the locator so callers
 	// that still send a hash work, but new callers should pass the avatar
 	// bytes directly via the worker `updateGroupMetadata` method.
-	const w = getWorker();
 	void avatarHash;
-	await (w as unknown as {
-		updateGroupMetadata: (
-			c: string,
-			t: string | null,
-			d: string | null,
-			al: string | null,
-			act: string | null,
-			ab: Uint8Array | null
-		) => Promise<unknown>;
-	}).updateGroupMetadata(
-		conversationId,
-		name ?? null,
-		description ?? null,
-		null,
-		null,
-		null
+	await callWorker((w) =>
+		(w as unknown as {
+			updateGroupMetadata: (
+				c: string,
+				t: string | null,
+				d: string | null,
+				al: string | null,
+				act: string | null,
+				ab: Uint8Array | null
+			) => Promise<unknown>;
+		}).updateGroupMetadata(
+			conversationId,
+			name ?? null,
+			description ?? null,
+			null,
+			null,
+			null
+		)
 	);
 }
 
@@ -2172,15 +2292,18 @@ export async function createBlock(targetDid: string): Promise<void> {
 			createdAt: new Date().toISOString()
 		}
 	};
-	const w = getWorker();
-	const resp = await w.oauthPdsExchange(
-		saved.did,
-		'POST',
-		'/xrpc/com.atproto.repo.createRecord',
-		[],
-		new TextEncoder().encode(JSON.stringify(body)),
-		'application/json',
-		getBrowserOAuthConfig()
+	const resp = await callWorker(
+		(w) =>
+			w.oauthPdsExchange(
+				saved.did,
+				'POST',
+				'/xrpc/com.atproto.repo.createRecord',
+				[],
+				new TextEncoder().encode(JSON.stringify(body)),
+				'application/json',
+				getBrowserOAuthConfig()
+			),
+		{ mode: 'auth' }
 	);
 	if (resp.status < 200 || resp.status >= 300) {
 		const text = new TextDecoder().decode(resp.body);
@@ -2203,7 +2326,6 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
 
-	const w = getWorker();
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
 	for (let page = 0; page < 1000; page++) {
@@ -2213,14 +2335,18 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 			limit: '100'
 		});
 		if (cursor) params.set('cursor', cursor);
-		const resp = await w.oauthPdsExchange(
-			saved.did,
-			'GET',
-			`/xrpc/com.atproto.repo.listRecords?${params.toString()}`,
-			[],
-			null,
-			null,
-			getBrowserOAuthConfig()
+		const resp = await callWorker(
+			(w) =>
+				w.oauthPdsExchange(
+					saved.did,
+					'GET',
+					`/xrpc/com.atproto.repo.listRecords?${params.toString()}`,
+					[],
+					null,
+					null,
+					getBrowserOAuthConfig()
+				),
+			{ mode: 'auth' }
 		);
 		if (resp.status < 200 || resp.status >= 300) {
 			const text = new TextDecoder().decode(resp.body);
@@ -2252,13 +2378,15 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
-	const w = getWorker();
 	const cfg = getBrowserOAuthConfig();
 	return deleteBlockViaPdsExchange(
 		saved.did,
 		cleanTarget,
 		(method, path, body, contentType) =>
-			w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg)
+			callWorker(
+				(w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg),
+				{ mode: 'auth' }
+			)
 	);
 }
 
@@ -2270,16 +2398,14 @@ export async function catbird_mls_prepare_voice(pcmPath: string, sampleRate: num
 	if (isTauri) {
 		return tauriInvoke('prepare_voice_message', { pcmPath, sampleRate });
 	}
-	const w = getWorker();
-	return w.prepareVoice(pcmPath, sampleRate);
+	return callWorker((w) => w.prepareVoice(pcmPath, sampleRate));
 }
 
 export async function catbird_mls_decode_opus(opusData: Uint8Array): Promise<Uint8Array> {
 	if (isTauri) {
 		return tauriInvoke('decode_opus_to_pcm', { opusData: Array.from(opusData) });
 	}
-	const w = getWorker();
-	return w.decodeOpus(opusData) as Promise<Uint8Array>;
+	return callWorker((w) => w.decodeOpus(opusData)) as Promise<Uint8Array>;
 }
 
 export async function sendVoice(
@@ -2302,14 +2428,15 @@ export async function sendVoice(
 			transcript
 		});
 	}
-	const w = getWorker();
-	return w.sendVoice(
-		conversationId,
-		audioData,
-		contentType,
-		durationMs,
-		boundedWaveform,
-		transcript
+	return callWorker((w) =>
+		w.sendVoice(
+			conversationId,
+			audioData,
+			contentType,
+			durationMs,
+			boundedWaveform,
+			transcript
+		)
 	) as Promise<Message>;
 }
 
@@ -2342,13 +2469,14 @@ export async function fetchAndDecryptBlob(
 		});
 		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 	} else {
-		const w = getWorker();
-		out = (await w.fetchAndDecryptBlob(
-			blobId,
-			key instanceof Uint8Array ? key : new Uint8Array(key),
-			iv instanceof Uint8Array ? iv : new Uint8Array(iv),
-			sha256,
-			normalizedDeclared
+		out = (await callWorker((w) =>
+			w.fetchAndDecryptBlob(
+				blobId,
+				key instanceof Uint8Array ? key : new Uint8Array(key),
+				iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+				sha256,
+				normalizedDeclared
+			)
 		)) as Uint8Array;
 	}
 	if (out.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
@@ -2571,33 +2699,58 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 	) {
 		return _worker;
 	}
-	const didHash = await accountDidHashHex(accountDid);
-	const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
-	const authToken =
-		savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
-	const w = getWorker();
-	await ensureWorkerAuthRestored(w);
-	const openResult = await w.openUnifiedClient({
-		accountDid,
-		deviceId: getOrCreateBrowserDeviceId(didHash),
-		homeDsDid: HOME_DS_DID,
-		homeDsEndpoint: HOME_DS_URL,
-		pdsEndpoint: savedAuth?.pds ?? '',
-		dbKeyHex,
-		authToken,
-		oauthConfig: getBrowserOAuthConfig()
-	});
-	_lastClientOpenResetLocalState = Boolean(
-		(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
-	);
-	if (!_lastClientOpenResetLocalState && _worker === w) {
-		_openUnifiedClientDid = accountDid;
-		_openUnifiedClientWorker = w;
-	} else {
-		_openUnifiedClientDid = null;
-		_openUnifiedClientWorker = null;
+	if (
+		_openUnifiedClientPromise &&
+		_openUnifiedClientPromise.did === accountDid &&
+		_openUnifiedClientPromise.worker === _worker
+	) {
+		return _openUnifiedClientPromise.promise;
 	}
-	return w;
+	const runOpen = (async (): Promise<Remote<WorkerApi>> => {
+		const didHash = await accountDidHashHex(accountDid);
+		const dbKeyHex = await loadOrCreateDbKeyHex(didHash);
+		const authToken =
+			savedAuth?.sessionId && savedAuth.sessionId !== 'petrel-oauth' ? savedAuth.sessionId : null;
+		const w = getWorker();
+		try {
+			await ensureWorkerAuthRestored(w);
+			const openResult = await w.openUnifiedClient({
+				accountDid,
+				deviceId: getOrCreateBrowserDeviceId(didHash),
+				homeDsDid: HOME_DS_DID,
+				homeDsEndpoint: HOME_DS_URL,
+				pdsEndpoint: savedAuth?.pds ?? '',
+				dbKeyHex,
+				authToken,
+				oauthConfig: getBrowserOAuthConfig()
+			});
+			_lastClientOpenResetLocalState = Boolean(
+				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
+			);
+			if (!_lastClientOpenResetLocalState && _worker === w) {
+				_openUnifiedClientDid = accountDid;
+				_openUnifiedClientWorker = w;
+				_workerDid = accountDid;
+				await restoreActiveSubscriptions(w);
+			} else {
+				_openUnifiedClientDid = null;
+				_openUnifiedClientWorker = null;
+			}
+			return w;
+		} catch (err) {
+			resetWorkerAfterWasmTrap(err);
+			throw err;
+		}
+	})();
+	const entry = { did: accountDid, worker: _worker, promise: runOpen };
+	_openUnifiedClientPromise = entry;
+	try {
+		return await runOpen;
+	} finally {
+		if (_openUnifiedClientPromise === entry) {
+			_openUnifiedClientPromise = null;
+		}
+	}
 }
 
 export async function enableMlsAndEnroll(
@@ -2628,20 +2781,21 @@ export async function enableMlsAndEnroll(
 		const assertStillSignedIn = (): void => {
 			if (signedOutSince()) throw new StaleEnrollmentError();
 		};
-		let w: Remote<WorkerApi>;
 		try {
-			w = await ensureUnifiedBrowserClientOpen(accountDid);
+			await ensureUnifiedBrowserClientOpen(accountDid);
 		} catch (openErr) {
 			if (!isUnsupportedDataGenerationError(openErr)) throw openErr;
 			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
-			w = await ensureUnifiedBrowserClientOpen(accountDid);
+			await ensureUnifiedBrowserClientOpen(accountDid);
 		}
 		if (_lastClientOpenResetLocalState || _pendingGenerationResetDid === accountDid) {
 			_pendingGenerationResetDid = accountDid;
 			await resetStaleWebChatGeneration(accountDid, assertStillSignedIn);
-			w = await ensureUnifiedBrowserClientOpen(accountDid);
+			await ensureUnifiedBrowserClientOpen(accountDid);
 		}
-		await w.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
+		await callWorker(async (worker) => {
+			await worker.enrollUnifiedDevice(Boolean(pdsSupportsSpaces), plainScopes);
+		}, { did: accountDid });
 		if (signedOutSince()) throw new StaleEnrollmentError();
 		// The marker means "enrolled on this browser", and a set marker skips enrollment on the
 		// next load. Write it only once enrollment has succeeded: a tab closed mid-enrollment
@@ -2650,8 +2804,10 @@ export async function enableMlsAndEnroll(
 		setMlsOptedInForDid(accountDid, true);
 		setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 		startKeyPackageReplenishment();
-		await w.startBackgroundTasks(30_000);
-		return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
+		return (await callWorker(async (worker) => {
+			await worker.startBackgroundTasks(30_000);
+			return worker.labyrinthStatus();
+		}, { did: accountDid })) as LabyrinthBackupStatusView;
 	} catch (err) {
 		if (signedOutSince()) throw err;
 		// The chat service already holds this device: dropping the opt-in would strand it there
@@ -2712,8 +2868,7 @@ function cancelDeviceRecordRetry(): void {
  */
 async function deviceRecordPending(accountDid: string, unknown = false): Promise<boolean> {
 	try {
-		const w = await ensureUnifiedBrowserClientOpen(accountDid);
-		return Boolean(await w.isDeviceRecordPending());
+		return Boolean(await callWorker((w) => w.isDeviceRecordPending(), { did: accountDid }));
 	} catch {
 		return unknown;
 	}
@@ -2751,10 +2906,14 @@ async function retryDeviceRecord(
 	if (!savedDid || normalizeAccountDid(savedDid) !== accountDid) return;
 	if (!isMlsOptedInForDid(accountDid)) return;
 	try {
-		const w = await ensureUnifiedBrowserClientOpen(accountDid);
-		await w.enrollUnifiedDevice(pdsSupportsSpaces, [...grantedScopes]);
-		startKeyPackageReplenishment();
-		await w.startBackgroundTasks(30_000);
+		await callWorker(
+			async (w) => {
+				await w.enrollUnifiedDevice(pdsSupportsSpaces, [...grantedScopes]);
+				startKeyPackageReplenishment();
+				await w.startBackgroundTasks(30_000);
+			},
+			{ did: accountDid }
+		);
 	} catch (err) {
 		// A worker that cannot answer counts as still pending: never drop the opt-in on a guess.
 		if (await deviceRecordPending(accountDid, true)) {
@@ -2990,7 +3149,7 @@ async function activateWebClient(accountDid: string, check: () => void): Promise
 	check();
 	await installContentRootKey(accountDid);
 	check();
-	await getWorker().setup();
+	await callWorker((w) => w.setup(), { mode: 'raw' });
 	check();
 	replenishKeyPackages();
 	startKeyPackageReplenishment();
@@ -3041,7 +3200,7 @@ async function resetStaleWebChatGeneration(accountDid: string, check: () => void
 		'[catmos] resetting pre-cutover local chat database for PQ 0x0010 generation',
 		CHAT_DATA_GENERATION
 	);
-	await getWorker().resetLocalDatabase(accountDid);
+	await callWorker((w) => w.resetLocalDatabase(accountDid), { mode: 'raw' });
 	_workerDid = null;
 	_wasmReady = null;
 	_openUnifiedClientDid = null;
@@ -3242,16 +3401,14 @@ export async function getLabyrinthStatus(did: string): Promise<LabyrinthBackupSt
 		return tauriInvoke('labyrinth_status', { did });
 	}
 	if (!isMlsOptedInForDid(did)) return null;
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
+	return (await callWorker((w) => w.labyrinthStatus(), { did })) as LabyrinthBackupStatusView;
 }
 
 export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_setup_recovery_code', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return w.setupRecoveryCode();
+	return callWorker((w) => w.setupRecoveryCode(), { did });
 }
 
 export async function restoreWithLabyrinthRecoveryCode(
@@ -3261,8 +3418,9 @@ export async function restoreWithLabyrinthRecoveryCode(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_recovery_code', { did, recoveryCodeInput });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.restoreWithRecoveryCode(recoveryCodeInput)) as LabyrinthBackupStatusView;
+	return (await callWorker((w) => w.restoreWithRecoveryCode(recoveryCodeInput), {
+		did
+	})) as LabyrinthBackupStatusView;
 }
 
 export async function getCurrentLabyrinthDeviceId(did: string): Promise<string | null> {
@@ -3283,7 +3441,7 @@ export async function getCurrentLabyrinthDeviceId(did: string): Promise<string |
 	if (stored) return stored;
 	if (_worker) {
 		try {
-			return await _worker.currentDeviceId();
+			return await callWorker((w) => w.currentDeviceId(), { mode: 'raw' });
 		} catch {
 			return null;
 		}
@@ -3305,8 +3463,9 @@ export async function registerLabyrinthPasskeyPrf(
 			rpId
 		});
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.registerPasskeyPrf(credentialId, prfOutput32, rpId)) as LabyrinthBackupStatusView;
+	return (await callWorker((w) => w.registerPasskeyPrf(credentialId, prfOutput32, rpId), {
+		did
+	})) as LabyrinthBackupStatusView;
 }
 
 export async function listPasskeyBundlesForRpId(
@@ -3316,8 +3475,9 @@ export async function listPasskeyBundlesForRpId(
 	if (isTauri) {
 		return tauriInvoke('list_passkey_bundles_for_rp_id', { did, rpId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.listPasskeyBundlesForRpId(rpId)) as PasskeyBundleView[];
+	return (await callWorker((w) => w.listPasskeyBundlesForRpId(rpId), {
+		did
+	})) as PasskeyBundleView[];
 }
 
 export async function restoreWithLabyrinthPasskeyPrf(
@@ -3332,8 +3492,9 @@ export async function restoreWithLabyrinthPasskeyPrf(
 			prfOutput32: Array.from(prfOutput32)
 		});
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.restoreWithPasskeyPrf(credentialId, prfOutput32)) as LabyrinthBackupStatusView;
+	return (await callWorker((w) => w.restoreWithPasskeyPrf(credentialId, prfOutput32), {
+		did
+	})) as LabyrinthBackupStatusView;
 }
 
 export async function approveLabyrinthSiblingDevice(
@@ -3343,25 +3504,29 @@ export async function approveLabyrinthSiblingDevice(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_approve_device', { did, targetDeviceId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.approveSiblingDevice(targetDeviceId)) as LabyrinthBackupStatusView;
+	return (await callWorker((w) => w.approveSiblingDevice(targetDeviceId), {
+		did
+	})) as LabyrinthBackupStatusView;
 }
 
 export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackupStatusView | null> {
 	if (isTauri) {
 		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.syncUnified();
-	return (await w.labyrinthStatus()) as LabyrinthBackupStatusView;
+	return (await callWorker(
+		async (w) => {
+			await w.syncUnified();
+			return w.labyrinthStatus();
+		},
+		{ did }
+	)) as LabyrinthBackupStatusView;
 }
 
 export async function initiateLabyrinthOtcPairing(did: string): Promise<OtcPairingOfferView> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_initiate_otc', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.initiateOtcPairing()) as OtcPairingOfferView;
+	return (await callWorker((w) => w.initiateOtcPairing(), { did })) as OtcPairingOfferView;
 }
 
 export async function completeLabyrinthOtcPairing(
@@ -3371,8 +3536,9 @@ export async function completeLabyrinthOtcPairing(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_complete_otc', { did, sixDigitCode });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.completeLiveOtcPairing(sixDigitCode)) as OtcPairingCompletionView;
+	return (await callWorker((w) => w.completeLiveOtcPairing(sixDigitCode), {
+		did
+	})) as OtcPairingCompletionView;
 }
 
 export async function startOtcPairingWithGeneratedCode(
@@ -3381,8 +3547,9 @@ export async function startOtcPairingWithGeneratedCode(
 	if (isTauri) {
 		return tauriInvoke('start_otc_with_generated_code', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.startOtcPairingWithGeneratedCode()) as OtcInitiatedPairingView;
+	return (await callWorker((w) => w.startOtcPairingWithGeneratedCode(), {
+		did
+	})) as OtcInitiatedPairingView;
 }
 
 export async function pollOtcPairing(
@@ -3392,16 +3559,18 @@ export async function pollOtcPairing(
 	if (isTauri) {
 		return tauriInvoke('poll_otc', { did, sixDigitCode });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.pollOtcPairing(sixDigitCode)) as OtcPairingPollOutcomeView;
+	return (await callWorker((w) => w.pollOtcPairing(sixDigitCode), {
+		did
+	})) as OtcPairingPollOutcomeView;
 }
 
 export async function listPendingOtcSessions(did: string): Promise<PendingOtcSessionView[]> {
 	if (isTauri) {
 		return tauriInvoke('list_pending_otc', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.listPendingOtcSessions()) as PendingOtcSessionView[];
+	return (await callWorker((w) => w.listPendingOtcSessions(), {
+		did
+	})) as PendingOtcSessionView[];
 }
 
 export async function cancelOtcPairing(did: string): Promise<void> {
@@ -3409,8 +3578,7 @@ export async function cancelOtcPairing(did: string): Promise<void> {
 		await tauriInvoke('cancel_otc', { did });
 		return;
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.cancelOtcPairing();
+	await callWorker((w) => w.cancelOtcPairing(), { did });
 }
 
 export async function proposePeerRepin(
@@ -3420,8 +3588,9 @@ export async function proposePeerRepin(
 	if (isTauri) {
 		return tauriInvoke('propose_peer_repin', { did, peerDid });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.proposePeerRepin(peerDid)) as PeerRepinProposalView;
+	return (await callWorker((w) => w.proposePeerRepin(peerDid), {
+		did
+	})) as PeerRepinProposalView;
 }
 
 export async function repinPeer(
@@ -3437,8 +3606,7 @@ export async function repinPeer(
 		});
 		return;
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.repinPeer(peerDid, confirmedHead);
+	await callWorker((w) => w.repinPeer(peerDid, confirmedHead), { did });
 }
 
 const WITNESS_ENDPOINT_STORAGE_KEY = 'catbird:witness_endpoint';
@@ -3520,8 +3688,7 @@ export async function storeOwnAdmissionProof(did: string, proofJson: string): Pr
 		await tauriInvoke('store_own_admission_proof', { did, proofJson });
 		return;
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.storeOwnAdmissionProof(proofJson);
+	await callWorker((w) => w.storeOwnAdmissionProof(proofJson), { did });
 }
 
 interface WebQrInitiatorSession {
@@ -3581,11 +3748,12 @@ export async function qrRendezvousStartLogin(
 		});
 	}
 	await qrRendezvousCancelLogin();
-	const w = getWorker();
 	const jkt = randomBase64Url32();
 	const label = deviceLabel?.trim() || defaultWebDeviceLabel();
 	const clientId = getBrowserOAuthConfig().clientId ?? 'https://catmos.catbird.blue/oauth/client-metadata.json';
-	const offerBytes = await w.qrRendezvousStart(jkt, clientId, label);
+	const offerBytes = await callWorker((w) => w.qrRendezvousStart(jkt, clientId, label), {
+		mode: 'raw'
+	});
 	const relayBase = (relayUrl?.trim() || HOME_DS_URL).replace(/\/+$/, '');
 	const resp = await fetch(`${relayBase}/rendezvous`, {
 		method: 'POST',
@@ -3596,11 +3764,11 @@ export async function qrRendezvousStartLogin(
 		body: new Uint8Array(offerBytes)
 	});
 	if (!resp.ok) {
-		await w.qrRendezvousCancelInitiator();
+		await callWorker((w) => w.qrRendezvousCancelInitiator(), { mode: 'raw' });
 		throw new Error(`Could not open QR rendezvous channel (HTTP ${resp.status}).`);
 	}
 	const created = (await resp.json()) as { id: string; url: string; expires_in: number; etag: string };
-	const qrJson = await w.qrRendezvousQrPayloadJson(created.url);
+	const qrJson = await callWorker((w) => w.qrRendezvousQrPayloadJson(created.url), { mode: 'raw' });
 	_webQrInitiator = {
 		channelUrl: created.url,
 		lastEtag: created.etag || '"1"',
@@ -3641,16 +3809,15 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 	}
 	const etag = resp.headers.get('etag') || (current.checkCode ? '"3"' : '"2"');
 	const body = new Uint8Array(await resp.arrayBuffer());
-	const w = getWorker();
 	if (!current.checkCode) {
-		const code = await w.qrRendezvousAcceptKemReply(body);
+		const code = await callWorker((w) => w.qrRendezvousAcceptKemReply(body), { mode: 'raw' });
 		current.lastEtag = etag;
 		current.checkCode = code;
 		return { stage: 'check_code', checkCode: code };
 	}
 	_webQrInitiator = null;
 	void fetch(current.channelUrl, { method: 'DELETE' }).catch(() => {});
-	const bundle = (await w.qrRendezvousFinishHandoff(body)) as {
+	const bundle = (await callWorker((w) => w.qrRendezvousFinishHandoff(body), { mode: 'raw' })) as {
 		did: string;
 		app_handoff?: PartridgeAppHandoffView | null;
 	};
@@ -3693,8 +3860,11 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 	if (isTauri) {
 		return tauriInvoke('qr_rendezvous_scan_offer', { qrJson });
 	}
-	const w = getWorker();
-	const parsed = (await w.parseQrRendezvousPayload(qrJson)) as { v: number; r: string; k: string };
+	const parsed = (await callWorker((w) => w.parseQrRendezvousPayload(qrJson), { mode: 'raw' })) as {
+		v: number;
+		r: string;
+		k: string;
+	};
 	if (parsed.r.startsWith('at:space/')) {
 		throw new Error('OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.');
 	}
@@ -3703,7 +3873,9 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 		throw new Error('QR code expired or was not found on the relay.');
 	}
 	const offerBytes = new Uint8Array(await getResp.arrayBuffer());
-	const scanned = await w.qrRendezvousScanOffer(qrJson, offerBytes);
+	const scanned = await callWorker((w) => w.qrRendezvousScanOffer(qrJson, offerBytes), {
+		mode: 'raw'
+	});
 	const putResp = await fetch(parsed.r, {
 		method: 'PUT',
 		headers: {
@@ -3713,7 +3885,7 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 		body: new Uint8Array(scanned.kemAcceptBytes)
 	});
 	if (!putResp.ok) {
-		await w.qrRendezvousCancelResponder().catch(() => {});
+		await callWorker((w) => w.qrRendezvousCancelResponder(), { mode: 'raw' }).catch(() => {});
 		throw new Error(`Could not accept QR offer (HTTP ${putResp.status}).`);
 	}
 	_webQrResponder = {
@@ -3753,7 +3925,6 @@ export async function qrRendezvousConfirmHandoff(
 		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error('The 2-digit security check code did not match. Approval aborted for your safety.');
 	}
-	const w = getWorker();
 	const bundle = {
 		v: 1,
 		did: normalizeAccountDid(did),
@@ -3768,7 +3939,9 @@ export async function qrRendezvousConfirmHandoff(
 	};
 	let sealed: Uint8Array;
 	try {
-		sealed = await w.qrRendezvousSealHandoff(enteredCheckCode, bundle);
+		sealed = await callWorker((w) => w.qrRendezvousSealHandoff(enteredCheckCode, bundle), {
+			mode: 'raw'
+		});
 	} catch (err) {
 		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
 		throw err;
@@ -3813,8 +3986,9 @@ export async function revokeLabyrinthDevice(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_revoke_device', { did, targetDeviceId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.revokeLabyrinthDevice(targetDeviceId)) as LabyrinthRevocationOutcomeView;
+	return (await callWorker((w) => w.revokeLabyrinthDevice(targetDeviceId), {
+		did
+	})) as LabyrinthRevocationOutcomeView;
 }
 
 /**
@@ -3838,8 +4012,7 @@ export async function isLabyrinthDevicePendingApproval(did: string): Promise<boo
 		return tauriInvoke('labyrinth_is_device_pending_approval', { did });
 	}
 	if (!isMlsOptedInForDid(did)) return false;
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return w.isDevicePendingApproval();
+	return callWorker((w) => w.isDevicePendingApproval(), { did });
 }
 
 export async function listRegisteredLabyrinthDevices(
@@ -3848,8 +4021,9 @@ export async function listRegisteredLabyrinthDevices(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_list_devices', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.listRegisteredDevices()) as LabyrinthDeviceMetadataView[];
+	return (await callWorker((w) => w.listRegisteredDevices(), {
+		did
+	})) as LabyrinthDeviceMetadataView[];
 }
 
 export async function revokeRegisteredLabyrinthDeviceLive(
@@ -3861,8 +4035,9 @@ export async function revokeRegisteredLabyrinthDeviceLive(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_revoke_device_live', { did, targetDeviceId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.revokeRegisteredDevice(targetDeviceId)) as DeviceRevocationReportView;
+	return (await callWorker((w) => w.revokeRegisteredDevice(targetDeviceId), {
+		did
+	})) as DeviceRevocationReportView;
 }
 
 export async function startLiveLabyrinthOtcPairing(
@@ -3872,8 +4047,9 @@ export async function startLiveLabyrinthOtcPairing(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_start_otc', { did, sixDigitCode });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.startLiveOtcPairing(sixDigitCode)) as LiveOtcInitiationView;
+	return (await callWorker((w) => w.startLiveOtcPairing(sixDigitCode), {
+		did
+	})) as LiveOtcInitiationView;
 }
 
 export async function respondLiveLabyrinthOtcPairing(
@@ -3889,8 +4065,7 @@ export async function respondLiveLabyrinthOtcPairing(
 		});
 		return;
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.respondLiveOtcPairing(sessionIdHex, sixDigitCode ?? null);
+	await callWorker((w) => w.respondLiveOtcPairing(sessionIdHex, sixDigitCode ?? null), { did });
 }
 
 export interface LabyrinthArchiveRestoreSummary {
@@ -3906,8 +4081,7 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	await w.syncUnified();
+	await callWorker((w) => w.syncUnified(), { did });
 	return {
 		conversationsDiscovered: 0,
 		conversationsRestored: 0,
@@ -3933,8 +4107,7 @@ export async function verifyAndReindexLabyrinthHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_verify_and_reindex_history', { did, conversationId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return w.verifyAndReindexHistory(conversationId);
+	return callWorker((w) => w.verifyAndReindexHistory(conversationId), { did });
 }
 
 export async function getReadState(
@@ -3944,8 +4117,7 @@ export async function getReadState(
 	if (isTauri) {
 		return tauriInvoke('get_read_state', { did, conversationId });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.getReadState(conversationId)) as ReadStateView | null;
+	return (await callWorker((w) => w.getReadState(conversationId), { did })) as ReadStateView | null;
 }
 
 export async function advanceReadState(
@@ -3956,16 +4128,16 @@ export async function advanceReadState(
 	if (isTauri) {
 		return tauriInvoke('advance_read_state', { did, conversationId, candidateSeq });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.advanceReadState(conversationId, candidateSeq)) as ReadStateView;
+	return (await callWorker((w) => w.advanceReadState(conversationId, candidateSeq), {
+		did
+	})) as ReadStateView;
 }
 
 export async function listReadStates(did: string): Promise<ReadStateView[]> {
 	if (isTauri) {
 		return tauriInvoke('list_read_states', { did });
 	}
-	const w = await ensureUnifiedBrowserClientOpen(did);
-	return (await w.listReadStates()) as ReadStateView[];
+	return (await callWorker((w) => w.listReadStates(), { did })) as ReadStateView[];
 }
 
 // ---------------------------------------------------------------------------
@@ -4013,13 +4185,15 @@ export function onJoinRequestsUpdated(
 	};
 }
 
-async function ensureActiveWorkerForInviteOps(): Promise<Remote<WorkerApi>> {
-	if (_worker && _workerDid) return _worker;
+async function callInviteWorker<T>(fn: (w: Remote<WorkerApi>) => Promise<T>): Promise<T> {
+	if (_worker && _workerDid && !_restoreAuthOnNextOpen) {
+		return callWorker(fn, { mode: 'raw' });
+	}
 	const saved = readBrowserAuth();
 	if (!saved?.did) {
 		throw new Error('Not authenticated');
 	}
-	return ensureUnifiedBrowserClientOpen(saved.did);
+	return callWorker(fn, { did: saved.did });
 }
 
 export async function getDesktopContactInvitePolicy(
@@ -4032,14 +4206,15 @@ export async function parseInviteLinkUrl(rawUrlOrFragment: string): Promise<Pars
 	if (isTauri) {
 		return tauriInvoke('parse_invite_link_url', { rawUrlOrFragment });
 	}
-	const w = getWorker();
-	return (await w.parseInviteLinkUrl(rawUrlOrFragment)) as ParsedInviteLink;
+	return (await callWorker((w) => w.parseInviteLinkUrl(rawUrlOrFragment), {
+		mode: 'raw'
+	})) as ParsedInviteLink;
 }
 
 export async function createInviteLink(input: CreateInviteLinkInput): Promise<InviteLinkInfo> {
 	const result = isTauri
 		? await tauriInvoke<InviteLinkInfo>('create_invite_link', { input })
-		: ((await (await ensureActiveWorkerForInviteOps()).createInviteLink(input)) as InviteLinkInfo);
+		: ((await callInviteWorker((w) => w.createInviteLink(input))) as InviteLinkInfo);
 	emitInviteLinksUpdated({ conversationId: result.conversationId });
 	return result;
 }
@@ -4051,8 +4226,7 @@ export async function revokeInviteLink(
 	if (isTauri) {
 		await tauriInvoke('revoke_invite_link', { conversationId, inviteLinkId });
 	} else {
-		const w = await ensureActiveWorkerForInviteOps();
-		await w.revokeInviteLink(conversationId, inviteLinkId);
+		await callInviteWorker((w) => w.revokeInviteLink(conversationId, inviteLinkId));
 	}
 	emitInviteLinksUpdated({ conversationId });
 }
@@ -4061,13 +4235,16 @@ export async function previewInviteLink(rawUrlOrFragment: string): Promise<Invit
 	if (isTauri) {
 		return tauriInvoke('preview_invite_link', { rawUrlOrFragment });
 	}
-	if (_worker && _workerDid) {
-		return (await _worker.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+	if (_worker && _workerDid && !_restoreAuthOnNextOpen) {
+		return (await callWorker((w) => w.previewInviteLink(rawUrlOrFragment), {
+			mode: 'raw'
+		})) as InviteLinkPreviewInfo;
 	}
 	const saved = readBrowserAuth();
 	if (saved?.did && isMlsOptedInForDid(saved.did)) {
-		const w = await ensureUnifiedBrowserClientOpen(saved.did);
-		return (await w.previewInviteLink(rawUrlOrFragment)) as InviteLinkPreviewInfo;
+		return (await callWorker((w) => w.previewInviteLink(rawUrlOrFragment), {
+			did: saved.did
+		})) as InviteLinkPreviewInfo;
 	}
 	const { fetchAndDecryptPublicInvitePreview } = await import('./invite-links.ts');
 	return fetchAndDecryptPublicInvitePreview(rawUrlOrFragment);
@@ -4080,8 +4257,9 @@ export async function listInviteLinks(
 	if (isTauri) {
 		return tauriInvoke('list_invite_links', { conversationId, includeRevoked });
 	}
-	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listInviteLinks(conversationId, includeRevoked)) as InviteLinkInfo[];
+	return (await callInviteWorker((w) =>
+		w.listInviteLinks(conversationId, includeRevoked)
+	)) as InviteLinkInfo[];
 }
 
 export async function redeemInviteLink(
@@ -4089,8 +4267,8 @@ export async function redeemInviteLink(
 ): Promise<RedeemInviteLinkResult> {
 	const result = isTauri
 		? await tauriInvoke<RedeemInviteLinkResult>('redeem_invite_link', { rawUrlOrFragment })
-		: ((await (await ensureActiveWorkerForInviteOps()).redeemInviteLink(
-				rawUrlOrFragment
+		: ((await callInviteWorker((w) =>
+				w.redeemInviteLink(rawUrlOrFragment)
 			)) as RedeemInviteLinkResult);
 	if (result.outcome === 'joinRequested' && result.joinRequest) {
 		emitJoinRequestsUpdated({
@@ -4113,10 +4291,8 @@ export async function resolveJoinRequest(
 				joinRequestId,
 				approve
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).resolveJoinRequest(
-				conversationId,
-				joinRequestId,
-				approve
+		: ((await callInviteWorker((w) =>
+				w.resolveJoinRequest(conversationId, joinRequestId, approve)
 			)) as ResolveJoinRequestResult);
 	emitJoinRequestsUpdated({
 		conversationId,
@@ -4140,10 +4316,8 @@ export async function withdrawJoinRequest(
 				sequencerDid,
 				joinRequestId
 			})
-		: ((await (await ensureActiveWorkerForInviteOps()).withdrawJoinRequest(
-				conversationId,
-				sequencerDid,
-				joinRequestId
+		: ((await callInviteWorker((w) =>
+				w.withdrawJoinRequest(conversationId, sequencerDid, joinRequestId)
 			)) as OwnJoinRequestInfo);
 	emitJoinRequestsUpdated({
 		conversationId,
@@ -4157,8 +4331,7 @@ export async function listJoinRequests(conversationId: string): Promise<JoinRequ
 	if (isTauri) {
 		return tauriInvoke('list_join_requests', { conversationId });
 	}
-	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listJoinRequests(conversationId)) as JoinRequestInfo[];
+	return (await callInviteWorker((w) => w.listJoinRequests(conversationId))) as JoinRequestInfo[];
 }
 
 export async function listOwnJoinRequests(
@@ -4167,6 +4340,7 @@ export async function listOwnJoinRequests(
 	if (isTauri) {
 		return tauriInvoke('list_own_join_requests', { includeResolved });
 	}
-	const w = await ensureActiveWorkerForInviteOps();
-	return (await w.listOwnJoinRequests(includeResolved)) as OwnJoinRequestInfo[];
+	return (await callInviteWorker((w) =>
+		w.listOwnJoinRequests(includeResolved)
+	)) as OwnJoinRequestInfo[];
 }
