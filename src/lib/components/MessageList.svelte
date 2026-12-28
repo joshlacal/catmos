@@ -11,9 +11,14 @@
 	} from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages, typingFor } from '#lib/stores/messages.ts';
+	import { preferences } from '#lib/stores/preferences.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
-	import { computeVariableWindow, VariableHeightTracker } from '#lib/virtual-window.ts';
+	import {
+		computeVariableWindow,
+		getDensityClusterGapPx,
+		VariableHeightTracker
+	} from '#lib/virtual-window.ts';
 	import {
 		positionPopoverAtPoint,
 		positionPopoverFallback,
@@ -29,7 +34,6 @@
 	const NEAR_BOTTOM_THRESHOLD_PX = 96;
 	const ABOVE_THE_FOLD_COUNT = 25;
 	const OVERSCAN_PX = 400;
-	const CLUSTER_GAP_PX = 4;
 	const ACTIVE_POPOVER_ANCHOR = '--catmos-active-msg-popover';
 	const EMPTY_MESSAGES: Message[] = [];
 
@@ -49,6 +53,7 @@
 	} = $props();
 
 	let scrollContainer: HTMLDivElement | undefined = $state();
+	let messagesWindowEl: HTMLDivElement | undefined = $state();
 	let loadOlderEl: HTMLDivElement | undefined = $state();
 	let bottomSentinelEl: HTMLDivElement | undefined = $state();
 	let jumpBtnEl: HTMLButtonElement | undefined = $state();
@@ -64,6 +69,8 @@
 	let layoutVersion = $state(0);
 	let viewportHeight = $state(600);
 	let windowScrollTop = $state(0);
+	let measuredClusterGapPx = $state<number | null>(null);
+	let prevDensity: 'comfortable' | 'compact' | null = null;
 	let scrollRafId: number | null = null;
 	let resizeRafId: number | null = null;
 	let pendingScrollAdjust = 0;
@@ -172,13 +179,40 @@
 		return h;
 	}
 
+	let clusterGapPx = $derived(measuredClusterGapPx ?? getDensityClusterGapPx($preferences.density));
+
+	// Keep virtual layout gap synced with actual CSS --density-cluster-gap (3px comfortable / 2px compact)
+	$effect(() => {
+		const density = $preferences.density;
+		const el = messagesWindowEl;
+		const fallbackGap = getDensityClusterGapPx(density);
+		if (el && typeof getComputedStyle === 'function') {
+			const styles = getComputedStyle(el);
+			const parsedRowGap = Number.parseFloat(styles.rowGap);
+			const parsedToken = Number.parseFloat(styles.getPropertyValue('--density-cluster-gap'));
+			measuredClusterGapPx = Number.isFinite(parsedRowGap)
+				? parsedRowGap
+				: Number.isFinite(parsedToken)
+					? parsedToken
+					: fallbackGap;
+		} else {
+			measuredClusterGapPx = fallbackGap;
+		}
+
+		if (prevDensity !== null && prevDensity !== density) {
+			heightTracker.clear();
+			layoutVersion += 1;
+		}
+		prevDensity = density;
+	});
+
 	let layout = $derived.by(() => {
 		void layoutVersion;
 		return heightTracker.buildLayout(
 			renderedRows,
 			(row) => row.message.id,
 			estimateRowHeight,
-			CLUSTER_GAP_PX
+			clusterGapPx
 		);
 	});
 
@@ -196,13 +230,18 @@
 			let aboveViewportDelta = 0;
 			const currentLayout = layout;
 			const currentRows = renderedRows;
-			const rowIndexById = !pinnedToBottom && !isPrepending ? new Map<string, number>() : null;
-			if (rowIndexById) {
-				for (let i = windowRange.startIndex; i < windowRange.endIndex; i += 1) {
-					const row = currentRows[i];
-					if (row) rowIndexById.set(row.message.id, i);
-				}
+			const rowIndexById = new Map<string, number>();
+			for (let i = windowRange.startIndex; i < windowRange.endIndex; i += 1) {
+				const row = currentRows[i];
+				if (row) rowIndexById.set(row.message.id, i);
 			}
+			const trackAboveViewport = !pinnedToBottom && !isPrepending;
+			const windowOffsetTop =
+				trackAboveViewport && scrollContainer && messagesWindowEl
+					? messagesWindowEl.getBoundingClientRect().top -
+						scrollContainer.getBoundingClientRect().top +
+						scrollContainer.scrollTop
+					: 0;
 
 			for (const entry of entries) {
 				const id = rowNodeToId.get(entry.target);
@@ -211,14 +250,17 @@
 					entry.borderBoxSize && entry.borderBoxSize.length > 0
 						? entry.borderBoxSize[0].blockSize
 						: entry.contentRect.height;
-				const delta = heightTracker.setSize(id, nextHeight);
+				const idx = rowIndexById.get(id);
+				const prevSize = idx !== undefined ? currentLayout.sizes[idx] : undefined;
+				const delta = heightTracker.setSize(id, nextHeight, prevSize);
 				if (delta !== 0) {
 					changed = true;
-					if (rowIndexById) {
-						const idx = rowIndexById.get(id);
-						if (idx !== undefined && currentLayout.offsets[idx] < windowScrollTop) {
-							aboveViewportDelta += delta;
-						}
+					if (
+						trackAboveViewport &&
+						idx !== undefined &&
+						windowOffsetTop + currentLayout.offsets[idx] < windowScrollTop
+					) {
+						aboveViewportDelta += delta;
 					}
 				}
 			}
@@ -737,9 +779,36 @@
 	async function handleLoadOlder() {
 		if (!scrollContainer || loadingOlder) return;
 		const prevScrollTop = scrollContainer.scrollTop;
-		const anchorIdx = Math.min(windowRange.startIndex, Math.max(0, renderedRows.length - 1));
+		const prevWindowTop = messagesWindowEl
+			? messagesWindowEl.getBoundingClientRect().top -
+				scrollContainer.getBoundingClientRect().top +
+				prevScrollTop
+			: 0;
+
+		let anchorIdx = Math.min(windowRange.startIndex, Math.max(0, renderedRows.length - 1));
+		for (let i = windowRange.startIndex; i < windowRange.endIndex; i += 1) {
+			if (prevWindowTop + layout.offsets[i] + layout.sizes[i] > prevScrollTop) {
+				anchorIdx = i;
+				break;
+			}
+		}
+
 		const anchorId = renderedRows[anchorIdx]?.message.id ?? null;
 		const prevAnchorOffset = anchorId !== null ? layout.offsets[anchorIdx] : 0;
+		const escapedAnchorId =
+			anchorId !== null
+				? typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+					? CSS.escape(anchorId)
+					: anchorId.replace(/"/g, '\\"')
+				: null;
+		const prevAnchorEl = escapedAnchorId
+			? scrollContainer.querySelector<HTMLElement>(`[data-message-id="${escapedAnchorId}"]`)
+			: null;
+		const prevAnchorViewportTop = prevAnchorEl
+			? prevAnchorEl.getBoundingClientRect().top - scrollContainer.getBoundingClientRect().top
+			: null;
+
+		pinnedToBottom = false;
 		isPrepending = true;
 		try {
 			const added = await messages.loadOlder(conversation.id);
@@ -748,10 +817,52 @@
 				if (scrollContainer && anchorId) {
 					const nextIdx = renderedRows.findIndex((r) => r.message.id === anchorId);
 					const nextAnchorOffset = nextIdx >= 0 ? layout.offsets[nextIdx] : prevAnchorOffset;
-					const heightDelta = nextAnchorOffset - prevAnchorOffset;
+					const nextWindowTop = messagesWindowEl
+						? messagesWindowEl.getBoundingClientRect().top -
+							scrollContainer.getBoundingClientRect().top +
+							scrollContainer.scrollTop
+						: prevWindowTop;
+					const heightDelta = nextWindowTop + nextAnchorOffset - (prevWindowTop + prevAnchorOffset);
 					const nextScrollTop = Math.max(0, prevScrollTop + heightDelta);
 					scrollContainer.scrollTop = nextScrollTop;
+					lastScrollTop = nextScrollTop;
 					windowScrollTop = nextScrollTop;
+
+					if (prevAnchorViewportTop !== null && escapedAnchorId) {
+						await tick();
+						if (messagesWindowEl) {
+							let synced = false;
+							for (const child of messagesWindowEl.children) {
+								const id = rowNodeToId.get(child);
+								if (!id) continue;
+								const h = child.getBoundingClientRect().height;
+								if (h > 0 && heightTracker.setSize(id, h) !== 0) {
+									synced = true;
+								}
+							}
+							if (synced) {
+								layoutVersion += 1;
+								await tick();
+							}
+						}
+						if (scrollContainer) {
+							const nextAnchorEl = scrollContainer.querySelector<HTMLElement>(
+								`[data-message-id="${escapedAnchorId}"]`
+							);
+							if (nextAnchorEl) {
+								const nextAnchorViewportTop =
+									nextAnchorEl.getBoundingClientRect().top -
+									scrollContainer.getBoundingClientRect().top;
+								const drift = nextAnchorViewportTop - prevAnchorViewportTop;
+								if (Math.abs(drift) >= 0.5) {
+									const correctedTop = Math.max(0, scrollContainer.scrollTop + drift);
+									scrollContainer.scrollTop = correctedTop;
+									lastScrollTop = correctedTop;
+									windowScrollTop = correctedTop;
+								}
+							}
+						}
+					}
 				}
 			}
 		} finally {
@@ -846,6 +957,7 @@
 				{/if}
 
 				<div
+					bind:this={messagesWindowEl}
 					class="messages-window"
 					style:padding-block-start={windowRange.topSpacerPx > 0
 						? `${windowRange.topSpacerPx}px`
@@ -1027,6 +1139,7 @@
 		flex: 1;
 		overflow-y: auto;
 		overflow-x: hidden;
+		overflow-anchor: none;
 		padding-block-start: var(--space-4);
 		padding-block-end: var(--space-3);
 		padding-inline: var(--space-5);

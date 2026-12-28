@@ -12,6 +12,13 @@ export interface WindowRange {
 }
 
 /**
+ * Resolve the message list cluster gap (in px) matching `--density-cluster-gap` in `src/app.css`.
+ */
+export function getDensityClusterGapPx(density: 'comfortable' | 'compact'): number {
+	return density === 'compact' ? 2 : 3;
+}
+
+/**
  * O(1) fixed-height window calculation for uniform lists (e.g. Sidebar conversations).
  */
 export function computeFixedWindow(
@@ -77,7 +84,7 @@ export class VariableHeightTracker {
 	 * Record a measured height for an item ID. Returns the height delta if it changed
 	 * meaningfully (>= 0.5px), or 0 if unchanged.
 	 */
-	setSize(id: string, height: number): number {
+	setSize(id: string, height: number, fallbackEstimate = this.defaultEstimate): number {
 		if (!Number.isFinite(height) || height <= 0) return 0;
 		const rounded = Math.round(height * 2) / 2;
 		const prev = this.measured.get(id);
@@ -85,7 +92,7 @@ export class VariableHeightTracker {
 			return 0;
 		}
 		this.measured.set(id, rounded);
-		return prev === undefined ? rounded - this.defaultEstimate : rounded - prev;
+		return prev === undefined ? rounded - fallbackEstimate : rounded - prev;
 	}
 
 	getMeasuredSize(id: string): number | undefined {
@@ -158,7 +165,7 @@ export function computeVariableWindow(
 		};
 	}
 
-	const { offsets, sizes, totalHeight, gap } = layout;
+	const { offsets, sizes, totalHeight } = layout;
 	const safeViewport = viewportHeight > 0 ? viewportHeight : 600;
 	const minTop = Math.max(0, scrollTop - overscanPx);
 	const maxBottom = scrollTop + safeViewport + overscanPx;
@@ -191,7 +198,7 @@ export function computeVariableWindow(
 
 	const topSpacerPx = startIndex > 0 ? offsets[startIndex] : 0;
 	const lastVisibleBottom = offsets[endIndex - 1] + sizes[endIndex - 1];
-	const bottomSpacerPx = endIndex < count ? Math.max(0, totalHeight - lastVisibleBottom - gap) : 0;
+	const bottomSpacerPx = endIndex < count ? Math.max(0, totalHeight - lastVisibleBottom) : 0;
 
 	return {
 		startIndex,

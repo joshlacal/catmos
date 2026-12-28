@@ -4,6 +4,7 @@ import { get } from 'svelte/store';
 import {
 	computeFixedWindow,
 	computeVariableWindow,
+	getDensityClusterGapPx,
 	VariableHeightTracker
 } from '../src/lib/virtual-window.ts';
 import { messages, typingByConversation, typingFor } from '../src/lib/stores/messages.ts';
@@ -92,6 +93,134 @@ describe('Windowed list helpers (virtual-window.ts)', () => {
 		assert.equal(winMid.endIndex, 114);
 		assert.equal(winMid.topSpacerPx, 96 * 64);
 		assert.equal(winMid.bottomSpacerPx, (200 - 114) * 64);
+	});
+
+	it('keeps top spacer + rendered rows + intervening gaps + bottom spacer constant at every scroll offset', () => {
+		const tracker = new VariableHeightTracker(20);
+		const rows = Array.from({ length: 10 }, (_, i) => ({ id: `r-${i}` }));
+		const layout = tracker.buildLayout(
+			rows,
+			(r) => r.id,
+			() => 20,
+			4
+		);
+
+		assert.equal(layout.totalHeight, 236);
+
+		const sumRenderedHeight = (win: ReturnType<typeof computeVariableWindow>) => {
+			let rowsHeight = 0;
+			for (let i = win.startIndex; i < win.endIndex; i += 1) {
+				rowsHeight += layout.sizes[i];
+			}
+			const gaps = Math.max(0, win.endIndex - win.startIndex - 1) * layout.gap;
+			return win.topSpacerPx + rowsHeight + gaps + win.bottomSpacerPx;
+		};
+
+		const win0 = computeVariableWindow(layout, 0, 60, 0);
+		assert.equal(sumRenderedHeight(win0), 236);
+		assert.equal(win0.bottomSpacerPx, 168);
+
+		const win72 = computeVariableWindow(layout, 72, 60, 0);
+		assert.equal(sumRenderedHeight(win72), 236);
+		assert.equal(win72.bottomSpacerPx, 96);
+
+		const win176 = computeVariableWindow(layout, 176, 60, 0);
+		assert.equal(sumRenderedHeight(win176), 236);
+		assert.equal(win176.bottomSpacerPx, 0);
+
+		for (let offset = 0; offset <= layout.totalHeight; offset += 4) {
+			const win = computeVariableWindow(layout, offset, 60, 0);
+			assert.equal(
+				sumRenderedHeight(win),
+				layout.totalHeight,
+				`rendered height must equal totalHeight at scroll offset ${offset}`
+			);
+		}
+	});
+
+	it('maintains constant total height and scroll anchoring at both densities including after prepend', () => {
+		const densities: Array<{ mode: 'comfortable' | 'compact'; expectedGap: number }> = [
+			{ mode: 'comfortable', expectedGap: 3 },
+			{ mode: 'compact', expectedGap: 2 }
+		];
+
+		for (const { mode, expectedGap } of densities) {
+			const gap = getDensityClusterGapPx(mode);
+			assert.equal(gap, expectedGap);
+
+			const tracker = new VariableHeightTracker(68);
+			const initial = Array.from({ length: 40 }, (_, i) => ({
+				id: `msg-${i + 25}`,
+				height: 44 + (i % 5) * 28
+			}));
+			for (const row of initial) {
+				tracker.setSize(row.id, row.height);
+			}
+
+			const layoutBefore = tracker.buildLayout(
+				initial,
+				(r) => r.id,
+				() => 68,
+				gap
+			);
+
+			const assertConstantHeight = (layout: typeof layoutBefore, label: string) => {
+				for (const overscan of [0, 120]) {
+					for (let scrollTop = 0; scrollTop <= layout.totalHeight; scrollTop += 37) {
+						const win = computeVariableWindow(layout, scrollTop, 240, overscan);
+						let rowsHeight = 0;
+						for (let i = win.startIndex; i < win.endIndex; i += 1) {
+							rowsHeight += layout.sizes[i];
+						}
+						const interveningGaps = Math.max(0, win.endIndex - win.startIndex - 1) * layout.gap;
+						assert.equal(
+							win.topSpacerPx + rowsHeight + interveningGaps + win.bottomSpacerPx,
+							layout.totalHeight,
+							`${mode} (${label}) total height drifted at scrollTop=${scrollTop}, overscan=${overscan}`
+						);
+					}
+				}
+			};
+
+			assertConstantHeight(layoutBefore, 'before prepend');
+
+			// Anchor to the first visible row at scrollTop = 180, then prepend 25 older messages
+			const prevScrollTop = 180;
+			const anchorIdxBefore = initial.findIndex(
+				(_, i) => layoutBefore.offsets[i] + layoutBefore.sizes[i] > prevScrollTop
+			);
+			assert.ok(anchorIdxBefore >= 0);
+			const anchorId = initial[anchorIdxBefore].id;
+			const prevAnchorViewportTop = layoutBefore.offsets[anchorIdxBefore] - prevScrollTop;
+
+			const older = Array.from({ length: 25 }, (_, i) => ({
+				id: `msg-${i}`,
+				height: 40 + (i % 4) * 32
+			}));
+			for (const row of older) {
+				tracker.setSize(row.id, row.height);
+			}
+			const combined = [...older, ...initial];
+			const layoutAfter = tracker.buildLayout(
+				combined,
+				(r) => r.id,
+				() => 68,
+				gap
+			);
+
+			const anchorIdxAfter = combined.findIndex((r) => r.id === anchorId);
+			const heightDelta =
+				layoutAfter.offsets[anchorIdxAfter] - layoutBefore.offsets[anchorIdxBefore];
+			const nextScrollTop = prevScrollTop + heightDelta;
+			const nextAnchorViewportTop = layoutAfter.offsets[anchorIdxAfter] - nextScrollTop;
+
+			assert.equal(
+				nextAnchorViewportTop,
+				prevAnchorViewportTop,
+				`${mode}: anchor row viewport offset must be preserved after prepend`
+			);
+			assertConstantHeight(layoutAfter, 'after prepend');
+		}
 	});
 });
 
