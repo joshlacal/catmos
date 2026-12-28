@@ -2,6 +2,7 @@
 	import { onDestroy } from 'svelte';
 	import type { ImageAttachment } from '#lib/wasm.ts';
 	import { getImageAttachment } from '#lib/wasm.ts';
+	import { isSafeAttachmentBlobId } from '#lib/message-embed.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
 	import Icon from './Icon.svelte';
 
@@ -35,11 +36,10 @@
 
 	let directUrl = $derived.by(() => {
 		if (image.localUrl) return image.localUrl;
-		if (image.blobId && (image.blobId.startsWith('data:') || image.blobId.startsWith('blob:'))) {
-			return image.blobId;
-		}
 		return null;
 	});
+
+	let hasSafeBlobId = $derived(isSafeAttachmentBlobId(image.blobId));
 
 	let altText = $derived(image.altText?.trim() || fallbackAlt?.trim() || 'Image attachment');
 	let displayCaption = $derived(image.altText?.trim() || '');
@@ -97,7 +97,7 @@
 			return;
 		}
 
-		if (!currentImage.blobId) {
+		if (!isSafeAttachmentBlobId(currentImage.blobId)) {
 			src = '';
 			loading = false;
 			error = 'Image unavailable';
@@ -193,7 +193,7 @@
 		<div class="image-placeholder error">
 			<Icon name="alert-triangle" size={20} />
 			<span>{error ?? 'Image unavailable'}</span>
-			{#if image.blobId}
+			{#if hasSafeBlobId}
 				<button type="button" class="retry-btn" onclick={handleRetry}>Retry</button>
 			{/if}
 		</div>

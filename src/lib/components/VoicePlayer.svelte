@@ -1,8 +1,15 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob } from '#lib/wasm.ts';
-	import { decodeBase64Bytes } from '#lib/message-embed.ts';
+	import { fetchAndDecryptBlob, withAttachmentFetchSlot } from '#lib/wasm.ts';
+	import {
+		decodeBase64Bytes,
+		isSafeAttachmentBlobId,
+		MAX_IMAGE_ATTACHMENT_BYTES,
+		MAX_WAVEFORM_READ_SAMPLES,
+		normalizeWaveform,
+		sanitizeAudioMime
+	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
 
@@ -23,8 +30,7 @@
 
 	let audioElement: HTMLAudioElement | null = null;
 	let createdObjectUrl: string | null = null;
-
-	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
+	let fetchAbortController: AbortController | null = null;
 
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
@@ -38,19 +44,19 @@
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {
-		const record = audio as unknown as Record<string, unknown>;
-		if (typeof record.localUrl === 'string' && record.localUrl.length > 0) {
-			return record.localUrl;
-		}
-		if (audio.blobId && (audio.blobId.startsWith('data:') || audio.blobId.startsWith('blob:'))) {
-			return audio.blobId;
+		if (typeof audio.localUrl === 'string' && audio.localUrl.length > 0) {
+			return audio.localUrl;
 		}
 		return null;
 	});
 
-	let canPlay = $derived(Boolean(directUrl || audio.blobId));
+	let canPlay = $derived(Boolean(directUrl || isSafeAttachmentBlobId(audio.blobId)));
 
 	function teardownAudio() {
+		if (fetchAbortController) {
+			fetchAbortController.abort();
+			fetchAbortController = null;
+		}
 		if (audioElement) {
 			audioElement.pause();
 			audioElement.ontimeupdate = null;
@@ -93,13 +99,50 @@
 
 		let srcUrl = directUrl;
 		if (!srcUrl) {
-			const keyBytes = resolveBytes(audio.key, audio.keyB64);
-			const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-			const decrypted = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
-			const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
-			const blob = new Blob([decrypted as BlobPart], { type: mime });
-			createdObjectUrl = URL.createObjectURL(blob);
-			srcUrl = createdObjectUrl;
+			if (!isSafeAttachmentBlobId(audio.blobId)) {
+				throw new Error('Invalid audio attachment locator');
+			}
+			const declaredSize = Number(audio.size ?? 0);
+			if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+				throw new Error(
+					`Audio attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+				);
+			}
+			const controller = new AbortController();
+			fetchAbortController = controller;
+			try {
+				const decrypted = await withAttachmentFetchSlot(async () => {
+					const keyBytes = resolveBytes(audio.key, audio.keyB64);
+					const ivBytes = resolveBytes(audio.iv, audio.ivB64);
+					return fetchAndDecryptBlob(
+						audio.blobId,
+						keyBytes,
+						ivBytes,
+						audio.sha256,
+						Number.isFinite(declaredSize) && declaredSize > 0 ? declaredSize : undefined
+					);
+				}, controller.signal);
+				if (controller.signal.aborted) {
+					throw (
+						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
+					);
+				}
+				const safeMime = sanitizeAudioMime(audio.contentType);
+				const blob = new Blob([decrypted as BlobPart], { type: safeMime });
+				const objectUrl = URL.createObjectURL(blob);
+				if (controller.signal.aborted) {
+					URL.revokeObjectURL(objectUrl);
+					throw (
+						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
+					);
+				}
+				createdObjectUrl = objectUrl;
+				srcUrl = objectUrl;
+			} finally {
+				if (fetchAbortController === controller) {
+					fetchAbortController = null;
+				}
+			}
 		}
 
 		const el = new Audio(srcUrl);

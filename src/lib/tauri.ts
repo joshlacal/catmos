@@ -82,6 +82,7 @@ export interface AudioAttachment {
 	durationMs: number;
 	waveform: number[];
 	transcript?: string;
+	localUrl?: string;
 }
 
 export interface PreparedImageUpload {
