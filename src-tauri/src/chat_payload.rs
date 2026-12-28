@@ -93,16 +93,18 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
     })
 }
 
-/// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed): the
-/// caller keeps its normal projection. Mirrors `classifyPayload` in TS: apart from the fixed event
-/// lines, a payload with its own `text`/`content`/`embed` is content whatever its `messageType`.
-pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> {
-    let trimmed = plaintext_json.trim();
-    if !trimmed.starts_with('{') {
-        return None;
-    }
-    let value: Value = serde_json::from_str(trimmed).ok()?;
-    let payload = value.as_object()?;
+/// Result of parsing a decrypted chat payload in a single pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedChatPayload {
+    /// Control, reaction, or fixed-wording status event payload.
+    Control(ControlDisplay),
+    /// Valid JSON object payload representing ordinary content (text, attachment, embed).
+    ContentJson(Value),
+    /// Non-JSON plain text, non-object JSON, or malformed JSON.
+    PlainText,
+}
+
+fn classify_control_object(payload: &Map<String, Value>) -> Option<ControlDisplay> {
     let message_type = payload
         .get("messageType")
         .or_else(|| payload.get("type"))
@@ -148,6 +150,39 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
         content: String::new(),
         reaction: None,
     })
+}
+
+/// Parse and classify a decrypted payload in a single JSON pass.
+///
+/// Ordinary JSON object payloads are returned as `ParsedChatPayload::ContentJson(Value)`
+/// so callers can deserialize `MLSMessagePayload` or read fallback fields without
+/// re-parsing `plaintext_json`.
+pub fn parse_chat_payload(plaintext_json: &str) -> ParsedChatPayload {
+    let trimmed = plaintext_json.trim();
+    if !trimmed.starts_with('{') {
+        return ParsedChatPayload::PlainText;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return ParsedChatPayload::PlainText;
+    };
+    let Some(payload) = value.as_object() else {
+        return ParsedChatPayload::PlainText;
+    };
+    if let Some(control) = classify_control_object(payload) {
+        return ParsedChatPayload::Control(control);
+    }
+    ParsedChatPayload::ContentJson(value)
+}
+
+/// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed): the
+/// caller keeps its normal projection. Mirrors `classifyPayload` in TS: apart from the fixed event
+/// lines, a payload with its own `text`/`content`/`embed` is content whatever its `messageType`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> {
+    match parse_chat_payload(plaintext_json) {
+        ParsedChatPayload::Control(control) => Some(control),
+        ParsedChatPayload::ContentJson(_) | ParsedChatPayload::PlainText => None,
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +245,48 @@ mod tests {
         assert!(classify_control_payload(r#"{"messageType":"text"}"#).is_none());
         assert!(classify_control_payload(r#"{"messageType":"future","text":"hi"}"#).is_none());
         assert!(classify_control_payload("plain words").is_none());
+    }
+
+    #[test]
+    fn parse_chat_payload_preserves_value_for_content_and_handles_plain_or_malformed() {
+        match parse_chat_payload(r#"{"version":1,"messageType":"text","text":"hello"}"#) {
+            ParsedChatPayload::ContentJson(val) => {
+                assert_eq!(val["text"], "hello");
+                assert_eq!(val["version"], 1);
+            }
+            other => panic!("expected ContentJson, got {other:?}"),
+        }
+
+        match parse_chat_payload(
+            r#"{"version":1,"messageType":"system","text":"history_boundary.new_member"}"#,
+        ) {
+            ParsedChatPayload::ContentJson(val) => {
+                assert_eq!(val["text"], "history_boundary.new_member");
+            }
+            other => panic!("expected ContentJson for system boundary text, got {other:?}"),
+        }
+
+        match parse_chat_payload(
+            r#"{"version":1,"messageType":"system","historyBackupChange":true,"backupPolicy":1,"noBackup":true}"#,
+        ) {
+            ParsedChatPayload::Control(c) => {
+                assert_eq!(c.message_type, "event");
+                assert_eq!(c.content, "History backup turned on");
+            }
+            other => panic!("expected Control for backup change, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_chat_payload("plain words"),
+            ParsedChatPayload::PlainText
+        );
+        assert_eq!(
+            parse_chat_payload("[1, 2, 3]"),
+            ParsedChatPayload::PlainText
+        );
+        assert_eq!(
+            parse_chat_payload(r#"{"broken": "#),
+            ParsedChatPayload::PlainText
+        );
     }
 }
