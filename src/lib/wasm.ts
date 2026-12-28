@@ -2559,6 +2559,12 @@ export interface QrRendezvousConfirmView {
 	channelUrl: string;
 }
 
+export interface LabyrinthRotationExclusionView {
+	device_key_hex?: string | null;
+	reason: string;
+	recovery_method?: string | null;
+}
+
 export interface LabyrinthBackupStatusView {
 	backup_enabled: boolean;
 	mailbox_space_uri: string;
@@ -2569,15 +2575,9 @@ export interface LabyrinthBackupStatusView {
 	pending_device_ids?: string[];
 	current_device_id?: string;
 	devices?: LabyrinthDeviceMetadataView[];
-	backfill?: {
-		state?: string;
-		synced_batches?: number;
-		total_batches?: number | null;
-		last_synced_at?: string | null;
-	};
 	/**
-	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) already serializes and
-	 * that the UI now reads. Optional because older builds omit them.
+	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) serializes and that
+	 * the UI reads. Optional so older cached snapshots and Tauri responses parse safely.
 	 * `archive_established`: this device has opened or created the archive (false right after a
 	 * fresh enroll). `recovery_needs_attention`: a rotation minted a replacement recovery code
 	 * that still has to be saved.
@@ -2586,8 +2586,11 @@ export interface LabyrinthBackupStatusView {
 	recovery_needs_attention?: boolean;
 	recovery_generation?: number;
 	recovery_method_stale?: boolean;
-	rotation_exclusions?: unknown[];
+	rotation_exclusions?: LabyrinthRotationExclusionView[];
 	pending_directory_epoch?: number | null;
+	directory_publication_stalled?: boolean;
+	directory_publication_retry_count?: number;
+	directory_publication_error?: string | null;
 }
 
 export interface LabyrinthRevocationOutcomeView {
@@ -3346,6 +3349,17 @@ export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 		return tauriInvoke('labyrinth_setup_recovery_code', { did });
 	}
 	return callWorker((w) => w.setupRecoveryCode(), { did });
+}
+
+export async function acknowledgeRecoveryAttention(
+	did: string
+): Promise<LabyrinthBackupStatusView | null> {
+	if (isTauri) {
+		return getLabyrinthStatus(did);
+	}
+	return (await callWorker((w) => w.acknowledgeRecoveryAttention(), {
+		did
+	})) as LabyrinthBackupStatusView;
 }
 
 export async function restoreWithLabyrinthRecoveryCode(

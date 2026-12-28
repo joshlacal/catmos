@@ -1821,6 +1821,11 @@ const api = {
 		const client = requireUnified();
 		return client.createRecoveryCodeLive();
 	},
+	acknowledgeRecoveryAttention: async () => {
+		await wasmReady;
+		const client = requireUnified();
+		return plain(client.acknowledgeRecoveryAttention());
+	},
 	restoreWithRecoveryCode: async (recoveryCodeInput: string) => {
 		await wasmReady;
 		const client = requireUnified();

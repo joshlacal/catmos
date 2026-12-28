@@ -956,15 +956,26 @@ export function createDemoWorkerFactory(
 		}
 	};
 
+	let demoRecoveryNeedsAttention = false;
+
 	const buildLabyrinthStatus = (): LabyrinthBackupStatusView => ({
 		backup_enabled: true,
+		archive_established: true,
 		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.partridge.mailbox/self`,
 		has_recovery_code: true,
 		has_passkey_prf: false,
+		recovery_needs_attention: demoRecoveryNeedsAttention,
+		recovery_generation: 1,
 		epoch_seq: 42,
 		active_device_ids: [DEMO_DEVICE_ID, DEMO_SIBLING_DEVICE_ID],
 		pending_device_ids: [],
 		current_device_id: DEMO_DEVICE_ID,
+		recovery_method_stale: false,
+		rotation_exclusions: [],
+		pending_directory_epoch: null,
+		directory_publication_stalled: false,
+		directory_publication_retry_count: 0,
+		directory_publication_error: null,
 		devices: [
 			{
 				device_id: DEMO_DEVICE_ID,
@@ -980,13 +991,7 @@ export function createDemoWorkerFactory(
 				is_current: false,
 				last_active_at: new Date(Date.now() - 12 * 60 * 1000).toISOString()
 			}
-		],
-		backfill: {
-			state: 'complete',
-			synced_batches: 12,
-			total_batches: 12,
-			last_synced_at: new Date().toISOString()
-		}
+		]
 	});
 
 	const inviteLinksByConvo = new Map<string, InviteLinkInfo[]>();
@@ -1078,7 +1083,14 @@ export function createDemoWorkerFactory(
 		enableLabyrinthLive: async () => buildLabyrinthStatus(),
 		isDevicePendingApproval: async () => false,
 		isDeviceRecordPending: async () => false,
-		setupRecoveryCode: async () => 'DEMO-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-1234',
+		setupRecoveryCode: async () => {
+			demoRecoveryNeedsAttention = true;
+			return 'DEMO-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-1234';
+		},
+		acknowledgeRecoveryAttention: async () => {
+			demoRecoveryNeedsAttention = false;
+			return buildLabyrinthStatus();
+		},
 		restoreWithRecoveryCode: async () => buildLabyrinthStatus(),
 		registerPasskeyPrf: async () => buildLabyrinthStatus(),
 		listPasskeyBundlesForRpId: async () => [],

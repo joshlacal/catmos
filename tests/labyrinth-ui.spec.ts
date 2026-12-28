@@ -8,8 +8,8 @@ import {
 	assertCanRevokeLabyrinthDevice,
 	buildUpgradeAdditionalScopes,
 	createLabyrinthPasskeyUserId,
+	deriveBackupHealthSummary,
 	deriveLabyrinthPrfSalt,
-	deriveSiblingBackfillSummary,
 	detectPasskeyPrfCapability,
 	evaluateSpacesGateForUi,
 	isMlsOptedInForDid,
@@ -385,7 +385,7 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		assert.deepEqual(res.prfOutput32, fakePrfOut);
 	});
 
-	it('normalizes multi-device metadata, enforces This Device self-revoke guard, and summarizes sibling backfill', () => {
+	it('normalizes multi-device metadata and enforces This Device self-revoke guard', () => {
 		const selfId = '11111111-1111-4111-8111-111111111111';
 		const siblingPending = '22222222-2222-4222-8222-222222222222';
 		const siblingDormant = '33333333-3333-4333-8333-333333333333';
@@ -431,17 +431,119 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		assert.equal(list[2]?.deviceId, siblingDormant);
 		assert.equal(list[2]?.status, 'dormant');
 		assert.equal(list[2]?.dormantAt, '2026-11-01T00:00:00Z');
+	});
 
-		const backfill = deriveSiblingBackfillSummary({
-			backfill: {
-				state: 'syncing',
-				synced_batches: 14,
-				total_batches: 20,
-				last_synced_at: '2026-11-14T00:10:00Z'
-			}
+	it('derives backup health summaries from real archive status fields without relying on backfill or enrolled', () => {
+		const healthy = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 12,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			recovery_needs_attention: false,
+			recovery_method_stale: false,
+			rotation_exclusions: [],
+			pending_directory_epoch: null,
+			directory_publication_stalled: false,
+			directory_publication_retry_count: 0,
+			directory_publication_error: null
 		});
-		assert.equal(backfill.state, 'syncing');
-		assert.match(backfill.label, /14 \/ 20 batches/);
+		assert.equal(healthy.level, 'healthy');
+		assert.equal(healthy.headline, 'Backup is on');
+		assert.equal(healthy.syncState, 'established');
+		assert.equal(healthy.syncLabel, 'Archive established');
+		assert.equal(healthy.issues.length, 0);
+
+		const settingUp = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: false,
+			epoch_seq: 0
+		});
+		assert.equal(settingUp.level, 'healthy');
+		assert.equal(settingUp.syncState, 'setting_up');
+		assert.equal(settingUp.syncLabel, 'Setting up your backup…');
+
+		const staleRecovery = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 14,
+			recovery_method_stale: true
+		});
+		assert.equal(staleRecovery.level, 'attention');
+		assert.equal(staleRecovery.headline, 'Backup needs attention');
+		assert.equal(staleRecovery.recoveryMethodStale, true);
+		assert.ok(staleRecovery.issues.some((issue) => issue.kind === 'recovery_stale'));
+
+		const needsAttention = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 15,
+			recovery_needs_attention: true
+		});
+		assert.equal(needsAttention.level, 'attention');
+		assert.equal(needsAttention.recoveryNeedsAttention, true);
+		assert.ok(needsAttention.issues.some((issue) => issue.kind === 'recovery_attention'));
+
+		const withExclusions = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 16,
+			rotation_exclusions: [
+				{
+					device_key_hex: null,
+					reason: 'passkey requires user interaction',
+					recovery_method: 'passkey_prf'
+				}
+			]
+		});
+		assert.equal(withExclusions.level, 'attention');
+		assert.equal(withExclusions.rotationExclusions.length, 1);
+		const exclusionIssue = withExclusions.issues.find(
+			(issue) => issue.kind === 'rotation_exclusions'
+		);
+		assert.ok(exclusionIssue);
+		assert.match(exclusionIssue.detail, /passkey/i);
+		assert.match(exclusionIssue.detail, /passkey requires user interaction/);
+
+		const pendingPublication = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 17,
+			pending_directory_epoch: 18,
+			directory_publication_stalled: false
+		});
+		assert.equal(pendingPublication.level, 'attention');
+		assert.equal(pendingPublication.syncState, 'pending');
+		assert.equal(pendingPublication.syncLabel, 'Directory update pending (version 18)');
+		assert.ok(pendingPublication.issues.some((issue) => issue.kind === 'directory_pending'));
+
+		const stalledPublication = deriveBackupHealthSummary({
+			backup_enabled: true,
+			archive_established: true,
+			epoch_seq: 18,
+			pending_directory_epoch: 19,
+			directory_publication_stalled: true,
+			directory_publication_retry_count: 4,
+			directory_publication_error:
+				'PDS returned 503 while publishing; leaked ABCD-EFGH-JKLM-NPQR-STUV-WXYZ'
+		});
+		assert.equal(stalledPublication.level, 'stalled');
+		assert.equal(stalledPublication.headline, 'Backup sync stalled');
+		assert.equal(stalledPublication.syncState, 'stalled');
+		assert.equal(stalledPublication.syncLabel, 'Directory sync stalled (4 retries)');
+		assert.equal(stalledPublication.directoryPublicationRetryCount, 4);
+		assert.ok(!stalledPublication.directoryPublicationError?.includes('ABCD-EFGH-JKLM-NPQR'));
+		const stalledIssue = stalledPublication.issues.find(
+			(issue) => issue.kind === 'directory_stalled'
+		);
+		assert.ok(stalledIssue);
+		assert.equal(stalledIssue.severity, 'error');
+		assert.match(stalledIssue.detail, /4 retries/);
+		assert.match(stalledIssue.detail, /PDS returned 503/);
+		assert.ok(
+			!stalledPublication.issues.some((issue) => issue.kind === 'directory_pending'),
+			'stalled publication should not duplicate a separate pending issue'
+		);
 	});
 
 	it('uses RecoveryCodePanel and native <dialog> across modular backup/device settings components', () => {
@@ -557,5 +659,36 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		);
 		const auth = fs.readFileSync(path.join(root, 'src/lib/components/AuthScreen.svelte'), 'utf8');
 		assert.ok(!/\.brand-wordmark\s*\{[^}]*accent-fill/.test(auth), 'wordmark must use text tokens');
+
+		const workerTs = fs.readFileSync(path.join(root, 'src/lib/mls-worker.ts'), 'utf8');
+		const wasmTs = fs.readFileSync(path.join(root, 'src/lib/wasm.ts'), 'utf8');
+		assert.ok(
+			workerTs.includes('acknowledgeRecoveryAttention:'),
+			'mls-worker.ts must expose acknowledgeRecoveryAttention'
+		);
+		assert.ok(
+			wasmTs.includes('export async function acknowledgeRecoveryAttention('),
+			'wasm.ts must export acknowledgeRecoveryAttention'
+		);
+		assert.ok(
+			backupTab.includes('acknowledgeRecoveryAttention'),
+			'BackupSettingsTab.svelte must call acknowledgeRecoveryAttention when confirming saved recovery codes'
+		);
+		assert.ok(
+			backupStatus.includes('settings-card--warn') &&
+				backupStatus.includes('settings-card--err') &&
+				backupStatus.includes('Retry sync') &&
+				!backupStatus.includes('Last synced'),
+			'BackupStatusSection.svelte must render degraded health states without fabricating Last synced timestamps'
+		);
+		const passkeyRestoreFn = backupTab.slice(
+			backupTab.indexOf('async function handleRestorePasskeyPrf'),
+			backupTab.indexOf('async function handleSaveWitnessEndpoint')
+		);
+		assert.ok(
+			passkeyRestoreFn.includes('if (devicePendingApproval)') &&
+				passkeyRestoreFn.includes('RESTORED_BUT_AWAITING_APPROVAL_COPY'),
+			'handleRestorePasskeyPrf must set errorBanner to RESTORED_BUT_AWAITING_APPROVAL_COPY when devicePendingApproval is true'
+		);
 	});
 });

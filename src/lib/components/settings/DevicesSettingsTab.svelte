@@ -9,6 +9,7 @@
 	import { plainBackupMessage } from '#lib/backup-actions.ts';
 	import { DEVICE_AWAITING_APPROVAL_COPY } from '#lib/backup-copy.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		approveLabyrinthSiblingDevice,
 		ensureChatEnrolled,
 		getCurrentLabyrinthDeviceId,
@@ -326,8 +327,15 @@
 		{userHandle}
 		onApproveDevice={handleApproveSiblingDevice}
 		onConfirmRevokeDevice={handleConfirmRevokeDevice}
-		onDismissRecoveryCode={() => {
+		onDismissRecoveryCode={async () => {
 			rekeyedCode = null;
+			if (!activeDid) return;
+			try {
+				const nextStatus = await acknowledgeRecoveryAttention(normalizeAccountDid(activeDid));
+				if (nextStatus) status = nextStatus;
+			} catch (err) {
+				errorBanner = plainBackupMessage(err);
+			}
 		}}
 	/>
 </div>

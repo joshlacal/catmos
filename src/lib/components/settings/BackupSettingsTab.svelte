@@ -17,6 +17,7 @@
 	} from '#lib/backup-copy.ts';
 	import { readStoragePersistence, type StoragePersistence } from '#lib/storage-persistence.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		ensureChatEnrolled,
@@ -44,8 +45,8 @@
 	} from '#lib/wasm.ts';
 	import {
 		createLabyrinthPasskeyUserId,
+		deriveBackupHealthSummary,
 		deriveLabyrinthPrfSalt,
-		deriveSiblingBackfillSummary,
 		detectPasskeyPrfCapability,
 		evaluateSpacesGateForUi,
 		isMlsOptedInForDid,
@@ -100,7 +101,7 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
-	const backfillSummary = $derived(deriveSiblingBackfillSummary(status));
+	const healthSummary = $derived(deriveBackupHealthSummary(status));
 	const preferPasskey = $derived(
 		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
 	);
@@ -365,6 +366,29 @@
 		}
 	}
 
+	async function handleAcknowledgeRecoveryAttention() {
+		const session = accountSession;
+		displayedCode = null;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const nextStatus = await acknowledgeRecoveryAttention(did);
+			if (activeDid !== did || session !== accountSession) return;
+			if (nextStatus) {
+				await applyAccountStatus(did, session, nextStatus);
+			} else {
+				await refreshDeviceIdentityAndStatus(did);
+			}
+			statusBanner = 'Recovery code confirmed.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
 		event.preventDefault();
 		if (!restoreCodeInput.trim()) return;
@@ -502,6 +526,9 @@
 			await refreshChatEnrollment(canonicalDid);
 			await conversations.load();
 			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
+			if (devicePendingApproval) {
+				errorBanner = RESTORED_BUT_AWAITING_APPROVAL_COPY;
+			}
 		} catch (err) {
 			if (session !== accountSession) return;
 			errorBanner = plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
@@ -599,12 +626,17 @@
 		{status}
 		isProtected={flags.isProtected}
 		protectedBy={flags.protectedBy}
+		protectionBlocked={flags.protectionBlocked}
+		{canRegisterPasskeyPrf}
 		{storagePersistence}
-		{backfillSummary}
+		{healthSummary}
 		{busy}
 		onSyncNow={handleSyncBackfillNow}
 		onUpgradeScopes={handleUpgradeScopes}
 		onRetryEnroll={handleRetryEnroll}
+		onCreateRecoveryCode={handleGenerateRecoveryCode}
+		onAddPasskey={handleRegisterPasskeyPrf}
+		onAcknowledgeRecoveryAttention={handleAcknowledgeRecoveryAttention}
 	/>
 
 	<BackupProtectionSection
@@ -622,9 +654,7 @@
 		bind:restoreCodeInput
 		onRegisterPasskey={handleRegisterPasskeyPrf}
 		onGenerateRecoveryCode={handleGenerateRecoveryCode}
-		onDismissRecoveryCode={() => {
-			displayedCode = null;
-		}}
+		onDismissRecoveryCode={handleAcknowledgeRecoveryAttention}
 		onRestorePasskey={handleRestorePasskeyPrf}
 		onRestoreRecoveryCode={handleRestoreRecoveryCode}
 	/>
