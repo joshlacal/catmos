@@ -137,6 +137,7 @@ declare global {
  */
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+let _workerRoleManagementSupported = false;
 let _workerMetadataBootstrapSupported = false;
 
 /**
@@ -147,6 +148,7 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
+		hasRoleManagementExport: _workerRoleManagementSupported,
 		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
 	});
 }
@@ -213,6 +215,7 @@ function terminateWorkerInstance(): void {
 	_worker = null;
 	_workerDid = null;
 	_wasmReady = null;
+	_workerRoleManagementSupported = false;
 	_workerMetadataBootstrapSupported = false;
 	cancelDeviceRecordRetry();
 }
@@ -1962,14 +1965,20 @@ export async function promoteMember(conversationId: string, targetDid: string): 
 	if (isTauri) {
 		return tauriInvoke('promote_member', { conversationId, targetDid });
 	}
-	return callWorker((w) => w.promoteMember(conversationId, targetDid)) as Promise<void>;
+	return callWorker((w) => {
+		const fn = requireWorkerMethod(w, 'promoteMember');
+		return fn(conversationId, targetDid);
+	}) as Promise<void>;
 }
 
 export async function demoteMember(conversationId: string, targetDid: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('demote_member', { conversationId, targetDid });
 	}
-	return callWorker((w) => w.demoteMember(conversationId, targetDid)) as Promise<void>;
+	return callWorker((w) => {
+		const fn = requireWorkerMethod(w, 'demoteMember');
+		return fn(conversationId, targetDid);
+	}) as Promise<void>;
 }
 
 export async function removeGroupMember(conversationId: string, targetDid: string): Promise<void> {
@@ -2657,6 +2666,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			});
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
+			);
+			_workerRoleManagementSupported = Boolean(
+				(openResult as { roleManagementSupported?: boolean } | null | undefined)
+					?.roleManagementSupported
 			);
 			if (!_lastClientOpenResetLocalState && _worker === w) {
 				_openUnifiedClientDid = accountDid;

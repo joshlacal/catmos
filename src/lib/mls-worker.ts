@@ -487,6 +487,17 @@ function mapConversationRowToUi(
 	};
 }
 
+type RoleTransitionClient = wasm.WasmMlsClient & {
+	promoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+};
+
+function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
+	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
+}
+
 function requireUnified(): wasm.WasmMlsClient {
 	if (!unifiedClient) {
 		throw new Error('WasmMlsClient is not open');
@@ -1412,7 +1423,10 @@ const api = {
 	},
 	demoteMember: async (convoId: string, did: string) => {
 		await wasmReady;
-		const client = requireUnified();
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.demoteMember !== 'function') {
+			throw new Error('Member role demotion is not supported by this browser WASM build.');
+		}
 		await client.demoteMember(convoId, did);
 	},
 	sendTyping: async (_convoId: string, _isTyping: boolean) => {
@@ -1420,7 +1434,10 @@ const api = {
 	},
 	promoteMember: async (convoId: string, did: string) => {
 		await wasmReady;
-		const client = requireUnified();
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.promoteMember !== 'function') {
+			throw new Error('Member role promotion is not supported by this browser WASM build.');
+		}
 		await client.promoteMember(convoId, did);
 	},
 	removeParticipants: async (convoId: string, did: string) => {
@@ -1678,7 +1695,12 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}): Promise<{ accountDid: string; accountDidHash: string; localStateWasReset?: boolean }> =>
+	}): Promise<{
+		accountDid: string;
+		accountDidHash: string;
+		localStateWasReset?: boolean;
+		roleManagementSupported?: boolean;
+	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
 			if (params.authToken !== undefined) {
@@ -1700,7 +1722,8 @@ const api = {
 				return {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
-					localStateWasReset: false
+					localStateWasReset: false,
+					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -1738,7 +1761,8 @@ const api = {
 			return {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
-				localStateWasReset
+				localStateWasReset,
+				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>

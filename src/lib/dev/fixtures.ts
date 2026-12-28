@@ -1067,7 +1067,8 @@ export function createDemoWorkerFactory(
 
 		openUnifiedClient: async (params: { accountDid: string }) => ({
 			accountDid: params.accountDid,
-			accountDidHash: 'demo-did-hash'
+			accountDidHash: 'demo-did-hash',
+			roleManagementSupported: true
 		}),
 		closeUnifiedClient: async () => {},
 		currentDeviceId: async () => DEMO_DEVICE_ID,

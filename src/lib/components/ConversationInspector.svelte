@@ -691,7 +691,7 @@
 						return {
 							title: 'Promote another admin before leaving',
 							description:
-								'You are the only active admin in this group. Promote another active member to admin before you leave.',
+								'You are the only active admin in this group. Role management is not available in this browser build yet—promote another active member to admin on desktop before leaving.',
 							actionLabel: 'Leave group',
 							danger: true
 						};

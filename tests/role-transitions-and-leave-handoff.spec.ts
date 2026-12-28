@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
+import { resolveRuntimeCapabilities } from '#lib/capabilities.ts';
 import { describeChatError } from '#lib/chat-errors.ts';
 import { createDemoDataset, createDemoWorkerFactory, DEMO_CONVO_IDS } from '#lib/dev/fixtures.ts';
+import type { WorkerApi } from '#lib/mls-worker.ts';
 import {
 	canDemoteMember,
 	canPromoteMember,
@@ -13,6 +18,7 @@ import {
 	isPendingMember
 } from '#lib/role-handoff.ts';
 import type { GroupMember } from '#lib/tauri.ts';
+import { wasmPkgEntry } from '../scripts/wasm-package.ts';
 
 const ALICE = 'did:plc:alice0001';
 const MAYA = 'did:plc:maya0002';
@@ -229,10 +235,14 @@ describe('role transition error copy and cross-surface wiring', () => {
 		assert.equal(describeChatError('StaleCoordinates').code, 'StaleCoordinates');
 	});
 
-	it('wires promoteMember/demoteMember through WasmMlsClient on web and Tauri commands on desktop', () => {
+	it('wires promoteMember/demoteMember through feature-detected WasmMlsClient on web and Tauri commands on desktop', () => {
 		const workerSrc = readFileSync(new URL('../src/lib/mls-worker.ts', import.meta.url), 'utf8');
-		assert.match(workerSrc, /client\.promoteMember\(convoId, did\)/);
-		assert.match(workerSrc, /client\.demoteMember\(convoId, did\)/);
+		assert.match(workerSrc, /typeof client\.promoteMember !== 'function'/);
+		assert.match(workerSrc, /typeof client\.demoteMember !== 'function'/);
+		assert.match(
+			workerSrc,
+			/roleManagementSupported: hasWasmRoleManagementSupport\(unifiedClient\)/
+		);
 
 		const commandsSrc = readFileSync(
 			new URL('../src-tauri/src/commands.rs', import.meta.url),
@@ -246,4 +256,174 @@ describe('role transition error copy and cross-surface wiring', () => {
 		assert.match(mlsSrc, /CATBIRD-CHAT-POLICY\\0/);
 		assert.match(mlsSrc, /blue\.catbird\.chat\.defs#changeParticipantRole/);
 	});
+
+	it('keeps src/lib/types/catbird-mls-web.d.ts aligned with the pinned catbird-mls-web digest', () => {
+		const qualifiedInputs = JSON.parse(
+			readFileSync(new URL('../scripts/qualified-inputs.json', import.meta.url), 'utf8')
+		) as { sha256: Record<string, string> };
+		const expectedDigest = qualifiedInputs.sha256['../catbird-mls-web/pkg/catbird_mls_web.d.ts'];
+		assert.ok(expectedDigest, 'qualified-inputs.json must pin catbird_mls_web.d.ts sha256');
+
+		const dtsBytes = readFileSync(
+			new URL('../src/lib/types/catbird-mls-web.d.ts', import.meta.url)
+		);
+		const actualDigest = createHash('sha256').update(dtsBytes).digest('hex');
+		assert.equal(actualDigest, expectedDigest);
+	});
+});
+
+describe('browser worker role-management runtime contract', () => {
+	async function loadWorkerWithMockWasm(
+		cacheKey: string,
+		client: Record<string, unknown>,
+		t: { after: (fn: () => void) => void }
+	): Promise<WorkerApi> {
+		let api!: WorkerApi;
+		const capture = (worker: WorkerApi) => {
+			api = worker;
+		};
+		const bindingsKey = `catmosRoleTestBindings_${cacheKey}`;
+		Object.assign(globalThis, { [bindingsKey]: { capture, client } });
+		const modules: Record<string, string> = {
+			comlink: `export const expose = globalThis.${bindingsKey}.capture;`,
+			'catbird-mls-web': `export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.${bindingsKey}.client };`
+		};
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				const source = modules[specifier];
+				return source
+					? {
+							url: `data:text/javascript,/*${cacheKey}*/` + encodeURIComponent(source),
+							shortCircuit: true
+						}
+					: nextResolve(specifier, context);
+			}
+		});
+		t.after(() => {
+			hooks.deregister();
+			Reflect.deleteProperty(globalThis, bindingsKey);
+		});
+		await import(`../src/lib/mls-worker.ts?roleContract=${cacheKey}`);
+		return api;
+	}
+
+	it('keeps roleManagement unavailable when WasmMlsClient omits promoteMember/demoteMember', async (t) => {
+		const pinnedStyleClient = {
+			accountDid: () => ALICE,
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			close: () => {}
+		};
+		const api = await loadWorkerWithMockWasm('pinned_unsupported', pinnedStyleClient, t);
+
+		// Even though the worker wrapper exposes promoteMember/demoteMember, capability stays false.
+		assert.equal(typeof api.promoteMember, 'function');
+		assert.equal(typeof api.demoteMember, 'function');
+
+		const opened = await api.openUnifiedClient({
+			accountDid: ALICE,
+			deviceId: 'dev-1',
+			homeDsDid: 'did:web:ds.example',
+			homeDsEndpoint: 'https://ds.example',
+			pdsEndpoint: 'https://pds.example',
+			dbKeyHex: '00'.repeat(32),
+			authToken: 'test'
+		});
+		assert.equal(opened.roleManagementSupported, false);
+
+		const caps = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker: api,
+			hasRoleManagementExport: opened.roleManagementSupported
+		});
+		assert.equal(caps.roleManagement, false);
+
+		await assert.rejects(
+			() => api.promoteMember('convo-1', MAYA),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				assert.ok(!(err instanceof TypeError));
+				assert.match(err.message, /not supported by this browser WASM build/i);
+				return true;
+			}
+		);
+		await assert.rejects(
+			() => api.demoteMember('convo-1', MAYA),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				assert.ok(!(err instanceof TypeError));
+				assert.match(err.message, /not supported by this browser WASM build/i);
+				return true;
+			}
+		);
+	});
+
+	it('enables roleManagement and delegates when WasmMlsClient implements promoteMember/demoteMember', async (t) => {
+		const calls: string[] = [];
+		const upgradedClient = {
+			accountDid: () => ALICE,
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			close: () => {},
+			promoteMember: async (cid: string, targetDid: string) => {
+				calls.push(`promote:${cid}:${targetDid}`);
+			},
+			demoteMember: async (cid: string, targetDid: string) => {
+				calls.push(`demote:${cid}:${targetDid}`);
+			}
+		};
+		const api = await loadWorkerWithMockWasm('upgraded_supported', upgradedClient, t);
+
+		const opened = await api.openUnifiedClient({
+			accountDid: ALICE,
+			deviceId: 'dev-2',
+			homeDsDid: 'did:web:ds.example',
+			homeDsEndpoint: 'https://ds.example',
+			pdsEndpoint: 'https://pds.example',
+			dbKeyHex: '00'.repeat(32),
+			authToken: 'test'
+		});
+		assert.equal(opened.roleManagementSupported, true);
+
+		const caps = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker: api,
+			hasRoleManagementExport: opened.roleManagementSupported
+		});
+		assert.equal(caps.roleManagement, true);
+
+		await api.promoteMember('convo-1', MAYA);
+		await api.demoteMember('convo-1', MAYA);
+		assert.deepEqual(calls, [`promote:convo-1:${MAYA}`, `demote:convo-1:${MAYA}`]);
+	});
+
+	const REAL_WASM_SKIP = existsSync(wasmPkgEntry)
+		? false
+		: `compiled catbird-mls-web package not found at ${wasmPkgEntry}`;
+
+	it(
+		'matches real compiled catbird-mls-web WasmMlsClient exports for role controls and leave handoff',
+		{ skip: REAL_WASM_SKIP },
+		async () => {
+			const mod = (await import(pathToFileURL(wasmPkgEntry).href)) as {
+				WasmMlsClient?: { prototype?: Record<string, unknown> };
+			};
+			const proto = mod.WasmMlsClient?.prototype;
+			assert.ok(proto, 'real catbird-mls-web package must export WasmMlsClient');
+
+			const hasRealRoleExports =
+				typeof proto.promoteMember === 'function' && typeof proto.demoteMember === 'function';
+			const caps = resolveRuntimeCapabilities({
+				isTauri: false,
+				worker: {
+					listInviteLinks: async () => [],
+					listJoinRequests: async () => [],
+					promoteMember: async () => {},
+					demoteMember: async () => {}
+				},
+				hasRoleManagementExport: hasRealRoleExports
+			});
+			assert.equal(caps.roleManagement, hasRealRoleExports);
+		}
+	);
 });

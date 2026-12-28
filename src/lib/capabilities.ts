@@ -29,6 +29,13 @@ export interface RuntimeCapabilityContext {
 	 */
 	worker?: unknown;
 	/**
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `promoteMember` and `demoteMember`. Defaults to `false` so role
+	 * controls remain unavailable unless the loaded WASM build (or demo harness)
+	 * actually supports role transitions.
+	 */
+	hasRoleManagementExport?: boolean;
+	/**
 	 * Explicit indicator for whether the browser WASM module exports legacy
 	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
 	 */
@@ -68,9 +75,11 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		};
 	}
 
-	const roleManagement = ctx.worker
-		? REQUIRED_ROLE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
-		: true;
+	const roleManagement =
+		Boolean(ctx.hasRoleManagementExport) &&
+		(ctx.worker
+			? REQUIRED_ROLE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
 
 	const inviteLinks = ctx.worker
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))

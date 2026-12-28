@@ -26,24 +26,41 @@ describe('runtime capability manifest', () => {
 		});
 	});
 
-	it('hides unsupported desktop controls on browser builds and checks worker invite and role exports', () => {
+	it('hides unsupported desktop controls on browser builds and requires actual WASM role export', () => {
 		const defaultWeb = resolveRuntimeCapabilities({ isTauri: false });
 		assert.deepEqual(defaultWeb, {
-			roleManagement: true,
+			roleManagement: false,
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			metadataBootstrap: false
 		});
 
+		const wrapperOnlyWeb = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker: {
+				listInviteLinks: async () => [],
+				listJoinRequests: async () => [],
+				promoteMember: async () => {},
+				demoteMember: async () => {}
+			}
+		});
+		assert.equal(wrapperOnlyWeb.inviteLinks, true);
+		assert.equal(
+			wrapperOnlyWeb.roleManagement,
+			false,
+			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
+		);
+
 		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
-			worker: { ping: () => 'pong' }
+			worker: { ping: () => 'pong' },
+			hasRoleManagementExport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
 
-		const withMetadataExport = resolveRuntimeCapabilities({
+		const withWasmExports = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: {
 				listInviteLinks: async () => [],
@@ -51,11 +68,12 @@ describe('runtime capability manifest', () => {
 				promoteMember: async () => {},
 				demoteMember: async () => {}
 			},
+			hasRoleManagementExport: true,
 			hasMetadataBootstrapExport: true
 		});
-		assert.equal(withMetadataExport.inviteLinks, true);
-		assert.equal(withMetadataExport.roleManagement, true);
-		assert.equal(withMetadataExport.metadataBootstrap, true);
+		assert.equal(withWasmExports.inviteLinks, true);
+		assert.equal(withWasmExports.roleManagement, true);
+		assert.equal(withWasmExports.metadataBootstrap, true);
 	});
 
 	it('short-circuits bootstrapGroupMetadata on web without calling worker when unsupported', async () => {
@@ -139,12 +157,28 @@ describe('demo fixture worker invite links & capabilities', () => {
 		assert.equal(plainWorker.decodeOpus, undefined);
 		assert.equal(typeof plainWorker.sendVoice, 'function');
 
-		// Capabilities report inviteLinks and roleManagement supported for demo worker
-		const caps = resolveRuntimeCapabilities({ isTauri: false, worker });
-		assert.equal(caps.inviteLinks, true);
-		assert.equal(caps.roleManagement, true);
-		assert.equal(caps.encryptionReset, false);
-		assert.equal(caps.manualQuarantineReset, false);
+		// Wrapper alone keeps roleManagement false until openUnifiedClient confirms runtime support
+		const beforeOpenCaps = resolveRuntimeCapabilities({ isTauri: false, worker });
+		assert.equal(beforeOpenCaps.inviteLinks, true);
+		assert.equal(beforeOpenCaps.roleManagement, false);
+		assert.equal(beforeOpenCaps.encryptionReset, false);
+		assert.equal(beforeOpenCaps.manualQuarantineReset, false);
+
+		const openResult = await worker.openUnifiedClient({
+			accountDid: dataset.user.did,
+			deviceId: 'demo-device',
+			homeDsDid: 'did:web:ds.example',
+			homeDsEndpoint: 'https://ds.example',
+			pdsEndpoint: 'https://pds.example',
+			dbKeyHex: '00'.repeat(32)
+		});
+		assert.equal(openResult.roleManagementSupported, true);
+		const afterOpenCaps = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker,
+			hasRoleManagementExport: openResult.roleManagementSupported
+		});
+		assert.equal(afterOpenCaps.roleManagement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');
