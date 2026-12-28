@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import type { Remote } from 'comlink';
 import {
 	backupCreationBlockedMessage,
 	cleanRecoveryCode,
@@ -17,6 +20,31 @@ import {
 	recoveryFileText,
 	resolveStartStep
 } from '../src/lib/components/welcome/welcome-flow.ts';
+import {
+	REQUIRED_LABYRINTH_OAUTH_SCOPES,
+	setChatDataGenerationForDid,
+	setMlsOptedInForDid
+} from '../src/lib/labyrinth-ui.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import {
+	hasLocalStateResetNotice,
+	isWelcomeDone,
+	setLocalStateResetNotice,
+	setWelcomeDone
+} from '../src/lib/onboarding.ts';
+import { getChatEnrollment, resetChatEnrollment } from '../src/lib/stores/enrollment.ts';
+import {
+	__setRecoveryPresenceTimeoutMsForTests,
+	__setWorkerFactoryForTests,
+	ensureChatEnrolled,
+	logout,
+	persistBrowserAuth,
+	refreshChatEnrollment
+} from '../src/lib/wasm.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 const CODE = 'ABCD2345EFGH6789JKLMNPQRSTUVWXYZ23456789';
 
@@ -141,5 +169,273 @@ describe('welcome classification and guards', () => {
 		assert.equal(deepLinkPlan({ state: 'checking' }, 'protect'), null);
 		assert.equal(deepLinkPlan({ state: 'active' }, 'restore'), null);
 		assert.equal(deepLinkPlan({ state: 'active' }, null), null);
+	});
+});
+
+class MemoryStorage implements Storage {
+	#map = new Map<string, string>();
+	get length(): number {
+		return this.#map.size;
+	}
+	clear(): void {
+		this.#map.clear();
+	}
+	getItem(key: string): string | null {
+		return this.#map.get(key) ?? null;
+	}
+	key(index: number): string | null {
+		return Array.from(this.#map.keys())[index] ?? null;
+	}
+	removeItem(key: string): void {
+		this.#map.delete(key);
+	}
+	setItem(key: string, value: string): void {
+		this.#map.set(key, String(value));
+	}
+}
+
+const DID = 'did:plc:welcomepresence01';
+const OWN_DEVICE = '11111111-1111-4111-8111-111111111111';
+const FULL = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
+const BASE_STATUS = {
+	backup_enabled: true,
+	archive_established: false,
+	mailbox_space_uri: `at:space://${DID}/blue.catbird.partridge.mailbox/self`,
+	epoch_seq: 0,
+	has_recovery_code: false,
+	has_passkey_prf: false,
+	current_device_id: OWN_DEVICE,
+	active_device_ids: [OWN_DEVICE]
+};
+
+function installPresenceWorker(extra: Partial<WorkerApi> = {}) {
+	__setWorkerFactoryForTests(() => {
+		const api: Partial<WorkerApi> = {
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			}),
+			openUnifiedClient: async (params) => ({
+				accountDid: params.accountDid,
+				accountDidHash: await accountDidHashHex(params.accountDid),
+				localStateWasReset: false
+			}),
+			setup: (async () => {}) as unknown as WorkerApi['setup'],
+			enrollUnifiedDevice: (async () => BASE_STATUS) as unknown as WorkerApi['enrollUnifiedDevice'],
+			isDeviceRecordPending: async () => false,
+			isDevicePendingApproval: async () => false,
+			listRegisteredDevices: async () => [
+				{
+					device_id: OWN_DEVICE,
+					status: 'active',
+					pending_approval: false,
+					is_current_device: true
+				}
+			],
+			listConversations: async () => [],
+			listDirectRequests: async () => [],
+			startBackgroundTasks: async () => {},
+			stopBackgroundTasks: async () => {},
+			labyrinthStatus: async () => BASE_STATUS,
+			labyrinthRecoveryPresence: async () => ({
+				local_state: false,
+				mailbox_epoch: false,
+				pds_head: false,
+				ds_head: false,
+				archive_exists: false,
+				requires_recovery: false,
+				has_recovery_code: false,
+				has_passkey_prf: false,
+				recovery_methods: []
+			}),
+			...extra
+		};
+		const worker = new Proxy(api, {
+			get: (target, name) =>
+				name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
+		});
+		return { worker: worker as unknown as Remote<WorkerApi> };
+	});
+}
+
+describe('remote recovery presence classification and reset notice lifecycle', () => {
+	beforeEach(() => {
+		Object.defineProperty(globalThis, 'localStorage', {
+			value: new MemoryStorage(),
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: new MemoryStorage(),
+			configurable: true,
+			writable: true
+		});
+		resetKeyStoreMemoryFallbackForTests();
+		resetChatEnrollment();
+		__setRecoveryPresenceTimeoutMsForTests(null);
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.test',
+			pds: 'https://pds.test',
+			grantedScopes: FULL
+		});
+	});
+
+	afterEach(async () => {
+		__setRecoveryPresenceTimeoutMsForTests(null);
+		await logout().catch(() => {});
+		__setWorkerFactoryForTests(null);
+		resetChatEnrollment();
+	});
+
+	it('classifies a returning single-device account with a remote archive as needs_restore and routes through restore', async () => {
+		const presence = {
+			local_state: false,
+			mailbox_epoch: true,
+			pds_head: true,
+			ds_head: true,
+			archive_exists: true,
+			requires_recovery: true,
+			has_recovery_code: true,
+			has_passkey_prf: true,
+			recovery_methods: ['code', 'passkey']
+		};
+		installPresenceWorker({
+			labyrinthRecoveryPresence: async () => presence
+		});
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'needs_restore');
+		assert.equal(result.firstDevice, false);
+		assert.equal(result.approverAvailable, false);
+		assert.equal(result.protected, true);
+		assert.deepEqual(result.recoveryPresence, presence);
+		assert.deepEqual(computePlan(result), ['hello', 'restore', 'people', 'done']);
+	});
+
+	it('classifies a brand-new user with no remote archive as firstDevice on the standard welcome plan', async () => {
+		installPresenceWorker();
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+		assert.equal(result.firstDevice, true);
+		assert.equal(result.recoveryPresence?.archive_exists, false);
+		assert.deepEqual(computePlan(result), ['hello', 'people', 'protect', 'done']);
+	});
+
+	it('does not force needs_restore when local conversations already exist', async () => {
+		installPresenceWorker({
+			labyrinthRecoveryPresence: async () => ({
+				local_state: false,
+				mailbox_epoch: true,
+				pds_head: true,
+				ds_head: true,
+				archive_exists: true,
+				requires_recovery: true,
+				has_recovery_code: true,
+				has_passkey_prf: false,
+				recovery_methods: ['code']
+			}),
+			listConversations: (async () => [
+				{ id: 'convo-1', title: 'Existing' }
+			]) as unknown as WorkerApi['listConversations']
+		});
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+		assert.equal(result.firstDevice, true);
+	});
+
+	it('fails open to device-list classification when remote recovery presence probe throws', async () => {
+		installPresenceWorker({
+			labyrinthRecoveryPresence: async () => {
+				throw new Error('503 Service Unavailable');
+			}
+		});
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+		assert.equal(result.firstDevice, true);
+		assert.equal(result.recoveryPresence, undefined);
+	});
+
+	it('fails open to device-list classification when remote recovery presence probe times out', async () => {
+		__setRecoveryPresenceTimeoutMsForTests(20);
+		installPresenceWorker({
+			labyrinthRecoveryPresence: () => new Promise(() => {})
+		});
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(result.state, 'active');
+		assert.equal(result.firstDevice, true);
+		assert.equal(result.recoveryPresence, undefined);
+	});
+
+	it('persists per-DID reset notice on pre-cutover generation reset, propagates localStateWasReset, and clears cleanly', async () => {
+		setMlsOptedInForDid(DID, true);
+		setWelcomeDone(DID, true);
+		setChatDataGenerationForDid(DID, '2026-11-xwing-0x004d');
+		assert.equal(hasLocalStateResetNotice(DID), false);
+
+		installPresenceWorker({
+			resetLocalDatabase: async () => {},
+			labyrinthRecoveryPresence: async () => ({
+				local_state: false,
+				mailbox_epoch: true,
+				pds_head: true,
+				ds_head: true,
+				archive_exists: true,
+				requires_recovery: true,
+				has_recovery_code: true,
+				has_passkey_prf: false,
+				recovery_methods: ['code']
+			})
+		});
+
+		const result = await ensureChatEnrolled(DID, FULL);
+		assert.equal(isWelcomeDone(DID), false);
+		assert.equal(hasLocalStateResetNotice(DID), true);
+		assert.equal(result.localStateWasReset, true);
+		assert.equal(getChatEnrollment().localStateWasReset, true);
+		assert.equal(result.state, 'needs_restore');
+
+		// Completing /welcome clears the per-DID reset flag so subsequent visits do not repeat it.
+		setWelcomeDone(DID, true);
+		setLocalStateResetNotice(DID, false);
+		assert.equal(hasLocalStateResetNotice(DID), false);
+
+		const refreshed = await refreshChatEnrollment(DID);
+		assert.equal(refreshed.localStateWasReset, false);
+	});
+
+	it('keeps StepHello and StepRestore copy in plain English without Labyrinth or OPFS jargon', () => {
+		const root = path.resolve(import.meta.dirname, '..');
+		const stepHello = fs.readFileSync(
+			path.join(root, 'src/lib/components/welcome/StepHello.svelte'),
+			'utf8'
+		);
+		const stepRestore = fs.readFileSync(
+			path.join(root, 'src/lib/components/welcome/StepRestore.svelte'),
+			'utf8'
+		);
+		const welcomePage = fs.readFileSync(path.join(root, 'src/routes/welcome/+page.svelte'), 'utf8');
+
+		assert.match(stepHello, /data-testid="local-reset-notice"/);
+		assert.match(stepHello, /needsRestore/);
+		assert.match(stepHello, /localStateWasReset/);
+		assert.match(stepRestore, /recoveryPresence/);
+		assert.match(welcomePage, /setLocalStateResetNotice\(user\.did,\s*false\)/);
+
+		for (const [name, src] of [
+			['StepHello.svelte', stepHello],
+			['StepRestore.svelte', stepRestore]
+		] as const) {
+			const markup = src
+				.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '')
+				.replace(/<style\b[^>]*>[\s\S]*?<\/style>/g, '');
+			assert.doesNotMatch(markup, /labyrinth/i, `${name} markup must not mention Labyrinth`);
+			assert.doesNotMatch(markup, /\bopfs\b/i, `${name} markup must not mention OPFS`);
+		}
 	});
 });

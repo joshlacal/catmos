@@ -13,7 +13,7 @@
 		detectPasskeyPrfCapability,
 		REQUIRED_LABYRINTH_OAUTH_SCOPES
 	} from '#lib/labyrinth-ui.ts';
-	import { setWelcomeDone } from '#lib/onboarding.ts';
+	import { setLocalStateResetNotice, setWelcomeDone } from '#lib/onboarding.ts';
 	import { plainBackupMessage } from '#lib/backup-actions.ts';
 	import WelcomeShell from '#lib/components/welcome/WelcomeShell.svelte';
 	import StepHello from '#lib/components/welcome/StepHello.svelte';
@@ -83,7 +83,10 @@
 	}
 
 	async function finish() {
-		if (user) setWelcomeDone(user.did, true);
+		if (user) {
+			setWelcomeDone(user.did, true);
+			setLocalStateResetNotice(user.did, false);
+		}
 		await goto('/');
 	}
 
@@ -204,6 +207,8 @@
 				<StepHello
 					name={displayName}
 					busy={!classified}
+					needsRestore={enrollment.state === 'needs_restore'}
+					localStateWasReset={Boolean(enrollment.localStateWasReset)}
 					onNext={advanceFromHello}
 					onSignOut={signOut}
 				/>
@@ -225,6 +230,7 @@
 					did={user.did}
 					{passkeyOffered}
 					approverAvailable={enrollment.approverAvailable ?? true}
+					recoveryPresence={enrollment.recoveryPresence}
 					onNext={advance}
 					onSignOut={signOut}
 					onResetAccount={resetAccount}

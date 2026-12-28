@@ -8,11 +8,13 @@
 		restoreWithBackupPasskey,
 		restoreWithRecoveryCode
 	} from '#lib/backup-actions.ts';
+	import type { LabyrinthRecoveryPresenceView } from '#lib/wasm.ts';
 
 	let {
 		did,
 		passkeyOffered,
 		approverAvailable = true,
+		recoveryPresence,
 		onNext,
 		onSignOut,
 		onResetAccount
@@ -21,10 +23,35 @@
 		passkeyOffered: boolean;
 		/** Another device on the account can approve this one. False hides pairing. */
 		approverAvailable?: boolean;
+		/** Remote recovery presence discovered during enrollment classification. */
+		recoveryPresence?: LabyrinthRecoveryPresenceView;
 		onNext: () => void;
 		onSignOut?: () => void;
 		onResetAccount?: () => Promise<void> | void;
 	} = $props();
+
+	const hasRemoteMethodList = $derived(
+		Boolean(
+			recoveryPresence &&
+			(recoveryPresence.has_recovery_code ||
+				recoveryPresence.has_passkey_prf ||
+				recoveryPresence.recovery_methods.length > 0)
+		)
+	);
+	const remoteHasPasskey = $derived(
+		recoveryPresence ? Boolean(recoveryPresence.has_passkey_prf) : true
+	);
+	const remoteHasCode = $derived(
+		recoveryPresence && hasRemoteMethodList ? Boolean(recoveryPresence.has_recovery_code) : true
+	);
+	const noRemoteRecoveryMethods = $derived(
+		Boolean(
+			recoveryPresence &&
+			!recoveryPresence.has_recovery_code &&
+			!recoveryPresence.has_passkey_prf &&
+			recoveryPresence.recovery_methods.length === 0
+		)
+	);
 
 	type Mode = 'choose' | 'code' | 'pair' | 'reset';
 	let mode = $state<Mode>('choose');
@@ -38,7 +65,7 @@
 
 	$effect(() => {
 		const activeDid = did;
-		if (!passkeyOffered || !activeDid) {
+		if (!passkeyOffered || !remoteHasPasskey || !activeDid) {
 			passkeyRpChecked = true;
 			hasMatchingRpPasskey = false;
 			return;
@@ -104,8 +131,22 @@
 		{:else}
 			<h1 class="wl-title" tabindex="-1" data-step-heading>Unlock your chats</h1>
 			<p class="wl-lede">
-				This account used Catbird Chat on a device that is now signed out. If you saved a recovery
-				code or set up a passkey, use it to unlock your backup here.
+				{#if recoveryPresence?.has_recovery_code && recoveryPresence?.has_passkey_prf}
+					We found an encrypted backup for your account. Unlock your chats using your passkey or
+					40-character recovery code.
+				{:else if recoveryPresence?.has_passkey_prf}
+					We found an encrypted backup for your account. Unlock your chats using your passkey.
+				{:else if recoveryPresence?.has_recovery_code}
+					We found an encrypted backup for your account. Unlock your chats using your 40-character
+					recovery code.
+				{:else if noRemoteRecoveryMethods}
+					We found an encrypted backup for your account, but no recovery code or passkey is
+					registered on it. If you saved a code earlier you can try it below, or start fresh to set
+					up this device again.
+				{:else}
+					This account used Catbird Chat on a device that is now signed out. If you saved a recovery
+					code or set up a passkey, use it to unlock your backup here.
+				{/if}
 			</p>
 		{/if}
 	</div>
@@ -131,7 +172,7 @@
 					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
 			{/if}
-			{#if passkeyOffered && hasMatchingRpPasskey}
+			{#if passkeyOffered && remoteHasPasskey && hasMatchingRpPasskey}
 				<button
 					type="button"
 					class="wl-choice"
@@ -142,17 +183,19 @@
 					<span>Use your passkey<small>Unlock with this device</small></span>
 					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 				</button>
-			{:else if passkeyOffered && passkeyRpChecked}
+			{:else if passkeyOffered && remoteHasPasskey && passkeyRpChecked}
 				<p class="wl-note" data-testid="passkey-rpid-mismatch-note">
 					No passkey for this app (passkey.catbird.blue) was found on this backup. Use QR pairing
 					from another device or your 40-character recovery code.
 				</p>
 			{/if}
-			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
-				<Icon name="lock" size={18} />
-				<span>Enter recovery code<small>The 40-character code you saved</small></span>
-				<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
-			</button>
+			{#if remoteHasCode}
+				<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
+					<Icon name="lock" size={18} />
+					<span>Enter recovery code<small>The 40-character code you saved</small></span>
+					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
+				</button>
+			{/if}
 			{#if !approverAvailable && onResetAccount}
 				<button
 					type="button"

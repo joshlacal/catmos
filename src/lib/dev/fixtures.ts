@@ -1075,6 +1075,17 @@ export function createDemoWorkerFactory(
 		evaluateSpacesEligibility: async () => ({ eligible: true, missing_scopes: [] }),
 		enrollUnifiedDevice: async () => buildLabyrinthStatus(),
 		labyrinthStatus: async () => buildLabyrinthStatus(),
+		labyrinthRecoveryPresence: async () => ({
+			local_state: true,
+			mailbox_epoch: true,
+			pds_head: true,
+			ds_head: true,
+			archive_exists: true,
+			requires_recovery: false,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			recovery_methods: ['code']
+		}),
 		enableLabyrinthLive: async () => buildLabyrinthStatus(),
 		isDevicePendingApproval: async () => false,
 		isDeviceRecordPending: async () => false,
