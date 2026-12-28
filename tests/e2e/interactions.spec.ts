@@ -177,6 +177,30 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);
 	});
+
+	test('lazily mounts and opens the shared conversation row action menu on demand', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const sharedMenu = page.locator('.convo-menu');
+		await expect(sharedMenu).toHaveCount(0);
+
+		const firstMoreBtn = page.locator('.convo-row .convo-more-btn').first();
+		await expect(firstMoreBtn).toBeVisible();
+		await firstMoreBtn.click();
+
+		await expect(sharedMenu).toHaveCount(1);
+		await expect(sharedMenu).toBeVisible();
+		await expect(sharedMenu.locator('.convo-menu-item').first()).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(sharedMenu).toHaveCount(0);
+		await expect(firstMoreBtn).toBeFocused();
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
 });
 
 test.describe('/welcome onboarding flows', () => {
