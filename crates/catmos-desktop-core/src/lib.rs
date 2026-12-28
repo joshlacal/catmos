@@ -24,6 +24,15 @@ pub mod service;
 pub mod types;
 
 pub use catbird_mls;
+pub use catbird_mls::groups::lifecycle::MemberRole;
+pub use catbird_mls::{
+    CategoryRecordDto, ChannelHistoryPolicy, ChannelMessageRow, ChannelPostPolicy,
+    ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput,
+    EnableChannelsInput, GroupRosterReconciler, JoinChannelInput, JoinedGroupWithoutChannels,
+    MlsSessionRouting, PostPolicyRejectionRecord, SessionIdentityContext,
+    UpdateChannelCategoryInput, WorkspaceBinding, WorkspaceBindingStatus, WorkspaceClient,
+    WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate, WorkspaceSummary,
+};
 pub use chat_payload::ReactionRef;
 pub use events::{DesktopEvent, platform_change_kind};
 pub use media::{

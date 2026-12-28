@@ -271,11 +271,47 @@ pub fn handle_authenticated_user(user: AuthResponse, cx: &mut App) {
     let stores = AppStores::global(cx).clone();
     let did = user.did.clone();
     let scopes = user.granted_scopes.clone();
+    let approving_member_did = user.approving_member_did.clone();
 
     stores.auth.update(cx, |auth, cx| auth.set_user(user, cx));
     stores
         .prefs
         .update(cx, |prefs, cx| prefs.set_active_did(Some(did.clone()), cx));
+
+    // Group-session non-enrollment guard (`Spec §9.2`, Addendum §4.2):
+    // When `Session.member != nil` ("Acting as @group via @member"), NEVER enroll the
+    // group DID; select the group in the Workspace Rail and route MLS to `@member`.
+    if let Some(member_did) = approving_member_did {
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_active_group_session(Some((did.clone(), member_did.clone())), cx);
+        });
+        let engine = stores.engine.clone();
+        let group_did_for_task = did.clone();
+        let member_did_for_task = member_did.clone();
+        runtime::spawn(cx, async move {
+            let _ = engine
+                .set_session_member_did(group_did_for_task, Some(member_did_for_task))
+                .await;
+        })
+        .detach();
+        let welcome_done = stores.prefs.read(cx).is_welcome_completed(&member_did);
+        stores.ui.update(cx, |ui, cx| {
+            ui.set_route(
+                if welcome_done {
+                    AppRoute::Workspace
+                } else {
+                    AppRoute::Welcome
+                },
+                cx,
+            );
+        });
+        ensure_chat_enrolled(member_did, scopes, cx);
+        return;
+    }
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_active_group_session(None, cx);
+    });
 
     let welcome_done = stores.prefs.read(cx).is_welcome_completed(&did);
     stores.ui.update(cx, |ui, cx| {

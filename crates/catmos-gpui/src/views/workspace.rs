@@ -25,16 +25,18 @@ use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::ui::{
     MAX_INSPECTOR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SIDEBAR_WIDTH,
+    WORKSPACE_RAIL_WIDTH,
 };
 use crate::state::{ActiveModal, AppStores, ChatEnrollmentState, ToastItem, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::with_alpha;
 use crate::views::chat::{ChatHeaderView, ComposerView, MessageListView, SidebarView};
 use crate::views::panels::{
-    BackupSettingsView, CommandPaletteView, ConversationInspectorView, NewConversationDialog,
-    SettingsDialogView,
+    BackupSettingsView, CommandPaletteView, ConversationInspectorView, CreateChannelModalView,
+    NewConversationDialog, SettingsDialogView, WorkspaceModalView,
 };
 use crate::views::welcome::WelcomeStep;
+use crate::views::workspace_rail::WorkspaceRailView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizePane {
@@ -50,6 +52,7 @@ struct ActivePaneResize {
 }
 
 pub struct WorkspaceView {
+    workspace_rail: Entity<WorkspaceRailView>,
     sidebar: Entity<SidebarView>,
     chat_header: Entity<ChatHeaderView>,
     message_list: Entity<MessageListView>,
@@ -60,6 +63,8 @@ pub struct WorkspaceView {
     command_palette_modal: Option<Entity<CommandPaletteView>>,
     settings_modal: Option<Entity<SettingsDialogView>>,
     backup_modal: Option<Entity<BackupSettingsView>>,
+    workspace_modal: Option<Entity<WorkspaceModalView>>,
+    create_channel_modal: Option<Entity<CreateChannelModalView>>,
     last_selected_conversation: Option<String>,
     last_unread_total: u32,
     active_resize: Option<ActivePaneResize>,
@@ -69,6 +74,7 @@ pub struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stores = AppStores::global(cx).clone();
+        let workspace_rail = cx.new(|cx| WorkspaceRailView::new(window, cx));
         let chat_header = cx.new(|cx| ChatHeaderView::new(window, cx));
         let message_list = cx.new(|cx| MessageListView::new(window, cx));
         let composer = cx.new(|cx| ComposerView::new(window, cx));
@@ -132,8 +138,10 @@ impl WorkspaceView {
         });
 
         let messages_sub = cx.observe(&stores.messages, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
 
         Self {
+            workspace_rail,
             sidebar,
             chat_header,
             message_list,
@@ -144,6 +152,8 @@ impl WorkspaceView {
             command_palette_modal: None,
             settings_modal: None,
             backup_modal: None,
+            workspace_modal: None,
+            create_channel_modal: None,
             last_selected_conversation: initial_selected,
             last_unread_total: initial_unread,
             active_resize: None,
@@ -154,8 +164,13 @@ impl WorkspaceView {
                 prefs_sub,
                 convos_sub,
                 messages_sub,
+                workspaces_sub,
             ],
         }
+    }
+
+    pub fn workspace_rail(&self) -> &Entity<WorkspaceRailView> {
+        &self.workspace_rail
     }
 
     pub fn sidebar(&self) -> &Entity<SidebarView> {
@@ -192,6 +207,14 @@ impl WorkspaceView {
 
     pub fn new_conversation_modal(&self) -> Option<&Entity<NewConversationDialog>> {
         self.new_conversation_modal.as_ref()
+    }
+
+    pub fn workspace_modal(&self) -> Option<&Entity<WorkspaceModalView>> {
+        self.workspace_modal.as_ref()
+    }
+
+    pub fn create_channel_modal(&self) -> Option<&Entity<CreateChannelModalView>> {
+        self.create_channel_modal.as_ref()
     }
 
     /// Seeds deterministic group members into the inspector for `--demo` QA mode.
@@ -237,9 +260,10 @@ impl WorkspaceView {
             .read(cx)
             .selected_id
             .is_some();
-        let layout = ui
-            .read(cx)
-            .chat_layout(window.viewport_size().width.into(), selected);
+        let layout = ui.read(cx).chat_layout(
+            (f32::from(window.viewport_size().width) - WORKSPACE_RAIL_WIDTH).max(400.0),
+            selected,
+        );
         let start_width = match pane {
             ResizePane::Sidebar => layout.sidebar,
             ResizePane::Inspector => layout.inspector,
@@ -343,11 +367,21 @@ impl WorkspaceView {
             self.active_modal_kind = desired;
             return;
         }
+        if let (ActiveModal::WorkspaceModal(_), ActiveModal::WorkspaceModal(new_tab)) =
+            (self.active_modal_kind, desired)
+            && let Some(ws_modal) = &self.workspace_modal
+        {
+            ws_modal.update(cx, |dialog, cx| dialog.set_tab(new_tab, cx));
+            self.active_modal_kind = desired;
+            return;
+        }
 
         self.new_conversation_modal = None;
         self.command_palette_modal = None;
         self.settings_modal = None;
         self.backup_modal = None;
+        self.workspace_modal = None;
+        self.create_channel_modal = None;
         self.active_modal_kind = desired;
 
         match desired {
@@ -399,6 +433,14 @@ impl WorkspaceView {
                     view
                 });
                 self.backup_modal = Some(modal);
+            }
+            ActiveModal::WorkspaceModal(tab) => {
+                let modal = cx.new(|cx| WorkspaceModalView::new(tab, window, cx));
+                self.workspace_modal = Some(modal);
+            }
+            ActiveModal::CreateChannel => {
+                let modal = cx.new(|cx| CreateChannelModalView::new(window, cx));
+                self.create_channel_modal = Some(modal);
             }
         }
     }
@@ -879,7 +921,10 @@ impl Render for WorkspaceView {
         let stores = AppStores::global(cx);
         let has_selected_convo = stores.conversations.read(cx).selected_id.is_some();
         let ui = stores.ui.read(cx);
-        let layout = ui.chat_layout(window.viewport_size().width.into(), has_selected_convo);
+        let layout = ui.chat_layout(
+            (f32::from(window.viewport_size().width) - WORKSPACE_RAIL_WIDTH).max(400.0),
+            has_selected_convo,
+        );
         let toasts = ui.toasts.clone();
 
         let center_pane: gpui::AnyElement = if has_selected_convo {
@@ -906,7 +951,13 @@ impl Render for WorkspaceView {
             self.render_empty_workspace(cx)
         };
 
-        let mut main_row = div().flex().flex_row().flex_1().min_h_0().w_full();
+        let mut main_row = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.workspace_rail.clone());
 
         if layout.sidebar > 0.0 {
             main_row = main_row
@@ -992,6 +1043,10 @@ impl Render for WorkspaceView {
                 Some(modal.clone().into_any_element())
             } else if let Some(modal) = &self.settings_modal {
                 Some(modal.clone().into_any_element())
+            } else if let Some(modal) = &self.workspace_modal {
+                Some(modal.clone().into_any_element())
+            } else if let Some(modal) = &self.create_channel_modal {
+                Some(modal.clone().into_any_element())
             } else {
                 self.backup_modal
                     .as_ref()
@@ -1015,6 +1070,15 @@ pub fn select_and_highlight_message(conversation_id: String, message_id: String,
         .messages_for(&conversation_id)
         .is_empty();
 
+    let target_ws_did = stores
+        .workspaces
+        .read(cx)
+        .workspace_for_conversation(&conversation_id)
+        .map(|(ws, _)| ws.group_did.clone());
+    stores.workspaces.update(cx, |ws, cx| match target_ws_did {
+        Some(group_did) => ws.select_workspace(group_did, cx),
+        None => ws.select_direct_messages(cx),
+    });
     stores.conversations.update(cx, |convos, cx| {
         convos.select(Some(conversation_id.clone()), cx);
     });

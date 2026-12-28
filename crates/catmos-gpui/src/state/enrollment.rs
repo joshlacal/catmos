@@ -304,6 +304,8 @@ fn publish_enrollment_outcome(
         })
         .detach();
         refresh_conversations(cx);
+        super::workspaces::refresh_workspaces(cx);
+        super::workspaces::refresh_local_blocked_dids(cx);
     }
 }
 

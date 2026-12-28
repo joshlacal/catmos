@@ -8,7 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use catmos_desktop_core::{Conversation, GroupMember, QuarantineStateView, SearchResult};
+use catmos_desktop_core::{
+    ChannelHistoryPolicy, ChannelPostPolicy, Conversation, GroupMember, MemberRole,
+    QuarantineStateView, SearchResult, WorkspaceBindingStatus,
+};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -23,7 +26,10 @@ use crate::state::AppStores;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
-use crate::state::ui::ToastKind;
+use crate::state::ui::{ToastKind, WORKSPACE_RAIL_WIDTH};
+use crate::state::workspaces::{
+    is_byo_workspace_host, reconcile_channel_drift, workspace_host_label,
+};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{ChatImageCache, render_avatar_badge as chat_avatar};
 use crate::views::panels::{
@@ -47,8 +53,16 @@ impl MemberList {
         role.trim().eq_ignore_ascii_case("admin")
     }
 
+    /// Returns `true` when `role` represents a verified moderator role.
+    pub fn is_moderator_role(role: &str) -> bool {
+        matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "moderator" | "mod"
+        )
+    }
+
     /// Folds multi-device DID entries (e.g., `did:plc:abc#dev1`) into one row per account DID,
-    /// retaining `"admin"` if any leaf for that account holds the admin role.
+    /// retaining the highest verified privilege (`"admin" > "moderator" > "member"`).
     pub fn fold_members_by_account(members: Vec<GroupMember>) -> Vec<GroupMember> {
         let mut by_did: HashMap<String, GroupMember> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
@@ -62,6 +76,10 @@ impl MemberList {
             if let Some(existing) = by_did.get_mut(&key) {
                 if Self::is_admin_role(&member.role) {
                     existing.role = "admin".to_string();
+                } else if Self::is_moderator_role(&member.role)
+                    && !Self::is_admin_role(&existing.role)
+                {
+                    existing.role = "moderator".to_string();
                 }
                 if existing.handle.trim().is_empty() && !member.handle.trim().is_empty() {
                     existing.handle = member.handle;
@@ -75,14 +93,24 @@ impl MemberList {
             }
         }
 
+        let role_rank = |role: &str| -> u8 {
+            if Self::is_admin_role(role) {
+                2
+            } else if Self::is_moderator_role(role) {
+                1
+            } else {
+                0
+            }
+        };
+
         let mut folded: Vec<GroupMember> = order
             .into_iter()
             .filter_map(|k| by_did.remove(&k))
             .collect();
         folded.sort_by(|a, b| {
-            let a_admin = Self::is_admin_role(&a.role);
-            let b_admin = Self::is_admin_role(&b.role);
-            b_admin.cmp(&a_admin).then_with(|| a.did.cmp(&b.did))
+            role_rank(&b.role)
+                .cmp(&role_rank(&a.role))
+                .then_with(|| a.did.cmp(&b.did))
         });
         folded
     }
@@ -103,6 +131,16 @@ impl MemberList {
         members
             .iter()
             .any(|m| is_same_account_did(&m.did, caller) && Self::is_admin_role(&m.role))
+    }
+
+    /// Returns `true` if `caller_did` appears in `members` with a verified moderator role.
+    pub fn is_user_moderator(members: &[GroupMember], caller_did: Option<&str>) -> bool {
+        let Some(caller) = caller_did else {
+            return false;
+        };
+        members
+            .iter()
+            .any(|m| is_same_account_did(&m.did, caller) && Self::is_moderator_role(&m.role))
     }
 
     /// Validates whether `caller_did` may promote `target_did` to admin.
@@ -301,6 +339,7 @@ impl ConversationInspectorView {
         let quarantine_sub = cx.observe(&stores.quarantine, |_, _, cx| cx.notify());
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
 
         let add_input_sub = cx.subscribe_in(
             &add_search_input,
@@ -377,6 +416,7 @@ impl ConversationInspectorView {
                 quarantine_sub,
                 prefs_sub,
                 ui_sub,
+                workspaces_sub,
                 add_input_sub,
                 name_input_sub,
                 report_input_sub,
@@ -2063,6 +2103,7 @@ impl ConversationInspectorView {
             .overflow_hidden()
             .children(self.members.iter().enumerate().map(|(idx, member)| {
                 let is_admin = MemberList::is_admin_role(&member.role);
+                let is_moderator = !is_admin && MemberList::is_moderator_role(&member.role);
                 let is_self = my_did
                     .as_deref()
                     .is_some_and(|me| is_same_account_did(me, &member.did));
@@ -2308,6 +2349,28 @@ impl ConversationInspectorView {
                                                         .child("Admin"),
                                                 )
                                             })
+                                            .when(is_moderator, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(with_alpha(c.encryption_shield, 0.14))
+                                                        .text_color(c.encryption_shield)
+                                                        .text_size(theme.font_size_caption())
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(catmos_icon(
+                                                            CatmosIcon::ShieldCheck,
+                                                            10.0,
+                                                            c.encryption_shield,
+                                                        ))
+                                                        .child("Moderator"),
+                                                )
+                                            })
                                             .when(is_self, |el| {
                                                 el.child(
                                                     div()
@@ -2387,7 +2450,10 @@ impl Render for ConversationInspectorView {
         let inspector_width = AppStores::global(cx)
             .ui
             .read(cx)
-            .chat_layout(window.viewport_size().width.into(), true)
+            .chat_layout(
+                (f32::from(window.viewport_size().width) - WORKSPACE_RAIL_WIDTH).max(400.0),
+                true,
+            )
             .inspector;
 
         let Some(convo) = self.current_conversation(cx) else {
@@ -3183,6 +3249,285 @@ impl Render for ConversationInspectorView {
         }
         scroll_body = scroll_body.child(security_card);
 
+        // Workspace Channel binding, policies, and GroupRosterReconciler drift card
+        let ws_channel_info = {
+            let ws_store = stores.workspaces.read(cx);
+            let channel_match = ws_store
+                .workspace_for_conversation(&convo.id)
+                .map(|(ws, ch)| {
+                    let can_manage = matches!(
+                        ws.viewer_mls_role,
+                        MemberRole::Admin | MemberRole::Moderator
+                    );
+                    (
+                        ws.display_name.clone(),
+                        ws.handle.clone(),
+                        ws.group_did.clone(),
+                        ws.host_origin.clone(),
+                        ws.host_did.clone(),
+                        can_manage,
+                        ch.clone(),
+                    )
+                });
+            let binding_status = ws_store.effective_binding_status(&convo.id);
+            let drift = ws_store.drift_report_for(&convo.id).cloned();
+            let reconciling =
+                ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
+            (channel_match, binding_status, drift, reconciling)
+        };
+        if ws_channel_info.0.is_some() || convo.workspace_binding.is_some() {
+            let (channel_match, binding_status, drift, reconciling) = ws_channel_info;
+            let (ws_name, ws_handle, group_did, host_origin, host_did, can_manage_ws, channel_dto) =
+                if let Some((name, handle, gdid, origin, hdid, manage, ch)) = channel_match {
+                    (name, Some(handle), gdid, origin, hdid, manage, Some(ch))
+                } else {
+                    let b = convo.workspace_binding.as_ref().expect("checked");
+                    (
+                        short_did(&b.group_did),
+                        None,
+                        b.group_did.clone(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        None,
+                    )
+                };
+            let is_byo = !host_origin.is_empty() && is_byo_workspace_host(&host_origin);
+            let post_policy = channel_dto
+                .as_ref()
+                .map(|ch| ch.post_policy)
+                .or(convo.post_policy)
+                .or_else(|| convo.workspace_binding.as_ref().map(|b| b.post_policy))
+                .unwrap_or(ChannelPostPolicy::AllMembers);
+            let post_policy_label = match post_policy {
+                ChannelPostPolicy::AllMembers => "All members can post",
+                ChannelPostPolicy::ModeratorsAndAdmins => "Moderators & admins only",
+                ChannelPostPolicy::AdminsOnly => "Admins only",
+            };
+            let history_label = channel_dto.as_ref().map(|ch| match ch.history_policy {
+                ChannelHistoryPolicy::Shared => "Shared channel history",
+                ChannelHistoryPolicy::FromJoin => "New messages from join",
+            });
+            let (status_label, status_color) = match binding_status {
+                Some(WorkspaceBindingStatus::Verified) => {
+                    ("Verified two-way binding", c.encryption_shield)
+                }
+                Some(WorkspaceBindingStatus::HostUnreachable { .. }) => {
+                    ("Workspace host unreachable", c.warning)
+                }
+                Some(WorkspaceBindingStatus::ChannelUnlinked) => ("Channel unlinked", c.warning),
+                Some(WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }) | None => {
+                    ("Binding pending verification", c.text_secondary)
+                }
+            };
+            let can_reconcile = can_manage_ws
+                || is_admin
+                || MemberList::is_user_moderator(&self.members, stores.auth.read(cx).current_did());
+
+            let mut ws_card = div()
+                .id("inspector-workspace-channel-card")
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_2())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(CatmosIcon::Layers, 14.0, c.accent_text))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("Workspace channel"),
+                                ),
+                        )
+                        .when(is_byo, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(with_alpha(c.accent, 0.14))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.accent_text)
+                                    .child(catmos_icon(CatmosIcon::Globe, 10.0, c.accent_text))
+                                    .child("BYO host"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_primary)
+                                .child(ws_name),
+                        )
+                        .when_some(ws_handle, |el, handle| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!(
+                                        "@{} · {}",
+                                        handle,
+                                        workspace_host_label(&host_origin)
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_color)
+                                .child(catmos_icon(CatmosIcon::ShieldCheck, 12.0, status_color))
+                                .child(status_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c.text_secondary)
+                                .child(format!("Posting: {post_policy_label}")),
+                        )
+                        .when_some(history_label, |el, h| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!("History: {h}")),
+                            )
+                        }),
+                );
+
+            if let Some(report) = drift
+                && (!report.members_to_remove.is_empty()
+                    || !report.role_updates.is_empty()
+                    || report.invite_link_rotation_needed)
+            {
+                let cid_for_reconcile = convo.id.clone();
+                let gdid_for_reconcile = group_did.clone();
+                let origin_for_reconcile = host_origin.clone();
+                let hdid_for_reconcile = host_did.clone();
+                let space_uri_for_reconcile = channel_dto
+                    .as_ref()
+                    .map(|ch| ch.space_uri.clone())
+                    .or_else(|| {
+                        convo
+                            .workspace_binding
+                            .as_ref()
+                            .map(|b| b.channel_space_uri.clone())
+                    })
+                    .unwrap_or_default();
+                let rkey_for_reconcile = channel_dto
+                    .as_ref()
+                    .map(|ch| ch.rkey.clone())
+                    .or_else(|| {
+                        convo
+                            .workspace_binding
+                            .as_ref()
+                            .map(|b| b.channel_rkey.clone())
+                    })
+                    .unwrap_or_default();
+                ws_card = ws_card.child(
+                    div()
+                        .id("inspector-roster-drift-card")
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_2())
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(with_alpha(c.warning, 0.12))
+                        .border_1()
+                        .border_color(with_alpha(c.warning, 0.34))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.warning)
+                                .child(catmos_icon(CatmosIcon::AlertTriangle, 12.0, c.warning))
+                                .child(format!(
+                                    "Roster drift: {} to remove, {} role updates",
+                                    report.members_to_remove.len(),
+                                    report.role_updates.len()
+                                )),
+                        )
+                        .when(can_reconcile, |el| {
+                            el.child(
+                                div()
+                                    .id("inspector-reconcile-drift-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .min_h(min_h)
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                        if !reconciling && !origin_for_reconcile.is_empty() {
+                                            reconcile_channel_drift(
+                                                gdid_for_reconcile.clone(),
+                                                origin_for_reconcile.clone(),
+                                                hdid_for_reconcile.clone(),
+                                                space_uri_for_reconcile.clone(),
+                                                rkey_for_reconcile.clone(),
+                                                cid_for_reconcile.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(catmos_icon(CatmosIcon::RefreshCw, 12.0, c.on_accent))
+                                    .child(if reconciling {
+                                        "Reconciling…"
+                                    } else {
+                                        "Reconcile & rotate link"
+                                    }),
+                            )
+                        }),
+                );
+            }
+
+            scroll_body = scroll_body.child(ws_card);
+        }
+
         // Members section (Groups)
         if convo.is_group {
             let mut members_section = div().flex().flex_col().gap(theme.space_2()).child(
@@ -3387,6 +3732,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -3407,6 +3753,9 @@ mod tests {
                         unread_count: 0,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -3632,6 +3981,9 @@ mod tests {
                             unread_count: 0,
                             is_group: false,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         }],
                         cx,
                     );

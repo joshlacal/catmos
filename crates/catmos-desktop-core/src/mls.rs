@@ -30,7 +30,19 @@ use catbird_mls::client::{
     WitnessCrossCheckReport, account_did_hash_hex, invite_link, normalize_account_did,
     parse_invite_link_url,
 };
+use catbird_mls::groups::lifecycle::MemberRole;
+use catbird_mls::metadata::{
+    ChannelPostPolicy, GroupMetadataV1, WorkspaceBinding, WorkspaceBindingStatus,
+};
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
+use catbird_mls::workspaces::{
+    CategoryRecordDto, ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput,
+    CreateWorkspaceInput, EnableChannelsInput, JoinChannelInput, JoinedGroupWithoutChannels,
+    MlsSessionRouting, PostPolicyRejectionRecord, SessionIdentityContext,
+    UpdateChannelCategoryInput, WorkspaceClient, WorkspaceDriftReport, WorkspaceHostTransport,
+    WorkspaceSummary, guard_against_group_did_mls_enrollment, require_personal_mls_identity,
+    resolve_mls_actor_identity,
+};
 use petrel::identity::{DidDocument, ServiceKind};
 use petrel_core::{AtUri, Did, SpaceRef};
 use petrel_spaces::{SigningKeyPair, did_document_url, sign_credential_request_minimal};
@@ -38,6 +50,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 
 use crate::events::DesktopEvent;
+use crate::types::{
+    JoinWorkspaceInput, JoinWorkspaceResult, WorkspaceDiscoverySnapshot, WorkspaceHostIssue,
+};
 
 const KEYRING_SERVICE: &str = "blue.catbird.catmos.clean-slate";
 
@@ -1381,6 +1396,9 @@ pub struct DesktopMlsManager {
     transport: Arc<DesktopTransport>,
     observer: Arc<DesktopChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
+    /// Optional approving personal member DID (`Session.member`) keyed by normalized `session_did`.
+    /// Non-empty entries identify `"Acting as @group via @member"` sessions that MUST NEVER enroll.
+    session_member_dids: RwLock<HashMap<String, String>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
     pre_reset_metadata: Mutex<HashMap<(String, String), GroupMetadataSnapshot>>,
     open_attempts: AtomicUsize,
@@ -1404,10 +1422,13 @@ fn derive_caller_member_role_from_metadata_json(
                     .and_then(|v| v.as_str())
                     .unwrap_or("active");
                 let role = entry.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                if status.eq_ignore_ascii_case("active")
-                    && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
-                {
-                    return MemberRole::Admin;
+                if status.eq_ignore_ascii_case("active") {
+                    if role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner") {
+                        return MemberRole::Admin;
+                    }
+                    if role.eq_ignore_ascii_case("moderator") || role.eq_ignore_ascii_case("mod") {
+                        return MemberRole::Moderator;
+                    }
                 }
                 return MemberRole::Member;
             }
@@ -1453,16 +1474,35 @@ pub(crate) fn derive_member_roles_from_verified_roster_json(
             .get("role")
             .and_then(|v| v.as_str())
             .unwrap_or("member");
-        let normalized_role = if status.eq_ignore_ascii_case("active")
-            && (role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner"))
-        {
-            "admin"
+        let normalized_role = if status.eq_ignore_ascii_case("active") {
+            if role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("owner") {
+                "admin"
+            } else if role.eq_ignore_ascii_case("moderator") || role.eq_ignore_ascii_case("mod") {
+                "moderator"
+            } else {
+                "member"
+            }
         } else {
             "member"
         };
         out.insert(did.trim().to_ascii_lowercase(), normalized_role.to_string());
     }
     out
+}
+
+pub(crate) fn extract_workspace_binding_from_metadata_row(
+    meta: &catbird_mls::storage::GroupMetadataRow,
+) -> Option<WorkspaceBinding> {
+    if let Ok(parsed) = serde_json::from_str::<GroupMetadataV1>(&meta.metadata_json)
+        && parsed.workspace_binding.is_some()
+    {
+        return parsed.workspace_binding;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(&meta.metadata_json).ok()?;
+    let raw = val
+        .get("workspaceBinding")
+        .or_else(|| val.get("workspace_binding"))?;
+    serde_json::from_value::<WorkspaceBinding>(raw.clone()).ok()
 }
 
 impl DesktopMlsManager {
@@ -1477,6 +1517,7 @@ impl DesktopMlsManager {
             transport,
             observer: Arc::new(DesktopChangeObserver::with_sender(event_tx)),
             clients: Mutex::new(HashMap::new()),
+            session_member_dids: RwLock::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
@@ -1493,6 +1534,7 @@ impl DesktopMlsManager {
             transport: Arc::new(DesktopTransport::new(Some(pds_supports_spaces))),
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            session_member_dids: RwLock::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
@@ -1513,6 +1555,7 @@ impl DesktopMlsManager {
             transport: Arc::new(DesktopTransport::new(Some(pds_supports_spaces))),
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            session_member_dids: RwLock::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
@@ -1535,6 +1578,7 @@ impl DesktopMlsManager {
             transport: Arc::new(DesktopTransport::new(None)),
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            session_member_dids: RwLock::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
@@ -1562,6 +1606,7 @@ impl DesktopMlsManager {
             transport: Arc::new(DesktopTransport::new(Some(true))),
             observer: Arc::new(DesktopChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
+            session_member_dids: RwLock::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
@@ -1632,6 +1677,85 @@ impl DesktopMlsManager {
 
     pub fn set_account_did(&self, did: Option<String>) {
         self.transport.set_account_did(did);
+    }
+
+    /// Record or clear the active session's `Session.member` approving personal DID
+    /// (`"Acting as @group via @member"`, `Spec §9.2`, Addendum §4.2).
+    pub fn set_session_member_did(
+        &self,
+        session_did: &str,
+        approving_member_did: Option<String>,
+    ) -> Result<MlsSessionRouting, String> {
+        let normalized_session = normalize_account_did(session_did).map_err(|e| e.to_string())?;
+        let routing = resolve_mls_actor_identity(&SessionIdentityContext {
+            session_did: normalized_session.clone(),
+            approving_member_did: approving_member_did.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+
+        let stored_member = match &routing {
+            MlsSessionRouting::PersonalAccount { .. } => None,
+            MlsSessionRouting::RouteToApprovingMember { member_did, .. } => {
+                Some(member_did.clone())
+            }
+        };
+
+        if let Ok(mut guard) = self.session_member_dids.write() {
+            match &stored_member {
+                Some(member) => {
+                    guard.insert(normalized_session.clone(), member.clone());
+                }
+                None => {
+                    guard.remove(&normalized_session);
+                }
+            }
+        }
+
+        if let Ok(did_hash) = account_did_hash_hex(&normalized_session)
+            && let Ok(guard) = self.clients.lock()
+            && let Some(client) = guard.get(&did_hash)
+        {
+            client
+                .set_session_member_did(stored_member)
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(routing)
+    }
+
+    /// Resolve whether MLS operations for `session_did` execute directly on a personal account or
+    /// MUST route to an approving personal member DID (`Session.member != nil`).
+    pub fn session_mls_routing(&self, session_did: &str) -> Result<MlsSessionRouting, String> {
+        let normalized_session = normalize_account_did(session_did).map_err(|e| e.to_string())?;
+        let approving_member_did = self
+            .session_member_dids
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&normalized_session).cloned());
+        resolve_mls_actor_identity(&SessionIdentityContext {
+            session_did: normalized_session,
+            approving_member_did,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn effective_mls_actor_did(&self, session_did: &str) -> Result<String, String> {
+        match self.session_mls_routing(session_did)? {
+            MlsSessionRouting::PersonalAccount { actor_did } => Ok(actor_did),
+            MlsSessionRouting::RouteToApprovingMember { member_did, .. } => Ok(member_did),
+        }
+    }
+
+    fn active_transport_handle(&self) -> (Arc<dyn PlatformTransport>, String) {
+        #[cfg(test)]
+        if let Some((live_tx, pds_url, _, _, _)) = &self.live_test_transport {
+            return (Arc::clone(live_tx), pds_url.clone());
+        }
+        let pds = self.account_pds_endpoint().unwrap_or_default();
+        (
+            Arc::clone(&self.transport) as Arc<dyn PlatformTransport>,
+            pds,
+        )
     }
 
     fn opt_in_marker_path(&self, did: &str) -> Result<PathBuf, String> {
@@ -1822,6 +1946,17 @@ impl DesktopMlsManager {
             Err(err) => return Err(err.to_string()),
         };
 
+        let approving_member_did = self
+            .session_member_dids
+            .read()
+            .ok()
+            .and_then(|map| map.get(&normalized).cloned());
+        if approving_member_did.is_some() {
+            client
+                .set_session_member_did(approving_member_did)
+                .map_err(|e| e.to_string())?;
+        }
+
         guard.insert(did_hash, Arc::clone(&client));
         Ok(client)
     }
@@ -1831,6 +1966,27 @@ impl DesktopMlsManager {
         did: &str,
         granted_scopes: Option<Vec<String>>,
     ) -> Result<LabyrinthBackupStatus, String> {
+        // Hard group-session non-enrollment guard (`Spec §3.2`, `§9.2`, Addendum §4.2):
+        // reject BEFORE opening any SQLCipher DB or sending `enrollDevice` when `Session.member`
+        // is set or when the target DID publishes `org.atgrp.declaration/self`.
+        let normalized_did = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let approving_member_did = self
+            .session_member_dids
+            .read()
+            .ok()
+            .and_then(|map| map.get(&normalized_did).cloned());
+        let session_ctx = SessionIdentityContext {
+            session_did: normalized_did.clone(),
+            approving_member_did,
+        };
+        let _ = require_personal_mls_identity(&session_ctx).map_err(|e| e.to_string())?;
+        let (tx_handle, pds_base) = self.active_transport_handle();
+        if !pds_base.trim().is_empty() {
+            let ws_tx = WorkspaceHostTransport::new(tx_handle, &normalized_did, &pds_base);
+            let _ = guard_against_group_did_mls_enrollment(&ws_tx, &session_ctx, Some(&pds_base))
+                .map_err(|e| e.to_string())?;
+        }
+
         let scopes = granted_scopes.unwrap_or_else(|| {
             REQUIRED_LABYRINTH_OAUTH_SCOPES
                 .iter()
@@ -2743,10 +2899,12 @@ impl DesktopMlsManager {
             Vec<String>,
             Option<catbird_mls::storage::GroupMetadataRow>,
             Option<catbird_mls::storage::MessageRow>,
+            Option<String>,
         )>,
         String,
     > {
-        let client = self.open_or_get_client(did)?;
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
         let rows = client
             .list_conversations(None, limit)
             .map_err(|e| e.to_string())?;
@@ -2770,14 +2928,17 @@ impl DesktopMlsManager {
                         members.push(sender.to_owned());
                     }
                 }
-                let self_did = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+                let self_did =
+                    normalize_account_did(&actor_did).unwrap_or_else(|_| actor_did.clone());
                 if !self_did.is_empty() && seen.insert(self_did.clone()) {
                     members.push(self_did);
                 }
             }
-            let last_msg = client
+            let (conversation_kind, last_msg) = client
                 .db()
                 .read_tx(|tx| {
+                    let kind =
+                        tx.get_account_meta(&format!("conversation_kind:{}", row.conversation_id))?;
                     let mut stmt = tx
                         .conn()
                         .prepare(
@@ -2806,14 +2967,13 @@ impl DesktopMlsManager {
                     for row_res in rows {
                         let m = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
                         if is_displayable_message_payload(&m.plaintext_json) {
-                            return Ok(Some(m));
+                            return Ok((kind, Some(m)));
                         }
                     }
-                    Ok(None)
+                    Ok((kind, None))
                 })
-                .ok()
-                .flatten();
-            out.push((row, members, meta, last_msg));
+                .unwrap_or((None, None));
+            out.push((row, members, meta, last_msg, conversation_kind));
         }
         Ok(out)
     }
@@ -2906,11 +3066,10 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    /// Queries up to `limit` **displayable** messages (excluding `Reaction`, `Edit`,
-    /// `ReadReceipt`, `Typing`, `DeliveryAck`, `RecoveryRequest`, and `Unknown`) plus ALL reactions for `conversation_id`
-    /// folded deterministically in ascending `(seq, message_id)` order across pages.
+    /// Queries up to `limit` **displayable** messages plus folded reactions and per-message
+    /// `collapsed_by_local_block` flags for workspace `#channel` conversations (`Spec §6.1`).
     #[allow(clippy::type_complexity)]
-    pub fn list_displayable_messages_and_reactions(
+    pub fn list_displayable_messages_reactions_and_blocks(
         &self,
         did: &str,
         conversation_id: &str,
@@ -2918,17 +3077,31 @@ impl DesktopMlsManager {
         limit: u32,
     ) -> Result<
         (
-            Vec<catbird_mls::storage::MessageRow>,
+            Vec<(catbird_mls::storage::MessageRow, bool)>,
             HashMap<String, HashMap<String, Vec<String>>>,
         ),
         String,
     > {
-        let client = self.open_or_get_client(did)?;
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
         let cap = limit.max(1) as usize;
         client
             .db()
             .read_tx(|tx| {
                 let conn = tx.conn();
+                let is_channel = tx
+                    .get_account_meta(&format!("conversation_kind:{conversation_id}"))?
+                    .is_some_and(|k| k == "channel");
+                let blocked_set: BTreeSet<String> = if is_channel {
+                    tx.get_account_meta(catbird_mls::workspaces::LOCAL_BLOCKED_DIDS_META_KEY)?
+                        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| d.trim().to_ascii_lowercase())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 let mut displayable = Vec::with_capacity(cap);
                 let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<catbird_mls::storage::MessageRow> {
                     Ok(catbird_mls::storage::MessageRow {
@@ -2961,7 +3134,9 @@ impl DesktopMlsManager {
                     for row_res in rows {
                         let row = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
                         if is_displayable_message_payload(&row.plaintext_json) {
-                            displayable.push(row);
+                            let sender_norm = normalize_sender_did(&row.sender_did).to_ascii_lowercase();
+                            let collapsed = is_channel && !row.is_own && blocked_set.contains(&sender_norm);
+                            displayable.push((row, collapsed));
                             if displayable.len() >= cap {
                                 break;
                             }
@@ -2983,7 +3158,9 @@ impl DesktopMlsManager {
                     for row_res in rows {
                         let row = row_res.map_err(|e| MLSError::Internal(e.to_string()))?;
                         if is_displayable_message_payload(&row.plaintext_json) {
-                            displayable.push(row);
+                            let sender_norm = normalize_sender_did(&row.sender_did).to_ascii_lowercase();
+                            let collapsed = is_channel && !row.is_own && blocked_set.contains(&sender_norm);
+                            displayable.push((row, collapsed));
                             if displayable.len() >= cap {
                                 break;
                             }
@@ -2998,6 +3175,35 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    /// Queries up to `limit` **displayable** messages (excluding `Reaction`, `Edit`,
+    /// `ReadReceipt`, `Typing`, `DeliveryAck`, `RecoveryRequest`, and `Unknown`) plus ALL reactions for `conversation_id`
+    /// folded deterministically in ascending `(seq, message_id)` order across pages.
+    #[allow(clippy::type_complexity)]
+    pub fn list_displayable_messages_and_reactions(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<
+        (
+            Vec<catbird_mls::storage::MessageRow>,
+            HashMap<String, HashMap<String, Vec<String>>>,
+        ),
+        String,
+    > {
+        let (rows_with_blocks, folded) = self.list_displayable_messages_reactions_and_blocks(
+            did,
+            conversation_id,
+            before_seq,
+            limit,
+        )?;
+        Ok((
+            rows_with_blocks.into_iter().map(|(row, _)| row).collect(),
+            folded,
+        ))
+    }
+
     /// Scans recent displayable messages and reaction rows across all local conversations
     /// so the realtime stream loop can emit `IncomingMessage` / `Reaction` events.
     #[allow(clippy::type_complexity)]
@@ -3009,12 +3215,14 @@ impl DesktopMlsManager {
             Vec<(
                 catbird_mls::storage::MessageRow,
                 HashMap<String, Vec<String>>,
+                bool,
             )>,
             Vec<(String, String, String, String, String, String)>,
         ),
         String,
     > {
-        let client = self.open_or_get_client(did)?;
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
         let convos = client
             .list_conversations(None, 200)
             .map_err(|e| e.to_string())?;
@@ -3022,10 +3230,20 @@ impl DesktopMlsManager {
             .db()
             .read_tx(|tx| {
                 let conn = tx.conn();
+                let blocked_set: BTreeSet<String> = tx
+                    .get_account_meta(catbird_mls::workspaces::LOCAL_BLOCKED_DIDS_META_KEY)?
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .collect();
                 let mut displayable_out = Vec::new();
                 let mut reaction_out = Vec::new();
                 for convo in convos {
                     let cid = &convo.conversation_id;
+                    let is_channel = tx
+                        .get_account_meta(&format!("conversation_kind:{cid}"))?
+                        .is_some_and(|k| k == "channel");
                     let folded = fold_reactions_in_tx(conn, cid)?;
                     let mut recent = tx.list_messages(cid, None, 25)?;
                     recent.sort_by(|a, b| {
@@ -3056,7 +3274,11 @@ impl DesktopMlsManager {
                         }
                         if is_displayable_message_payload(&row.plaintext_json) {
                             let rx_map = folded.get(&row.message_id).cloned().unwrap_or_default();
-                            displayable_out.push((row, rx_map));
+                            let sender_norm =
+                                normalize_sender_did(&row.sender_did).to_ascii_lowercase();
+                            let collapsed =
+                                is_channel && !row.is_own && blocked_set.contains(&sender_norm);
+                            displayable_out.push((row, rx_map, collapsed));
                         }
                     }
                 }
@@ -3161,10 +3383,10 @@ impl DesktopMlsManager {
         let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
         let verified_roles = Self::load_verified_roster_roles(client, conversation_id);
         if let Some(role) = verified_roles.get(&normalized_self.trim().to_ascii_lowercase()) {
-            return Ok(if role == "admin" {
-                MemberRole::Admin
-            } else {
-                MemberRole::Member
+            return Ok(match role.as_str() {
+                "admin" => MemberRole::Admin,
+                "moderator" => MemberRole::Moderator,
+                _ => MemberRole::Member,
             });
         }
         Ok(match client.get_group_metadata(conversation_id) {
@@ -3684,6 +3906,556 @@ impl DesktopMlsManager {
         client
             .list_own_join_requests(include_resolved)
             .map_err(|e| e.to_string())
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Atmosphere Group Workspaces & Encrypted `#channels` (`catbird_mls::WorkspaceClient`)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    fn open_workspace_client(
+        &self,
+        did: &str,
+    ) -> Result<(Arc<CatbirdMlsClient>, WorkspaceClient), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        let ws = client.workspace_client();
+        Ok((client, ws))
+    }
+
+    /// List chat-enabled Atmosphere Group workspaces for the signed-in account.
+    pub fn list_workspaces(&self, did: &str) -> Result<Vec<WorkspaceSummary>, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let workspaces = ws.list_workspaces().map_err(|e| e.to_string())?;
+        for w in &workspaces {
+            let _ = client.cache_workspace_host_hint(&w.group_did, &w.host_origin, &w.host_did);
+        }
+        Ok(workspaces)
+    }
+
+    /// List joined Atmosphere Groups that do not yet have `blue.catbird.chat.workspace/self`.
+    pub fn list_joined_groups_without_channels(
+        &self,
+        did: &str,
+    ) -> Result<Vec<JoinedGroupWithoutChannels>, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let groups = ws
+            .list_joined_groups_without_channels()
+            .map_err(|e| e.to_string())?;
+        for g in &groups {
+            let _ = client.cache_workspace_host_hint(&g.group_did, &g.host_origin, &g.host_did);
+        }
+        Ok(groups)
+    }
+
+    /// Discover both chat-enabled workspaces and joined groups without channels in one pass,
+    /// also reporting any locally bound workspace whose `group-host` could not be reached so the
+    /// UI can show a non-blocking `"Workspace host unreachable"` banner while MLS chat continues.
+    pub fn discover_workspaces(&self, did: &str) -> Result<WorkspaceDiscoverySnapshot, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let workspaces = ws.list_workspaces().map_err(|e| e.to_string())?;
+        let groups_without_channels = ws
+            .list_joined_groups_without_channels()
+            .map_err(|e| e.to_string())?;
+        let mut reachable_groups: BTreeSet<String> = BTreeSet::new();
+        for w in &workspaces {
+            reachable_groups.insert(w.group_did.clone());
+            let _ = client.cache_workspace_host_hint(&w.group_did, &w.host_origin, &w.host_did);
+        }
+        for g in &groups_without_channels {
+            reachable_groups.insert(g.group_did.clone());
+            let _ = client.cache_workspace_host_hint(&g.group_did, &g.host_origin, &g.host_did);
+        }
+
+        // Flag any locally bound workspace whose host did not answer discovery so the UI surfaces
+        // a non-blocking `"Workspace host unreachable"` status banner.
+        let mut unreachable_hosts = Vec::new();
+        let mut seen_unreachable: BTreeSet<String> = BTreeSet::new();
+        if let Ok(convos) = self.list_conversations_detailed(did, 200) {
+            for (_, _, meta, _, _) in convos {
+                let Some(binding) = meta
+                    .as_ref()
+                    .and_then(extract_workspace_binding_from_metadata_row)
+                else {
+                    continue;
+                };
+                if !reachable_groups.contains(&binding.group_did)
+                    && seen_unreachable.insert(binding.group_did.clone())
+                {
+                    let host_origin = ws
+                        .host_transport()
+                        .resolve_group_host(&binding.group_did)
+                        .ok()
+                        .map(|h| h.host_origin);
+                    unreachable_hosts.push(WorkspaceHostIssue {
+                        group_did: binding.group_did,
+                        host_origin,
+                        message: "Workspace host unreachable — cached MLS channels remain active."
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(WorkspaceDiscoverySnapshot {
+            workspaces,
+            groups_without_channels,
+            unreachable_hosts,
+        })
+    }
+
+    /// 1-tap Workspace creation via `org.atgrp.internal.createGroup` + `getGroupAuth`.
+    pub fn create_workspace(
+        &self,
+        did: &str,
+        input: CreateWorkspaceInput,
+    ) -> Result<WorkspaceSummary, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let summary = ws.create_workspace(input).map_err(|e| e.to_string())?;
+        let _ = client.cache_workspace_host_hint(
+            &summary.group_did,
+            &summary.host_origin,
+            &summary.host_did,
+        );
+        Ok(summary)
+    }
+
+    /// Enable encrypted `#channels` on an existing joined Atmosphere Group (admin-only).
+    pub fn enable_channels_for_group(
+        &self,
+        did: &str,
+        input: EnableChannelsInput,
+    ) -> Result<WorkspaceSummary, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let summary = ws
+            .enable_channels_for_group(input)
+            .map_err(|e| e.to_string())?;
+        let _ = client.cache_workspace_host_hint(
+            &summary.group_did,
+            &summary.host_origin,
+            &summary.host_did,
+        );
+        Ok(summary)
+    }
+
+    /// Create a new encrypted `#channel` in a workspace.
+    pub fn create_channel(
+        &self,
+        did: &str,
+        input: CreateChannelInput,
+    ) -> Result<ChannelRecordDto, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.create_channel(input).map_err(|e| e.to_string())
+    }
+
+    /// Join a workspace `#channel` using its `{ inviteLinkId, inviteSecret }` Space record.
+    pub fn join_channel(
+        &self,
+        did: &str,
+        input: JoinChannelInput,
+    ) -> Result<RedeemInviteLinkResult, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.join_channel(input).map_err(|e| e.to_string())
+    }
+
+    /// Create a sidebar `blue.catbird.chat.category` in `blue.catbird.chat.workspace/self`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_category(
+        &self,
+        did: &str,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        name: String,
+        order: i64,
+        collapsed_by_default: bool,
+    ) -> Result<CategoryRecordDto, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.create_category(
+            group_did,
+            host_origin,
+            host_did,
+            name,
+            order,
+            collapsed_by_default,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Update a channel's category assignment and/or sort order in its Space record.
+    pub fn update_channel_category(
+        &self,
+        did: &str,
+        input: UpdateChannelCategoryInput,
+    ) -> Result<ChannelRecordDto, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.update_channel_category(input).map_err(|e| e.to_string())
+    }
+
+    /// Compute a read-only `GroupRosterReconciler` drift report for a single workspace channel
+    /// (without mutating MLS membership or rotating links) so admins/mods can inspect drift and
+    /// trigger one-click reconciliation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_workspace_channel_drift(
+        &self,
+        did: &str,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_space_uri: &str,
+        conversation_id: &str,
+    ) -> Result<WorkspaceDriftReport, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let snapshot = ws
+            .fetch_workspace_snapshot(
+                host_origin,
+                host_did,
+                group_did,
+                &[channel_space_uri.to_owned()],
+            )
+            .map_err(|e| e.to_string())?;
+        let meta = client
+            .get_group_metadata(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let binding = meta
+            .as_ref()
+            .and_then(extract_workspace_binding_from_metadata_row)
+            .ok_or_else(|| {
+                "UnverifiedWorkspaceBinding: conversation carries no workspaceBinding".to_string()
+            })?;
+        let (role_at_origin, sequencer_did) = client
+            .db()
+            .read_tx(|tx| {
+                let convo = tx
+                    .get_conversation(conversation_id)?
+                    .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
+                let role_at_origin = tx
+                    .get_account_meta(&format!("metadata_snapshot_json:{conversation_id}"))?
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|snap| {
+                        catbird_mls::client::chat_wire::metadata_snapshot_role_at_origin(&snap)
+                            .map(str::to_owned)
+                    });
+                let seq_did = if convo.sequencer_did.is_empty() {
+                    Self::home_ds_did()
+                } else {
+                    convo.sequencer_did
+                };
+                Ok((role_at_origin, seq_did))
+            })
+            .map_err(|e| e.to_string())?;
+        let mls_members = self.list_members_with_roles(did, conversation_id)?;
+        let mls_roster: std::collections::BTreeMap<String, MemberRole> = mls_members
+            .into_iter()
+            .map(|(member_did, role_str)| {
+                let role = match role_str.as_str() {
+                    "admin" => MemberRole::Admin,
+                    "moderator" => MemberRole::Moderator,
+                    _ => MemberRole::Member,
+                };
+                (member_did, role)
+            })
+            .collect();
+        ws.reconciler()
+            .diff_channel(
+                &snapshot,
+                &binding,
+                role_at_origin.as_deref(),
+                conversation_id,
+                &sequencer_did,
+                &mls_roster,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reconcile a single workspace channel against `org.atgrp.members` + `org.atgrp.policy`
+    /// (removes drifted MLS members, updates roles, rotates open invite link, updates Space record).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_workspace_channel(
+        &self,
+        did: &str,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelReconciliationOutcome, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.reconcile_workspace_channel(
+            group_did,
+            host_origin,
+            host_did,
+            channel_space_uri,
+            channel_rkey,
+            conversation_id,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Execute §5.5 cross-channel ejection reconciliation when a workspace member is kicked/banned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_workspace_ejection(
+        &self,
+        did: &str,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        ejected_did: &str,
+        ejected_prior_roles: Option<&[String]>,
+    ) -> Result<Vec<ChannelReconciliationOutcome>, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.reconcile_workspace_ejection(
+            group_did,
+            host_origin,
+            host_did,
+            ejected_did,
+            ejected_prior_roles,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Join an Atmosphere Group workspace by group DID, handle, or invite AT-URI via
+    /// `org.atgrp.requestJoin` against the group's dynamically resolved `#atproto_pds` host.
+    pub fn join_workspace(
+        &self,
+        did: &str,
+        input: &JoinWorkspaceInput,
+    ) -> Result<JoinWorkspaceResult, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        let raw_target = input.target.trim().trim_start_matches('@');
+        if raw_target.is_empty() {
+            return Err("Enter a workspace handle or group DID".to_string());
+        }
+        let group_did = if raw_target.starts_with("did:") {
+            raw_target.to_string()
+        } else if let Some(rest) = raw_target.strip_prefix("at://") {
+            let authority = rest.split('/').next().unwrap_or("").trim();
+            if authority.starts_with("did:") {
+                authority.to_string()
+            } else {
+                self.resolve_handle_to_did(authority)?
+            }
+        } else {
+            self.resolve_handle_to_did(raw_target)?
+        };
+
+        let resolved = ws
+            .host_transport()
+            .resolve_group_host(&group_did)
+            .map_err(|e| e.to_string())?;
+        let audience = format!(
+            "{}#atgrp",
+            resolved
+                .host_did
+                .split('#')
+                .next()
+                .unwrap_or(&resolved.host_did)
+        );
+        let svc_jwt = ws
+            .host_transport()
+            .mint_service_auth(&audience, "org.atgrp.requestJoin")
+            .map_err(|e| e.to_string())?;
+        let mut body = serde_json::json!({ "group": group_did });
+        if let Some(invite) = input
+            .invite_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["invite"] = serde_json::Value::String(invite.to_string());
+        }
+        if let Some(msg) = input
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["message"] = serde_json::Value::String(msg.to_string());
+        }
+        let payload = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let (tx_handle, _) = self.active_transport_handle();
+        let resp = tx_handle
+            .execute_http(PlatformHttpRequest {
+                method: "POST".to_string(),
+                url: format!(
+                    "{}/xrpc/org.atgrp.requestJoin",
+                    resolved.host_origin.trim_end_matches('/')
+                ),
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "authorization".to_string(),
+                        value: format!("Bearer {svc_jwt}"),
+                    },
+                    PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/json".to_string(),
+                    },
+                    PlatformHttpHeader {
+                        name: "accept".to_string(),
+                        value: "application/json".to_string(),
+                    },
+                ],
+                body: Some(payload),
+            })
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "org.atgrp.requestJoin returned HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("parse org.atgrp.requestJoin response: {e}"))?;
+        let status = parsed
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("pending")
+            .to_string();
+        let _ =
+            client.cache_workspace_host_hint(&group_did, &resolved.host_origin, &resolved.host_did);
+        let has_channels = ws
+            .host_transport()
+            .read_workspace_config(&resolved.host_origin, &resolved.host_did, &group_did)
+            .ok()
+            .flatten()
+            .is_some();
+        Ok(JoinWorkspaceResult {
+            group_did,
+            host_origin: resolved.host_origin,
+            host_did: resolved.host_did,
+            status,
+            has_channels,
+        })
+    }
+
+    fn resolve_handle_to_did(&self, handle: &str) -> Result<String, String> {
+        let clean = handle.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return Err("Handle must not be empty".to_string());
+        }
+        let (tx_handle, pds_base) = self.active_transport_handle();
+        let mut bases = Vec::new();
+        if !pds_base.trim().is_empty() {
+            bases.push(pds_base.trim_end_matches('/').to_string());
+        }
+        bases.push("https://public.api.bsky.app".to_string());
+
+        let mut last_err = String::new();
+        for base in bases {
+            let url = format!(
+                "{base}/xrpc/com.atproto.identity.resolveHandle?handle={}",
+                urlencoding::encode(clean)
+            );
+            match tx_handle.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url,
+                headers: vec![PlatformHttpHeader {
+                    name: "accept".to_string(),
+                    value: "application/json".to_string(),
+                }],
+                body: None,
+            }) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                        && let Some(did) = val.get("did").and_then(serde_json::Value::as_str)
+                        && did.starts_with("did:")
+                    {
+                        return Ok(did.to_string());
+                    }
+                    last_err = format!("resolveHandle for `{clean}` returned no DID");
+                }
+                Ok(resp) => {
+                    last_err = format!("resolveHandle for `{clean}` returned HTTP {}", resp.status);
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                }
+            }
+        }
+        Err(if last_err.is_empty() {
+            format!("Could not resolve handle `{clean}`")
+        } else {
+            last_err
+        })
+    }
+
+    /// Replace the signed-in account's locally cached Bluesky block list for `#channel`
+    /// message collapsing (`Spec §6.1` — zero pairwise `getRelationships` calls).
+    pub fn set_local_blocked_dids(
+        &self,
+        did: &str,
+        blocked_dids: Vec<String>,
+    ) -> Result<(), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_local_blocked_dids(blocked_dids)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read the locally cached Bluesky block list used for `#channel` message collapsing.
+    pub fn list_local_blocked_dids(&self, did: &str) -> Result<Vec<String>, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client.list_local_blocked_dids().map_err(|e| e.to_string())
+    }
+
+    /// Return `true` iff `conversation_id` is a workspace `#channel` and `sender_did` is in the
+    /// viewer's locally cached Bluesky block list (`Spec §6.1`).
+    pub fn is_sender_locally_blocked_in_channel(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        sender_did: &str,
+    ) -> Result<bool, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .is_sender_locally_blocked_in_channel(conversation_id, sender_did)
+            .map_err(|e| e.to_string())
+    }
+
+    /// List deterministic `postPolicy` rejections recorded locally for `conversation_id`.
+    pub fn list_post_policy_rejections(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<PostPolicyRejectionRecord>, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .list_post_policy_rejections(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read `(workspace_binding, post_policy, binding_status)` snapshot helper for a conversation.
+    ///
+    /// Note: Local metadata alone cannot prove two-way Space binding (`Spec §5.3`), so the third
+    /// element is `None` here until `WorkspaceClient` two-way discovery verifies the Space record.
+    #[allow(clippy::type_complexity)]
+    pub fn channel_policy_projection(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<
+        (
+            Option<WorkspaceBinding>,
+            Option<ChannelPostPolicy>,
+            Option<WorkspaceBindingStatus>,
+        ),
+        String,
+    > {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        let meta = client
+            .get_group_metadata(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let binding = meta
+            .as_ref()
+            .and_then(extract_workspace_binding_from_metadata_row);
+        let post_policy = binding.as_ref().map(|b| b.post_policy);
+        Ok((binding, post_policy, None))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -5333,5 +6105,653 @@ mod attachment_locator_tests {
             ],
             "active admin must be reported as admin; active member and pending admin must fail closed to member"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn moderator_role_is_preserved_in_verified_roster_and_metadata() {
+        let roster_json = r#"{
+            "did:plc:admin": {"status": "active", "role": "admin"},
+            "did:plc:mod": {"status": "active", "role": "moderator"},
+            "did:plc:pendingmod": {"status": "pending", "role": "moderator"},
+            "did:plc:member": {"status": "active", "role": "member"}
+        }"#;
+        let roles = derive_member_roles_from_verified_roster_json(roster_json);
+        assert_eq!(
+            roles.get("did:plc:admin").map(String::as_str),
+            Some("admin")
+        );
+        assert_eq!(
+            roles.get("did:plc:mod").map(String::as_str),
+            Some("moderator")
+        );
+        assert_eq!(
+            roles.get("did:plc:pendingmod").map(String::as_str),
+            Some("member")
+        );
+        assert_eq!(
+            roles.get("did:plc:member").map(String::as_str),
+            Some("member")
+        );
+
+        let meta_json = format!(r#"{{"roster":{roster_json}}}"#);
+        assert_eq!(
+            derive_caller_member_role_from_metadata_json(&meta_json, "did:plc:mod"),
+            MemberRole::Moderator
+        );
+        assert_eq!(
+            derive_caller_member_role_from_metadata_json(&meta_json, "did:plc:admin"),
+            MemberRole::Admin
+        );
+        assert_eq!(
+            derive_caller_member_role_from_metadata_json(&meta_json, "did:plc:pendingmod"),
+            MemberRole::Member
+        );
+    }
+
+    #[test]
+    fn group_session_member_guard_blocks_mls_enrollment_and_routes_to_member() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let group_did = "did:plc:atgrpgroup000000000001";
+        let member_did = "did:plc:personalmember0000001";
+
+        let routing = mgr
+            .set_session_member_did(group_did, Some(member_did.to_string()))
+            .expect("set group session member");
+        assert_eq!(
+            routing,
+            MlsSessionRouting::RouteToApprovingMember {
+                group_did: group_did.to_string(),
+                member_did: member_did.to_string(),
+            }
+        );
+        assert_eq!(mgr.session_mls_routing(group_did).unwrap(), routing);
+
+        let err = mgr
+            .enable_and_enroll(group_did, None)
+            .expect_err("group session MUST NEVER enroll in MLS");
+        assert!(
+            err.contains("GroupSessionMlsForbidden"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            mgr.open_attempts(),
+            0,
+            "guard must reject before opening any MLS SQLCipher DB"
+        );
+        assert!(!mgr.is_opted_in(group_did));
+
+        // Clearing Session.member returns personal routing.
+        let personal = mgr
+            .set_session_member_did(member_did, None)
+            .expect("personal session routing");
+        assert_eq!(
+            personal,
+            MlsSessionRouting::PersonalAccount {
+                actor_did: member_did.to_string(),
+            }
+        );
+    }
+
+    type MockHttpHandler =
+        Box<dyn Fn(&PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> + Send + Sync>;
+
+    struct MockWorkspaceTransport {
+        handler: MockHttpHandler,
+    }
+
+    impl PlatformTransport for MockWorkspaceTransport {
+        fn execute_http(
+            &self,
+            request: PlatformHttpRequest,
+        ) -> Result<PlatformHttpResponse, MLSError> {
+            (self.handler)(&request)
+        }
+
+        fn connect_realtime_stream(
+            &self,
+            _home_ds_endpoint: String,
+            _cursor_seq: Option<i64>,
+        ) -> Result<(), MLSError> {
+            Ok(())
+        }
+
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+
+    fn json_resp(status: u16, value: serde_json::Value) -> PlatformHttpResponse {
+        PlatformHttpResponse {
+            status,
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: serde_json::to_vec(&value).expect("serialize json"),
+        }
+    }
+
+    #[test]
+    fn atgrp_declaration_did_cannot_enroll_in_mls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let group_did = "did:plc:declaredgroup00000001";
+        let tx = Arc::new(MockWorkspaceTransport {
+            handler: Box::new(move |req| {
+                if req.url.contains("com.atproto.repo.getRecord")
+                    && req.url.contains("org.atgrp.declaration")
+                {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "uri": format!("at://{group_did}/org.atgrp.declaration/self"),
+                            "value": { "$type": "org.atgrp.declaration" }
+                        }),
+                    ));
+                }
+                Ok(json_resp(404, serde_json::json!({ "error": "NotFound" })))
+            }),
+        });
+        let mgr = DesktopMlsManager::new_offline_with_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            "https://pds.example.test",
+            "https://chat.catbird.blue",
+            "did:web:chat.catbird.blue",
+        );
+
+        let err = mgr
+            .enable_and_enroll(group_did, None)
+            .expect_err("DID publishing org.atgrp.declaration must be rejected");
+        assert!(
+            err.contains("GroupDidCannotEnrollInMls"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mgr.open_attempts(), 0);
+    }
+
+    #[test]
+    fn local_bluesky_blocks_collapse_channel_messages_only_with_zero_network_calls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let alice = "did:plc:channelalice000000001";
+        let bob_blocked = "did:plc:blockedbob00000000002";
+        let carol = "did:plc:allowedcarol000000003";
+
+        mgr.enable_and_enroll_for_test(alice, Some(true), None)
+            .expect("enroll alice");
+        mgr.set_local_blocked_dids(alice, vec![bob_blocked.to_string()])
+            .expect("cache local blocked DID");
+        assert_eq!(
+            mgr.list_local_blocked_dids(alice).unwrap(),
+            vec![bob_blocked.to_string()]
+        );
+
+        let client = mgr.open_or_get_client(alice).expect("client");
+        let channel_cid = "01900000-0000-7000-8000-000000000101";
+        let dm_cid = "01900000-0000-7000-8000-000000000102";
+
+        let binding = WorkspaceBinding {
+            group_did: "did:plc:ws0000000000000000001".to_string(),
+            channel_space_uri:
+                "at:space/did:plc:ws0000000000000000001/blue.catbird.chat.channels/default"
+                    .to_string(),
+            channel_rkey: "3lgeneral0001".to_string(),
+            channel_mode: "mls".to_string(),
+            history_policy: catbird_mls::ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::ModeratorsAndAdmins,
+            predecessor_conversation_id: None,
+        };
+        let meta_json = serde_json::json!({
+            "v": 1,
+            "name": "announcements",
+            "description": "Official updates",
+            "workspaceBinding": binding,
+        })
+        .to_string();
+
+        client
+            .db()
+            .write_tx(|tx| {
+                for (cid, kind) in [(channel_cid, "channel"), (dm_cid, "direct")] {
+                    tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                        conversation_id: cid.to_string(),
+                        group_id: cid.as_bytes().to_vec(),
+                        sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                        space_uri: None,
+                        title: Some(format!("room-{kind}")),
+                        epoch: 1,
+                        generation: 0,
+                        last_seq: 2,
+                        unread_count: 0,
+                        updated_at_ms: 1_700_000_002_000,
+                    })?;
+                    tx.put_account_meta(
+                        &format!("conversation_kind:{cid}"),
+                        kind,
+                        1_700_000_000_000,
+                    )?;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: format!("{cid}-m1"),
+                        conversation_id: cid.to_string(),
+                        group_id: cid.as_bytes().to_vec(),
+                        epoch: 1,
+                        seq: 1,
+                        sender_did: bob_blocked.to_string(),
+                        sender_device_id: "dev-bob".to_string(),
+                        plaintext_json:
+                            serde_json::json!({"messageType": "text", "text": "Blocked message"})
+                                .to_string(),
+                        created_at_ms: 1_700_000_001_000,
+                        is_own: false,
+                    })?;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: format!("{cid}-m2"),
+                        conversation_id: cid.to_string(),
+                        group_id: cid.as_bytes().to_vec(),
+                        epoch: 1,
+                        seq: 2,
+                        sender_did: carol.to_string(),
+                        sender_device_id: "dev-carol".to_string(),
+                        plaintext_json:
+                            serde_json::json!({"messageType": "text", "text": "Normal message"})
+                                .to_string(),
+                        created_at_ms: 1_700_000_002_000,
+                        is_own: false,
+                    })?;
+                }
+                tx.upsert_group_metadata(&catbird_mls::storage::GroupMetadataRow {
+                    conversation_id: channel_cid.to_string(),
+                    metadata_version: 1,
+                    epoch: 1,
+                    title: Some("announcements".to_string()),
+                    description: Some("Official updates".to_string()),
+                    avatar_setter_did: None,
+                    avatar_blob_cid: None,
+                    avatar_sym_key: None,
+                    avatar_sha256: None,
+                    avatar_mime_type: None,
+                    metadata_json: meta_json,
+                    updated_at_ms: 1_700_000_000_000,
+                })?;
+                Ok(())
+            })
+            .expect("seed conversations & messages");
+
+        // Channel: blocked sender collapsed, allowed sender visible.
+        assert!(
+            mgr.is_sender_locally_blocked_in_channel(alice, channel_cid, bob_blocked)
+                .unwrap()
+        );
+        assert!(
+            !mgr.is_sender_locally_blocked_in_channel(alice, dm_cid, bob_blocked)
+                .unwrap()
+        );
+
+        let (ch_rows, _) = mgr
+            .list_displayable_messages_reactions_and_blocks(alice, channel_cid, None, 20)
+            .expect("list channel msgs");
+        assert_eq!(ch_rows.len(), 2);
+        assert!(
+            ch_rows[0].1,
+            "blocked sender message in channel MUST be collapsed"
+        );
+        assert!(
+            !ch_rows[1].1,
+            "unblocked sender message in channel MUST remain visible"
+        );
+
+        let (dm_rows, _) = mgr
+            .list_displayable_messages_reactions_and_blocks(alice, dm_cid, None, 20)
+            .expect("list dm msgs");
+        assert_eq!(dm_rows.len(), 2);
+        assert!(
+            !dm_rows[0].1,
+            "DM messages MUST NOT use channel local-block collapse"
+        );
+
+        // Conversation projection carries conversation_kind, workspace_binding, and post_policy.
+        let detailed = mgr.list_conversations_detailed(alice, 50).unwrap();
+        let ch_entry = detailed
+            .iter()
+            .find(|(row, _, _, _, _)| row.conversation_id == channel_cid)
+            .expect("channel conversation present");
+        assert_eq!(ch_entry.4.as_deref(), Some("channel"));
+        let extracted = ch_entry
+            .2
+            .as_ref()
+            .and_then(extract_workspace_binding_from_metadata_row)
+            .expect("workspace_binding extracted");
+        assert_eq!(
+            extracted.post_policy,
+            ChannelPostPolicy::ModeratorsAndAdmins
+        );
+        assert_eq!(extracted.group_did, "did:plc:ws0000000000000000001");
+    }
+
+    #[test]
+    fn workspace_discovery_categories_and_join_workspace_wire_through_manager() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:wsaliceaaaaaaaaaaaaaaaaa";
+        let chat_group = "did:plc:chatgroupaaaaaaaaaaaaaaa";
+        let plain_group = "did:plc:plaingroupaaaaaaaaaaaaaa";
+        let host_origin = "https://groups.catbird.blue";
+        let host_did = "did:web:groups.catbird.blue";
+
+        let created_categories: Arc<StdMutex<Vec<serde_json::Value>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let join_requests: Arc<StdMutex<Vec<serde_json::Value>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let cats_ref = Arc::clone(&created_categories);
+        let joins_ref = Arc::clone(&join_requests);
+
+        let tx = Arc::new(MockWorkspaceTransport {
+            handler: Box::new(move |req| {
+                let url = &req.url;
+                if url.contains("com.atproto.server.getServiceAuth") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({ "token": "hdr.pay.sig" }),
+                    ));
+                }
+                if url.contains("com.atproto.identity.resolveHandle") {
+                    return Ok(json_resp(200, serde_json::json!({ "did": chat_group })));
+                }
+                if url.contains("plc.directory/") {
+                    let target = url.rsplit('/').next().unwrap_or("");
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "id": target,
+                            "service": [{
+                                "id": "#atproto_pds",
+                                "type": "AtprotoPersonalDataServer",
+                                "serviceEndpoint": host_origin
+                            }]
+                        }),
+                    ));
+                }
+                if url.contains("/.well-known/did.json") {
+                    return Ok(json_resp(200, serde_json::json!({ "id": host_did })));
+                }
+                if url.contains("com.atproto.space.listSpaces") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "spaces": [
+                                { "uri": format!("at:space/{chat_group}/org.atgrp.members/self") },
+                                { "uri": format!("at:space/{plain_group}/org.atgrp.members/self") }
+                            ]
+                        }),
+                    ));
+                }
+                if url.contains("org.atgrp.internal.getGroup")
+                    && !url.contains("org.atgrp.internal.getGroupAuth")
+                {
+                    if url.contains("chatgroupaaaaaaaaaaaaaaa") {
+                        return Ok(json_resp(
+                            200,
+                            serde_json::json!({
+                                "group": {
+                                    "did": chat_group,
+                                    "handle": "core.groups.catbird.blue",
+                                    "displayName": "Catbird Core",
+                                    "description": "Core team",
+                                    "memberCount": 14,
+                                    "viewer": {
+                                        "member": true,
+                                        "roles": [{ "role": "admin" }],
+                                        "actions": []
+                                    }
+                                },
+                                "spaces": [
+                                    {
+                                        "uri": format!("at:space/{chat_group}/blue.catbird.chat.channels/default"),
+                                        "spaceType": "blue.catbird.chat.channels"
+                                    }
+                                ]
+                            }),
+                        ));
+                    }
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "group": {
+                                "did": plain_group,
+                                "handle": "tidder.groups.tidder.online",
+                                "displayName": "Tidder Community",
+                                "memberCount": 42,
+                                "viewer": {
+                                    "member": true,
+                                    "roles": [{ "role": "admin" }],
+                                    "actions": []
+                                }
+                            },
+                            "spaces": []
+                        }),
+                    ));
+                }
+                if url.contains("org.atgrp.internal.listSpaceRecords") {
+                    if url.contains("chatgroupaaaaaaaaaaaaaaa")
+                        && url.contains("blue.catbird.chat.workspaceConfig")
+                    {
+                        return Ok(json_resp(
+                            200,
+                            serde_json::json!({
+                                "records": [{
+                                    "uri": format!("at://{chat_group}/blue.catbird.chat.workspaceConfig/self"),
+                                    "cid": "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                                    "repo": chat_group,
+                                    "createdAt": "2026-12-28T00:00:00.000Z",
+                                    "value": {
+                                        "$type": "blue.catbird.chat.workspaceConfig",
+                                        "defaultSequencerDid": "did:web:chat.catbird.blue",
+                                        "defaultChannelSpace": format!("at:space/{chat_group}/blue.catbird.chat.channels/default"),
+                                        "createdAt": "2026-12-28T00:00:00.000Z"
+                                    }
+                                }]
+                            }),
+                        ));
+                    }
+                    if url.contains("chatgroupaaaaaaaaaaaaaaa")
+                        && url.contains("blue.catbird.chat.category")
+                    {
+                        return Ok(json_resp(
+                            200,
+                            serde_json::json!({
+                                "records": [{
+                                    "uri": format!("at://{chat_group}/blue.catbird.chat.category/3lcat00000001"),
+                                    "cid": "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                                    "repo": chat_group,
+                                    "createdAt": "2026-12-28T00:00:00.000Z",
+                                    "value": {
+                                        "$type": "blue.catbird.chat.category",
+                                        "name": "General",
+                                        "order": 100,
+                                        "collapsedByDefault": false,
+                                        "createdAt": "2026-12-28T00:00:00.000Z"
+                                    }
+                                }]
+                            }),
+                        ));
+                    }
+                    if url.contains("chatgroupaaaaaaaaaaaaaaa")
+                        && url.contains("blue.catbird.chat.channel")
+                    {
+                        return Ok(json_resp(
+                            200,
+                            serde_json::json!({
+                                "records": [{
+                                    "uri": format!("at://{chat_group}/blue.catbird.chat.channel/3lchn00000001"),
+                                    "cid": "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                                    "repo": chat_group,
+                                    "createdAt": "2026-12-28T00:00:00.000Z",
+                                    "value": {
+                                        "$type": "blue.catbird.chat.channel",
+                                        "channelMode": "mls",
+                                        "conversationId": "01900000-0000-7000-8000-000000000201",
+                                        "sequencerDid": "did:web:chat.catbird.blue",
+                                        "categoryRkey": "3lcat00000001",
+                                        "name": "general",
+                                        "topic": "Welcome",
+                                        "order": 100,
+                                        "historyVisibility": { "$type": "blue.catbird.chat.channel#historyShared" },
+                                        "postPolicy": "allMembers",
+                                        "archived": false,
+                                        "createdAt": "2026-12-28T00:00:00.000Z"
+                                    }
+                                }]
+                            }),
+                        ));
+                    }
+                    return Ok(json_resp(200, serde_json::json!({ "records": [] })));
+                }
+                if url.contains("org.atgrp.internal.getGroupAuth") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "did": chat_group,
+                            "accessJwt": "group.jwt.token",
+                            "pds": host_origin,
+                            "expiresAt": "2026-12-28T01:00:00.000Z",
+                            "collections": []
+                        }),
+                    ));
+                }
+                if url.contains("com.atproto.space.putRecord") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    cats_ref.lock().unwrap().push(body);
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({ "uri": "at://ok", "cid": "bafyput" }),
+                    ));
+                }
+                if url.contains("org.atgrp.requestJoin") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    joins_ref.lock().unwrap().push(body);
+                    return Ok(json_resp(200, serde_json::json!({ "status": "admitted" })));
+                }
+                if url.contains("com.atproto.space.getSpace")
+                    || url.contains("com.atproto.space.createSpace")
+                {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "uri": format!("at:space/{alice}/blue.catbird.partridge.mailbox/self")
+                        }),
+                    ));
+                }
+                if url.contains("com.atproto.repo.createRecord")
+                    || url.contains("com.atproto.repo.putRecord")
+                {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "uri": format!("at://{alice}/blue.catbird.chat.device/self"),
+                            "cid": "bafydev1"
+                        }),
+                    ));
+                }
+                if url.contains("com.atproto.repo.listRecords") {
+                    return Ok(json_resp(200, serde_json::json!({ "records": [] })));
+                }
+                if url.contains("blue.catbird.chat.enrollDevice") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let b = &body["signedRequest"]["body"];
+                    let dev = b["deviceId"].as_str().unwrap_or_default().to_string();
+                    let pk_raw =
+                        catbird_mls::client::chat_wire::json_bytes(&b["signaturePublicKey"])
+                            .unwrap_or_default();
+                    let key_id = catbird_mls::canonical_transport::derive_key_id(&pk_raw);
+                    let pk = if b["signaturePublicKey"].is_string() {
+                        serde_json::json!({ "$bytes": b["signaturePublicKey"] })
+                    } else {
+                        b["signaturePublicKey"].clone()
+                    };
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "authGeneration": 1,
+                            "device": {
+                                "deviceId": dev,
+                                "keyId": key_id,
+                                "signaturePublicKey": pk,
+                                "authGeneration": 1,
+                                "status": "active",
+                                "createdAt": "2026-12-28T00:00:00.000Z",
+                                "updatedAt": "2026-12-28T00:00:00.000Z",
+                                "availablePackageCount": 2,
+                                "reservedPackageCount": 0
+                            }
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.publishDirectRequestKeys")
+                    || url.contains("blue.catbird.chat.replenishKeyPackages")
+                {
+                    return Ok(json_resp(200, serde_json::json!({ "accepted": true })));
+                }
+                Ok(json_resp(404, serde_json::json!({ "error": "NotFound" })))
+            }),
+        });
+
+        let mgr = DesktopMlsManager::new_offline_with_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            "https://pds.example.test",
+            "https://chat.catbird.blue",
+            "did:web:chat.catbird.blue",
+        );
+        mgr.enable_and_enroll(alice, None).expect("enroll alice");
+
+        let discovery = mgr.discover_workspaces(alice).expect("discover workspaces");
+        assert_eq!(discovery.workspaces.len(), 1);
+        assert_eq!(discovery.workspaces[0].display_name, "Catbird Core");
+        assert_eq!(discovery.workspaces[0].channels.len(), 1);
+        assert_eq!(discovery.workspaces[0].channels[0].name, "general");
+        assert_eq!(discovery.groups_without_channels.len(), 1);
+        assert_eq!(
+            discovery.groups_without_channels[0].display_name,
+            "Tidder Community"
+        );
+        assert!(discovery.groups_without_channels[0].viewer_is_admin);
+
+        let cat = mgr
+            .create_category(
+                alice,
+                chat_group,
+                host_origin,
+                host_did,
+                "Engineering".to_string(),
+                200,
+                false,
+            )
+            .expect("create category");
+        assert_eq!(cat.name, "Engineering");
+        assert_eq!(created_categories.lock().unwrap().len(), 1);
+
+        let joined = mgr
+            .join_workspace(
+                alice,
+                &JoinWorkspaceInput {
+                    target: "@core.groups.catbird.blue".to_string(),
+                    invite_uri: None,
+                    message: Some("Hello team!".to_string()),
+                },
+            )
+            .expect("join workspace");
+        assert_eq!(joined.group_did, chat_group);
+        assert_eq!(joined.status, "admitted");
+        assert!(joined.has_channels);
+        assert_eq!(join_requests.lock().unwrap().len(), 1);
     }
 }

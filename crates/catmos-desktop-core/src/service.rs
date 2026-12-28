@@ -18,16 +18,19 @@ use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::chat_payload::classify_control_payload;
 use crate::events::{DESKTOP_EVENT_BUS_CAPACITY, DesktopEvent};
 use crate::mls::{
-    DesktopMlsManager, LabyrinthArchiveRestoreSummary, is_displayable_message_payload,
+    DesktopMlsManager, LabyrinthArchiveRestoreSummary, extract_workspace_binding_from_metadata_row,
+    is_displayable_message_payload,
 };
 use crate::prefs::PrefsStore;
 use crate::realtime::{RealtimeStreamController, TypingThrottle};
 use crate::recovery::actionable_error;
 use crate::types::{
-    AudioAttachment, AuthResponse, Conversation, GroupMember, GroupResetEvent, ImageAttachment,
-    Message, OptInStatusResult, ProfileView, QrRendezvousConfirmView, QrRendezvousPollView,
-    QrRendezvousScannedView, QrRendezvousStartView, QuarantineClearedEvent, QuarantineStateView,
-    SearchHit, SearchResult,
+    AudioAttachment, AuthResponse, Conversation, DEFAULT_WORKSPACE_HOST_DID,
+    DEFAULT_WORKSPACE_HOST_ORIGIN, GroupMember, GroupResetEvent, ImageAttachment,
+    JoinWorkspaceInput, JoinWorkspaceResult, Message, OptInStatusResult, ProfileView,
+    QrRendezvousConfirmView, QrRendezvousPollView, QrRendezvousScannedView, QrRendezvousStartView,
+    QuarantineClearedEvent, QuarantineStateView, SearchHit, SearchResult,
+    WorkspaceAdmissionResponse, WorkspaceDiscoverySnapshot,
 };
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -479,6 +482,7 @@ impl DesktopEngine {
             display_name: None,
             avatar: None,
             granted_scopes: signed_in.granted_scopes,
+            approving_member_did: None,
         }
     }
 
@@ -699,8 +703,8 @@ impl DesktopEngine {
 
         Ok(rows
             .into_iter()
-            .map(|(row, members, meta, last_msg)| {
-                ui_conversation_from_row(row, members, meta, last_msg)
+            .map(|(row, members, meta, last_msg, conversation_kind)| {
+                ui_conversation_from_row(row, members, meta, last_msg, conversation_kind)
             })
             .collect())
     }
@@ -774,7 +778,13 @@ impl DesktopEngine {
         })?;
 
         log_catmos!(" create_group success");
-        Ok(ui_conversation_from_row(row, members, meta, None))
+        Ok(ui_conversation_from_row(
+            row,
+            members,
+            meta,
+            None,
+            Some("group".to_string()),
+        ))
     }
 
     pub async fn send_message(
@@ -995,11 +1005,11 @@ impl DesktopEngine {
         let mgr = self.mls_manager.clone();
         let convo_id = conversation_id.clone();
         let (rows, reactions_by_target) = tokio::task::spawn_blocking(move || {
-            let (listed, folded) =
-                mgr.list_displayable_messages_and_reactions(&did, &convo_id, before_seq, 50)?;
+            let (listed, folded) = mgr
+                .list_displayable_messages_reactions_and_blocks(&did, &convo_id, before_seq, 50)?;
             if before_seq.is_none()
                 && mark_read.unwrap_or(true)
-                && let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0)
+                && let Some(max_seq) = listed.iter().map(|(r, _)| r.seq).max().filter(|s| *s > 0)
             {
                 let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
             }
@@ -1010,8 +1020,9 @@ impl DesktopEngine {
 
         let mut messages: Vec<Message> = rows
             .into_iter()
-            .map(|row| {
+            .map(|(row, collapsed_by_local_block)| {
                 let mut msg = ui_message_from_row(row);
+                msg.collapsed_by_local_block = collapsed_by_local_block;
                 if let Some(rx) = reactions_by_target.get(&msg.id) {
                     msg.reactions = rx.clone();
                 }
@@ -1128,8 +1139,8 @@ impl DesktopEngine {
                 log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
             }
             let (listed, folded) =
-                mgr.list_displayable_messages_and_reactions(&did, &convo_id, None, 50)?;
-            if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
+                mgr.list_displayable_messages_reactions_and_blocks(&did, &convo_id, None, 50)?;
+            if let Some(max_seq) = listed.iter().map(|(r, _)| r.seq).max().filter(|s| *s > 0) {
                 let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
             }
             Ok::<_, String>((listed, folded))
@@ -1139,8 +1150,9 @@ impl DesktopEngine {
 
         let mut messages: Vec<Message> = rows
             .into_iter()
-            .map(|row| {
+            .map(|(row, collapsed_by_local_block)| {
                 let mut msg = ui_message_from_row(row);
+                msg.collapsed_by_local_block = collapsed_by_local_block;
                 if let Some(rx) = reactions_by_target.get(&msg.id) {
                     msg.reactions = rx.clone();
                 }
@@ -1515,7 +1527,7 @@ impl DesktopEngine {
         tokio::task::spawn_blocking(move || {
             let convos = mgr.list_conversations_detailed(&did, 200)?;
             let mut hits = Vec::new();
-            for (row, members, meta, _) in convos {
+            for (row, members, meta, _, _) in convos {
                 let convo_name = meta
                     .as_ref()
                     .and_then(|m| m.title.clone())
@@ -2882,6 +2894,423 @@ impl DesktopEngine {
         }
         Ok(())
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Atmosphere Group Workspaces, `#channels`, Reconciler & Local Block Cache
+    // ─────────────────────────────────────────────────────────────────────────
+
+    pub async fn set_session_member_did(
+        &self,
+        session_did: String,
+        approving_member_did: Option<String>,
+    ) -> DesktopResult<catbird_mls::MlsSessionRouting> {
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.set_session_member_did(&session_did, approving_member_did)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn session_mls_routing(&self) -> DesktopResult<catbird_mls::MlsSessionRouting> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.session_mls_routing(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn promote_member_to_moderator(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.change_participant_role(
+                &did,
+                &conversation_id,
+                &target_did,
+                catbird_mls::groups::lifecycle::MemberRole::Moderator,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_workspaces(&self) -> DesktopResult<Vec<catbird_mls::WorkspaceSummary>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_workspaces(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn list_joined_groups_without_channels(
+        &self,
+    ) -> DesktopResult<Vec<catbird_mls::JoinedGroupWithoutChannels>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_joined_groups_without_channels(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn discover_workspaces(&self) -> DesktopResult<WorkspaceDiscoverySnapshot> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(WorkspaceDiscoverySnapshot::default());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.discover_workspaces(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    /// Mint an Option 5A founder admission JWT via `blue.catbird.chat.requestWorkspaceAdmission`
+    /// using PDS `ServiceJWT` directly against the home delivery service (no `nest` coupling).
+    pub async fn request_workspace_admission(
+        &self,
+        group_host_did: Option<String>,
+    ) -> DesktopResult<WorkspaceAdmissionResponse> {
+        use petrel_catbird::generated::blue::catbird::chat::request_workspace_admission;
+
+        let (auth, did) = self.require_session()?;
+        let mut input = request_workspace_admission::Input::new();
+        if let Some(raw_host_did) = group_host_did
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.group_host_did = Some(crate::auth::parse_did(raw_host_did)?);
+        }
+        let body = petrel_core::to_json(&input).map_err(|e| e.to_string())?;
+        let (ds, options) =
+            delivery_service_call(&auth, &did, request_workspace_admission::NSID).await?;
+        let response = ds
+            .procedure(
+                request_workspace_admission::NSID,
+                std::iter::empty::<(&str, &str)>(),
+                Some(XrpcBody::json(body)),
+                &options,
+            )
+            .await
+            .map_err(|e| actionable_error(format!("requestWorkspaceAdmission failed: {e}")))?;
+        let output: request_workspace_admission::Output =
+            petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
+        Ok(WorkspaceAdmissionResponse {
+            token: output.token,
+            expires_at: output.expires_at.to_string(),
+            group_host_did: output.group_host_did.to_string(),
+            issuer_did: output.issuer_did.to_string(),
+            remaining_quota: output.remaining_quota,
+        })
+    }
+
+    /// 1-tap Workspace Creation (`Spec §4.2`, `§9.4`).
+    ///
+    /// When `auto_request_admission` is `true`, `input.admission_token` is `None`, and the target
+    /// host is `groups.catbird.blue`, automatically requests an Option 5A founder admission JWT
+    /// via `blue.catbird.chat.requestWorkspaceAdmission` before calling `createGroup` + `getGroupAuth`.
+    pub async fn create_workspace(
+        &self,
+        mut input: catbird_mls::CreateWorkspaceInput,
+        auto_request_admission: bool,
+    ) -> DesktopResult<catbird_mls::WorkspaceSummary> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before creating a workspace",
+            ));
+        }
+        let is_default_catbird_host = input.host_did.trim() == DEFAULT_WORKSPACE_HOST_DID
+            || input.host_origin.trim().trim_end_matches('/') == DEFAULT_WORKSPACE_HOST_ORIGIN;
+        if auto_request_admission && input.admission_token.is_none() && is_default_catbird_host {
+            let admission = self
+                .request_workspace_admission(Some(input.host_did.clone()))
+                .await?;
+            input.admission_token = Some(admission.token);
+        }
+        let mgr = self.mls_manager.clone();
+        let summary = tokio::task::spawn_blocking(move || mgr.create_workspace(&did, input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(summary)
+    }
+
+    pub async fn enable_channels_for_group(
+        &self,
+        input: catbird_mls::EnableChannelsInput,
+    ) -> DesktopResult<catbird_mls::WorkspaceSummary> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before enabling channels on a group",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let summary =
+            tokio::task::spawn_blocking(move || mgr.enable_channels_for_group(&did, input))
+                .await
+                .map_err(|e| format!("task join error: {e}"))?
+                .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(summary)
+    }
+
+    pub async fn create_channel(
+        &self,
+        input: catbird_mls::CreateChannelInput,
+    ) -> DesktopResult<catbird_mls::ChannelRecordDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before creating channels",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let channel = tokio::task::spawn_blocking(move || mgr.create_channel(&did, input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(channel)
+    }
+
+    pub async fn join_channel(
+        &self,
+        input: catbird_mls::JoinChannelInput,
+    ) -> DesktopResult<catbird_mls::client::RedeemInviteLinkResult> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before joining channels",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let result = tokio::task::spawn_blocking(move || mgr.join_channel(&did, input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_category(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        name: String,
+        order: i64,
+        collapsed_by_default: bool,
+    ) -> DesktopResult<catbird_mls::CategoryRecordDto> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.create_category(
+                &did,
+                &group_did,
+                &host_origin,
+                &host_did,
+                name,
+                order,
+                collapsed_by_default,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn update_channel_category(
+        &self,
+        input: catbird_mls::UpdateChannelCategoryInput,
+    ) -> DesktopResult<catbird_mls::ChannelRecordDto> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.update_channel_category(&did, input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_workspace_channel_drift(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::WorkspaceDriftReport> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.check_workspace_channel_drift(
+                &did,
+                &group_did,
+                &host_origin,
+                &host_did,
+                &channel_space_uri,
+                &conversation_id,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconcile_workspace_channel(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        channel_rkey: String,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelReconciliationOutcome> {
+        let did = self.require_authenticated_did()?;
+        let convo_for_event = conversation_id.clone();
+        let mgr = self.mls_manager.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            mgr.reconcile_workspace_channel(
+                &did,
+                &group_did,
+                &host_origin,
+                &host_did,
+                &channel_space_uri,
+                &channel_rkey,
+                &conversation_id,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)?;
+        self.emit(DesktopEvent::RefreshGroup {
+            conversation_id: convo_for_event,
+        });
+        Ok(outcome)
+    }
+
+    pub async fn reconcile_workspace_ejection(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        ejected_did: String,
+        ejected_prior_roles: Option<Vec<String>>,
+    ) -> DesktopResult<Vec<catbird_mls::ChannelReconciliationOutcome>> {
+        let did = self.require_authenticated_did()?;
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.reconcile_workspace_ejection(
+                &did,
+                &group_did,
+                &host_origin,
+                &host_did,
+                &ejected_did,
+                ejected_prior_roles.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn join_workspace(
+        &self,
+        input: JoinWorkspaceInput,
+    ) -> DesktopResult<JoinWorkspaceResult> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before joining a workspace",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let res = tokio::task::spawn_blocking(move || mgr.join_workspace(&did, &input))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(res)
+    }
+
+    pub async fn set_local_blocked_dids(&self, blocked_dids: Vec<String>) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.set_local_blocked_dids(&did, blocked_dids))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn list_local_blocked_dids(&self) -> DesktopResult<Vec<String>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_local_blocked_dids(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    /// Fetch the signed-in user's own `app.bsky.graph.block` records once and cache them in
+    /// local SQLCipher `account_meta` for channel message collapsing (zero pairwise
+    /// `getRelationships` calls).
+    pub async fn sync_local_blocked_dids(&self) -> DesktopResult<Vec<String>> {
+        let blocked = self.list_own_blocks().await?;
+        self.set_local_blocked_dids(blocked.clone()).await?;
+        Ok(blocked)
+    }
+
+    pub async fn list_post_policy_rejections(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<Vec<catbird_mls::PostPolicyRejectionRecord>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_post_policy_rejections(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
 }
 
 const PUBLIC_APPVIEW: &str = "https://public.api.bsky.app";
@@ -3141,6 +3570,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         embed: display_embed,
         reaction: None,
         reactions: HashMap::new(),
+        collapsed_by_local_block: false,
     }
 }
 
@@ -3166,6 +3596,7 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
         embed: None,
         reaction: None,
         reactions: HashMap::new(),
+        collapsed_by_local_block: false,
     }
 }
 
@@ -3174,6 +3605,7 @@ fn ui_conversation_from_row(
     members: Vec<String>,
     meta: Option<catbird_mls::storage::GroupMetadataRow>,
     last_msg: Option<catbird_mls::storage::MessageRow>,
+    conversation_kind: Option<String>,
 ) -> Conversation {
     let meta_title = meta
         .as_ref()
@@ -3191,6 +3623,17 @@ fn ui_conversation_from_row(
         .as_ref()
         .and_then(|m| m.description.clone())
         .filter(|s| !s.trim().is_empty());
+    let workspace_binding = meta
+        .as_ref()
+        .and_then(extract_workspace_binding_from_metadata_row);
+    let post_policy = workspace_binding.as_ref().map(|b| b.post_policy);
+    let resolved_kind = conversation_kind.or_else(|| {
+        if workspace_binding.is_some() {
+            Some("channel".to_string())
+        } else {
+            None
+        }
+    });
     let (last_message, last_message_at) = match last_msg {
         Some(m) => {
             let (_mt, txt) = extract_message_text_and_type(&m.plaintext_json);
@@ -3198,7 +3641,10 @@ fn ui_conversation_from_row(
         }
         None => (None, None),
     };
-    let is_group = members.len() > 2 || members.len() <= 1 || meta.is_some();
+    let is_group = resolved_kind.as_deref() == Some("channel")
+        || members.len() > 2
+        || members.len() <= 1
+        || meta.is_some();
     Conversation {
         id: row.conversation_id,
         group_id: hex::encode(&row.group_id),
@@ -3210,6 +3656,9 @@ fn ui_conversation_from_row(
         unread_count: row.unread_count.max(0) as u32,
         is_group,
         avatar_data_url: None,
+        conversation_kind: resolved_kind,
+        workspace_binding,
+        post_policy,
     }
 }
 
@@ -3372,7 +3821,7 @@ async fn run_unified_sync_subscription(
                     None => mgr_seed
                         .list_conversations_detailed(&did_seed, 100)?
                         .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
+                        .map(|(row, _, _, _, _)| row.conversation_id)
                         .collect(),
                 };
                 for cid in convos {
@@ -3415,7 +3864,7 @@ async fn run_unified_sync_subscription(
                     None => mgr_tick
                         .list_conversations_detailed(&did_tick, 100)?
                         .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
+                        .map(|(row, _, _, _, _)| row.conversation_id)
                         .collect(),
                 };
                 let mut rows = Vec::new();
@@ -4074,6 +4523,7 @@ mod tests {
                             reaction: None,
                             delivery_ack: None,
                             recovery_request: None,
+                            reply_to: None,
                         })
                         .unwrap(),
                     ),
@@ -4089,6 +4539,7 @@ mod tests {
                             reaction: None,
                             delivery_ack: None,
                             recovery_request: None,
+                            reply_to: None,
                         })
                         .unwrap(),
                     ),

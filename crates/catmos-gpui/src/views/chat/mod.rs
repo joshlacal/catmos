@@ -116,6 +116,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -136,6 +137,9 @@ mod tests {
                         unread_count: 1,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -168,6 +172,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-1".to_string(),
@@ -193,6 +198,7 @@ mod tests {
                             })),
                             reaction: None,
                             reactions,
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-2".to_string(),
@@ -211,6 +217,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-3".to_string(),
@@ -229,6 +236,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-voice".to_string(),
@@ -259,6 +267,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                     ],
                     false,

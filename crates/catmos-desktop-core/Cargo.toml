@@ -60,10 +60,10 @@ p256-spaces.workspace = true
 serde_ipld_dagcbor.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }

@@ -4,20 +4,22 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use catmos_desktop_core::{
-    AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopEvent, Message,
-    QuarantineStateView, ReactionEvent, WsConnectionStatus,
+    AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopEvent,
+    MemberRole, Message, QuarantineStateView, ReactionEvent, WorkspaceBindingStatus,
+    WsConnectionStatus,
 };
 use catmos_gpui::app::{CatmosApp, init_app_globals};
 use catmos_gpui::audio::AudioPlayerController;
 use catmos_gpui::demo::{DemoConfig, DemoScreen};
 use catmos_gpui::gif::GifPlayerManager;
 use catmos_gpui::platform::{
-    HideApp, NewConversation, OpenCommandPalette, OpenSettings, ToggleInspector, ToggleSidebar,
-    TrayAvailability, TrayController,
+    HideApp, NewConversation, NextChannel, OpenCommandPalette, OpenSettings, OpenWorkspaceModal,
+    PreviousChannel, ToggleInspector, ToggleSidebar, TrayAvailability, TrayController,
 };
+use catmos_gpui::state::ui::WorkspaceModalTab;
 use catmos_gpui::state::{
     ActiveModal, AppRoute, AppStores, ChatEnrollment, ChatEnrollmentState, SettingsTab,
-    dispatch_desktop_event, reset_account_stores,
+    WorkspaceSelection, dispatch_desktop_event, reset_account_stores,
 };
 use catmos_gpui::theme::{AccentPalette, CatbirdTheme, ResolvedScheme, ThemeScheme};
 use catmos_gpui::views::chat::{CachedChatImage, ChatImageCache};
@@ -39,6 +41,7 @@ fn sample_user() -> AuthResponse {
         display_name: Some("Self".to_string()),
         avatar: None,
         granted_scopes: Vec::new(),
+        approving_member_did: None,
     }
 }
 
@@ -58,6 +61,9 @@ fn sample_conversations() -> Vec<Conversation> {
             unread_count: 0,
             is_group: true,
             avatar_data_url: None,
+            conversation_kind: None,
+            workspace_binding: None,
+            post_policy: None,
         },
         Conversation {
             id: "c2".to_string(),
@@ -73,6 +79,9 @@ fn sample_conversations() -> Vec<Conversation> {
             unread_count: 0,
             is_group: false,
             avatar_data_url: None,
+            conversation_kind: None,
+            workspace_binding: None,
+            post_policy: None,
         },
     ]
 }
@@ -95,6 +104,7 @@ fn sample_message(id: &str, cid: &str, sender: &str, content: &str, seq: u64) ->
         embed: None,
         reaction: None,
         reactions: HashMap::new(),
+        collapsed_by_local_block: false,
     }
 }
 
@@ -707,12 +717,14 @@ async fn narrow_details_keep_links_reply_attribution_and_failure_status_visible(
     let link = cx.debug_bounds("msg-link-demo-m1-0").expect("long link");
     let stamp = cx.debug_bounds("msg-stamp-demo-m1").unwrap();
     let name = cx.debug_bounds("msg-sender-demo-m1").unwrap();
+    // With the 60px Column 1 Workspace Rail, the 400px chat stage spans [60px, 460px]
+    // beside the 260px minimum-width Inspector at 720px viewport width.
     assert!(
-        name.right() <= px(400.) && name.size.height <= px(18.),
+        name.right() <= px(460.) && name.size.height <= px(18.),
         "{name:?}"
     );
     assert!(
-        link.right() <= stamp.left() && stamp.right() <= px(400.),
+        link.right() <= stamp.left() && stamp.right() <= px(460.),
         "{link:?} {stamp:?}"
     );
 
@@ -720,7 +732,7 @@ async fn narrow_details_keep_links_reply_attribution_and_failure_status_visible(
     let reply = cx.debug_bounds("msg-bubble-demo-m2").unwrap();
     let status = cx.debug_bounds("msg-failed-demo-m2").unwrap();
     let text = cx.debug_bounds("msg-text-demo-m2").unwrap();
-    assert!(author.bottom() <= reply.top() && author.right() <= px(400.));
+    assert!(author.bottom() <= reply.top() && author.right() <= px(460.));
     assert!(text.right() <= status.left() && status.right() <= reply.right());
     let input = cx.debug_bounds("composer-input").unwrap();
     assert!(input.top() > reply.bottom());
@@ -771,6 +783,8 @@ async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
         (DemoScreen::Auth, ThemeScheme::Light),
         (DemoScreen::Welcome, ThemeScheme::Dim),
         (DemoScreen::Workspace, ThemeScheme::Light),
+        (DemoScreen::Workspaces, ThemeScheme::Dim),
+        (DemoScreen::WorkspaceModal, ThemeScheme::Dim),
         (DemoScreen::Inspector, ThemeScheme::Dim),
         (DemoScreen::CommandPalette, ThemeScheme::TrueBlack),
         (
@@ -1072,7 +1086,7 @@ async fn chat_find_navigates_loaded_messages_and_restores_draft(cx: &mut TestApp
     cx.simulate_keystrokes(find);
     cx.refresh().unwrap();
     assert!(cx.debug_bounds("sidebar-search-pill").is_none());
-    assert!(cx.debug_bounds("chat-find-bar").unwrap().right() <= gpui::px(400.));
+    assert!(cx.debug_bounds("chat-find-bar").unwrap().right() <= gpui::px(460.));
     cx.simulate_input(" VoIcE ");
     cx.refresh().unwrap();
     // Open on the most recent hit, the audio transcript.
@@ -1271,7 +1285,7 @@ async fn image_description_from_sidebar_to_narrow_chat_find(cx: &mut TestAppCont
     let bar = cx.debug_bounds("chat-find-bar").unwrap();
     assert!(caption.top() >= bar.bottom() && caption.bottom() <= image.top());
     assert!(caption.left() >= bar.left() && caption.right() <= bar.right());
-    assert!(bar.right() <= gpui::px(400.));
+    assert!(bar.right() <= gpui::px(460.));
     cx.simulate_keystrokes("escape");
     cx.refresh().unwrap();
     cx.update(|window, cx| assert!(composer.read(cx).is_input_focused(window, cx)));
@@ -1375,5 +1389,358 @@ async fn offline_enter_preserves_draft_reply_and_photo(cx: &mut TestAppContext) 
         assert_eq!(view.alt_text(cx), "Snowy park");
         assert_eq!(view.text(cx), "Meet at 5?");
         assert!(view.error().is_none());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn workspaces_3column_rail_categories_channels_and_keyboard_navigation(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Modifiers;
+
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspaces, 1280.);
+
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+
+    // 1. Column 1 Workspace Rail renders DMs icon + 2 workspaces + bottom `+` button.
+    assert!(cx.debug_bounds("workspace-rail").is_some());
+    assert!(cx.debug_bounds("workspace-rail-dms").is_some());
+    assert!(cx.debug_bounds("workspace-rail-item-0").is_some());
+    assert!(cx.debug_bounds("workspace-rail-item-1").is_some());
+    assert!(cx.debug_bounds("workspace-rail-add").is_some());
+
+    // DM unread excludes workspace #channels; workspace badges compute unread + mentions.
+    cx.read(|cx| {
+        let stores = AppStores::global(cx);
+        let ws = stores.workspaces.read(cx);
+        let convos = stores.conversations.read(cx);
+        let prefs = stores.prefs.read(cx);
+        assert_eq!(
+            ws.dm_unread_count(&convos.items, |id| prefs.is_muted(id)),
+            2
+        );
+        // #general is selected (marks its 3 unreads read), leaving #announcements (1 unread) + 1 mention.
+        assert_eq!(
+            ws.workspace_unread_and_mentions(
+                "did:plc:catbirdcoreworkspaceaa",
+                &convos.items,
+                |id| prefs.is_muted(id)
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            ws.workspace_unread_and_mentions(
+                "did:plc:tiddercommunityspaceaa",
+                &convos.items,
+                |id| prefs.is_muted(id)
+            ),
+            (2, 0)
+        );
+    });
+
+    // 2. Column 2 displays workspace header, collapsible categories, and channel indicators.
+    assert!(cx.debug_bounds("sidebar-workspace-header").is_some());
+    assert!(cx.debug_bounds("sidebar-category-header-cat-eng").is_some());
+    assert!(cx.debug_bounds("sidebar-channel-ws-core-general").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-announcements")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-mls-protocol")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("sidebar-channel-ws-core-mods").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-q3-launch")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-ci-alerts")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-design-unjoined")
+            .is_some()
+    );
+
+    // Clicking the Engineering category header collapses its channels; clicking again expands.
+    let eng_cat = cx.debug_bounds("sidebar-category-header-cat-eng").unwrap();
+    cx.simulate_click(eng_cat.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-mls-protocol")
+            .is_none()
+    );
+    let eng_cat = cx.debug_bounds("sidebar-category-header-cat-eng").unwrap();
+    cx.simulate_click(eng_cat.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("sidebar-channel-ws-core-mls-protocol")
+            .is_some()
+    );
+
+    // 3. Alt+Down / Alt+Up (`NextChannel` / `PreviousChannel`) walk channels in visual order.
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    assert_eq!(
+        cx.read(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("ws-core-general".to_string())
+    );
+    cx.dispatch_action(NextChannel);
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.read(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("ws-core-announcements".to_string())
+    );
+    cx.dispatch_action(PreviousChannel);
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.read(|cx| AppStores::global(cx)
+            .conversations
+            .read(cx)
+            .selected_id
+            .clone()),
+        Some("ws-core-general".to_string())
+    );
+
+    // 4. Archived channel disables composer cleanly.
+    let archived_row = cx
+        .debug_bounds("sidebar-channel-ws-core-q3-launch")
+        .unwrap();
+    cx.simulate_click(archived_row.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    let composer_disabled =
+        workspace.read_with(cx, |ws, cx| ws.composer().read(cx).is_disabled(cx));
+    assert!(composer_disabled, "archived channel must gate composer");
+    assert!(cx.debug_bounds("chat-header-archived-badge").is_some());
+
+    // 5. Clicking BYO workspace in Column 1 switches sidebar & displays BYO host badge.
+    let byo_ws_btn = cx.debug_bounds("workspace-rail-item-1").unwrap();
+    cx.simulate_click(byo_ws_btn.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-workspace-byo-badge").is_some());
+    assert!(cx.debug_bounds("sidebar-channel-ws-tidder-lobby").is_some());
+
+    // 6. Clicking DMs icon in Column 1 returns to private DMs & groups (excluding #channels).
+    let dm_btn = cx.debug_bounds("workspace-rail-dms").unwrap();
+    cx.simulate_click(dm_btn.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("sidebar-convo-demo-lounge").is_some());
+    assert!(cx.debug_bounds("sidebar-channel-ws-core-general").is_none());
+
+    // 7. Cmd/Ctrl+K command palette searches & switches workspaces and #channels.
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    cx.dispatch_action(OpenCommandPalette);
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::CommandPalette
+    );
+    let palette = workspace.read_with(cx, |ws, _| {
+        ws.command_palette_modal()
+            .expect("command palette mounted")
+            .clone()
+    });
+    cx.update(|window, cx| {
+        palette.update(cx, |p, cx| p.set_query_for_test("mls-protocol", window, cx));
+    });
+    cx.refresh().unwrap();
+    cx.update(|_window, cx| {
+        palette.update(cx, |p, cx| p.activate_selected(cx));
+    });
+    cx.refresh().unwrap();
+    cx.read(|cx| {
+        let stores = AppStores::global(cx);
+        assert_eq!(
+            stores.workspaces.read(cx).selection,
+            WorkspaceSelection::Workspace("did:plc:catbirdcoreworkspaceaa".to_string())
+        );
+        assert_eq!(
+            stores.conversations.read(cx).selected_id.as_deref(),
+            Some("ws-core-mls-protocol")
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn workspaces_modal_banners_drift_block_collapse_and_group_session_guard(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Modifiers;
+
+    cx.executor().allow_parking();
+    let (_tmp, app, cx) = boot_headless_app(cx);
+    show_demo(cx, DemoScreen::Workspaces, 1280.);
+
+    let workspace = app.read_with(cx, |app, _| app.workspace_view().clone());
+
+    // 1. Admin/mod sees GroupRosterReconciler drift action banner on #general; regular member does not.
+    assert!(cx.debug_bounds("workspace-banner-roster-drift").is_some());
+    assert!(cx.debug_bounds("workspace-banner-reconcile-btn").is_some());
+
+    // Downgrade viewer role to Member => drift action banner hides.
+    cx.update(|_, cx| {
+        let ws = AppStores::global(cx).workspaces.clone();
+        ws.update(cx, |store, cx| {
+            if let Some(first) = store.workspaces.first_mut() {
+                first.viewer_mls_role = MemberRole::Member;
+            }
+            cx.notify();
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("workspace-banner-roster-drift").is_none());
+
+    // Restore admin role and verify non-blocking HostUnreachable & ChannelUnlinked banners.
+    cx.update(|_, cx| {
+        let ws = AppStores::global(cx).workspaces.clone();
+        ws.update(cx, |store, cx| {
+            if let Some(first) = store.workspaces.first_mut() {
+                first.viewer_mls_role = MemberRole::Admin;
+            }
+            store.set_channel_binding_override(
+                "ws-core-general".to_string(),
+                WorkspaceBindingStatus::HostUnreachable {
+                    reason: "host timeout".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("workspace-banner-host-unreachable")
+            .is_some()
+    );
+
+    cx.update(|_, cx| {
+        let ws = AppStores::global(cx).workspaces.clone();
+        ws.update(cx, |store, cx| {
+            store.set_channel_binding_override(
+                "ws-core-general".to_string(),
+                WorkspaceBindingStatus::ChannelUnlinked,
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("workspace-banner-channel-unlinked")
+            .is_some()
+    );
+
+    // Clear override so transcript renders cleanly with local Bluesky block collapse.
+    cx.update(|_, cx| {
+        let ws = AppStores::global(cx).workspaces.clone();
+        ws.update(cx, |store, cx| {
+            store.set_channel_binding_override(
+                "ws-core-general".to_string(),
+                WorkspaceBindingStatus::Verified,
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+
+    // 2. Local Bluesky block collapsing with "Show hidden message" reveal & "Hide message" toggle.
+    assert!(
+        cx.debug_bounds("blocked-message-collapsed-ws-core-general-text-3")
+            .is_some()
+    );
+    let reveal_btn = cx
+        .debug_bounds("blocked-message-reveal-ws-core-general-text-3")
+        .expect("Show hidden message button");
+    cx.simulate_click(reveal_btn.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("blocked-message-revealed-ws-core-general-text-3")
+            .is_some()
+    );
+    assert!(workspace.read_with(cx, |ws, cx| {
+        ws.message_list()
+            .read(cx)
+            .is_blocked_message_revealed("ws-core-general-text-3")
+    }));
+
+    let hide_btn = cx
+        .debug_bounds("blocked-message-hide-ws-core-general-text-3")
+        .expect("Hide message button");
+    cx.simulate_click(hide_btn.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("blocked-message-collapsed-ws-core-general-text-3")
+            .is_some()
+    );
+
+    // 3. `+` Modal opens & switches across Create / Enable Channels on Your Groups / Join tabs.
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    cx.dispatch_action(OpenWorkspaceModal);
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.read(|cx| AppStores::global(cx).ui.read(cx).active_modal),
+        ActiveModal::WorkspaceModal(WorkspaceModalTab::Create)
+    );
+    assert!(cx.debug_bounds("workspace-modal-card").is_some());
+    assert!(cx.debug_bounds("workspace-host-catbird").is_some());
+    assert!(cx.debug_bounds("workspace-host-byo").is_some());
+
+    let enable_tab = cx.debug_bounds("workspace-tab-enable").unwrap();
+    cx.simulate_click(enable_tab.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    // Admin group has 1-tap Enable CTA; non-admin group shows ask-admin notice (no enable btn).
+    assert!(cx.debug_bounds("workspace-enable-cta-0").is_some());
+    assert!(cx.debug_bounds("workspace-enable-cta-1").is_none());
+    assert!(cx.debug_bounds("workspace-enable-ask-admin-1").is_some());
+
+    let join_tab = cx.debug_bounds("workspace-tab-join").unwrap();
+    cx.simulate_click(join_tab.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("workspace-modal-join-submit").is_some());
+
+    // 4. Group-session (`Session.member != nil`) routes active_group_session cleanly.
+    cx.update(|_, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_active_group_session(
+                Some((
+                    "did:plc:catbirdcoreworkspaceaa".to_string(),
+                    "did:plc:demo00000000000000000001".to_string(),
+                )),
+                cx,
+            );
+        });
+        assert_eq!(
+            stores
+                .workspaces
+                .read(cx)
+                .active_group_session
+                .as_ref()
+                .map(|(g, m)| (g.as_str(), m.as_str())),
+            Some((
+                "did:plc:catbirdcoreworkspaceaa",
+                "did:plc:demo00000000000000000001"
+            ))
+        );
     });
 }

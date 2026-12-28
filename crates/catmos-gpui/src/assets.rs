@@ -127,6 +127,14 @@ define_catmos_icons! {
     Info => "info.svg",
     Key => "key.svg",
     Smartphone => "smartphone.svg",
+    Hash => "hash.svg",
+    Megaphone => "megaphone.svg",
+    Archive => "archive.svg",
+    Globe => "globe.svg",
+    MessageCircle => "message-circle.svg",
+    Eye => "eye.svg",
+    EyeOff => "eye-off.svg",
+    Layers => "layers.svg",
 }
 
 /// Self-contained GPUI [`AssetSource`] serving Catmos SVGs, brand artwork, and

@@ -1518,6 +1518,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );

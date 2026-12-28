@@ -17,6 +17,9 @@ actions!(
         ToggleUnreadChats,
         FindInChat,
         ToggleInspector,
+        PreviousChannel,
+        NextChannel,
+        OpenWorkspaceModal,
         QuitApp,
         CloseWindow,
         MinimizeWindow,
@@ -65,6 +68,14 @@ pub fn build_key_bindings_for_os(os: DesktopOs) -> Vec<KeyBinding> {
     }
 }
 
+/// Cross-platform channel & conversation walking shortcuts (`Alt+Up` / `Alt+Down`).
+pub fn build_navigation_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("alt-up", PreviousChannel, None),
+        KeyBinding::new("alt-down", NextChannel, None),
+    ]
+}
+
 /// Builds the native application menu hierarchy (Application, File, Edit, View, Window).
 pub fn build_app_menus(os: DesktopOs) -> Vec<Menu> {
     let mut app_items = vec![
@@ -111,6 +122,9 @@ pub fn build_app_menus(os: DesktopOs) -> Vec<Menu> {
         MenuItem::action("Toggle Sidebar", ToggleSidebar),
         MenuItem::action("Toggle Inspector", ToggleInspector),
         MenuItem::separator(),
+        MenuItem::action("Previous Channel", PreviousChannel),
+        MenuItem::action("Next Channel", NextChannel),
+        MenuItem::separator(),
         MenuItem::action("Command Palette…", OpenCommandPalette),
     ]);
 
@@ -145,6 +159,14 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
             ShortcutEntry {
                 label: "Command Palette",
                 shortcut: "⌘K",
+            },
+            ShortcutEntry {
+                label: "Previous Channel",
+                shortcut: "⌥↑",
+            },
+            ShortcutEntry {
+                label: "Next Channel",
+                shortcut: "⌥↓",
             },
             ShortcutEntry {
                 label: "New Conversation",
@@ -194,6 +216,14 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
                 shortcut: "Ctrl+K",
             },
             ShortcutEntry {
+                label: "Previous Channel",
+                shortcut: "Alt+Up",
+            },
+            ShortcutEntry {
+                label: "Next Channel",
+                shortcut: "Alt+Down",
+            },
+            ShortcutEntry {
                 label: "New Conversation",
                 shortcut: "Ctrl+N",
             },
@@ -225,6 +255,7 @@ pub fn shortcut_cheatsheet(os: DesktopOs) -> Vec<ShortcutEntry> {
 pub fn install_menus(cx: &mut App) {
     let os = cx.platform_info().os;
     cx.bind_keys(build_key_bindings_for_os(os));
+    cx.bind_keys(build_navigation_key_bindings());
     cx.set_menus(build_app_menus(os));
 
     cx.on_action(|_: &QuitApp, cx| {

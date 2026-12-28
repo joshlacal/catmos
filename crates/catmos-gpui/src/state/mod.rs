@@ -9,6 +9,7 @@ pub mod profiles;
 pub mod quarantine;
 pub mod typing;
 pub mod ui;
+pub mod workspaces;
 
 use std::sync::Arc;
 
@@ -24,7 +25,11 @@ pub use prefs::PrefsState;
 pub use profiles::ProfileStore;
 pub use quarantine::QuarantineStore;
 pub use typing::TypingStore;
-pub use ui::{ActiveModal, AppRoute, SettingsTab, ToastItem, ToastKind, UiState};
+pub use ui::{
+    ActiveModal, AppRoute, SettingsTab, ToastItem, ToastKind, UiState, WORKSPACE_RAIL_WIDTH,
+    WorkspaceModalTab,
+};
+pub use workspaces::{WorkspaceSelection, WorkspaceStore};
 
 use crate::audio::AudioPlayerController;
 use crate::gif::GifPlayerManager;
@@ -45,6 +50,7 @@ pub struct AppStores {
     pub quarantine: Entity<QuarantineStore>,
     pub prefs: Entity<PrefsState>,
     pub ui: Entity<UiState>,
+    pub workspaces: Entity<WorkspaceStore>,
 }
 
 impl Global for AppStores {}
@@ -62,6 +68,7 @@ impl AppStores {
             quarantine: cx.new(|_| QuarantineStore::new()),
             prefs: cx.new(|_| PrefsState::new(Arc::clone(&engine))),
             ui: cx.new(|_| UiState::new()),
+            workspaces: cx.new(|_| WorkspaceStore::new()),
             engine,
         };
         cx.set_global(stores.clone());
@@ -89,6 +96,7 @@ pub fn reset_account_stores(cx: &mut App) {
     stores.quarantine.update(cx, |s, cx| s.reset(cx));
     stores.prefs.update(cx, |s, cx| s.set_active_did(None, cx));
     stores.ui.update(cx, |s, cx| s.reset_for_sign_out(cx));
+    stores.workspaces.update(cx, |s, cx| s.reset(cx));
 
     if let Some(audio) = cx.try_global::<AudioPlayerController>() {
         audio.clear_on_sign_out();
@@ -226,6 +234,7 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             | PlatformChangeEvent::InviteLinksUpdated { .. }
             | PlatformChangeEvent::JoinRequestsUpdated { .. } => {
                 conversations::refresh_conversations(cx);
+                workspaces::refresh_workspaces(cx);
             }
             PlatformChangeEvent::MessagesUpdated { conversation_id } => {
                 conversations::refresh_conversations(cx);
@@ -382,6 +391,9 @@ mod tests {
                         unread_count: 0,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -414,6 +426,7 @@ mod tests {
                     embed: None,
                     reaction: None,
                     reactions: HashMap::new(),
+                    collapsed_by_local_block: false,
                 }),
                 cx,
             );

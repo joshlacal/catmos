@@ -21,7 +21,10 @@ use crate::runtime;
 use crate::state::AppStores;
 use crate::state::conversations::extract_message_preview;
 use crate::state::messages::load_conversation_messages;
-use crate::state::ui::{ActiveModal, SettingsTab};
+use crate::state::ui::{ActiveModal, SettingsTab, WorkspaceModalTab};
+use crate::state::workspaces::{
+    is_role_gated_channel, select_channel_and_load, workspace_host_label, workspace_initials,
+};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::{ChatImageCache, sidebar::dm_peer_did};
 use crate::views::panels::{
@@ -36,13 +39,15 @@ pub type OnSelectMessage = Arc<dyn Fn(String, String, &mut App) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPaletteAction {
     NewConversation,
+    ManageWorkspaces,
     OpenSettings,
     ToggleInspector,
 }
 
 impl CommandPaletteAction {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::NewConversation,
+        Self::ManageWorkspaces,
         Self::OpenSettings,
         Self::ToggleInspector,
     ];
@@ -50,6 +55,7 @@ impl CommandPaletteAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NewConversation => "New conversation",
+            Self::ManageWorkspaces => "Create or join workspace",
             Self::OpenSettings => "Open settings",
             Self::ToggleInspector => "Toggle conversation inspector",
         }
@@ -58,6 +64,7 @@ impl CommandPaletteAction {
     pub const fn keywords(self) -> &'static str {
         match self {
             Self::NewConversation => "new chat message group dm create start",
+            Self::ManageWorkspaces => "workspace channel atmosphere group enable join create byo",
             Self::OpenSettings => {
                 "settings preferences theme appearance notifications account backup"
             }
@@ -72,6 +79,7 @@ impl CommandPaletteAction {
         match (self, is_mac) {
             (Self::NewConversation, true) => "⌘N",
             (Self::NewConversation, false) => "Ctrl+N",
+            (Self::ManageWorkspaces, _) => "+",
             (Self::OpenSettings, true) => "⌘,",
             (Self::OpenSettings, false) => "Ctrl+,",
             (Self::ToggleInspector, true) => "⌘I",
@@ -82,6 +90,7 @@ impl CommandPaletteAction {
     pub const fn icon(self) -> CatmosIcon {
         match self {
             Self::NewConversation => CatmosIcon::SquarePen,
+            Self::ManageWorkspaces => CatmosIcon::Layers,
             Self::OpenSettings => CatmosIcon::Settings,
             Self::ToggleInspector => CatmosIcon::PanelRight,
         }
@@ -91,6 +100,23 @@ impl CommandPaletteAction {
 /// Flattened selectable entry inside the Command Palette list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPaletteItem {
+    Workspace {
+        group_did: String,
+        display_name: String,
+        handle: String,
+        host_origin: String,
+        channel_count: usize,
+    },
+    Channel {
+        group_did: String,
+        workspace_name: String,
+        conversation_id: String,
+        channel_name: String,
+        topic: Option<String>,
+        is_private: bool,
+        is_announcement: bool,
+        archived: bool,
+    },
     Conversation {
         id: String,
         title: String,
@@ -139,7 +165,8 @@ impl CommandPaletteView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let query_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search conversations, messages, or actions…")
+            InputState::new(window, cx)
+                .placeholder("Search workspaces, #channels, conversations, or messages…")
         });
 
         let input_sub = cx.subscribe_in(
@@ -160,6 +187,7 @@ impl CommandPaletteView {
         let convos_sub = cx.observe(&stores.conversations, |_, _, cx| cx.notify());
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
 
         query_input.update(cx, |s, cx| s.focus(window, cx));
 
@@ -174,7 +202,13 @@ impl CommandPaletteView {
             search_seq: 0,
             _debounce_task: None,
             on_select_message: None,
-            _subscriptions: vec![input_sub, convos_sub, profiles_sub, prefs_sub],
+            _subscriptions: vec![
+                input_sub,
+                convos_sub,
+                profiles_sub,
+                prefs_sub,
+                workspaces_sub,
+            ],
         }
     }
 
@@ -267,10 +301,61 @@ impl CommandPaletteView {
         });
 
         let mut out = Vec::new();
+        let workspaces_store = stores.workspaces.read(cx);
 
-        // 1. Conversations
+        // 0. Workspaces & `#channels` quick-switcher (`Cmd/Ctrl+K`)
+        let clean_channel_query = lower.trim_start_matches('#');
+        let mut ws_added = 0usize;
+        for ws in &workspaces_store.workspaces {
+            let matches_ws = lower.is_empty()
+                || ws.display_name.to_ascii_lowercase().contains(&lower)
+                || ws.handle.to_ascii_lowercase().contains(&lower);
+            if matches_ws && ws_added < 4 {
+                out.push(CommandPaletteItem::Workspace {
+                    group_did: ws.group_did.clone(),
+                    display_name: ws.display_name.clone(),
+                    handle: ws.handle.clone(),
+                    host_origin: ws.host_origin.clone(),
+                    channel_count: ws.channels.len(),
+                });
+                ws_added += 1;
+            }
+        }
+        let mut ch_added = 0usize;
+        for ws in &workspaces_store.workspaces {
+            for ch in &ws.channels {
+                let matches_ch = lower.is_empty()
+                    || ch.name.to_ascii_lowercase().contains(clean_channel_query)
+                    || format!("#{}", ch.name.to_ascii_lowercase()).contains(&lower)
+                    || ws.display_name.to_ascii_lowercase().contains(&lower)
+                    || ch
+                        .topic
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&lower));
+                if matches_ch && ch_added < 8 {
+                    out.push(CommandPaletteItem::Channel {
+                        group_did: ws.group_did.clone(),
+                        workspace_name: ws.display_name.clone(),
+                        conversation_id: ch.conversation_id.clone(),
+                        channel_name: ch.name.clone(),
+                        topic: ch.topic.clone(),
+                        is_private: is_role_gated_channel(ch),
+                        is_announcement: ch.post_policy
+                            != catmos_desktop_core::ChannelPostPolicy::AllMembers,
+                        archived: ch.archived,
+                    });
+                    ch_added += 1;
+                }
+            }
+        }
+
+        // 1. Conversations (DMs & private groups)
         let max_convos = if lower.is_empty() { 6 } else { 8 };
+        let mut convos_added = 0usize;
         for convo in sorted {
+            if workspaces_store.is_channel_conversation(&convo) {
+                continue;
+            }
             let title = self.resolve_convo_title(&convo, cx);
             let desc = convo.description.as_deref().unwrap_or("");
             let matches = lower.is_empty()
@@ -309,7 +394,8 @@ impl CommandPaletteView {
                 avatar_seed,
                 avatar_url,
             });
-            if out.len() >= max_convos {
+            convos_added += 1;
+            if convos_added >= max_convos {
                 break;
             }
         }
@@ -452,7 +538,35 @@ impl CommandPaletteView {
         stores.ui.update(cx, |ui, cx| ui.close_modal(cx));
 
         match item {
+            CommandPaletteItem::Workspace { group_did, .. } => {
+                let first_channel = stores
+                    .workspaces
+                    .read(cx)
+                    .ordered_channel_ids(&group_did)
+                    .into_iter()
+                    .next();
+                if let Some(cid) = first_channel {
+                    select_channel_and_load(group_did, cid, cx);
+                } else {
+                    stores
+                        .workspaces
+                        .update(cx, |ws, cx| ws.select_workspace(group_did, cx));
+                }
+            }
+            CommandPaletteItem::Channel {
+                group_did,
+                conversation_id,
+                ..
+            } => {
+                stores
+                    .messages
+                    .update(cx, |m, cx| m.set_highlight(None, cx));
+                select_channel_and_load(group_did, conversation_id, cx);
+            }
             CommandPaletteItem::Conversation { id, .. } => {
+                stores
+                    .workspaces
+                    .update(cx, |ws, cx| ws.select_direct_messages(cx));
                 stores
                     .conversations
                     .update(cx, |c, cx| c.select(Some(id.clone()), cx));
@@ -464,6 +578,16 @@ impl CommandPaletteView {
             CommandPaletteItem::Message { hit, .. } => {
                 let cid = hit.conversation_id.clone();
                 let mid = hit.message_id.clone();
+                if let Some((ws, _)) = stores
+                    .workspaces
+                    .read(cx)
+                    .workspace_for_conversation(&cid)
+                    .map(|(w, c)| (w.group_did.clone(), c.conversation_id.clone()))
+                {
+                    stores
+                        .workspaces
+                        .update(cx, |w, cx| w.select_workspace(ws, cx));
+                }
                 stores
                     .conversations
                     .update(cx, |c, cx| c.select(Some(cid.clone()), cx));
@@ -480,6 +604,11 @@ impl CommandPaletteView {
                     stores
                         .ui
                         .update(cx, |ui, cx| ui.open_modal(ActiveModal::NewConversation, cx));
+                }
+                CommandPaletteAction::ManageWorkspaces => {
+                    stores.ui.update(cx, |ui, cx| {
+                        ui.open_modal(ActiveModal::WorkspaceModal(WorkspaceModalTab::Create), cx)
+                    });
                 }
                 CommandPaletteAction::OpenSettings => {
                     stores.ui.update(cx, |ui, cx| {
@@ -626,6 +755,8 @@ impl Render for CommandPaletteView {
             let mut last_section: Option<&'static str> = None;
             for (idx, item) in items.iter().enumerate() {
                 let section = match item {
+                    CommandPaletteItem::Workspace { .. } => "Workspaces",
+                    CommandPaletteItem::Channel { .. } => "Channels",
                     CommandPaletteItem::Conversation { .. } => {
                         if query.is_empty() {
                             "Recent conversations"
@@ -652,6 +783,158 @@ impl Render for CommandPaletteView {
 
                 let is_active = idx == active_idx;
                 let row = match item {
+                    CommandPaletteItem::Workspace {
+                        group_did,
+                        display_name,
+                        handle,
+                        host_origin,
+                        channel_count,
+                    } => {
+                        let (bg, fg) = theme.avatar_colors(group_did);
+                        let host_lbl = workspace_host_label(host_origin);
+                        div()
+                            .id(SharedString::from(format!("palette-row-{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .py(theme.space_2())
+                            .rounded_xl()
+                            .cursor_pointer()
+                            .when(is_active, |el| el.bg(active_glass))
+                            .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.activate_index(idx, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(bg)
+                                    .text_color(fg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(workspace_initials(display_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child(display_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(format!(
+                                                "@{handle} · {channel_count} channels · {host_lbl}"
+                                            )),
+                                    ),
+                            )
+                            .when(is_active, |el| {
+                                el.child(catmos_icon(CatmosIcon::ArrowRight, 14.0, c.accent_text))
+                            })
+                    }
+                    CommandPaletteItem::Channel {
+                        workspace_name,
+                        channel_name,
+                        topic,
+                        is_private,
+                        is_announcement,
+                        archived,
+                        ..
+                    } => {
+                        let ch_icon = if *archived {
+                            CatmosIcon::Archive
+                        } else if *is_private {
+                            CatmosIcon::Lock
+                        } else if *is_announcement {
+                            CatmosIcon::Megaphone
+                        } else {
+                            CatmosIcon::Hash
+                        };
+                        let sub = match topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                            Some(t) => format!("{workspace_name} · {t}"),
+                            None => workspace_name.clone(),
+                        };
+                        div()
+                            .id(SharedString::from(format!("palette-row-{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space_3())
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .py(theme.space_2())
+                            .rounded_xl()
+                            .cursor_pointer()
+                            .when(is_active, |el| el.bg(active_glass))
+                            .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.activate_index(idx, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(theme.radius_sm())
+                                    .flex_shrink_0()
+                                    .bg(if is_active {
+                                        c.accent
+                                    } else {
+                                        theme.floating_pill_bg()
+                                    })
+                                    .child(catmos_icon(
+                                        ch_icon,
+                                        14.0,
+                                        if is_active {
+                                            c.on_accent
+                                        } else {
+                                            c.accent_text
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child(format!("#{channel_name}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(sub),
+                                    ),
+                            )
+                            .when(is_active, |el| {
+                                el.child(catmos_icon(CatmosIcon::ArrowRight, 14.0, c.accent_text))
+                            })
+                    }
                     CommandPaletteItem::Conversation {
                         id,
                         title,
@@ -1083,6 +1366,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -1101,6 +1385,9 @@ mod tests {
                             unread_count: 0,
                             is_group: true,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         },
                         Conversation {
                             id: "convo-2".to_string(),
@@ -1113,6 +1400,9 @@ mod tests {
                             unread_count: 0,
                             is_group: true,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         },
                     ],
                     cx,
@@ -1134,9 +1424,9 @@ mod tests {
             ))
         });
 
-        // Empty query lists 2 conversations + 3 global actions = 5 items; test Up/Down wrapping.
+        // Empty query lists 2 conversations + 4 global actions = 6 items; test Up/Down wrapping.
         view.update_in(cx, |palette, window, cx| {
-            assert_eq!(palette.items(cx).len(), 5);
+            assert_eq!(palette.items(cx).len(), 6);
             assert_eq!(palette.active_index(), 0);
 
             palette.handle_key_down(
@@ -1161,7 +1451,7 @@ mod tests {
             );
             assert_eq!(palette.active_index(), 0);
 
-            // Wrap backward from 0 -> 4 (last item = ToggleInspector).
+            // Wrap backward from 0 -> 5 (last item = ToggleInspector).
             palette.handle_key_down(
                 &KeyDownEvent {
                     keystroke: Keystroke::parse("up").unwrap(),
@@ -1171,7 +1461,7 @@ mod tests {
                 window,
                 cx,
             );
-            assert_eq!(palette.active_index(), 4);
+            assert_eq!(palette.active_index(), 5);
 
             // Pressing Enter on ToggleInspector toggles inspector and closes modal.
             palette.handle_key_down(

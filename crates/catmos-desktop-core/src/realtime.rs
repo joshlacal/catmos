@@ -481,12 +481,13 @@ async fn emit_new_rows_after_frame(
     };
 
     let mut refreshed_convos = BTreeSet::new();
-    for (row, folded_reactions) in displayable_rows {
+    for (row, folded_reactions, collapsed_by_local_block) in displayable_rows {
         let key = (row.conversation_id.clone(), row.message_id.clone());
         if seen_ids.insert(key) {
             let cid = row.conversation_id.clone();
             let mut ui_msg = crate::service::ui_message_from_row(row);
             ui_msg.reactions = folded_reactions;
+            ui_msg.collapsed_by_local_block = collapsed_by_local_block;
             let _ = event_tx.send(DesktopEvent::IncomingMessage(ui_msg));
             refreshed_convos.insert(cid);
         }
@@ -549,7 +550,7 @@ async fn run_realtime_stream_loop(
         })
         .await
         {
-            for (row, _) in displayable {
+            for (row, _, _) in displayable {
                 seen_ids.insert((row.conversation_id, row.message_id));
             }
             for (cid, mid, _, _, _, _) in reactions {

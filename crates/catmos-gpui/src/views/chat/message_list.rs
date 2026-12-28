@@ -18,8 +18,8 @@ use chrono::DateTime;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FollowMode, FontWeight, InteractiveElement,
     IntoElement, ListAlignment, ListScrollEvent, ListState, ObjectFit, ParentElement, Render,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, list,
-    prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div,
+    img, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::assets::{CatmosIcon, catmos_icon};
@@ -221,6 +221,8 @@ pub struct MessageListView {
     active_conversation_id: Option<String>,
     unread_divider_before_id: HashMap<String, String>,
     revealed_message: Option<String>,
+    /// Channel messages from locally blocked Bluesky accounts explicitly revealed by the user.
+    revealed_blocked_messages: HashSet<String>,
     reply_origin: Option<(String, bool)>,
     is_near_bottom: bool,
     new_messages_while_scrolled: u32,
@@ -269,6 +271,7 @@ impl MessageListView {
             cx.notify();
         });
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
         let mut account = stores.auth.read(cx).current_did().map(str::to_owned);
         let auth_sub = cx.observe(&stores.auth, move |this, auth, cx| {
             let current = auth.read(cx).current_did();
@@ -276,6 +279,7 @@ impl MessageListView {
                 account = current.map(str::to_owned);
                 this.find = None;
                 this.reply_origin = None;
+                this.revealed_blocked_messages.clear();
             }
             cx.notify();
         });
@@ -298,6 +302,7 @@ impl MessageListView {
             active_conversation_id: None,
             unread_divider_before_id: HashMap::new(),
             revealed_message: None,
+            revealed_blocked_messages: HashSet::new(),
             reply_origin: None,
             is_near_bottom: true,
             new_messages_while_scrolled: 0,
@@ -320,6 +325,7 @@ impl MessageListView {
                 msgs_sub,
                 typing_sub,
                 profiles_sub,
+                workspaces_sub,
                 auth_sub,
                 release_in_sub,
             ],
@@ -359,6 +365,17 @@ impl MessageListView {
 
     pub fn gif_view_count(&self) -> usize {
         self.gif_views.len()
+    }
+
+    pub fn is_blocked_message_revealed(&self, message_id: &str) -> bool {
+        self.revealed_blocked_messages.contains(message_id)
+    }
+
+    pub fn toggle_blocked_message_reveal(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.revealed_blocked_messages.remove(&message_id) {
+            self.revealed_blocked_messages.insert(message_id);
+        }
+        cx.notify();
     }
 
     /// Sets a synthetic unread divider before `message_id` (also useful in tests).
@@ -1324,6 +1341,104 @@ impl MessageListView {
                             normalize_did(did) == normalize_did(&message.sender_did)
                         })
                     });
+
+                // Local Bluesky block collapsing for workspace `#channel` messages (`Spec §6.1`):
+                // zero pairwise `getRelationships` calls; renders a compact placeholder with
+                // `"Show hidden message"` reveal toggle.
+                let is_channel_convo = stores
+                    .conversations
+                    .read(cx)
+                    .selected()
+                    .is_some_and(|convo| stores.workspaces.read(cx).is_channel_conversation(convo));
+                let is_locally_blocked = !is_own
+                    && !matches!(message.message_type.as_str(), "event" | "system")
+                    && (message.collapsed_by_local_block
+                        || (is_channel_convo
+                            && stores
+                                .workspaces
+                                .read(cx)
+                                .is_locally_blocked(&message.sender_did)));
+                let is_revealed = self.revealed_blocked_messages.contains(&message.id);
+                if is_locally_blocked && !is_revealed {
+                    let msg_id_for_reveal = message.id.clone();
+                    let hover_bg = theme.hover_surface();
+                    let hairline = theme.hairline_subtle();
+                    let collapsed_id = format!("blocked-message-collapsed-{}", message.id);
+                    let reveal_id = format!("blocked-message-reveal-{}", message.id);
+                    return div()
+                        .id(SharedString::from(collapsed_id.clone()))
+                        .debug_selector(move || collapsed_id.clone())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_3())
+                        .w_full()
+                        .px(theme.space_4())
+                        .py(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(theme.space_3())
+                                .px(theme.space_3())
+                                .py(px(8.0))
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(catmos_icon(
+                                            CatmosIcon::EyeOff,
+                                            14.0,
+                                            c.text_secondary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_size_caption())
+                                                .text_color(c.text_secondary)
+                                                .child("Message from a blocked account"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(reveal_id.clone()))
+                                        .debug_selector(move || reveal_id.clone())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(theme.hover_surface())
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.toggle_blocked_message_reveal(
+                                                msg_id_for_reveal.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(catmos_icon(CatmosIcon::Eye, 12.0, c.text_primary))
+                                        .child("Show hidden message"),
+                                ),
+                        )
+                        .into_any_element();
+                }
                 let (_, show_avatar) =
                     super::message_bubble::sender_identity(is_own, is_group, cluster);
                 let sender_avatar = if show_avatar
@@ -1472,7 +1587,7 @@ impl MessageListView {
                     }),
                 };
 
-                render_message_bubble_row(
+                let bubble_el = render_message_bubble_row(
                     MessageBubbleRenderProps {
                         message: &message,
                         cluster,
@@ -1495,7 +1610,62 @@ impl MessageListView {
                         actions: &actions,
                     },
                     cx,
-                )
+                );
+                if is_locally_blocked && is_revealed {
+                    let msg_id_for_hide = message.id.clone();
+                    let hover_bg = theme.hover_surface();
+                    let revealed_id = format!("blocked-message-revealed-{}", message.id);
+                    let hide_id = format!("blocked-message-hide-{}", message.id);
+                    return div()
+                        .id(SharedString::from(revealed_id.clone()))
+                        .debug_selector(move || revealed_id.clone())
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(theme.space_4())
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(c.text_secondary)
+                                        .child(catmos_icon(CatmosIcon::Eye, 12.0, c.text_secondary))
+                                        .child("Blocked account (revealed)"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(hide_id.clone()))
+                                        .debug_selector(move || hide_id.clone())
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(theme.radius_xs())
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.toggle_blocked_message_reveal(
+                                                msg_id_for_hide.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Hide message"),
+                                ),
+                        )
+                        .child(bubble_el)
+                        .into_any_element();
+                }
+                bubble_el
             }
         }
     }
@@ -1979,6 +2149,7 @@ mod tests {
             embed: None,
             reaction: None,
             reactions: HashMap::new(),
+            collapsed_by_local_block: false,
         }
     }
 
@@ -2077,6 +2248,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2108,6 +2280,9 @@ mod tests {
                         unread_count: 1,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -2417,6 +2592,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2437,6 +2613,9 @@ mod tests {
                         unread_count: 0,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -2612,6 +2791,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2632,6 +2812,9 @@ mod tests {
                         unread_count: 0,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );

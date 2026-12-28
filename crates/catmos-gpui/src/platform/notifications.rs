@@ -481,6 +481,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -499,6 +500,9 @@ mod tests {
                             unread_count: 0,
                             is_group: false,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         },
                         Conversation {
                             id: "c2".to_string(),
@@ -511,6 +515,9 @@ mod tests {
                             unread_count: 2,
                             is_group: false,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         },
                     ],
                     cx,

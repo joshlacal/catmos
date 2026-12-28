@@ -17,13 +17,15 @@ use crate::gif::GifPlayerManager;
 use crate::platform::APP_NAME;
 use crate::platform::lifecycle::install_window_close_policy_with_hide;
 use crate::platform::{
-    AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation, NotificationRouter,
-    OpenCommandPalette, OpenSettings, QuitApp, ToggleInspector, ToggleSidebar, ToggleUnreadChats,
-    TrayAvailability, TrayController, hide_all_windows_to_tray, hide_window_to_tray,
-    install_app_identity, install_menus, restore_or_focus_window, should_hide_on_close,
-    sync_lifecycle_with_preferences,
+    AboutCatmos, CloseWindow, HideApp, MinimizeWindow, NewConversation, NextChannel,
+    NotificationRouter, OpenCommandPalette, OpenSettings, OpenWorkspaceModal, PreviousChannel,
+    QuitApp, ToggleInspector, ToggleSidebar, ToggleUnreadChats, TrayAvailability, TrayController,
+    hide_all_windows_to_tray, hide_window_to_tray, install_app_identity, install_menus,
+    restore_or_focus_window, should_hide_on_close, sync_lifecycle_with_preferences,
 };
 use crate::state::auth::try_restore_session_flow;
+use crate::state::ui::{WORKSPACE_RAIL_WIDTH, WorkspaceModalTab};
+use crate::state::workspaces::walk_channel_selection;
 use crate::state::{ActiveModal, AppRoute, AppStores, SettingsTab, ToastKind, spawn_event_pump};
 use crate::theme::CatbirdTheme;
 use crate::views::auth::AuthScreen;
@@ -136,6 +138,11 @@ pub fn install_global_actions(cx: &mut App) {
         toggle_workspace_modal(ActiveModal::CommandPalette, cx)
     });
     cx.on_action(|_: &NewConversation, cx| open_workspace_modal(ActiveModal::NewConversation, cx));
+    cx.on_action(|_: &OpenWorkspaceModal, cx| {
+        open_workspace_modal(ActiveModal::WorkspaceModal(WorkspaceModalTab::Create), cx)
+    });
+    cx.on_action(|_: &PreviousChannel, cx| walk_channel_selection(-1, cx));
+    cx.on_action(|_: &NextChannel, cx| walk_channel_selection(1, cx));
     cx.on_action(|_: &OpenSettings, cx| {
         open_workspace_modal(ActiveModal::Settings(SettingsTab::Appearance), cx)
     });
@@ -384,7 +391,8 @@ impl CatmosApp {
                     WorkspaceCommand::FindChats => true,
                     WorkspaceCommand::ToggleUnread => false,
                 };
-                let width = window.viewport_size().width.into();
+                let width =
+                    (f32::from(window.viewport_size().width) - WORKSPACE_RAIL_WIDTH).max(400.0);
                 let selected = AppStores::global(cx)
                     .conversations
                     .read(cx)
@@ -524,6 +532,15 @@ impl Render for CatmosApp {
             .on_action(cx.listener(|_this, _: &NewConversation, _w, cx| {
                 open_workspace_modal(ActiveModal::NewConversation, cx);
             }))
+            .on_action(cx.listener(|_this, _: &OpenWorkspaceModal, _w, cx| {
+                open_workspace_modal(ActiveModal::WorkspaceModal(WorkspaceModalTab::Create), cx);
+            }))
+            .on_action(cx.listener(|_this, _: &PreviousChannel, _w, cx| {
+                walk_channel_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &NextChannel, _w, cx| {
+                walk_channel_selection(1, cx);
+            }))
             .on_action(cx.listener(|_this, _: &OpenSettings, _w, cx| {
                 open_workspace_modal(ActiveModal::Settings(SettingsTab::Appearance), cx);
             }))
@@ -608,6 +625,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
