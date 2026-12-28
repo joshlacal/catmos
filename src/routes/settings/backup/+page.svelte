@@ -29,6 +29,10 @@
 	});
 </script>
 
+<svelte:head>
+	<title>Encrypted backup · Catbird Chat</title>
+</svelte:head>
+
 <div class="redirect-shell" role="status" aria-live="polite">
 	<progress class="catmos-progress" aria-label="Opening backup settings"></progress>
 	<p class="redirect-copy">Opening backup settings…</p>

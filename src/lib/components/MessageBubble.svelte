@@ -506,10 +506,10 @@
 							type="button"
 							class="reply-quote"
 							onclick={() => jumpToMessage(replyRef.messageId)}
-							aria-label={`Jump to quoted message from ${replySenderName}`}
 						>
 							<span class="reply-quote-sender">{replySenderName}</span>
 							<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
+							<span class="visually-hidden"> — Jump to quoted message</span>
 						</button>
 					{/if}
 
