@@ -952,15 +952,30 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const reactionMsgId = crypto.randomUUID().toLowerCase();
-		const payload = JSON.stringify({
-			messageType: 'reaction',
-			reaction: {
-				messageId: msgId,
-				emoji,
-				action: action === 'remove' ? 'remove' : 'add'
-			}
-		});
-		await client.sendMessage(convoId, reactionMsgId, payload);
+		const normalizedAction = action === 'remove' ? 'remove' : 'add';
+		const typedClient = client as unknown as {
+			sendReaction?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				emoji: string,
+				action: string
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendReaction === 'function') {
+			await typedClient.sendReaction(convoId, reactionMsgId, msgId, emoji, normalizedAction);
+		} else {
+			const payload = JSON.stringify({
+				version: 1,
+				messageType: 'reaction',
+				reaction: {
+					messageId: msgId,
+					emoji,
+					action: normalizedAction
+				}
+			});
+			await client.sendMessage(convoId, reactionMsgId, payload);
+		}
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
