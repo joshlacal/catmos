@@ -1987,7 +1987,7 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids), { mode: 'raw' }) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
@@ -2228,8 +2228,19 @@ export async function reportSpam(
 // ---------------------------------------------------------------------------
 
 import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+import {
+	addBlockedDidToCache,
+	getBlockCacheActiveDid,
+	readCachedBlocks,
+	removeBlockedDidFromCache,
+	writeCachedBlocks
+} from './block-cache.ts';
 
 export { extractBlockRecordKey };
+
+function resolveActiveBlockAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+}
 
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
@@ -2237,6 +2248,7 @@ export { extractBlockRecordKey };
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
+		addBlockedDidToCache(resolveActiveBlockAccountDid(), targetDid);
 		return;
 	}
 	const saved = readBrowserAuth();
@@ -2267,18 +2279,31 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
+	addBlockedDidToCache(saved.did, targetDid);
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
+ * Returns a unique Set of subject DIDs, serving fresh per-account cached results
+ * within the block-cache TTL unless `forceRefresh` is requested.
  */
-export async function listOwnBlocks(): Promise<Set<string>> {
+export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
+	const activeDid = resolveActiveBlockAccountDid();
+	if (!opts?.forceRefresh && activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return cached.blocks;
+		}
+	}
+
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
+		if (activeDid) {
+			writeCachedBlocks(activeDid, blocked);
+		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
@@ -2321,6 +2346,7 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
+	writeCachedBlocks(saved.did, blocked);
 	return blocked;
 }
 
@@ -2332,16 +2358,23 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
-		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		removeBlockedDidFromCache(resolveActiveBlockAccountDid(), cleanTarget);
+		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
-			mode: 'auth'
-		})
+	const deleted = await deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+				mode: 'auth'
+			})
 	);
+	removeBlockedDidFromCache(saved.did, cleanTarget);
+	return deleted;
 }
 
 // ---------------------------------------------------------------------------

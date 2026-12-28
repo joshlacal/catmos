@@ -3,6 +3,7 @@ import * as api from '#lib/wasm.ts';
 import { listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
 import { stripDidFragment } from '#lib/did.ts';
+import { purgeAllBlockCaches, setBlockCacheActiveDid } from '#lib/block-cache.ts';
 import type { AuthState } from '#lib/tauri.ts';
 import { profiles } from './profiles.ts';
 import { conversations } from './conversations.ts';
@@ -98,6 +99,7 @@ function syncUserScope(user: AuthState | null) {
 	const accountDid = stripDidFragment(user?.did) || null;
 	drafts.setActiveDid(accountDid);
 	setPreferencesActiveDid(accountDid);
+	setBlockCacheActiveDid(accountDid);
 }
 
 /** Starts Catbird Chat enrollment in the background; sign-in never waits on it or fails because of it. */
@@ -108,6 +110,7 @@ function startChatEnrollment(user: AuthState) {
 function resetClientStores(purgedDid?: string | null) {
 	resetChatEnrollment();
 	drafts.purgeAccount(purgedDid);
+	purgeAllBlockCaches();
 	conversations.reset();
 	messages.setAccount(undefined);
 	profiles.reset();
@@ -119,24 +122,41 @@ function resetClientStores(purgedDid?: string | null) {
 	void api.unsubscribeAllEvents().catch(() => {});
 }
 
-/** Fetch the user's own Bluesky profile and populate displayName/avatar */
-async function fetchOwnProfile(user: AuthState) {
-	try {
-		const results = await api.getProfiles([user.did]);
-		if (results.length > 0) {
-			const p = results[0];
-			if (p.handle && p.handle !== p.did) user.handle = p.handle;
-			user.displayName = p.displayName;
-			user.avatar = p.avatar;
-			profiles.setProfile(p);
-		}
-	} catch {
-		// Non-fatal: profile fetch can fail silently
-	}
-}
-
 function createAuthStore() {
 	const { subscribe, set, update } = writable<AuthStore>(initialState);
+
+	/**
+	 * Fetch the user's own Bluesky profile in the background and patch handle,
+	 * displayName, and avatar only if the same DID is still signed in.
+	 */
+	async function fetchOwnProfile(targetDid: string) {
+		const bareTargetDid = stripDidFragment(targetDid);
+		if (!bareTargetDid) return;
+		try {
+			const results = await api.getProfiles([targetDid]);
+			if (results.length === 0) return;
+			const p = results[0];
+			const currentDid = stripDidFragment(get({ subscribe }).user?.did);
+			if (currentDid !== bareTargetDid) return;
+			profiles.setProfile(p);
+			update((s) => {
+				if (!s.user || stripDidFragment(s.user.did) !== bareTargetDid) {
+					return s;
+				}
+				return {
+					...s,
+					user: {
+						...s.user,
+						handle: p.handle && p.handle !== p.did ? p.handle : s.user.handle,
+						displayName: p.displayName,
+						avatar: p.avatar
+					}
+				};
+			});
+		} catch {
+			// Non-fatal: profile fetch can fail silently
+		}
+	}
 
 	let unlistenOAuth: (() => void) | null = null;
 	let unlistenOAuthError: (() => void) | null = null;
@@ -186,7 +206,6 @@ function createAuthStore() {
 					unlistenOAuth = await listenForEvent<unknown>('oauth-signed-in', async (rawPayload) => {
 						try {
 							const user = api.parseDesktopSignIn(rawPayload);
-							await fetchOwnProfile(user);
 							syncUserScope(user);
 							set({
 								user,
@@ -196,6 +215,7 @@ function createAuthStore() {
 								restoreFailed: false
 							});
 							startChatEnrollment(user);
+							void fetchOwnProfile(user.did);
 						} catch (e) {
 							set({
 								user: null,
@@ -276,7 +296,6 @@ function createAuthStore() {
 				try {
 					const user = await api.tryRestoreSession();
 					if (user) {
-						await fetchOwnProfile(user);
 						syncUserScope(user);
 						set({
 							user,
@@ -286,6 +305,7 @@ function createAuthStore() {
 							restoreFailed: false
 						});
 						startChatEnrollment(user);
+						void fetchOwnProfile(user.did);
 					} else {
 						syncUserScope(null);
 						set({ ...initialState, loading: false });
@@ -342,10 +362,10 @@ function createAuthStore() {
 			update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
 			try {
 				const user = await api.completeOAuthRedirect(callbackUrl);
-				await fetchOwnProfile(user);
 				syncUserScope(user);
 				set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
 				startChatEnrollment(user);
+				void fetchOwnProfile(user.did);
 				return user;
 			} catch (e) {
 				const message = e instanceof Error ? e.message : String(e);

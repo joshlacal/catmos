@@ -4,6 +4,7 @@ import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.
 import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
 import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { getBlockCacheActiveDid, readCachedBlocks } from '#lib/block-cache.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
 import { inviteLinksUi } from './invite-links.ts';
 
@@ -291,14 +292,7 @@ export async function unblockUser(targetDid: string): Promise<number> {
 	return deleteBlock(bare);
 }
 
-export async function reconcileBlockedConversations(): Promise<number> {
-	let blocked: Set<string>;
-	try {
-		blocked = await listOwnBlocks();
-	} catch (e) {
-		console.warn('[catmos] block reconciliation skipped: listOwnBlocks failed', e);
-		return 0;
-	}
+async function leaveConversationsContainingBlocked(blocked: Set<string>): Promise<number> {
 	if (blocked.size === 0) return 0;
 
 	const state = get(conversations);
@@ -319,4 +313,35 @@ export async function reconcileBlockedConversations(): Promise<number> {
 		console.info(`[catmos] Reconciled: left ${leftCount} group(s) containing blocked users`);
 	}
 	return leftCount;
+}
+
+export async function reconcileBlockedConversations(): Promise<number> {
+	const activeDid = getBlockCacheActiveDid();
+	if (activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return leaveConversationsContainingBlocked(cached.blocks);
+		}
+		if (cached.status === 'stale') {
+			// Refresh expired cache in the background without blocking startup.
+			void listOwnBlocks({ forceRefresh: true })
+				.then((freshBlocked) => {
+					if (getBlockCacheActiveDid() !== activeDid) return;
+					return leaveConversationsContainingBlocked(freshBlocked);
+				})
+				.catch((e) => {
+					console.warn('[catmos] background block reconciliation refresh failed', e);
+				});
+			return leaveConversationsContainingBlocked(cached.blocks);
+		}
+	}
+
+	let blocked: Set<string>;
+	try {
+		blocked = await listOwnBlocks();
+	} catch (e) {
+		console.warn('[catmos] block reconciliation skipped: listOwnBlocks failed', e);
+		return 0;
+	}
+	return leaveConversationsContainingBlocked(blocked);
 }

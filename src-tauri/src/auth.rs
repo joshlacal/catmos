@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use http::{HeaderMap, Method, Response};
 use petrel::identity::{HickoryResolver, IdentityOptions, IdentityResolver};
 use petrel::net::{ReqwestTransport, SharedTransport};
@@ -38,6 +39,11 @@ const STORE_KEY_ENTRY: &str = "oauth_store_key";
 /// Service id of the delivery service in its DID document. An `rpc:` scope
 /// and the matching `getServiceAuth` audience must both name it.
 pub(crate) const DELIVERY_SERVICE_ID: &str = "atproto_mls";
+/// Only this read-only method may reuse cached service-auth tokens.
+/// State-changing endpoints such as `blue.catbird.chat.sendMessage` must always
+/// mint single-use tokens via `DesktopAuth::service_token`.
+pub(crate) const GET_DEVICES_SERVICE_METHOD: &str = "blue.catbird.chat.getDevices";
+const GET_DEVICES_TOKEN_TTL: Duration = Duration::from_secs(40);
 /// Attachments and restored history can be far larger than an API response.
 const MAX_PDS_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
 const PDS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -160,6 +166,16 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+type ServiceTokenCacheKey = (String, String, String);
+
+#[derive(Clone)]
+struct CachedServiceToken {
+    token: String,
+    expires_at: Instant,
+}
+
+type SharedServiceTokenFuture = Shared<BoxFuture<'static, Result<String, String>>>;
+
 /// The desktop app's OAuth client and the sessions it holds.
 pub(crate) struct DesktopAuth {
     transport: SharedTransport,
@@ -172,6 +188,8 @@ pub(crate) struct DesktopAuth {
     /// account's server on this machine.
     allow_loopback: bool,
     pds_by_did: RwLock<HashMap<String, Url>>,
+    get_devices_tokens: Mutex<HashMap<ServiceTokenCacheKey, CachedServiceToken>>,
+    get_devices_in_flight: Mutex<HashMap<ServiceTokenCacheKey, SharedServiceTokenFuture>>,
 }
 
 impl DesktopAuth {
@@ -238,6 +256,8 @@ impl DesktopAuth {
             loopback_port,
             allow_loopback,
             pds_by_did: RwLock::new(HashMap::new()),
+            get_devices_tokens: Mutex::new(HashMap::new()),
+            get_devices_in_flight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -346,6 +366,7 @@ impl DesktopAuth {
     /// Revokes the session upstream where possible and clears it locally.
     pub(crate) async fn logout(&self, did: &str) -> Result<(), String> {
         let did = parse_did(did)?;
+        self.clear_get_devices_tokens(Some(did.as_str()));
         if let Ok(mut cache) = self.pds_by_did.write() {
             cache.remove(did.as_str());
         }
@@ -395,6 +416,131 @@ impl DesktopAuth {
             .await
             .map_err(|e| format!("getServiceAuth `{method}` failed: {e}"))?;
         Ok(token.as_str().to_string())
+    }
+
+    fn get_devices_cache_key(did: &str, audience: &str) -> ServiceTokenCacheKey {
+        (
+            did.trim().to_ascii_lowercase(),
+            audience.trim().to_string(),
+            GET_DEVICES_SERVICE_METHOD.to_string(),
+        )
+    }
+
+    /// Returns a cached or coalesced read-only service-auth token strictly for
+    /// `blue.catbird.chat.getDevices` (40-second TTL). Never used for
+    /// `sendMessage` or other state-changing endpoints.
+    pub(crate) async fn cached_get_devices_token(
+        &self,
+        did: &str,
+        audience: &str,
+    ) -> Result<String, String> {
+        let parsed_did = parse_did(did)?;
+        let audience_ref = ServiceRef::parse(audience)
+            .map_err(|e| format!("invalid service audience `{audience}`: {e}"))?;
+        let method_nsid = GET_DEVICES_SERVICE_METHOD
+            .parse::<Nsid>()
+            .map_err(|_| format!("invalid service method `{GET_DEVICES_SERVICE_METHOD}`"))?;
+        let key = Self::get_devices_cache_key(parsed_did.as_str(), audience);
+
+        if let Ok(mut cache) = self.get_devices_tokens.lock() {
+            if let Some(entry) = cache.get(&key) {
+                if entry.expires_at > Instant::now() {
+                    return Ok(entry.token.clone());
+                }
+            }
+            cache.remove(&key);
+        }
+
+        let (shared, is_owner) = {
+            let mut in_flight = self
+                .get_devices_in_flight
+                .lock()
+                .map_err(|_| "getDevices token cache lock poisoned".to_string())?;
+            if let Some(existing) = in_flight.get(&key) {
+                (existing.clone(), false)
+            } else {
+                let client = Arc::clone(&self.client);
+                let fut: BoxFuture<'static, Result<String, String>> = Box::pin(async move {
+                    let token = client
+                        .session_auth(parsed_did)
+                        .get_service_auth(&audience_ref, Some(&method_nsid), None)
+                        .await
+                        .map_err(|e| {
+                            format!("getServiceAuth `{GET_DEVICES_SERVICE_METHOD}` failed: {e}")
+                        })?;
+                    Ok(token.as_str().to_string())
+                });
+                let shared = fut.shared();
+                in_flight.insert(key.clone(), shared.clone());
+                (shared, true)
+            }
+        };
+
+        let result = shared.await;
+
+        if is_owner {
+            let still_registered = self
+                .get_devices_in_flight
+                .lock()
+                .map(|mut map| map.remove(&key).is_some())
+                .unwrap_or(false);
+            if still_registered {
+                if let Ok(ref token) = result {
+                    if !token.trim().is_empty() {
+                        if let Ok(mut cache) = self.get_devices_tokens.lock() {
+                            cache.insert(
+                                key,
+                                CachedServiceToken {
+                                    token: token.clone(),
+                                    expires_at: Instant::now() + GET_DEVICES_TOKEN_TTL,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Evicts a cached `getDevices` token (for example, after an HTTP 401).
+    pub(crate) fn evict_get_devices_token(
+        &self,
+        did: &str,
+        audience: &str,
+        expected_token: Option<&str>,
+    ) {
+        let key = Self::get_devices_cache_key(did, audience);
+        if let Ok(mut cache) = self.get_devices_tokens.lock() {
+            let should_remove = match (cache.get(&key), expected_token) {
+                (Some(entry), Some(expected)) => entry.token == expected,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_remove {
+                cache.remove(&key);
+            }
+        }
+    }
+
+    /// Clears cached and in-flight `getDevices` tokens for one account or all accounts.
+    pub(crate) fn clear_get_devices_tokens(&self, did: Option<&str>) {
+        let target = did.map(|d| d.trim().to_ascii_lowercase());
+        if let Ok(mut cache) = self.get_devices_tokens.lock() {
+            if let Some(ref account) = target {
+                cache.retain(|(k_did, _, _), _| k_did != account);
+            } else {
+                cache.clear();
+            }
+        }
+        if let Ok(mut in_flight) = self.get_devices_in_flight.lock() {
+            if let Some(ref account) = target {
+                in_flight.retain(|(k_did, _, _), _| k_did != account);
+            } else {
+                in_flight.clear();
+            }
+        }
     }
 
     /// Sends one XRPC call to the account's server and returns the response

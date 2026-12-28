@@ -1691,19 +1691,35 @@ pub async fn get_profiles(
     let (auth, _) = require_session(&state)?;
     // Public profile data: sent without the account's credentials.
     let client = auth.public_client(PUBLIC_APPVIEW)?;
+    let actor_chunks: Vec<Vec<petrel_core::AtIdentifier>> = dids
+        .chunks(PROFILES_PER_REQUEST)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|did| {
+                    petrel_core::AtIdentifier::parse(did.as_str())
+                        .map_err(|e| format!("invalid actor `{did}`: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    const PROFILE_CHUNK_CONCURRENCY: usize = 3;
     let mut profiles = Vec::with_capacity(dids.len());
-    for chunk in dids.chunks(PROFILES_PER_REQUEST) {
-        let actors = chunk
-            .iter()
-            .map(|did| {
-                petrel_core::AtIdentifier::parse(did.as_str())
-                    .map_err(|e| format!("invalid actor `{did}`: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let output = client
-            .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
-            .await
-            .map_err(|e| format!("Profile fetch failed: {e}"))?;
+    let mut chunk_stream = futures_util::stream::iter(actor_chunks.into_iter().map(|actors| {
+        let client = &client;
+        async move {
+            client
+                .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
+                .await
+                .map_err(|e| format!("Profile fetch failed: {e}"))
+        }
+    }))
+    .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+    use futures_util::StreamExt;
+    while let Some(chunk_res) = chunk_stream.next().await {
+        let output = chunk_res?;
         profiles.extend(output.profiles.into_iter().map(|p| ProfileView {
             did: p.did.to_string(),
             handle: p.handle.to_string(),
@@ -1885,21 +1901,63 @@ pub async fn check_opt_in_status(
         return Ok(vec![]);
     };
 
+    let audience = format!(
+        "{}#{}",
+        crate::mls::TauriMlsManager::home_ds_did(),
+        crate::auth::DELIVERY_SERVICE_ID
+    );
+    let ds = auth.public_client(&crate::mls::TauriMlsManager::home_ds_endpoint())?;
+
     let mut active_dids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for chunk in targets.chunks(5) {
         let parsed = chunk
             .iter()
             .map(|did| crate::auth::parse_did(did))
             .collect::<Result<Vec<_>, _>>()?;
-        let (ds, options) = delivery_service_call(&auth, &own_did, get_devices::NSID).await?;
-        let query = std::iter::once(("actorDeviceId", device_id.as_str()))
-            .chain(parsed.iter().map(|did| ("userDids", did.as_str())));
-        let response = ds
-            .query(get_devices::NSID, query, &options)
+        let mut params: Vec<(String, String)> = Vec::with_capacity(parsed.len() + 1);
+        params.push(("actorDeviceId".to_string(), device_id.clone()));
+        for did in &parsed {
+            params.push(("userDids".to_string(), did.as_str().to_string()));
+        }
+
+        let mut token = auth.cached_get_devices_token(&own_did, &audience).await?;
+        let mut response = {
+            let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| "service token is not a valid header value".to_string())?;
+            bearer.set_sensitive(true);
+            let mut options = CallOptions::default();
+            options.headers.insert(http::header::AUTHORIZATION, bearer);
+            ds.exchange(
+                http::Method::GET,
+                get_devices::NSID,
+                params.clone(),
+                None,
+                &options,
+            )
             .await
-            .map_err(|e| format!("Chat availability check failed: {e}"))?;
+            .map_err(|e| format!("Chat availability check failed: {e}"))?
+        };
+        if response.status() == http::StatusCode::UNAUTHORIZED {
+            auth.evict_get_devices_token(&own_did, &audience, Some(&token));
+            token = auth.cached_get_devices_token(&own_did, &audience).await?;
+            let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| "service token is not a valid header value".to_string())?;
+            bearer.set_sensitive(true);
+            let mut options = CallOptions::default();
+            options.headers.insert(http::header::AUTHORIZATION, bearer);
+            response = ds
+                .exchange(http::Method::GET, get_devices::NSID, params, None, &options)
+                .await
+                .map_err(|e| format!("Chat availability check failed: {e}"))?;
+        }
+        if !response.status().is_success() {
+            return Err(format!(
+                "Chat availability check failed ({}).",
+                response.status().as_u16()
+            ));
+        }
         let output: get_devices::Output =
-            petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
+            petrel_core::from_json(response.body()).map_err(|e| e.to_string())?;
         for device in &output.devices {
             active_dids.insert(device.user_did.as_str().to_string());
         }

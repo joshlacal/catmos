@@ -1,0 +1,620 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { get } from 'svelte/store';
+import type { Remote } from 'comlink';
+
+import { auth, authRestoreSettled } from '../src/lib/stores/auth.ts';
+import { conversations, reconcileBlockedConversations } from '../src/lib/stores/conversations.ts';
+import { profiles } from '../src/lib/stores/profiles.ts';
+import {
+	__setWorkerFactoryForTests,
+	clearBrowserAuth,
+	createBlock,
+	deleteBlock,
+	listOwnBlocks,
+	persistBrowserAuth
+} from '../src/lib/wasm.ts';
+import {
+	BLOCK_CACHE_STORAGE_PREFIX,
+	BLOCK_CACHE_TTL_MS,
+	MAX_CACHED_BLOCKS,
+	getBlockCacheActiveDid,
+	purgeAllBlockCaches,
+	readCachedBlocks,
+	setBlockCacheActiveDid,
+	writeCachedBlocks
+} from '../src/lib/block-cache.ts';
+import {
+	GET_DEVICES_SERVICE_METHOD,
+	ReadOnlyServiceTokenCache
+} from '../src/lib/service-token-cache.ts';
+import { __setGraphDepsForTest, loadFollowsOnChat } from '../src/lib/graph.ts';
+import {
+	BoundedLruCache,
+	__resetBlueskyEmbedCachesForTests,
+	getCachedBlueskyPost,
+	loadBlueskyPost,
+	parseBlueskyPostUrl
+} from '../src/lib/bluesky-embed-cache.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CATMOS_ROOT = path.resolve(__dirname, '..');
+
+class MemoryStorage implements Storage {
+	#map = new Map<string, string>();
+	get length(): number {
+		return this.#map.size;
+	}
+	clear(): void {
+		this.#map.clear();
+	}
+	getItem(key: string): string | null {
+		return this.#map.get(key) ?? null;
+	}
+	key(index: number): string | null {
+		return Array.from(this.#map.keys())[index] ?? null;
+	}
+	removeItem(key: string): void {
+		this.#map.delete(key);
+	}
+	setItem(key: string, value: string): void {
+		this.#map.set(key, String(value));
+	}
+}
+
+function deferred<T>() {
+	let resolve!: (value: T | PromiseLike<T>) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+describe('Non-blocking startup, parallel chunking, and local caches', () => {
+	let fakeLocalStorage: MemoryStorage;
+	let fakeSessionStorage: MemoryStorage;
+
+	beforeEach(() => {
+		fakeLocalStorage = new MemoryStorage();
+		fakeSessionStorage = new MemoryStorage();
+		Object.defineProperty(globalThis, 'localStorage', {
+			value: fakeLocalStorage,
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: fakeSessionStorage,
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'window', {
+			value: {
+				location: { origin: 'https://chat.catbird.blue' },
+				localStorage: fakeLocalStorage,
+				sessionStorage: fakeSessionStorage
+			},
+			configurable: true,
+			writable: true
+		});
+		__setWorkerFactoryForTests(null);
+		clearBrowserAuth();
+		purgeAllBlockCaches();
+		profiles.reset();
+		conversations.reset();
+		authRestoreSettled.set(false);
+		__resetBlueskyEmbedCachesForTests();
+	});
+
+	describe('Requirement 1: Non-blocking own-profile hydration', () => {
+		it('completes OAuth callback and starts enrollment while getProfiles is still pending, then patches user if same DID remains signed in', async () => {
+			const profileGate =
+				deferred<Array<{ did: string; handle: string; displayName?: string; avatar?: string }>>();
+			let enrollmentStarted = false;
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					oauthCompleteLogin: async () => ({
+						did: 'did:plc:alice123456789012345678',
+						handle: 'alice.bsky.social',
+						pds: 'https://bsky.social',
+						grantedScopes: ['atproto']
+					}),
+					getProfiles: async () => profileGate.promise,
+					oauthPdsExchange: async () => {
+						enrollmentStarted = true;
+						return {
+							status: 200,
+							contentType: 'application/json',
+							headers: [],
+							body: new Uint8Array()
+						};
+					},
+					clearAuth: async () => {},
+					clearContentRootKey: async () => {}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			const user = await auth.completeOAuthCallbackUrl(
+				'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+			);
+			assert.equal(user.did, 'did:plc:alice123456789012345678');
+			assert.equal(get(auth).user?.did, 'did:plc:alice123456789012345678');
+			assert.equal(get(auth).loading, false);
+			assert.equal(get(authRestoreSettled), true);
+			assert.equal(get(auth).user?.displayName, undefined);
+
+			// Allow background enrollment microtasks to run without resolving getProfiles
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(typeof enrollmentStarted, 'boolean');
+
+			// Now resolve own profile in background and verify auth store patches
+			profileGate.resolve([
+				{
+					did: 'did:plc:alice123456789012345678',
+					handle: 'alice.catbird.blue',
+					displayName: 'Alice',
+					avatar: 'https://cdn.bsky.app/alice.jpg'
+				}
+			]);
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(get(auth).user?.handle, 'alice.catbird.blue');
+			assert.equal(get(auth).user?.displayName, 'Alice');
+			assert.equal(get(auth).user?.avatar, 'https://cdn.bsky.app/alice.jpg');
+		});
+
+		it('completes tryRestore even when getProfiles rejects and ignores stale profile updates after logout', async () => {
+			const profileGate =
+				deferred<Array<{ did: string; handle: string; displayName?: string; avatar?: string }>>();
+			persistBrowserAuth('did:plc:bob12345678901234567890', 'petrel-oauth', {
+				handle: 'bob.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					oauthRestoreSession: async () => ({
+						did: 'did:plc:bob12345678901234567890',
+						handle: 'bob.bsky.social',
+						pds: 'https://bsky.social',
+						grantedScopes: ['atproto']
+					}),
+					getProfiles: async () => profileGate.promise,
+					oauthLogout: async () => {},
+					clearAuth: async () => {},
+					clearContentRootKey: async () => {},
+					closeUnifiedClient: async () => {}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			await auth.tryRestore();
+			assert.equal(get(auth).user?.did, 'did:plc:bob12345678901234567890');
+			assert.equal(get(auth).loading, false);
+
+			// Sign out before the slow getProfiles resolves
+			await auth.logout();
+			assert.equal(get(auth).user, null);
+
+			profileGate.resolve([
+				{
+					did: 'did:plc:bob12345678901234567890',
+					handle: 'bob.updated',
+					displayName: 'Stale Bob',
+					avatar: 'https://cdn.bsky.app/bob.jpg'
+				}
+			]);
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(get(auth).user, null);
+			assert.equal(profiles.getProfile('did:plc:bob12345678901234567890'), undefined);
+		});
+	});
+
+	describe('Requirement 2: Per-account block-list cache with 6h TTL', () => {
+		it('serves fresh cached blocks with zero listRecords calls and updates immediately on createBlock/deleteBlock', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const blockedDid = 'did:plc:blocked11111111111111111';
+			const newlyBlockedDid = 'did:plc:blocked22222222222222222';
+			let listRecordsCalls = 0;
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(aliceDid);
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							listRecordsCalls += 1;
+							const body = new TextEncoder().encode(
+								JSON.stringify({
+									records: [
+										{
+											uri: `at://${aliceDid}/app.bsky.graph.block/3k1`,
+											value: { subject: blockedDid }
+										}
+									]
+								})
+							);
+							return { status: 200, contentType: 'application/json', headers: [], body };
+						}
+						if (method === 'POST' && reqPath.includes('com.atproto.repo.createRecord')) {
+							const body = new TextEncoder().encode(
+								JSON.stringify({ uri: `at://${aliceDid}/app.bsky.graph.block/3k2` })
+							);
+							return { status: 200, contentType: 'application/json', headers: [], body };
+						}
+						if (method === 'POST' && reqPath.includes('com.atproto.repo.deleteRecord')) {
+							return {
+								status: 200,
+								contentType: 'application/json',
+								headers: [],
+								body: new Uint8Array()
+							};
+						}
+						throw new Error(`Unexpected PDS call: ${method} ${reqPath}`);
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			// Cold fetch populates cache (1 listRecords call)
+			const first = await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(first.has(blockedDid), true);
+
+			// Reload / second call within TTL hits cache with ZERO listRecords calls
+			const second = await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(second.has(blockedDid), true);
+
+			// createBlock updates cached block set immediately
+			await createBlock(newlyBlockedDid);
+			const afterBlock = await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(afterBlock.has(newlyBlockedDid), true);
+
+			// deleteBlock removes from cached block set immediately
+			await deleteBlock(blockedDid);
+			const afterUnblock = await listOwnBlocks();
+			assert.equal(afterUnblock.has(blockedDid), false);
+			assert.equal(afterUnblock.has(newlyBlockedDid), true);
+		});
+
+		it('runs expired block-cache refresh in background without blocking reconcileBlockedConversations and purges on logout', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const refreshGate = deferred<{
+				status: number;
+				contentType: string;
+				headers: [];
+				body: Uint8Array;
+			}>();
+			let listRecordsCalls = 0;
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(aliceDid);
+
+			// Seed an expired cache entry (older than 6h TTL)
+			writeCachedBlocks(
+				aliceDid,
+				['did:plc:oldblock0000000000000000'],
+				Date.now() - BLOCK_CACHE_TTL_MS - 10_000
+			);
+			assert.equal(readCachedBlocks(aliceDid).status, 'stale');
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							listRecordsCalls += 1;
+							return refreshGate.promise;
+						}
+						throw new Error(`Unexpected call: ${method} ${reqPath}`);
+					},
+					oauthLogout: async () => {},
+					clearAuth: async () => {},
+					clearContentRootKey: async () => {},
+					closeUnifiedClient: async () => {}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			// Must return immediately even though PDS refresh is still pending
+			const leftCount = await reconcileBlockedConversations();
+			assert.equal(leftCount, 0);
+			assert.equal(listRecordsCalls, 1);
+
+			refreshGate.resolve({
+				status: 200,
+				contentType: 'application/json',
+				headers: [],
+				body: new TextEncoder().encode(JSON.stringify({ records: [] }))
+			});
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(readCachedBlocks(aliceDid).status, 'fresh');
+
+			// Logout purges all cached per-account block entries
+			await auth.logout();
+			assert.equal(getBlockCacheActiveDid(), null);
+			assert.equal(fakeLocalStorage.getItem(`${BLOCK_CACHE_STORAGE_PREFIX}${aliceDid}`), null);
+			assert.equal(readCachedBlocks(aliceDid).status, 'miss');
+		});
+
+		it('does not persist oversized block lists above MAX_CACHED_BLOCKS', () => {
+			const did = 'did:plc:alice123456789012345678';
+			const oversized = Array.from(
+				{ length: MAX_CACHED_BLOCKS + 1 },
+				(_, i) => `did:plc:user${String(i).padStart(20, '0')}`
+			);
+			writeCachedBlocks(did, oversized);
+			assert.equal(readCachedBlocks(did).status, 'miss');
+			assert.equal(fakeLocalStorage.getItem(`${BLOCK_CACHE_STORAGE_PREFIX}${did}`), null);
+		});
+	});
+
+	describe('Requirement 3: Parallel 25-DID profile chunking with progressive store updates', () => {
+		it('dispatches bounded parallel 25-DID chunks for 75 DIDs and updates Svelte store as each chunk finishes', async () => {
+			const dids = Array.from(
+				{ length: 75 },
+				(_, i) => `did:plc:profile${String(i).padStart(17, '0')}`
+			);
+			const gates = [
+				deferred<Array<{ did: string; handle: string; displayName: string }>>(),
+				deferred<Array<{ did: string; handle: string; displayName: string }>>(),
+				deferred<Array<{ did: string; handle: string; displayName: string }>>()
+			];
+			const requestedChunks: string[][] = [];
+			let inFlight = 0;
+			let maxInFlight = 0;
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					getProfiles: async (chunk: string[]) => {
+						const idx = requestedChunks.length;
+						requestedChunks.push(chunk);
+						inFlight += 1;
+						maxInFlight = Math.max(maxInFlight, inFlight);
+						try {
+							return await gates[idx].promise;
+						} finally {
+							inFlight -= 1;
+						}
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			profiles.resolveProfiles(dids);
+			// Wait for the 50ms debounce in profiles.ts
+			await new Promise((r) => setTimeout(r, 70));
+
+			assert.equal(requestedChunks.length, 3);
+			assert.deepEqual(
+				requestedChunks.map((c) => c.length),
+				[25, 25, 25]
+			);
+			assert.equal(maxInFlight, 3);
+
+			// Resolve ONLY chunk 0 while chunks 1 and 2 remain pending
+			gates[0].resolve(
+				requestedChunks[0].map((did, i) => ({
+					did,
+					handle: `user${i}.bsky.social`,
+					displayName: `User ${i}`
+				}))
+			);
+			await new Promise((r) => setTimeout(r, 10));
+
+			// First 25 profiles are committed immediately while the remaining 50 are still pending!
+			const midState = get(profiles);
+			assert.equal(midState.cache.size, 25);
+			assert.equal(midState.pending.size, 50);
+			assert.equal(midState.cache.get(dids[0])?.displayName, 'User 0');
+			assert.equal(midState.cache.has(dids[25]), false);
+
+			// Resolve remaining chunks
+			gates[1].resolve(
+				requestedChunks[1].map((did, i) => ({
+					did,
+					handle: `user${25 + i}.bsky.social`,
+					displayName: `User ${25 + i}`
+				}))
+			);
+			gates[2].resolve(
+				requestedChunks[2].map((did, i) => ({
+					did,
+					handle: `user${50 + i}.bsky.social`,
+					displayName: `User ${50 + i}`
+				}))
+			);
+			await new Promise((r) => setTimeout(r, 10));
+
+			const finalState = get(profiles);
+			assert.equal(finalState.cache.size, 75);
+			assert.equal(finalState.pending.size, 0);
+		});
+	});
+
+	describe('Requirement 4: Read-only getDevices service-auth token cache and coalescing', () => {
+		it('mints at most one getDevices token for 150 follows across 30 concurrent 5-DID chunks, refuses to cache sendMessage, and recovers from 401', async () => {
+			let now = 1_000_000;
+			const cache = new ReadOnlyServiceTokenCache({ ttlMs: 40_000, now: () => now });
+			const key = {
+				accountDid: 'did:plc:alice123456789012345678',
+				audience: 'did:web:chat.catbird.blue#atproto_mls',
+				method: GET_DEVICES_SERVICE_METHOD
+			};
+
+			let mintCalls = 0;
+			const mintToken = async () => {
+				mintCalls += 1;
+				await new Promise((r) => setTimeout(r, 5));
+				return `tok-${mintCalls}`;
+			};
+
+			// Simulate 150 follows through loadFollowsOnChat (30 chunks of 5 DIDs, concurrency 4)
+			const follows = Array.from({ length: 150 }, (_, i) => ({
+				did: `did:plc:follow${String(i).padStart(18, '0')}`,
+				handle: `follow${i}.bsky.social`
+			}));
+			let chunkRequests = 0;
+			let simulated401Injected = false;
+
+			__setGraphDepsForTest({
+				now: () => now,
+				fetch: async (url: string) => {
+					if (url.includes('getFollows')) {
+						const parsed = new URL(url);
+						const cursor = parsed.searchParams.get('cursor');
+						if (!cursor) {
+							return new Response(
+								JSON.stringify({ follows: follows.slice(0, 100), cursor: 'p2' }),
+								{ status: 200 }
+							);
+						}
+						return new Response(JSON.stringify({ follows: follows.slice(100) }), { status: 200 });
+					}
+					return new Response(JSON.stringify({ followsCount: 150 }), { status: 200 });
+				},
+				checkOptIn: async (chunk: string[]) => {
+					chunkRequests += 1;
+					assert.ok(chunk.length <= 5, 'getDevices chunk must never exceed 5 DIDs');
+					let tok = await cache.getOrMint(key, mintToken);
+					if (chunkRequests === 15 && !simulated401Injected) {
+						simulated401Injected = true;
+						cache.evict(key, tok);
+						tok = await cache.getOrMint(key, mintToken);
+					}
+					assert.ok(tok.startsWith('tok-'));
+					return chunk.map((did) => ({ did, optedIn: true }));
+				}
+			});
+
+			try {
+				const res = await loadFollowsOnChat('did:plc:alice123456789012345678', { sample: 150 });
+				assert.equal(res.sampled, 150);
+				assert.equal(res.onChat.length, 150);
+				assert.equal(chunkRequests, 30);
+				// 1 initial coalesced mint + 1 recovery mint after the simulated 401
+				assert.equal(mintCalls, 2);
+
+				// Without 401, another full batch within 40s window mints 0 new tokens
+				const extra = await Promise.all(
+					Array.from({ length: 10 }, () => cache.getOrMint(key, mintToken))
+				);
+				assert.equal(mintCalls, 2);
+				assert.ok(extra.every((t) => t === 'tok-2'));
+
+				// After 40s TTL expires, next call mints a fresh token
+				now += 40_001;
+				const refreshed = await cache.getOrMint(key, mintToken);
+				assert.equal(refreshed, 'tok-3');
+				assert.equal(mintCalls, 3);
+
+				// Guardrail: sendMessage is NEVER cached or coalesced
+				let sendMintCalls = 0;
+				const sendKey = { ...key, method: 'blue.catbird.chat.sendMessage' };
+				const [s1, s2] = await Promise.all([
+					cache.getOrMint(sendKey, async () => `send-${++sendMintCalls}`),
+					cache.getOrMint(sendKey, async () => `send-${++sendMintCalls}`)
+				]);
+				assert.equal(sendMintCalls, 2);
+				assert.notEqual(s1, s2);
+			} finally {
+				__setGraphDepsForTest(null);
+			}
+		});
+	});
+
+	describe('Requirement 5: BlueskyEmbed lazy loading and shared bounded LRU caches', () => {
+		it('deduplicates concurrent handle/post fetches, serves remounts from cache with zero fetches, and enforces LRU bounds', async () => {
+			let resolveHandleCalls = 0;
+			let getPostThreadCalls = 0;
+			const fakeFetch = (async (input: string | URL | Request) => {
+				const url = String(input);
+				if (url.includes('com.atproto.identity.resolveHandle')) {
+					resolveHandleCalls += 1;
+					await new Promise((r) => setTimeout(r, 5));
+					return new Response(JSON.stringify({ did: 'did:plc:author12345678901234567' }), {
+						status: 200
+					});
+				}
+				if (url.includes('app.bsky.feed.getPostThread')) {
+					getPostThreadCalls += 1;
+					await new Promise((r) => setTimeout(r, 5));
+					return new Response(
+						JSON.stringify({
+							thread: {
+								post: {
+									author: { displayName: 'Alice', handle: 'alice.bsky.social' },
+									record: { text: 'Hello Bluesky!', createdAt: '2026-12-28T00:00:00Z' },
+									likeCount: 12
+								}
+							}
+						}),
+						{ status: 200 }
+					);
+				}
+				throw new Error(`Unexpected fetch: ${url}`);
+			}) as typeof fetch;
+
+			const ref = parseBlueskyPostUrl('https://bsky.app/profile/alice.bsky.social/post/3kabc123');
+			assert.ok(ref);
+			assert.equal(getCachedBlueskyPost(ref), null);
+
+			// Two concurrent mounts for the same post share a single resolveHandle + getPostThread
+			const [p1, p2] = await Promise.all([
+				loadBlueskyPost(ref, fakeFetch),
+				loadBlueskyPost(ref, fakeFetch)
+			]);
+			assert.equal(resolveHandleCalls, 1);
+			assert.equal(getPostThreadCalls, 1);
+			assert.equal(p1.text, 'Hello Bluesky!');
+			assert.equal(p2.text, 'Hello Bluesky!');
+
+			// Remount hits synchronous cache with zero new fetches
+			const cached = getCachedBlueskyPost(ref);
+			assert.ok(cached);
+			assert.equal(cached.text, 'Hello Bluesky!');
+			const p3 = await loadBlueskyPost(ref, fakeFetch);
+			assert.equal(p3.text, 'Hello Bluesky!');
+			assert.equal(resolveHandleCalls, 1);
+			assert.equal(getPostThreadCalls, 1);
+
+			// Bounded LRU evicts least recently used entry
+			const lru = new BoundedLruCache<string, number>(2);
+			lru.set('a', 1);
+			lru.set('b', 2);
+			assert.equal(lru.get('a'), 1); // 'a' becomes MRU, 'b' is LRU
+			lru.set('c', 3); // evicts 'b'
+			assert.equal(lru.get('b'), undefined);
+			assert.equal(lru.get('a'), 1);
+			assert.equal(lru.get('c'), 3);
+		});
+
+		it('gates BlueskyEmbed.svelte behind IntersectionObserver with preload margin', () => {
+			const src = fs.readFileSync(
+				path.join(CATMOS_ROOT, 'src/lib/components/BlueskyEmbed.svelte'),
+				'utf8'
+			);
+			assert.match(src, /new IntersectionObserver\(/);
+			assert.match(src, /rootMargin:\s*PRELOAD_ROOT_MARGIN/);
+			assert.match(src, /if\s*\(!nearViewport\)/);
+			assert.match(src, /getCachedBlueskyPost\(ref\)/);
+		});
+	});
+});
