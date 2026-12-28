@@ -18,7 +18,6 @@ import {
 	persistBrowserAuth
 } from '../src/lib/wasm.ts';
 import {
-	BLOCK_CACHE_STORAGE_PREFIX,
 	BLOCK_CACHE_TTL_MS,
 	MAX_CACHED_BLOCKS,
 	getBlockCacheActiveDid,
@@ -213,8 +212,8 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 		});
 	});
 
-	describe('Requirement 2: Per-account block-list cache with 6h TTL', () => {
-		it('serves fresh cached blocks with zero listRecords calls and updates immediately on createBlock/deleteBlock', async () => {
+	describe('Requirement 2: In-memory per-account block-list cache and live-confirmed reconciliation', () => {
+		it('keeps the block cache in memory, serves fresh listOwnBlocks hits with zero listRecords calls, updates on createBlock/deleteBlock, and purges on logout', async () => {
 			const aliceDid = 'did:plc:alice123456789012345678';
 			const blockedDid = 'did:plc:blocked11111111111111111';
 			const newlyBlockedDid = 'did:plc:blocked22222222222222222';
@@ -259,67 +258,6 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 							};
 						}
 						throw new Error(`Unexpected PDS call: ${method} ${reqPath}`);
-					}
-				} as unknown as Remote<WorkerApi>,
-				rawWorker: { terminate() {} }
-			}));
-
-			// Cold fetch populates cache (1 listRecords call)
-			const first = await listOwnBlocks();
-			assert.equal(listRecordsCalls, 1);
-			assert.equal(first.has(blockedDid), true);
-
-			// Reload / second call within TTL hits cache with ZERO listRecords calls
-			const second = await listOwnBlocks();
-			assert.equal(listRecordsCalls, 1);
-			assert.equal(second.has(blockedDid), true);
-
-			// createBlock updates cached block set immediately
-			await createBlock(newlyBlockedDid);
-			const afterBlock = await listOwnBlocks();
-			assert.equal(listRecordsCalls, 1);
-			assert.equal(afterBlock.has(newlyBlockedDid), true);
-
-			// deleteBlock removes from cached block set immediately
-			await deleteBlock(blockedDid);
-			const afterUnblock = await listOwnBlocks();
-			assert.equal(afterUnblock.has(blockedDid), false);
-			assert.equal(afterUnblock.has(newlyBlockedDid), true);
-		});
-
-		it('runs expired block-cache refresh in background without blocking reconcileBlockedConversations and purges on logout', async () => {
-			const aliceDid = 'did:plc:alice123456789012345678';
-			const refreshGate = deferred<{
-				status: number;
-				contentType: string;
-				headers: [];
-				body: Uint8Array;
-			}>();
-			let listRecordsCalls = 0;
-
-			persistBrowserAuth(aliceDid, 'petrel-oauth', {
-				handle: 'alice.bsky.social',
-				pds: 'https://bsky.social',
-				grantedScopes: ['atproto']
-			});
-			setBlockCacheActiveDid(aliceDid);
-
-			// Seed an expired cache entry (older than 6h TTL)
-			writeCachedBlocks(
-				aliceDid,
-				['did:plc:oldblock0000000000000000'],
-				Date.now() - BLOCK_CACHE_TTL_MS - 10_000
-			);
-			assert.equal(readCachedBlocks(aliceDid).status, 'stale');
-
-			__setWorkerFactoryForTests(() => ({
-				worker: {
-					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
-						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
-							listRecordsCalls += 1;
-							return refreshGate.promise;
-						}
-						throw new Error(`Unexpected call: ${method} ${reqPath}`);
 					},
 					oauthLogout: async () => {},
 					clearAuth: async () => {},
@@ -329,28 +267,319 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 				rawWorker: { terminate() {} }
 			}));
 
-			// Must return immediately even though PDS refresh is still pending
-			const leftCount = await reconcileBlockedConversations();
-			assert.equal(leftCount, 0);
+			// Cold fetch populates in-memory cache (1 listRecords call) with zero storage persistence
+			const sessionEntriesBefore = fakeSessionStorage.length;
+			const first = await listOwnBlocks();
 			assert.equal(listRecordsCalls, 1);
+			assert.equal(first.has(blockedDid), true);
+			assert.equal(fakeLocalStorage.length, 0);
+			assert.equal(fakeSessionStorage.length, sessionEntriesBefore);
 
+			// Second call within TTL hits in-memory cache with ZERO listRecords calls
+			const second = await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(second.has(blockedDid), true);
+
+			// createBlock updates cached block set immediately
+			await createBlock(newlyBlockedDid);
+			const afterBlock = await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(afterBlock.has(newlyBlockedDid), true);
+			assert.equal(fakeLocalStorage.length, 0);
+
+			// deleteBlock removes from cached block set immediately
+			await deleteBlock(blockedDid);
+			const afterUnblock = await listOwnBlocks();
+			assert.equal(afterUnblock.has(blockedDid), false);
+			assert.equal(afterUnblock.has(newlyBlockedDid), true);
+
+			// Logout purges all in-memory per-account block entries
+			await auth.logout();
+			assert.equal(getBlockCacheActiveDid(), null);
+			assert.equal(readCachedBlocks(aliceDid).status, 'miss');
+		});
+
+		it('confirms live block list before leaving when a cached block was removed on another device, and avoids duplicate leaves', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const unblockedElsewhereDid = 'did:plc:unblocked111111111111111';
+			const stillBlockedDid = 'did:plc:stillblocked222222222222';
+			const refreshGate = deferred<{
+				status: number;
+				contentType: string;
+				headers: [];
+				body: Uint8Array;
+			}>();
+			let listRecordsCalls = 0;
+			const leftConversationIds: string[] = [];
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(aliceDid);
+
+			// Seed conversations: one with a user unblocked on another device, one with a still-blocked user
+			conversations.setItems([
+				{
+					id: 'convo-unblocked-elsewhere',
+					displayName: 'Unblocked Group',
+					members: [aliceDid, unblockedElsewhereDid],
+					unreadCount: 0,
+					isGroup: true
+				},
+				{
+					id: 'convo-still-blocked',
+					displayName: 'Blocked Group',
+					members: [aliceDid, stillBlockedDid],
+					unreadCount: 0,
+					isGroup: true
+				}
+			]);
+
+			// Seed an expired cache containing the user who was later unblocked on another device
+			writeCachedBlocks(
+				aliceDid,
+				[unblockedElsewhereDid],
+				Date.now() - BLOCK_CACHE_TTL_MS - 10_000
+			);
+			assert.equal(readCachedBlocks(aliceDid).status, 'stale');
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({}),
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							listRecordsCalls += 1;
+							return refreshGate.promise;
+						}
+						throw new Error(`Unexpected call: ${method} ${reqPath}`);
+					},
+					leaveConversation: async (id: string) => {
+						leftConversationIds.push(id);
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			// Start two concurrent reconciliations while the live refresh is still pending
+			const p1 = reconcileBlockedConversations();
+			const p2 = reconcileBlockedConversations();
+			await new Promise((r) => setTimeout(r, 10));
+
+			// Must NOT have left any conversation before the live block list returns,
+			// and concurrent calls must share the single in-flight refresh.
+			assert.equal(listRecordsCalls, 1);
+			assert.equal(leftConversationIds.length, 0);
+
+			// Live PDS response shows unblockedElsewhereDid was removed on another device,
+			// while stillBlockedDid is actively blocked.
 			refreshGate.resolve({
 				status: 200,
 				contentType: 'application/json',
 				headers: [],
-				body: new TextEncoder().encode(JSON.stringify({ records: [] }))
+				body: new TextEncoder().encode(
+					JSON.stringify({
+						records: [
+							{
+								uri: `at://${aliceDid}/app.bsky.graph.block/3k9`,
+								value: { subject: stillBlockedDid }
+							}
+						]
+					})
+				)
 			});
-			await new Promise((r) => setTimeout(r, 10));
+
+			const [count1, count2] = await Promise.all([p1, p2]);
+			assert.equal(count1, 1);
+			assert.equal(count2, 1);
+			assert.deepEqual(leftConversationIds, ['convo-still-blocked']);
+			assert.deepEqual(
+				get(conversations).items.map((c) => c.id),
+				['convo-unblocked-elsewhere']
+			);
+			const refreshed = readCachedBlocks(aliceDid);
+			assert.equal(refreshed.status, 'fresh');
+			if (refreshed.status === 'fresh') {
+				assert.equal(refreshed.blocks.has(unblockedElsewhereDid), false);
+				assert.equal(refreshed.blocks.has(stillBlockedDid), true);
+			}
+
+			// Even with a fresh cache entry, if a block is removed on another device,
+			// reconcileBlockedConversations must confirm live blocks before leaving.
+			writeCachedBlocks(aliceDid, [unblockedElsewhereDid]);
 			assert.equal(readCachedBlocks(aliceDid).status, 'fresh');
 
-			// Logout purges all cached per-account block entries
-			await auth.logout();
-			assert.equal(getBlockCacheActiveDid(), null);
-			assert.equal(fakeLocalStorage.getItem(`${BLOCK_CACHE_STORAGE_PREFIX}${aliceDid}`), null);
-			assert.equal(readCachedBlocks(aliceDid).status, 'miss');
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({}),
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							listRecordsCalls += 1;
+							return {
+								status: 200,
+								contentType: 'application/json',
+								headers: [],
+								body: new TextEncoder().encode(JSON.stringify({ records: [] }))
+							};
+						}
+						throw new Error(`Unexpected call: ${method} ${reqPath}`);
+					},
+					leaveConversation: async (id: string) => {
+						leftConversationIds.push(id);
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			const afterFreshCheck = await reconcileBlockedConversations();
+			assert.equal(afterFreshCheck, 0);
+			assert.equal(listRecordsCalls, 2);
+			assert.deepEqual(leftConversationIds, ['convo-still-blocked']);
+			assert.deepEqual(
+				get(conversations).items.map((c) => c.id),
+				['convo-unblocked-elsewhere']
+			);
 		});
 
-		it('does not persist oversized block lists above MAX_CACHED_BLOCKS', () => {
+		it('skips automatic leaves and avoids cache pollution when the active account changes during refresh', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const bobDid = 'did:plc:bob98765432109876543210';
+			const blockedByAliceDid = 'did:plc:blockedbyalice111111111';
+			const refreshGate = deferred<{
+				status: number;
+				contentType: string;
+				headers: [];
+				body: Uint8Array;
+			}>();
+			const leftConversationIds: string[] = [];
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(aliceDid);
+
+			conversations.setItems([
+				{
+					id: 'convo-shared',
+					displayName: 'Shared Group',
+					members: [aliceDid, bobDid, blockedByAliceDid],
+					unreadCount: 0,
+					isGroup: true
+				}
+			]);
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({}),
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							return refreshGate.promise;
+						}
+						throw new Error(`Unexpected call: ${method} ${reqPath}`);
+					},
+					leaveConversation: async (id: string) => {
+						leftConversationIds.push(id);
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			const reconcilePromise = reconcileBlockedConversations();
+			await new Promise((r) => setTimeout(r, 10));
+
+			// Switch active account while Alice's block refresh is still in flight
+			persistBrowserAuth(bobDid, 'petrel-oauth', {
+				handle: 'bob.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(bobDid);
+
+			// Now Alice's in-flight PDS response resolves with a block
+			refreshGate.resolve({
+				status: 200,
+				contentType: 'application/json',
+				headers: [],
+				body: new TextEncoder().encode(
+					JSON.stringify({
+						records: [
+							{
+								uri: `at://${aliceDid}/app.bsky.graph.block/3k1`,
+								value: { subject: blockedByAliceDid }
+							}
+						]
+					})
+				)
+			});
+
+			const leftCount = await reconcilePromise;
+			assert.equal(leftCount, 0);
+			assert.deepEqual(leftConversationIds, []);
+			assert.equal(readCachedBlocks(aliceDid).status, 'miss');
+			assert.equal(readCachedBlocks(bobDid).status, 'miss');
+			assert.deepEqual(
+				get(conversations).items.map((c) => c.id),
+				['convo-shared']
+			);
+		});
+
+		it('skips automatic leaves when live block refresh fails, even if a cached block exists', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const cachedBlockedDid = 'did:plc:cachedblocked11111111111';
+			const leftConversationIds: string[] = [];
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			setBlockCacheActiveDid(aliceDid);
+			writeCachedBlocks(aliceDid, [cachedBlockedDid]);
+
+			conversations.setItems([
+				{
+					id: 'convo-cached-blocked',
+					displayName: 'Cached Blocked Group',
+					members: [aliceDid, cachedBlockedDid],
+					unreadCount: 0,
+					isGroup: true
+				}
+			]);
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({}),
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							return {
+								status: 500,
+								contentType: 'text/plain',
+								headers: [],
+								body: new TextEncoder().encode('Internal Server Error')
+							};
+						}
+						throw new Error(`Unexpected call: ${method} ${reqPath}`);
+					},
+					leaveConversation: async (id: string) => {
+						leftConversationIds.push(id);
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			const leftCount = await reconcileBlockedConversations();
+			assert.equal(leftCount, 0);
+			assert.deepEqual(leftConversationIds, []);
+			assert.deepEqual(
+				get(conversations).items.map((c) => c.id),
+				['convo-cached-blocked']
+			);
+		});
+
+		it('does not cache oversized block lists above MAX_CACHED_BLOCKS', () => {
 			const did = 'did:plc:alice123456789012345678';
 			const oversized = Array.from(
 				{ length: MAX_CACHED_BLOCKS + 1 },
@@ -358,7 +587,7 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 			);
 			writeCachedBlocks(did, oversized);
 			assert.equal(readCachedBlocks(did).status, 'miss');
-			assert.equal(fakeLocalStorage.getItem(`${BLOCK_CACHE_STORAGE_PREFIX}${did}`), null);
+			assert.equal(fakeLocalStorage.length, 0);
 		});
 	});
 
@@ -532,10 +761,12 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 			assert.equal(get(auth).user?.did, aliceDid);
 			assert.equal(get(auth).loading, false);
 
-			// 2. Fresh block cache avoids PDS listRecords during startup reconciliation
+			// 2. Startup reconciliation confirms live blocks once and warms the in-memory cache
 			const leftCount = await reconcileBlockedConversations();
 			assert.equal(leftCount, 0);
-			assert.equal(listRecordsCalls, 0);
+			assert.equal(listRecordsCalls, 1);
+			await listOwnBlocks();
+			assert.equal(listRecordsCalls, 1);
 
 			// 3. Parallel 25-DID profile batching works independently and commits progressively
 			profiles.resolveProfiles(batchDids);

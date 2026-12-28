@@ -2231,6 +2231,7 @@ import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
 import {
 	addBlockedDidToCache,
 	getBlockCacheActiveDid,
+	getBlockCacheSessionGeneration,
 	readCachedBlocks,
 	removeBlockedDidFromCache,
 	writeCachedBlocks
@@ -2242,17 +2243,31 @@ function resolveActiveBlockAccountDid(): string | null {
 	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
 }
 
+function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
+	if (!expectedDid) return false;
+	return (
+		getBlockCacheSessionGeneration() === expectedGen &&
+		resolveActiveBlockAccountDid() === expectedDid
+	);
+}
+
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
-		addBlockedDidToCache(resolveActiveBlockAccountDid(), targetDid);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			addBlockedDidToCache(activeDid, targetDid);
+		}
 		return;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
 		repo: saved.did,
 		collection: 'app.bsky.graph.block',
@@ -2279,17 +2294,23 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
-	addBlockedDidToCache(saved.did, targetDid);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		addBlockedDidToCache(savedBareDid, targetDid);
+	}
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs, serving fresh per-account cached results
- * within the block-cache TTL unless `forceRefresh` is requested.
+ * Returns a unique Set of subject DIDs, serving fresh per-account in-memory
+ * cached results within the block-cache TTL unless `forceRefresh` is requested.
  */
 export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
 	const activeDid = resolveActiveBlockAccountDid();
+	const sessionGen = getBlockCacheSessionGeneration();
 	if (!opts?.forceRefresh && activeDid) {
 		const cached = readCachedBlocks(activeDid);
 		if (cached.status === 'fresh') {
@@ -2301,13 +2322,14 @@ export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
-		if (activeDid) {
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
 			writeCachedBlocks(activeDid, blocked);
 		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
+	const savedBareDid = stripDidFragment(saved.did) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
@@ -2346,7 +2368,12 @@ export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
-	writeCachedBlocks(saved.did, blocked);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		writeCachedBlocks(savedBareDid, blocked);
+	}
 	return blocked;
 }
 
@@ -2358,12 +2385,18 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
-		removeBlockedDidFromCache(resolveActiveBlockAccountDid(), cleanTarget);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			removeBlockedDidFromCache(activeDid, cleanTarget);
+		}
 		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
 	const deleted = await deleteBlockViaPdsExchange(
 		saved.did,
@@ -2373,7 +2406,12 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 				mode: 'auth'
 			})
 	);
-	removeBlockedDidFromCache(saved.did, cleanTarget);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		removeBlockedDidFromCache(savedBareDid, cleanTarget);
+	}
 	return deleted;
 }
 
