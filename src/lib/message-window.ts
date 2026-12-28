@@ -241,8 +241,40 @@ export function reconcileCommittedSend(
 	return result;
 }
 
+function extractRetainedPrefix(current: Message[], storedRows: Message[]): Message[] {
+	if (storedRows.length < MAX_MESSAGE_WINDOW_LIMIT || current.length === 0) {
+		return [];
+	}
+	let oldestFetchedSeq = Infinity;
+	const storedIds = new Set<string>();
+	for (let i = 0; i < storedRows.length; i += 1) {
+		const row = storedRows[i];
+		storedIds.add(row.id);
+		const seq = row.sequenceNumber;
+		if (seq && seq > 0 && seq < oldestFetchedSeq) {
+			oldestFetchedSeq = seq;
+		}
+	}
+	if (!Number.isFinite(oldestFetchedSeq)) {
+		return [];
+	}
+	const prefix: Message[] = [];
+	for (let i = 0; i < current.length; i += 1) {
+		const row = current[i];
+		if (row.id.startsWith('temp-') || storedIds.has(row.id)) continue;
+		const seq = row.sequenceNumber;
+		if (seq && seq > 0 && seq < oldestFetchedSeq) {
+			prefix.push(row);
+		}
+	}
+	return prefix;
+}
+
 export function reconcileMessages(current: Message[], storedRows: Message[]): Message[] {
-	const stored = foldReactionRows(storedRows);
+	const retainedPrefix = extractRetainedPrefix(current, storedRows);
+	const mergedStoredRows =
+		retainedPrefix.length > 0 ? [...retainedPrefix, ...storedRows] : storedRows;
+	const stored = foldReactionRows(mergedStoredRows);
 	const previous = new Map<string, Message>();
 	for (let i = 0; i < current.length; i += 1) {
 		previous.set(current[i].id, current[i]);

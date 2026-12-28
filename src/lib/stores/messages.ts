@@ -194,11 +194,19 @@ function createMessagesStore() {
 				if (source === 'server') {
 					lastSyncedAtByRoom.set(conversationId, Date.now());
 				}
-				const hasMore = page.length >= DEFAULT_PAGE_SIZE;
+				const existingHasMore = get(store).hasMoreByConversation.get(conversationId);
+				const hasMore =
+					source === 'open'
+						? previous.length === 0 || existingHasMore === undefined
+							? page.length >= DEFAULT_PAGE_SIZE
+							: stored.length < DEFAULT_PAGE_SIZE
+								? false
+								: existingHasMore
+						: undefined;
 				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, stored), {
 					loading: false,
 					error: null,
-					hasMore: source === 'open' ? hasMore : undefined
+					hasMore
 				});
 			} catch (error) {
 				if (latest.get(conversationId) !== request) return;

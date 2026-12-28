@@ -142,8 +142,17 @@ function createConversationsStore() {
 			});
 			return match?.id ?? null;
 		},
-		async load(options: { forceSync?: boolean; backgroundSync?: boolean } = {}) {
-			const { forceSync = false, backgroundSync = true } = options;
+		async load(
+			options: boolean | { forceSync?: boolean; backgroundSync?: boolean; sync?: boolean } = {}
+		) {
+			const forceSync =
+				typeof options === 'boolean' ? options : (options.forceSync ?? options.sync === true);
+			const backgroundSync =
+				typeof options === 'boolean'
+					? false
+					: options.sync === false
+						? false
+						: (options.backgroundSync ?? true);
 			const revision = ++loadRevision;
 			const bgRevision = ++backgroundSyncRevision;
 			update((s) => ({ ...s, loading: true, error: null }));

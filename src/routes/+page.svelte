@@ -548,11 +548,7 @@
 		}
 
 		listenForEvent<Message>('mls-incoming-message', (payload) => {
-			const selectedId = get(conversations).selectedId;
-			const isSelected = selectedId === payload.conversationId;
-			if (isSelected || get(messages).byConversation.has(payload.conversationId)) {
-				void messages.refreshLocal(payload.conversationId);
-			}
+			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
 			conversations.applyMessageActivity(payload.conversationId, {
@@ -594,12 +590,7 @@
 			} else if (typeof event === 'object' && event !== null) {
 				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					const updatedId = event.MessagesUpdated.conversation_id;
-					if (updatedId === get(conversations).selectedId) {
-						void messages.refreshLocal(updatedId);
-					} else if (get(messages).byConversation.has(updatedId)) {
-						messages.markRoomDirty(updatedId);
-					}
+					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
 				}
 				if (
 					event.UnrecognizedOwnDeviceDetected ||

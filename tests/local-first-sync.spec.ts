@@ -10,7 +10,8 @@ import type { Conversation, Message, PreparedImageUpload } from '../src/lib/taur
 import {
 	computeMessageWindowLimit,
 	MAX_MESSAGE_WINDOW_LIMIT,
-	readMessageWindow
+	readMessageWindow,
+	reconcileMessages
 } from '../src/lib/message-window.ts';
 import { conversations } from '../src/lib/stores/conversations.ts';
 import { messages } from '../src/lib/stores/messages.ts';
@@ -113,6 +114,29 @@ describe('Local-first store orchestration and incremental window sync', () => {
 		assert.deepEqual(
 			get(conversations).items.map((c) => c.id),
 			['c3']
+		);
+
+		// Boolean sync argument compatibility with #117 (e.g. conversations.load(false) local-only).
+		syncCalls.length = 0;
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				listConversations: async (sync = true) => {
+					syncCalls.push(sync);
+					return [makeConvo('c4', 'Local Only Room', 'no bg sync')];
+				},
+				listDirectRequests: async () => []
+			} as never
+		}));
+		await conversations.load(false);
+		await new Promise((r) => setImmediate(r));
+		assert.deepEqual(
+			syncCalls,
+			[false],
+			'conversations.load(false) must perform local-only read without background sync'
+		);
+		assert.deepEqual(
+			get(conversations).items.map((c) => c.id),
+			['c4']
 		);
 	});
 
@@ -221,6 +245,106 @@ describe('Local-first store orchestration and incremental window sync', () => {
 			'window already at MAX_MESSAGE_WINDOW_LIMIT must not call readOlder'
 		);
 		assert.equal(capped.length, MAX_MESSAGE_WINDOW_LIMIT);
+	});
+
+	it('retains loaded prefix outside the 500-row fetched range and preserves scroll anchor and pagination state (600 -> 602 regression)', async (t) => {
+		const initial600 = Array.from({ length: 600 }, (_, i) => makeMsg(i + 1, 'scrollback-room'));
+		const storage = [
+			...initial600,
+			makeMsg(601, 'scrollback-room'),
+			makeMsg(602, 'scrollback-room')
+		];
+
+		// 1. Direct helper flow: computeMessageWindowLimit -> readMessageWindow -> reconcileMessages
+		const limit = computeMessageWindowLimit(initial600);
+		assert.equal(limit, MAX_MESSAGE_WINDOW_LIMIT);
+
+		let olderCalls = 0;
+		const firstPage = storage.slice(-limit);
+		const stored = await readMessageWindow(initial600, firstPage, async () => {
+			olderCalls += 1;
+			return [];
+		});
+		assert.equal(olderCalls, 0, 'worker read must stay bounded at MAX_MESSAGE_WINDOW_LIMIT');
+		assert.equal(stored.length, MAX_MESSAGE_WINDOW_LIMIT);
+		assert.equal(stored[0].sequenceNumber, 103);
+
+		const reconciled = reconcileMessages(initial600, stored);
+		assert.equal(reconciled.length, 602, 'must retain all 602 rows instead of dropping 1..102');
+		assert.equal(reconciled[0].sequenceNumber, 1);
+		assert.equal(reconciled[101].sequenceNumber, 102);
+		assert.equal(reconciled[102].sequenceNumber, 103);
+		assert.equal(reconciled[601].sequenceNumber, 602);
+		// Scroll anchor stability: object identity is preserved for the retained prefix (1..102).
+		for (let i = 0; i < 102; i += 1) {
+			assert.strictEqual(reconciled[i], initial600[i]);
+		}
+
+		// Rows deleted *inside* the fetched range are still removed while the older prefix is retained.
+		const storageWithDeletion = storage.filter((m) => m.sequenceNumber !== 150);
+		const storedWithDeletion = storageWithDeletion.slice(-MAX_MESSAGE_WINDOW_LIMIT);
+		const reconciledAfterDelete = reconcileMessages(initial600, storedWithDeletion);
+		assert.equal(reconciledAfterDelete[0].sequenceNumber, 1);
+		assert.equal(
+			reconciledAfterDelete.some((m) => m.sequenceNumber === 150),
+			false,
+			'deleted row inside the fetched window must not be resurrected'
+		);
+
+		// 2. Full store flow: refreshLocal + load + loadOlder preserve prefix and pagination state.
+		const rpcCalls: Array<{ before?: string; limit?: number }> = [];
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				getMessages: async (_cid: string, before?: string, _markRead?: boolean, reqLimit = 50) => {
+					rpcCalls.push({ before, limit: reqLimit });
+					const beforeSeq = before ? Number(before) : Infinity;
+					return storage.filter((m) => m.sequenceNumber! < beforeSeq).slice(-reqLimit);
+				}
+			} as never
+		}));
+		t.after(() => {
+			messages.reset();
+			__setWorkerFactoryForTests(null);
+		});
+
+		messages.setAccount('did:plc:scrollbackuser');
+		// Case A: hasMore = false (user already paginated all the way to seq 1).
+		messages.setConversationMessages('scrollback-room', initial600, false);
+		await messages.refreshLocal('scrollback-room');
+		assert.equal(rpcCalls.length, 1);
+		assert.equal(rpcCalls[0].limit, MAX_MESSAGE_WINDOW_LIMIT);
+		const afterRefresh = get(messages).byConversation.get('scrollback-room') ?? [];
+		assert.equal(afterRefresh.length, 602);
+		assert.equal(afterRefresh[0].sequenceNumber, 1);
+		assert.equal(afterRefresh[601].sequenceNumber, 602);
+		assert.strictEqual(afterRefresh[0], initial600[0]);
+		assert.equal(
+			get(messages).hasMoreByConversation.get('scrollback-room'),
+			false,
+			'refreshLocal must preserve hasMore=false pagination state'
+		);
+
+		// Re-opening the room (messages.load) must also retain prefix and preserve hasMore=false.
+		await messages.load('scrollback-room');
+		assert.equal(get(messages).byConversation.get('scrollback-room')?.length, 602);
+		assert.equal(
+			get(messages).hasMoreByConversation.get('scrollback-room'),
+			false,
+			'messages.load must preserve hasMore=false when prefix is retained'
+		);
+
+		// Case B: hasMore = true (older history still exists before the loaded prefix).
+		messages.setConversationMessages('scrollback-room', initial600, true);
+		await messages.refreshLocal('scrollback-room');
+		assert.equal(get(messages).byConversation.get('scrollback-room')?.length, 602);
+		assert.equal(get(messages).byConversation.get('scrollback-room')?.[0].sequenceNumber, 1);
+		assert.equal(get(messages).hasMoreByConversation.get('scrollback-room'), true);
+
+		// loadOlder must paginate from before seq 1 (the retained prefix head), not seq 103.
+		rpcCalls.length = 0;
+		await messages.loadOlder('scrollback-room');
+		assert.equal(rpcCalls.length, 1);
+		assert.equal(rpcCalls[0].before, '1');
 	});
 
 	it('reconciles text, image, and voice sends in place without uncoalesced local refresh and preserves image localUrl', async (t) => {
