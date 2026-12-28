@@ -2,7 +2,9 @@
 	import { onDestroy } from 'svelte';
 	import { searchUsers, checkOptInStatus, type SearchResult } from '#lib/wasm.ts';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import { announceStatus, cancelStatusAnnouncement } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 	import FollowsOnChat from './FollowsOnChat.svelte';
 
@@ -13,7 +15,9 @@
 		ariaLabel = undefined,
 		placeholder = 'Search by Bluesky name or handle...',
 		excludeDids = [],
-		followsDid = null
+		followsDid = null,
+		invalid = false,
+		describedBy = undefined
 	}: {
 		selected: SearchResult[];
 		mode?: 'single' | 'multiple';
@@ -23,6 +27,8 @@
 		excludeDids?: string[];
 		/** When set, an empty search box lists the followed people who are on Catbird Chat. */
 		followsDid?: string | null;
+		invalid?: boolean;
+		describedBy?: string;
 	} = $props();
 
 	let query = $state('');
@@ -41,6 +47,33 @@
 	const visibleResults = $derived(
 		results.filter((user) => !excludeSet.has(stripDidFragment(user.did) || user.did))
 	);
+	const searchErrorId = $derived(`${inputId}-error`);
+	const statusKey = $derived(`user-search:${inputId}`);
+	const isInvalid = $derived(invalid || Boolean(searchError));
+	const resolvedDescribedBy = $derived(
+		[describedBy, searchError ? searchErrorId : undefined].filter(Boolean).join(' ') || undefined
+	);
+	const liveStatusMessage = $derived.by(() => {
+		if (searching) return 'Searching accounts...';
+		if (searchError) return '';
+		if (searched && lastSearchedQuery) {
+			if (visibleResults.length === 0) {
+				return `No Bluesky accounts found for "${lastSearchedQuery}".`;
+			}
+			return `${visibleResults.length} Bluesky account${visibleResults.length === 1 ? '' : 's'} found for "${lastSearchedQuery}".`;
+		}
+		return '';
+	});
+
+	$effect(() => {
+		const key = statusKey;
+		const message = liveStatusMessage;
+		if (!message) {
+			cancelStatusAnnouncement(key);
+			return;
+		}
+		announceStatus(key, message, { delayMs: searching ? 200 : 150 });
+	});
 
 	function optInKey(did: string): string {
 		return stripDidFragment(did) || did;
@@ -160,6 +193,7 @@
 			clearTimeout(debounceTimer);
 			debounceTimer = null;
 		}
+		cancelStatusAnnouncement(statusKey);
 		searchSeq += 1;
 	});
 </script>
@@ -199,6 +233,8 @@
 			type="search"
 			class="search-input"
 			aria-label={ariaLabel}
+			aria-invalid={isInvalid ? 'true' : 'false'}
+			aria-describedby={resolvedDescribedBy}
 			{placeholder}
 			bind:value={query}
 			oninput={handleInput}
@@ -229,7 +265,7 @@
 			<span>Searching accounts...</span>
 		</div>
 	{:else if searchError}
-		<p class="search-error" role="alert">{searchError}</p>
+		<FieldError id={searchErrorId} message={searchError} class="search-error" />
 	{:else if visibleResults.length > 0}
 		<ul role="list" class="search-results" aria-label="Account search results">
 			{#each visibleResults as user (user.did)}
@@ -276,6 +312,10 @@
 	{:else if searched && lastSearchedQuery}
 		<p class="search-empty">No Bluesky accounts found for "{lastSearchedQuery}".</p>
 	{/if}
+
+	<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+		{liveStatusMessage}
+	</div>
 </div>
 
 <style>
@@ -412,7 +452,7 @@
 		border-width: 2px;
 	}
 
-	.search-error {
+	.user-search :global(.search-error) {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
 		padding-block: var(--space-1);

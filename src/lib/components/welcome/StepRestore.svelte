@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import FieldError from '#lib/components/FieldError.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PairingPanel from './PairingPanel.svelte';
 	import {
@@ -195,6 +196,11 @@
 					id="welcome-recovery-code"
 					class="wl-input"
 					bind:value={code}
+					oninput={() => {
+						if (error) error = '';
+					}}
+					aria-invalid={error ? 'true' : 'false'}
+					aria-describedby={error ? 'welcome-recovery-code-error' : undefined}
 					autocomplete="off"
 					autocapitalize="characters"
 					spellcheck="false"
@@ -258,10 +264,13 @@
 	{/if}
 
 	<div role="status" aria-live="polite">
-		{#if error && mode !== 'pair'}
-			<p class="wl-error" role="alert">
-				<Icon name="alert-triangle" size={16} /> <span>{error}</span>
-			</p>
+		{#if mode !== 'pair'}
+			<FieldError
+				id="welcome-recovery-code-error"
+				message={error || null}
+				class="wl-error"
+				showIcon={true}
+			/>
 		{/if}
 	</div>
 </div>

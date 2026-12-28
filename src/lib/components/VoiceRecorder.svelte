@@ -46,6 +46,7 @@
 	let selectedMimeType = '';
 	let cancelled = false;
 	let stopping = false;
+	let reachedMaxDuration = false;
 
 	function pickSupportedMimeType(): string | undefined {
 		if (typeof MediaRecorder === 'undefined') return undefined;
@@ -140,6 +141,7 @@
 		errorMessage = null;
 		cancelled = false;
 		stopping = false;
+		reachedMaxDuration = false;
 
 		if (
 			typeof navigator === 'undefined' ||
@@ -221,11 +223,13 @@
 			startTime = Date.now();
 			durationMs = 0;
 			isRecording = true;
+			announce('Voice recording started');
 
 			timer = setInterval(() => {
 				const elapsed = Date.now() - startTime;
 				if (maxDurationMs > 0 && elapsed >= maxDurationMs) {
 					durationMs = maxDurationMs;
+					reachedMaxDuration = true;
 					announce('Maximum voice message duration reached. Ready to review.');
 					stopRecording();
 					return;
@@ -248,6 +252,9 @@
 	export function stopRecording(): void {
 		if (stopping) return;
 		stopping = true;
+		if (!reachedMaxDuration && isRecording) {
+			announce('Voice recording stopped');
+		}
 		if (timer !== null) {
 			clearInterval(timer);
 			timer = null;
@@ -277,6 +284,7 @@
 		sampledLevels = [];
 		releaseMediaResources();
 		if (!silent) {
+			announce('Voice recording cancelled');
 			onCancel?.();
 		}
 	}
@@ -314,7 +322,7 @@
 			<Icon name="x" size={16} />
 		</button>
 
-		<div class="recording-status" role="status" aria-live="off">
+		<div class="recording-status">
 			<span class="recording-dot" aria-hidden="true"></span>
 			<span class="recording-label">Recording</span>
 			<span class="duration tabular-nums" class:near-limit={nearLimit}>

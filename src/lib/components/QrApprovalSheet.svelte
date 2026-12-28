@@ -16,6 +16,7 @@
 		type QrRendezvousConfirmView,
 		type QrRendezvousScannedView
 	} from '#lib/wasm.ts';
+	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -103,10 +104,17 @@
 				autocomplete="off"
 				placeholder="00"
 				bind:value={enteredCode}
+				oninput={() => {
+					if (error) error = null;
+				}}
+				aria-invalid={error ? 'true' : 'false'}
+				aria-describedby={['qr-check-code-hint', error ? 'qr-check-code-error' : undefined]
+					.filter(Boolean)
+					.join(' ')}
 				disabled={busy}
 				data-testid="qr-check-code-input"
 			/>
-			<p class="approval-hint">
+			<p id="qr-check-code-hint" class="approval-hint">
 				Read this 2-digit code directly from the new device screen. Never enter a code someone sent
 				you remotely.
 			</p>
@@ -119,9 +127,7 @@
 			</span>
 		</label>
 
-		{#if error}
-			<p class="approval-error" role="alert">{error}</p>
-		{/if}
+		<FieldError id="qr-check-code-error" message={error} class="approval-error" />
 
 		<div class="approval-actions">
 			<button
@@ -229,7 +235,7 @@
 		cursor: pointer;
 	}
 
-	.approval-error {
+	.approval-form :global(.approval-error) {
 		margin: 0;
 		font-size: var(--text-xs);
 		color: var(--danger-text);

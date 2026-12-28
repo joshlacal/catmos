@@ -47,3 +47,81 @@ export function formatDeviceTimestamp(iso: string | null): string {
 	if (Number.isNaN(parsed.getTime())) return iso;
 	return parsed.toLocaleString();
 }
+
+export interface BackupFieldValidationResult<TField extends string = string> {
+	valid: boolean;
+	errors: Partial<Record<TField, string>>;
+	firstInvalidField: TField | null;
+	announcement: string | null;
+}
+
+export function validateRecoveryCodeInput(
+	value: string
+): BackupFieldValidationResult<'restoreCode'> {
+	if (!value.trim()) {
+		const message = 'Enter your recovery code to restore your backup.';
+		return {
+			valid: false,
+			errors: { restoreCode: message },
+			firstInvalidField: 'restoreCode',
+			announcement: message
+		};
+	}
+	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
+}
+
+export function validateReindexConversationId(
+	value: string
+): BackupFieldValidationResult<'conversationId'> {
+	if (!value.trim()) {
+		const message = 'Enter a conversation ID to continue.';
+		return {
+			valid: false,
+			errors: { conversationId: message },
+			firstInvalidField: 'conversationId',
+			announcement: message
+		};
+	}
+	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
+}
+
+export function validateOtcCompletionInput(value: string): BackupFieldValidationResult<'otcCode'> {
+	if (!value.trim()) {
+		const message = 'Enter the 6-digit code to finish linking this device.';
+		return {
+			valid: false,
+			errors: { otcCode: message },
+			firstInvalidField: 'otcCode',
+			announcement: message
+		};
+	}
+	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
+}
+
+export function validateLiveOtcResponseInput(
+	sessionId: string,
+	code: string
+): BackupFieldValidationResult<'sessionId' | 'code'> {
+	const errors: Partial<Record<'sessionId' | 'code', string>> = {};
+	let firstInvalidField: 'sessionId' | 'code' | null = null;
+
+	if (!sessionId.trim()) {
+		errors.sessionId = 'Enter the session ID from the new device.';
+		firstInvalidField = 'sessionId';
+	}
+	if (!code.trim()) {
+		errors.code = 'Enter the 6-digit approval code.';
+		if (!firstInvalidField) firstInvalidField = 'code';
+	}
+
+	if (firstInvalidField) {
+		const announcement = Object.values(errors).join(' ');
+		return {
+			valid: false,
+			errors,
+			firstInvalidField,
+			announcement
+		};
+	}
+	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
+}

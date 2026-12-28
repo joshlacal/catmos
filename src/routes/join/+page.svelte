@@ -2,6 +2,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
+	import FieldError from '#lib/components/FieldError.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import WelcomeShell from '#lib/components/welcome/WelcomeShell.svelte';
 	import BlockedCard from '#lib/components/welcome/BlockedCard.svelte';
@@ -557,7 +558,7 @@
 						oninput={() => {
 							enteredInviteError = null;
 						}}
-						aria-invalid={Boolean(enteredInviteError)}
+						aria-invalid={enteredInviteError ? 'true' : 'false'}
 						aria-describedby={enteredInviteError
 							? 'group-invite-hint group-invite-error'
 							: 'group-invite-hint'}
@@ -565,9 +566,7 @@
 					<p class="wl-note" id="group-invite-hint">
 						Paste a link starting with https://catbird.blue/join#
 					</p>
-					{#if enteredInviteError}
-						<p class="wl-error" id="group-invite-error" role="alert">{enteredInviteError}</p>
-					{/if}
+					<FieldError id="group-invite-error" message={enteredInviteError} class="wl-error" />
 				</div>
 				<div class="wl-actions">
 					<button type="submit" class="catmos-btn-primary">Continue</button>
@@ -740,23 +739,23 @@
 										loginValidationError = null;
 										if ($auth.error) auth.clearError();
 									}}
-									aria-invalid={loginValidationError ? 'true' : 'false'}
+									aria-invalid={loginValidationError || $auth.error ? 'true' : 'false'}
 									aria-describedby={loginValidationError ? 'join-login-handle-error' : undefined}
 								/>
-								{#if loginValidationError}
-									<p id="join-login-handle-error" class="wl-error" role="alert">
-										<Icon name="alert-triangle" size={16} />
-										<span>{loginValidationError}</span>
-									</p>
-								{/if}
+								<FieldError
+									id="join-login-handle-error"
+									message={loginValidationError}
+									class="wl-error"
+									showIcon={true}
+								/>
 							</div>
 
-							{#if $auth.error}
-								<p class="wl-error" role="alert">
-									<Icon name="shield-alert" size={16} />
-									<span>{$auth.error}</span>
-								</p>
-							{/if}
+							<FieldError
+								id="join-login-auth-error"
+								message={$auth.error}
+								class="wl-error"
+								showIcon={true}
+							/>
 
 							<div class="wl-actions">
 								<button

@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import FormField from '#lib/components/FormField.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import StatusBannerRegion, {
+		type StatusBannerItem
+	} from '#lib/components/StatusBannerRegion.svelte';
+	import { announce } from '#lib/utils/announcer.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { chatEnrollment } from '#lib/stores/enrollment.ts';
@@ -59,7 +64,11 @@
 	} from '#lib/labyrinth-ui.ts';
 	import BackupStatusSection from './BackupStatusSection.svelte';
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
-	import { deriveBackupEnrollmentFlags } from './backup-settings-helpers.ts';
+	import {
+		deriveBackupEnrollmentFlags,
+		validateRecoveryCodeInput,
+		validateReindexConversationId
+	} from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -79,10 +88,14 @@
 		displayedCode?.did === activeDid ? displayedCode.code : null
 	);
 	let restoreCodeInput = $state('');
+	let restoreCodeError = $state<string | null>(null);
+	let restoreCodeInputEl = $state<HTMLInputElement | null>(null);
 	let hasMatchingRpPasskey = $state(true);
 	let witnessEndpointInput = $state(getConfiguredWitnessEndpoint() ?? '');
 	let witnessReport = $state<WitnessCrossCheckReportView | null>(null);
 	let reindexConversationId = $state('');
+	let reindexConversationError = $state<string | null>(null);
+	let reindexConvoInputEl = $state<HTMLInputElement | null>(null);
 	let devicePendingApproval = $state(false);
 	let canRegisterPasskeyPrf = $state(false);
 	let passkeyReason = $state<string | null>(null);
@@ -107,6 +120,25 @@
 	const flags = $derived(
 		deriveBackupEnrollmentFlags($chatEnrollment, status, devicePendingApproval, currentDeviceEntry)
 	);
+	const bannerItems = $derived.by<StatusBannerItem[]>(() => {
+		const items: StatusBannerItem[] = [];
+		if (busy && busyLabel) {
+			items.push({ id: 'busy', tone: 'info', message: busyLabel });
+		}
+		if ($chatEnrollment.state === 'enrolling') {
+			items.push({ id: 'enrolling', tone: 'info', message: 'Setting up encryption…' });
+		}
+		if (devicePendingApproval || currentDeviceEntry?.status === 'pending_approval') {
+			items.push({ id: 'pending-approval', tone: 'warn', message: DEVICE_AWAITING_APPROVAL_COPY });
+		}
+		if (statusBanner) {
+			items.push({ id: 'status', tone: 'ok', message: statusBanner });
+		}
+		if (errorBanner) {
+			items.push({ id: 'error', tone: 'err', message: errorBanner });
+		}
+		return items;
+	});
 
 	function requireAuthenticatedDid(): string {
 		if (!activeDid) {
@@ -246,7 +278,9 @@
 			accountSession += 1;
 			displayedCode = null;
 			restoreCodeInput = '';
+			restoreCodeError = null;
 			reindexConversationId = '';
+			reindexConversationError = null;
 			currentDeviceId = null;
 			devicePendingApproval = false;
 			pdsSupportsSpaces = false;
@@ -367,7 +401,16 @@
 
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
 		event.preventDefault();
-		if (!restoreCodeInput.trim()) return;
+		const validation = validateRecoveryCodeInput(restoreCodeInput);
+		if (!validation.valid) {
+			restoreCodeError = validation.errors.restoreCode ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			restoreCodeInputEl?.focus();
+			return;
+		}
+		restoreCodeError = null;
 		const session = accountSession;
 		busy = true;
 		busyLabel = 'Restoring your history from your recovery code. This can take a few seconds…';
@@ -529,7 +572,16 @@
 	}
 
 	async function handleRestoreConversationFromArchive() {
-		if (!reindexConversationId.trim()) return;
+		const validation = validateReindexConversationId(reindexConversationId);
+		if (!validation.valid) {
+			reindexConversationError = validation.errors.conversationId ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			reindexConvoInputEl?.focus();
+			return;
+		}
+		reindexConversationError = null;
 		busy = true;
 		errorBanner = null;
 		try {
@@ -549,7 +601,16 @@
 
 	async function handleVerifyAndReindexHistory(event: SubmitEvent) {
 		event.preventDefault();
-		if (!reindexConversationId.trim()) return;
+		const validation = validateReindexConversationId(reindexConversationId);
+		if (!validation.valid) {
+			reindexConversationError = validation.errors.conversationId ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			reindexConvoInputEl?.focus();
+			return;
+		}
+		reindexConversationError = null;
 		busy = true;
 		errorBanner = null;
 		try {
@@ -569,25 +630,7 @@
 </script>
 
 <div class="panel-stack">
-	{#if (busy && busyLabel) || $chatEnrollment.state === 'enrolling' || devicePendingApproval || currentDeviceEntry?.status === 'pending_approval' || statusBanner || errorBanner}
-		<div class="banner-stack">
-			{#if busy && busyLabel}
-				<p class="banner info" role="status">{busyLabel}</p>
-			{/if}
-			{#if $chatEnrollment.state === 'enrolling'}
-				<p class="banner info" role="status">Setting up encryption…</p>
-			{/if}
-			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
-				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
-			{/if}
-			{#if statusBanner}
-				<p class="banner ok" role="status">{statusBanner}</p>
-			{/if}
-			{#if errorBanner}
-				<p class="banner err" role="alert">{errorBanner}</p>
-			{/if}
-		</div>
-	{/if}
+	<StatusBannerRegion items={bannerItems} />
 
 	<BackupStatusSection
 		{probingPds}
@@ -620,6 +663,11 @@
 		{generatedRecoveryCode}
 		{userHandle}
 		bind:restoreCodeInput
+		{restoreCodeError}
+		bind:restoreCodeInputEl
+		onClearRestoreCodeError={() => {
+			restoreCodeError = null;
+		}}
 		onRegisterPasskey={handleRegisterPasskeyPrf}
 		onGenerateRecoveryCode={handleGenerateRecoveryCode}
 		onDismissRecoveryCode={() => {
@@ -689,30 +737,44 @@
 					</p>
 				{/if}
 			</form>
-			<form class="inline-form form-divider" onsubmit={handleVerifyAndReindexHistory}>
-				<label for="reindex-convo-input">Conversation ID</label>
-				<div class="input-row">
-					<input
-						id="reindex-convo-input"
-						type="text"
-						autocomplete="off"
-						spellcheck="false"
-						placeholder="00000000-0000-4000-8000-000000000000"
-						bind:value={reindexConversationId}
-						disabled={!optedIn || busy}
-					/>
-					<button
-						type="button"
-						class="catmos-btn-primary"
-						disabled={!optedIn || busy || !reindexConversationId.trim()}
-						onclick={handleRestoreConversationFromArchive}
-					>
-						Restore from archive
-					</button>
-					<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
-						Verify and re-index
-					</button>
-				</div>
+			<form class="inline-form form-divider" onsubmit={handleVerifyAndReindexHistory} novalidate>
+				<FormField
+					id="reindex-convo-input"
+					label="Conversation ID"
+					labelClass="inline-form-label"
+					error={reindexConversationError}
+				>
+					{#snippet children(field)}
+						<div class="input-row">
+							<input
+								bind:this={reindexConvoInputEl}
+								id={field.id}
+								type="text"
+								autocomplete="off"
+								spellcheck="false"
+								placeholder="00000000-0000-4000-8000-000000000000"
+								bind:value={reindexConversationId}
+								oninput={() => {
+									reindexConversationError = null;
+								}}
+								aria-invalid={field.ariaInvalid}
+								aria-describedby={field.describedBy}
+								disabled={!optedIn || busy}
+							/>
+							<button
+								type="button"
+								class="catmos-btn-primary"
+								disabled={!optedIn || busy}
+								onclick={handleRestoreConversationFromArchive}
+							>
+								Restore from archive
+							</button>
+							<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+								Verify and re-index
+							</button>
+						</div>
+					{/snippet}
+				</FormField>
 			</form>
 		</div>
 	</details>
@@ -723,45 +785,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
-	}
-
-	.banner-stack {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
-	}
-
-	.banner {
-		padding: var(--space-3) var(--space-4);
-		border-radius: var(--radius-md);
-		font-size: var(--text-sm);
-		line-height: 1.45;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-	}
-
-	.banner.info {
-		background: var(--bg-selected);
-		border: 1px solid color-mix(in oklab, var(--accent-fill) 32%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.ok {
-		background: color-mix(in oklab, var(--shield) 12%, var(--bg-surface));
-		border: 1px solid color-mix(in oklab, var(--shield) 35%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.warn {
-		background: var(--warning-bg);
-		border: 1px solid color-mix(in oklab, var(--warning-border) 40%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.err {
-		background: var(--danger-bg);
-		border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
-		color: var(--danger-text);
 	}
 
 	.settings-card {
@@ -850,7 +873,8 @@
 		border-block-start: 1px solid var(--border);
 	}
 
-	.inline-form label {
+	.inline-form label,
+	.inline-form :global(.inline-form-label) {
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-primary);
