@@ -173,7 +173,8 @@ test.describe('Interactive chat workspace flows', () => {
 				hasText: 'History synced and backup queue flushed.'
 			})
 		).toBeVisible();
-		await expect(settingsDialog.getByRole('alert')).toHaveCount(0);
+		// StatusBannerRegion keeps an empty role="alert" live container persistently mounted.
+		await expect(settingsDialog.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);
