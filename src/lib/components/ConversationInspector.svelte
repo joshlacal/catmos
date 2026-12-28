@@ -13,12 +13,12 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
-		getRuntimeCapabilities,
 		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
 		reportSpam,
 		resetGroup,
+		runtimeCapabilities,
 		updateGroupMetadata,
 		type Conversation,
 		type GroupMember,
@@ -226,7 +226,7 @@
 	}
 
 	// Reactive derived values from stores
-	const capabilities = $derived(getRuntimeCapabilities());
+	const capabilities = $derived($runtimeCapabilities);
 	const myDid = $derived(stripDidFragment($auth.user?.did));
 
 	const otherDmDid = $derived.by(() => {
@@ -747,6 +747,9 @@
 		try {
 			const targetDid = did ? stripDidFragment(did) || did : undefined;
 			if (kind === 'promote' && targetDid) {
+				if (!capabilities.roleManagement) {
+					throw new Error('Role management is not available in this browser build yet.');
+				}
 				const target = members.find((m) => isSameAccountDid(m.did, targetDid));
 				if (!target || !canPromoteMember(members, target, myDid)) {
 					throw new Error('PendingParticipantRoleChangeForbidden');
@@ -756,6 +759,9 @@
 				await loadMembers(targetConvoId);
 				showToast({ message: `${name} is now an admin.`, tone: 'success' });
 			} else if (kind === 'demote' && targetDid) {
+				if (!capabilities.roleManagement) {
+					throw new Error('Role management is not available in this browser build yet.');
+				}
 				const target = members.find((m) => isSameAccountDid(m.did, targetDid));
 				const check = target
 					? canDemoteMember(members, target, myDid)
@@ -1654,6 +1660,8 @@
 				type="button"
 				class={confirmCopy.danger ? 'catmos-btn-danger' : 'catmos-btn-primary'}
 				disabled={confirmBusy ||
+					((pendingConfirm?.kind === 'promote' || pendingConfirm?.kind === 'demote') &&
+						!capabilities.roleManagement) ||
 					(pendingConfirm?.kind === 'leave' &&
 						leaveHandoffState.needsHandoff &&
 						!handoffPromotedDid &&

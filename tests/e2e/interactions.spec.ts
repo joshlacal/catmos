@@ -177,6 +177,124 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);
 	});
+
+	test('reacts when roleManagement capability switches from true to false while ConversationInspector stays mounted', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inspector');
+
+		const inspector = page.locator('aside.inspector');
+		await expect(inspector).toBeVisible();
+
+		// Switch to Design Review (current user is sole active admin) while keeping the inspector mounted.
+		await page
+			.getByRole('button', { name: /Design Review/i })
+			.first()
+			.click();
+		await expect(page.locator('.chat-header .chat-title')).toHaveText('Design Review');
+		await expect(inspector).toBeVisible();
+
+		// Open Leave group dialog as sole admin with roleManagement initially supported.
+		await inspector.getByRole('button', { name: 'Leave group' }).click();
+
+		const confirmDialog = page.locator('dialog[open][aria-labelledby="inspector-confirm-title"]');
+		await expect(confirmDialog).toBeVisible();
+		await expect(confirmDialog).toContainText('Choose a new admin before leaving');
+
+		const successorSelect = confirmDialog.getByTestId('leave-successor-select');
+		await expect(successorSelect).toBeVisible();
+		await successorSelect.selectOption({ index: 1 });
+
+		const promoteAndLeaveBtn = confirmDialog.getByRole('button', { name: 'Promote and leave' });
+		await expect(promoteAndLeaveBtn).toBeEnabled();
+
+		// Cancel without changing membership.
+		await confirmDialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(confirmDialog).toHaveCount(0);
+
+		// Replace the demo worker with roleManagementSupported: false and reopen it via getMessages
+		// while ConversationInspector remains mounted.
+		const capsAfterReplace = await page.evaluate(async () => {
+			const load = (path: string) => import(/* @vite-ignore */ `/src/lib/${path}`);
+			const wasm = (await load('wasm.ts')) as typeof import('../../src/lib/wasm.ts');
+			const fixtures = (await load(
+				'dev/fixtures.ts'
+			)) as typeof import('../../src/lib/dev/fixtures.ts');
+			const dataset = fixtures.createDemoDataset();
+			const createUnsupported = () => {
+				const created = fixtures.createDemoWorkerFactory(dataset)();
+				const origOpen = created.worker.openUnifiedClient;
+				Object.assign(created.worker, {
+					openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
+						...(await origOpen(...args)),
+						roleManagementSupported: false
+					})
+				});
+				return created;
+			};
+			wasm.__setWorkerFactoryForTests(createUnsupported);
+			await wasm.getMessages('convo-design');
+			return wasm.getRuntimeCapabilities();
+		});
+		expect(capsAfterReplace.roleManagement).toBe(false);
+
+		// Inspector is still mounted; reopen Leave group and verify unsupported-build state.
+		await expect(inspector).toBeVisible();
+		await inspector.getByRole('button', { name: 'Leave group' }).click();
+		await expect(confirmDialog).toBeVisible();
+		await expect(confirmDialog.getByTestId('leave-successor-select')).toHaveCount(0);
+		await expect(confirmDialog).toContainText(
+			'Role management is not available in this browser build yet'
+		);
+		await expect(confirmDialog.getByRole('button', { name: 'Promote and leave' })).toHaveCount(0);
+		await expect(confirmDialog.getByRole('button', { name: 'Leave group' })).toBeDisabled();
+
+		// Also verify live reactivity while the Leave group dialog stays open:
+		// restore support -> picker & enabled "Promote and leave" return;
+		// drop support again -> picker disappears, explanation appears, "Leave group" is disabled.
+		await page.evaluate(async () => {
+			const load = (path: string) => import(/* @vite-ignore */ `/src/lib/${path}`);
+			const wasm = (await load('wasm.ts')) as typeof import('../../src/lib/wasm.ts');
+			const fixtures = (await load(
+				'dev/fixtures.ts'
+			)) as typeof import('../../src/lib/dev/fixtures.ts');
+			const dataset = fixtures.createDemoDataset();
+			wasm.__setWorkerFactoryForTests(fixtures.createDemoWorkerFactory(dataset));
+			await wasm.getMessages('convo-design');
+		});
+		await expect(confirmDialog.getByTestId('leave-successor-select')).toBeVisible();
+		await expect(confirmDialog.getByRole('button', { name: 'Promote and leave' })).toBeEnabled();
+
+		await page.evaluate(async () => {
+			const load = (path: string) => import(/* @vite-ignore */ `/src/lib/${path}`);
+			const wasm = (await load('wasm.ts')) as typeof import('../../src/lib/wasm.ts');
+			const fixtures = (await load(
+				'dev/fixtures.ts'
+			)) as typeof import('../../src/lib/dev/fixtures.ts');
+			const dataset = fixtures.createDemoDataset();
+			const createUnsupported = () => {
+				const created = fixtures.createDemoWorkerFactory(dataset)();
+				const origOpen = created.worker.openUnifiedClient;
+				Object.assign(created.worker, {
+					openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
+						...(await origOpen(...args)),
+						roleManagementSupported: false
+					})
+				});
+				return created;
+			};
+			wasm.__setWorkerFactoryForTests(createUnsupported);
+			await wasm.getMessages('convo-design');
+		});
+		await expect(confirmDialog.getByTestId('leave-successor-select')).toHaveCount(0);
+		await expect(confirmDialog).toContainText(
+			'Role management is not available in this browser build yet'
+		);
+		await expect(confirmDialog.getByRole('button', { name: 'Leave group' })).toBeDisabled();
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
 });
 
 test.describe('/welcome onboarding flows', () => {

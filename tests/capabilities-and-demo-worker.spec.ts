@@ -10,8 +10,12 @@ import * as wasmBridge from '#lib/wasm.ts';
 import {
 	__setWorkerFactoryForTests,
 	bootstrapGroupMetadata,
+	clearBrowserAuth,
+	getMessages,
 	getRuntimeCapabilities,
-	listInviteLinks
+	listInviteLinks,
+	persistBrowserAuth,
+	runtimeCapabilities
 } from '#lib/wasm.ts';
 
 describe('runtime capability manifest', () => {
@@ -130,6 +134,74 @@ describe('runtime capability manifest', () => {
 				}
 			);
 		} finally {
+			__setWorkerFactoryForTests(null);
+			Object.defineProperty(globalThis, 'sessionStorage', {
+				value: origSessionStorage,
+				configurable: true
+			});
+		}
+	});
+
+	it('notifies runtimeCapabilities subscribers on worker open, replacement, and termination', async () => {
+		const origSessionStorage = globalThis.sessionStorage;
+		const store = new Map<string, string>();
+		const mockStorage = {
+			getItem: (k: string) => store.get(k) ?? null,
+			setItem: (k: string, v: string) => void store.set(k, v),
+			removeItem: (k: string) => void store.delete(k),
+			clear: () => store.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage;
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: mockStorage,
+			configurable: true
+		});
+
+		const observed: boolean[] = [];
+		const unsubscribe = runtimeCapabilities.subscribe((caps) => {
+			observed.push(caps.roleManagement);
+		});
+
+		const makeWorker = (roleManagementSupported: boolean) => {
+			const dataset = createDemoDataset();
+			const base = createDemoWorkerFactory(dataset)();
+			const origOpen = base.worker.openUnifiedClient;
+			Object.assign(base.worker, {
+				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
+					...(await origOpen(...args)),
+					roleManagementSupported
+				})
+			});
+			return base;
+		};
+
+		try {
+			persistBrowserAuth('did:plc:alice-mercer-demo', 'demo-session', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social'
+			});
+
+			__setWorkerFactoryForTests(() => makeWorker(true));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, true);
+
+			__setWorkerFactoryForTests(() => makeWorker(false));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, false);
+
+			__setWorkerFactoryForTests(() => makeWorker(true));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, true);
+
+			// Terminating the worker resets capabilities back to false immediately.
+			__setWorkerFactoryForTests(null);
+			assert.equal(getRuntimeCapabilities().roleManagement, false);
+
+			assert.deepEqual(observed, [false, true, false, true, false]);
+		} finally {
+			unsubscribe();
+			clearBrowserAuth();
 			__setWorkerFactoryForTests(null);
 			Object.defineProperty(globalThis, 'sessionStorage', {
 				value: origSessionStorage,
