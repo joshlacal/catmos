@@ -301,3 +301,204 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 		assert.ok(contrastRatio(parseHex('#a8a8b0'), parseHex('#000000')) >= 4.5);
 	});
 });
+
+describe('WCAG 2.2 SC 1.4.11 non-text control-boundary and track contrast tokens', () => {
+	it('verifies opaque --border-input and --track-inactive tokens meet >= 3.0:1 across all themes and accents', () => {
+		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+		const blocks = parseTopLevelBlocks(css);
+		const failures: string[] = [];
+
+		const borderMinByTheme: Record<(typeof THEMES)[number], number> = {
+			light: 3.41,
+			dim: 3.48,
+			black: 3.6
+		};
+		const trackMinByTheme: Record<(typeof THEMES)[number], number> = {
+			light: 3.26,
+			dim: 3.31,
+			black: 3.34
+		};
+		const borderSurfaces = [
+			'--bg-input',
+			'--bg-surface',
+			'--bg-elevated',
+			'--bg-sidebar',
+			'--bg-app'
+		] as const;
+		const trackSurfaces = ['--bg-bubble-other', '--bg-surface', '--bg-elevated'] as const;
+
+		for (const theme of THEMES) {
+			for (const accent of ACCENTS) {
+				const vars = resolveVarsFor(blocks, theme, accent);
+				const tag = `${theme}/${accent}`;
+
+				const borderRaw = vars['--border-input'];
+				const trackRaw = vars['--track-inactive'];
+				assert.match(
+					borderRaw ?? '',
+					/^#[0-9a-f]{6}$/i,
+					`${tag} --border-input must be an opaque 6-digit hex color, got ${borderRaw}`
+				);
+				assert.match(
+					trackRaw ?? '',
+					/^#[0-9a-f]{6}$/i,
+					`${tag} --track-inactive must be an opaque 6-digit hex color, got ${trackRaw}`
+				);
+
+				const borderColor = parseColor(borderRaw, vars);
+				const trackColor = parseColor(trackRaw, vars);
+
+				for (const surf of borderSurfaces) {
+					const ratio = contrastRatio(borderColor, parseColor(vars[surf], vars));
+					const min = borderMinByTheme[theme];
+					if (ratio < 3.0 || Number(ratio.toFixed(2)) < min) {
+						failures.push(`${tag} --border-input on ${surf}: ${ratio.toFixed(2)}:1 < ${min}:1`);
+					}
+				}
+
+				for (const surf of trackSurfaces) {
+					const ratio = contrastRatio(trackColor, parseColor(vars[surf], vars));
+					const min = trackMinByTheme[theme];
+					if (ratio < 3.0 || Number(ratio.toFixed(2)) < min) {
+						failures.push(`${tag} --track-inactive on ${surf}: ${ratio.toFixed(2)}:1 < ${min}:1`);
+					}
+				}
+			}
+		}
+
+		assert.deepEqual(failures, [], `Non-text contrast failures:\n${failures.join('\n')}`);
+	});
+
+	it('maps --border-input and --track-inactive for prefers-color-scheme, high contrast, and Forced Colors Mode', () => {
+		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+
+		// No-JS light fallback
+		assert.match(
+			css,
+			/@media\s*\(prefers-color-scheme:\s*light\)[\s\S]*?--border-input:\s*#82828b;[\s\S]*?--track-inactive:\s*#82828b;/i
+		);
+
+		// Explicit high-contrast toggle
+		assert.match(
+			css,
+			/\[data-contrast='more'\]\[data-theme='light'\][\s\S]*?--border-input:\s*#000000;[\s\S]*?--track-inactive:\s*#000000;/i
+		);
+		assert.match(
+			css,
+			/\[data-contrast='more'\]\[data-theme='black'\][\s\S]*?--border-input:\s*#ffffff;[\s\S]*?--track-inactive:\s*#ffffff;/i
+		);
+
+		// OS high-contrast media query
+		const prefersContrastIdx = css.indexOf('@media (prefers-contrast: more)');
+		assert.ok(prefersContrastIdx !== -1, 'src/app.css must define @media (prefers-contrast: more)');
+		const prefersContrastSection = css.slice(prefersContrastIdx, prefersContrastIdx + 1600);
+		assert.match(
+			prefersContrastSection,
+			/\[data-theme='light'\][\s\S]*?--track-inactive:\s*#000000;/i
+		);
+		assert.match(
+			prefersContrastSection,
+			/\[data-theme='black'\][\s\S]*?--track-inactive:\s*#ffffff;/i
+		);
+
+		// Forced Colors Mode
+		const forcedColorsIdx = css.indexOf('@media (forced-colors: active)');
+		assert.ok(forcedColorsIdx !== -1, 'src/app.css must define @media (forced-colors: active)');
+		const forcedColorsSection = css.slice(forcedColorsIdx, forcedColorsIdx + 2200);
+		assert.match(forcedColorsSection, /--border-input:\s*ButtonBorder;/);
+		assert.match(forcedColorsSection, /--track-inactive:\s*CanvasText;/);
+
+		// Toggle switch uses --border-input
+		assert.match(css, /\.catmos-switch\s*\{[\s\S]*?border:\s*1\.5px solid var\(--border-input\);/);
+	});
+
+	it('wires control-boundary and track tokens plus Forced Colors rules in migrated components', () => {
+		const readSrc = (rel: string) =>
+			fs.readFileSync(path.resolve(__dirname, '../src', rel), 'utf8');
+
+		const inputFiles: Array<[string, RegExp]> = [
+			[
+				'lib/components/AuthScreen.svelte',
+				/\.handle-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/welcome/welcome.css',
+				/\.wl-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'routes/join/+page.svelte',
+				/\.join-handle-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/settings/BackupSettingsTab.svelte',
+				/\.input-row input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/settings/BackupProtectionSection.svelte',
+				/\.input-row input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/settings/DeviceLinkingPanel.svelte',
+				/\.input-row input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/Composer.svelte',
+				/\.composer-dock\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/Composer.svelte',
+				/\.pending-alt-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/Sidebar.svelte',
+				/\.filter-input-wrap\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/NewConversationDialog.svelte',
+				/\.field-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/UserSearch.svelte',
+				/\.search-input-wrap\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/QrApprovalSheet.svelte',
+				/\.approval-field input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/QrScannerPanel.svelte',
+				/\.scanner-form input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/GroupInviteSettings.svelte',
+				/\.option-select,\s*\.option-input\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			],
+			[
+				'lib/components/ConversationInspector.svelte',
+				/\.field-input,\s*\.field-textarea\s*\{[\s\S]*?border:\s*1px solid var\(--border-input\);/
+			]
+		];
+
+		for (const [rel, pattern] of inputFiles) {
+			assert.match(
+				readSrc(rel),
+				pattern,
+				`${rel} must use var(--border-input) for resting control boundary`
+			);
+		}
+
+		const welcomeShell = readSrc('lib/components/welcome/WelcomeShell.svelte');
+		assert.match(welcomeShell, /\.wl-dot\s*\{[\s\S]*?background:\s*var\(--track-inactive\);/);
+		assert.match(
+			welcomeShell,
+			/@media\s*\(forced-colors:\s*active\)[\s\S]*?\.wl-dot\s*\{[\s\S]*?border:\s*1px solid (?:ButtonBorder|CanvasText);/
+		);
+
+		const voicePlayer = readSrc('lib/components/VoicePlayer.svelte');
+		assert.match(voicePlayer, /\.bar\s*\{[\s\S]*?background:\s*var\(--track-inactive\);/);
+		assert.match(
+			voicePlayer,
+			/@media\s*\(forced-colors:\s*active\)[\s\S]*?\.bar\s*\{[\s\S]*?border:\s*1px solid (?:CanvasText|ButtonBorder);/
+		);
+	});
+});

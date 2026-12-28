@@ -870,7 +870,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		border-radius: var(--radius-md);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		background: var(--bg-input);
 		color: var(--text-primary);
 		font-family: var(--font-mono);

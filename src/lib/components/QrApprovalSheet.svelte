@@ -208,7 +208,7 @@
 		font-size: 1.5rem;
 		font-weight: 700;
 		letter-spacing: 0.2em;
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		background: var(--bg-input);
 		color: var(--text-primary);
