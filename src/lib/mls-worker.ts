@@ -377,7 +377,7 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
+function mapMessageRowToUi(rawRow: any, alreadyNormalized = false, collapsedByLocalBlock = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
 	const { messageType, content, image, audio, embed, reaction, reply } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
@@ -399,8 +399,37 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		...(reply ? { reply } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
-		...(embed ? { embed } : {})
+		...(embed ? { embed } : {}),
+		...(collapsedByLocalBlock ? { collapsedByLocalBlock: true } : {})
 	};
+}
+
+function listMessagesWithOptionalBlockFlags(
+	client: wasm.WasmMlsClient,
+	convoId: string,
+	beforeSeq: bigint | null,
+	limit: number
+) {
+	const dyn = client as unknown as {
+		listChannelMessagesWithBlockFlags?: (
+			conversationId: string,
+			beforeSeq: bigint | null,
+			limit: number
+		) => unknown;
+	};
+	if (typeof dyn.listChannelMessagesWithBlockFlags === 'function') {
+		const rawRows =
+			(plain(dyn.listChannelMessagesWithBlockFlags(convoId, beforeSeq, limit)) as unknown[]) ?? [];
+		return rawRows.map((entry) => {
+			const record = entry as { message?: unknown; collapsedByLocalBlock?: unknown };
+			if (record && typeof record === 'object' && 'message' in record && record.message) {
+				return mapMessageRowToUi(record.message, true, Boolean(record.collapsedByLocalBlock));
+			}
+			return mapMessageRowToUi(entry, true, false);
+		});
+	}
+	const rows = (plain(client.listMessages(convoId, beforeSeq, limit)) as unknown[]) ?? [];
+	return rows.map((r) => mapMessageRowToUi(r, true, false));
 }
 
 function bestEffortAdvanceReadState(convoId: string, maxSeq: number) {
@@ -450,6 +479,14 @@ function mapDetailedConversationToUi(item: any) {
 		lastMessage = extractMessageDetails(item.lastMessagePlaintextJson).content;
 		lastMessageAt = new Date(Number(item.lastMessageCreatedAtMs ?? Date.now())).toISOString();
 	}
+	const conversationKind =
+		item.conversationKind === 'channel' || item.conversation_kind === 'channel'
+			? ('channel' as const)
+			: item.conversationKind === 'group' || item.conversation_kind === 'group'
+				? ('group' as const)
+				: item.conversationKind === 'direct' || item.conversation_kind === 'direct'
+					? ('direct' as const)
+					: undefined;
 	return {
 		id,
 		groupId: String(item.groupIdHex ?? ''),
@@ -459,7 +496,12 @@ function mapDetailedConversationToUi(item: any) {
 		lastMessage,
 		lastMessageAt,
 		unreadCount: Math.max(0, Number(item.unreadCount ?? 0)),
-		isGroup: members.length > 2 || members.length <= 1 || Boolean(item.hasMetadata)
+		isGroup:
+			conversationKind === 'channel' ||
+			members.length > 2 ||
+			members.length <= 1 ||
+			Boolean(item.hasMetadata),
+		...(conversationKind ? { conversationKind } : {})
 	};
 }
 
@@ -927,8 +969,7 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		const beforeSeq = before && /^\d+$/.test(before) ? BigInt(before) : null;
-		const rows = (plain(unifiedClient.listMessages(convoId, beforeSeq, 50)) as unknown[]) ?? [];
-		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
+		const mapped = listMessagesWithOptionalBlockFlags(unifiedClient, convoId, beforeSeq, 50);
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
 		if (!before) recordRoomHighWaterSeq(convoId, maxSeq);
@@ -974,8 +1015,7 @@ const api = {
 		} catch (e) {
 			console.warn('[catmos] fetchNewMessages sync warning:', e);
 		}
-		const rows = (plain(unifiedClient.listMessages(convoId, null, 50)) as unknown[]) ?? [];
-		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
+		const mapped = listMessagesWithOptionalBlockFlags(unifiedClient, convoId, null, 50);
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
 		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
 		recordRoomHighWaterSeq(convoId, maxSeq);
@@ -1727,6 +1767,7 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
+		approvingMemberDid?: string | null;
 	}): Promise<{
 		accountDid: string;
 		accountDidHash: string;
@@ -1745,6 +1786,15 @@ const api = {
 			const normalizedTarget = params.accountDid.trim().toLowerCase();
 			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
 				unifiedDeviceId = params.deviceId;
+				const sessionClient = unifiedClient as unknown as {
+					setSessionMemberDid?: (did?: string | null) => void;
+				};
+				if (
+					params.approvingMemberDid !== undefined &&
+					typeof sessionClient.setSessionMemberDid === 'function'
+				) {
+					sessionClient.setSessionMemberDid(params.approvingMemberDid);
+				}
 				if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
 					unifiedClient.bindPetrelAuth(authClient);
 				}
@@ -1768,14 +1818,40 @@ const api = {
 				unifiedDeviceId = null;
 			}
 			resetReadStateWatermarks();
-			unifiedClient = await wasm.WasmMlsClient.openAsync(
-				params.accountDid,
-				params.deviceId,
-				params.homeDsDid,
-				params.homeDsEndpoint,
-				effectivePds,
-				params.dbKeyHex
-			);
+			const staticOpenClient = wasm.WasmMlsClient as unknown as {
+				openForSessionAsync?: (
+					accountDid: string,
+					deviceId: string,
+					homeDsDid: string,
+					homeDsEndpoint: string,
+					pdsEndpoint: string,
+					dbKeyHex: string,
+					approvingMemberDid?: string | null
+				) => Promise<wasm.WasmMlsClient>;
+			};
+			if (
+				params.approvingMemberDid &&
+				typeof staticOpenClient.openForSessionAsync === 'function'
+			) {
+				unifiedClient = await staticOpenClient.openForSessionAsync(
+					params.accountDid,
+					params.deviceId,
+					params.homeDsDid,
+					params.homeDsEndpoint,
+					effectivePds,
+					params.dbKeyHex,
+					params.approvingMemberDid
+				);
+			} else {
+				unifiedClient = await wasm.WasmMlsClient.openAsync(
+					params.accountDid,
+					params.deviceId,
+					params.homeDsDid,
+					params.homeDsEndpoint,
+					effectivePds,
+					params.dbKeyHex
+				);
+			}
 			const clientWithResetFlag = unifiedClient as unknown as {
 				localStateWasReset?: () => boolean;
 			};
@@ -2197,6 +2273,435 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		return plain(await client.listOwnJoinRequests(Boolean(includeResolved)));
+	},
+
+	// -----------------------------------------------------------------------
+	// Atmosphere Groups Workspaces & MLS Channels (`Phase 1`, `Spec §4–§5`, `§9`)
+	// -----------------------------------------------------------------------
+	resolveMlsActorIdentity: async (session: unknown) => {
+		await wasmReady;
+		const dyn = wasm as unknown as { resolveMlsActorIdentity?: (session: unknown) => unknown };
+		if (typeof dyn.resolveMlsActorIdentity !== 'function') {
+			throw new Error('resolveMlsActorIdentity is not available in this WASM build');
+		}
+		return plain(dyn.resolveMlsActorIdentity(session));
+	},
+	requirePersonalMlsIdentity: async (session: unknown) => {
+		await wasmReady;
+		const dyn = wasm as unknown as {
+			requirePersonalMlsIdentity?: (session: unknown) => string;
+		};
+		if (typeof dyn.requirePersonalMlsIdentity !== 'function') {
+			throw new Error('requirePersonalMlsIdentity is not available in this WASM build');
+		}
+		return dyn.requirePersonalMlsIdentity(session);
+	},
+	validateWorkspaceBinding: async (binding: unknown) => {
+		await wasmReady;
+		const dyn = wasm as unknown as { validateWorkspaceBinding?: (binding: unknown) => void };
+		if (typeof dyn.validateWorkspaceBinding !== 'function') {
+			throw new Error('validateWorkspaceBinding is not available in this WASM build');
+		}
+		dyn.validateWorkspaceBinding(binding);
+	},
+	verifyTwoWayWorkspaceBinding: async (input: unknown) => {
+		await wasmReady;
+		const dyn = wasm as unknown as {
+			verifyTwoWayWorkspaceBinding?: (input: unknown) => unknown;
+		};
+		if (typeof dyn.verifyTwoWayWorkspaceBinding !== 'function') {
+			throw new Error('verifyTwoWayWorkspaceBinding is not available in this WASM build');
+		}
+		return plain(dyn.verifyTwoWayWorkspaceBinding(input));
+	},
+	workspaceSpaceUri: async (groupDid: string) => {
+		await wasmReady;
+		const dyn = wasm as unknown as { workspaceSpaceUri?: (groupDid: string) => string };
+		if (typeof dyn.workspaceSpaceUri !== 'function') {
+			return `at:space/${groupDid}/blue.catbird.chat.workspace/self`;
+		}
+		return dyn.workspaceSpaceUri(groupDid);
+	},
+	channelsSpaceUri: async (groupDid: string, skey: string) => {
+		await wasmReady;
+		const dyn = wasm as unknown as {
+			channelsSpaceUri?: (groupDid: string, skey: string) => string;
+		};
+		if (typeof dyn.channelsSpaceUri !== 'function') {
+			return `at:space/${groupDid}/blue.catbird.chat.channels/${skey}`;
+		}
+		return dyn.channelsSpaceUri(groupDid, skey);
+	},
+	setSessionMemberDid: async (approvingMemberDid: string | null) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			setSessionMemberDid?: (did?: string | null) => void;
+		};
+		if (typeof client.setSessionMemberDid === 'function') {
+			client.setSessionMemberDid(approvingMemberDid);
+		}
+	},
+	sessionMlsRouting: async () => {
+		await wasmReady;
+		const client = requireUnified() as unknown as { sessionMlsRouting?: () => unknown };
+		if (typeof client.sessionMlsRouting !== 'function') {
+			return { PersonalAccount: { actor_did: requireUnified().accountDid() } };
+		}
+		return plain(client.sessionMlsRouting());
+	},
+	isGroupSession: async () => {
+		await wasmReady;
+		const client = requireUnified() as unknown as { isGroupSession?: () => boolean };
+		return typeof client.isGroupSession === 'function' ? Boolean(client.isGroupSession()) : false;
+	},
+	setLocalBlockedDids: async (blockedDids: string[]) => {
+		await wasmReady;
+		if (!unifiedClient) return;
+		const client = unifiedClient as unknown as {
+			setLocalBlockedDids?: (dids: string[]) => void;
+		};
+		if (typeof client.setLocalBlockedDids === 'function') {
+			client.setLocalBlockedDids(blockedDids);
+		}
+	},
+	listLocalBlockedDids: async () => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const client = unifiedClient as unknown as { listLocalBlockedDids?: () => unknown };
+		if (typeof client.listLocalBlockedDids !== 'function') return [];
+		return plain(client.listLocalBlockedDids()) as string[];
+	},
+	isSenderLocallyBlockedInChannel: async (conversationId: string, senderDid: string) => {
+		await wasmReady;
+		if (!unifiedClient) return false;
+		const client = unifiedClient as unknown as {
+			isSenderLocallyBlockedInChannel?: (convoId: string, senderDid: string) => boolean;
+		};
+		if (typeof client.isSenderLocallyBlockedInChannel !== 'function') return false;
+		return Boolean(client.isSenderLocallyBlockedInChannel(conversationId, senderDid));
+	},
+	listChannelMessagesWithBlockFlags: async (
+		conversationId: string,
+		before?: string,
+		limit = 50
+	) => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const beforeSeq = before && /^\d+$/.test(before) ? BigInt(before) : null;
+		return listMessagesWithOptionalBlockFlags(unifiedClient, conversationId, beforeSeq, limit);
+	},
+	listPostPolicyRejections: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const client = unifiedClient as unknown as {
+			listPostPolicyRejections?: (convoId: string) => unknown;
+		};
+		if (typeof client.listPostPolicyRejections !== 'function') return [];
+		return plain(client.listPostPolicyRejections(conversationId));
+	},
+	cacheWorkspaceHostHint: async (groupDid: string, hostOrigin: string, hostDid: string) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			cacheWorkspaceHostHint?: (groupDid: string, hostOrigin: string, hostDid: string) => void;
+		};
+		if (typeof client.cacheWorkspaceHostHint === 'function') {
+			client.cacheWorkspaceHostHint(groupDid, hostOrigin, hostDid);
+		}
+	},
+	discoverJoinedGroupsPartitioned: async () => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			discoverJoinedGroupsPartitioned?: () => Promise<unknown>;
+		};
+		if (typeof client.discoverJoinedGroupsPartitioned !== 'function') {
+			return { workspaces: [], withoutChannels: [] };
+		}
+		return plain(await client.discoverJoinedGroupsPartitioned());
+	},
+	listWorkspaces: async () => {
+		await wasmReady;
+		const client = requireUnified() as unknown as { listWorkspaces?: () => Promise<unknown> };
+		if (typeof client.listWorkspaces !== 'function') return [];
+		return plain(await client.listWorkspaces());
+	},
+	listJoinedGroupsWithoutChannels: async () => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			listJoinedGroupsWithoutChannels?: () => Promise<unknown>;
+		};
+		if (typeof client.listJoinedGroupsWithoutChannels !== 'function') return [];
+		return plain(await client.listJoinedGroupsWithoutChannels());
+	},
+	createWorkspace: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			createWorkspace?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.createWorkspace !== 'function') {
+			throw new Error('Workspaces are not supported by this browser MLS build.');
+		}
+		return plain(await client.createWorkspace(input));
+	},
+	enableChannelsForGroup: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			enableChannelsForGroup?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.enableChannelsForGroup !== 'function') {
+			throw new Error('Workspaces are not supported by this browser MLS build.');
+		}
+		return plain(await client.enableChannelsForGroup(input));
+	},
+	initializeWorkspaceSpaces: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			initializeWorkspaceSpaces?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.initializeWorkspaceSpaces !== 'function') {
+			throw new Error('Workspaces are not supported by this browser MLS build.');
+		}
+		return plain(await client.initializeWorkspaceSpaces(input));
+	},
+	createCategory: async (
+		groupDid: string,
+		hostOrigin: string,
+		hostDid: string,
+		name: string,
+		order: number,
+		collapsedByDefault: boolean
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			createCategory?: (
+				groupDid: string,
+				hostOrigin: string,
+				hostDid: string,
+				name: string,
+				order: bigint,
+				collapsedByDefault: boolean
+			) => Promise<unknown>;
+		};
+		if (typeof client.createCategory !== 'function') {
+			throw new Error('Workspace categories are not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.createCategory(
+				groupDid,
+				hostOrigin,
+				hostDid,
+				name,
+				BigInt(Math.trunc(order)),
+				Boolean(collapsedByDefault)
+			)
+		);
+	},
+	createChannel: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			createChannel?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.createChannel !== 'function') {
+			throw new Error('Workspace channels are not supported by this browser MLS build.');
+		}
+		return plain(await client.createChannel(input));
+	},
+	joinChannel: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			joinChannel?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.joinChannel !== 'function') {
+			throw new Error('Workspace channels are not supported by this browser MLS build.');
+		}
+		return plain(await client.joinChannel(input));
+	},
+	updateChannelCategory: async (input: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			updateChannelCategory?: (input: unknown) => Promise<unknown>;
+		};
+		if (typeof client.updateChannelCategory !== 'function') {
+			throw new Error('Workspace channels are not supported by this browser MLS build.');
+		}
+		return plain(await client.updateChannelCategory(input));
+	},
+	fetchWorkspaceSnapshot: async (
+		hostOrigin: string,
+		hostDid: string,
+		groupDid: string,
+		extraChannelSpaceUris: string[] = []
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			fetchWorkspaceSnapshot?: (
+				hostOrigin: string,
+				hostDid: string,
+				groupDid: string,
+				extraUris: string[]
+			) => Promise<unknown>;
+		};
+		if (typeof client.fetchWorkspaceSnapshot !== 'function') {
+			throw new Error('Workspace snapshots are not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.fetchWorkspaceSnapshot(hostOrigin, hostDid, groupDid, extraChannelSpaceUris)
+		);
+	},
+	inspectWorkspaceChannelDrift: async (
+		groupDid: string,
+		hostOrigin: string,
+		hostDid: string,
+		channelSpaceUri: string,
+		channelRkey: string,
+		conversationId: string
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			inspectWorkspaceChannelDrift?: (
+				groupDid: string,
+				hostOrigin: string,
+				hostDid: string,
+				channelSpaceUri: string,
+				channelRkey: string,
+				conversationId: string
+			) => Promise<unknown>;
+		};
+		if (typeof client.inspectWorkspaceChannelDrift !== 'function') {
+			throw new Error('Workspace roster inspection is not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.inspectWorkspaceChannelDrift(
+				groupDid,
+				hostOrigin,
+				hostDid,
+				channelSpaceUri,
+				channelRkey,
+				conversationId
+			)
+		);
+	},
+	reconcileWorkspaceChannel: async (
+		groupDid: string,
+		hostOrigin: string,
+		hostDid: string,
+		channelSpaceUri: string,
+		channelRkey: string,
+		conversationId: string
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			reconcileWorkspaceChannel?: (
+				groupDid: string,
+				hostOrigin: string,
+				hostDid: string,
+				channelSpaceUri: string,
+				channelRkey: string,
+				conversationId: string
+			) => Promise<unknown>;
+		};
+		if (typeof client.reconcileWorkspaceChannel !== 'function') {
+			throw new Error('Workspace reconciliation is not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.reconcileWorkspaceChannel(
+				groupDid,
+				hostOrigin,
+				hostDid,
+				channelSpaceUri,
+				channelRkey,
+				conversationId
+			)
+		);
+	},
+	reconcileWorkspaceEjection: async (
+		groupDid: string,
+		hostOrigin: string,
+		hostDid: string,
+		ejectedDid: string,
+		ejectedPriorRoles: string[] | null = null
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			reconcileWorkspaceEjection?: (
+				groupDid: string,
+				hostOrigin: string,
+				hostDid: string,
+				ejectedDid: string,
+				ejectedPriorRoles: string[] | null
+			) => Promise<unknown>;
+		};
+		if (typeof client.reconcileWorkspaceEjection !== 'function') {
+			throw new Error('Workspace reconciliation is not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.reconcileWorkspaceEjection(
+				groupDid,
+				hostOrigin,
+				hostDid,
+				ejectedDid,
+				ejectedPriorRoles
+			)
+		);
+	},
+	createChannelConversation: async (
+		conversationId: string,
+		sequencerDid: string,
+		memberDids: string[],
+		title: string | null,
+		description: string | null,
+		workspaceBinding: unknown
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			createChannelConversation?: (
+				conversationId: string,
+				sequencerDid: string,
+				memberDids: string[],
+				title: string | null,
+				description: string | null,
+				workspaceBinding: unknown
+			) => Promise<unknown>;
+		};
+		if (typeof client.createChannelConversation !== 'function') {
+			throw new Error('Channel conversations are not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.createChannelConversation(
+				conversationId,
+				sequencerDid,
+				memberDids,
+				title,
+				description,
+				workspaceBinding
+			)
+		);
+	},
+	updateChannelWorkspaceBinding: async (conversationId: string, binding: unknown) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			updateChannelWorkspaceBinding?: (
+				conversationId: string,
+				binding: unknown
+			) => Promise<unknown>;
+		};
+		if (typeof client.updateChannelWorkspaceBinding !== 'function') {
+			throw new Error('Channel bindings are not supported by this browser MLS build.');
+		}
+		return plain(await client.updateChannelWorkspaceBinding(conversationId, binding));
+	},
+	changeParticipantRole: async (conversationId: string, targetDid: string, role: string) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			changeParticipantRole?: (
+				conversationId: string,
+				targetDid: string,
+				role: string
+			) => Promise<void>;
+		};
+		if (typeof client.changeParticipantRole !== 'function') {
+			throw new Error('Channel role updates are not supported by this browser MLS build.');
+		}
+		await client.changeParticipantRole(conversationId, targetDid, role);
 	},
 	closeUnifiedClient: () =>
 		clientLifecycle(async () => {

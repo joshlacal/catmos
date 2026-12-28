@@ -47,6 +47,13 @@
 		resolveQuarantineParticipants
 	} from '#lib/stores/quarantine.ts';
 	import { preferences, toggleMute, togglePin } from '#lib/stores/preferences.ts';
+	import { activeChannelContext, workspaces } from '#lib/stores/workspaces.ts';
+	import {
+		hasActionableDrift,
+		hostBadgeLabel,
+		isByoHost,
+		isChannelRoleGated
+	} from '#lib/workspaces.ts';
 	import {
 		closeWithReset,
 		useDialogLightDismiss,
@@ -220,6 +227,48 @@
 	// Reactive derived values from stores
 	const capabilities = $derived(getRuntimeCapabilities());
 	const myDid = $derived(stripDidFragment($auth.user?.did));
+	const channelCtx = $derived(
+		$activeChannelContext?.channel.conversationId === conversation.id ? $activeChannelContext : null
+	);
+	const channelReconciling = $derived(
+		channelCtx ? Boolean($workspaces.reconcilingByConvo[channelCtx.channel.conversationId]) : false
+	);
+	const channelHasDrift = $derived(
+		Boolean(
+			channelCtx &&
+				(channelCtx.workspace.viewerMlsRole === 'admin' ||
+					channelCtx.workspace.viewerMlsRole === 'moderator') &&
+				hasActionableDrift(channelCtx.drift)
+		)
+	);
+
+	function postPolicyLabel(policy: string): string {
+		if (policy === 'adminsOnly') return 'Admins only';
+		if (policy === 'moderatorsAndAdmins') return 'Moderators & admins';
+		return 'All members';
+	}
+
+	function bindingStatusLabel(kind: string): string {
+		if (kind === 'verified') return 'Verified two-way binding';
+		if (kind === 'host_unreachable') return 'Host unreachable';
+		if (kind === 'channel_unlinked') return 'Unlinked from workspace';
+		return 'Unverified binding';
+	}
+
+	async function handleInspectorReconcile() {
+		if (!channelCtx || channelReconciling) return;
+		actionError = null;
+		try {
+			await workspaces.reconcileChannel(channelCtx.workspace.groupDid, channelCtx.channel);
+			await loadMembers(conversation.id);
+			showToast({
+				message: `Reconciled #${channelCtx.channel.name} roster.`,
+				tone: 'success'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not reconcile channel roster.').message;
+		}
+	}
 
 	const otherDmDid = $derived.by(() => {
 		if (conversation.isGroup) return null;
@@ -381,6 +430,8 @@
 		const parts = [identityLabel];
 		if (isAdminRole(member.role)) {
 			parts.push('Admin');
+		} else if (member.role === 'moderator') {
+			parts.push('Moderator');
 		}
 		if (isSameAccountDid(member.did, myDid)) {
 			parts.push('You');
@@ -937,6 +988,78 @@
 				</form>
 			{/if}
 		</section>
+
+		<!-- Workspace Channel metadata section -->
+		{#if channelCtx}
+			<section
+				class="inspector-section"
+				aria-label="Workspace channel details"
+				data-testid="inspector-workspace-section"
+			>
+				{#if isModal}
+					<h2 class="section-heading">Workspace channel</h2>
+				{:else}
+					<h3 class="section-heading">Workspace channel</h3>
+				{/if}
+
+				<dl class="ws-inspector-dl">
+					<dt>Workspace</dt>
+					<dd>
+						{channelCtx.workspace.displayName}
+						<span class="ws-inspector-sub">@{channelCtx.workspace.handle.replace(/^@/, '')}</span>
+					</dd>
+
+					<dt>Host</dt>
+					<dd>
+						{hostBadgeLabel(channelCtx.workspace.hostOrigin)}
+						{#if isByoHost(channelCtx.workspace.hostOrigin)}
+							<span class="ws-inspector-pill">BYO</span>
+						{/if}
+					</dd>
+
+					<dt>Visibility</dt>
+					<dd>
+						{isChannelRoleGated(channelCtx.channel)
+							? 'Role-gated unlisted Space'
+							: 'Workspace members'}
+					</dd>
+
+					<dt>Posting</dt>
+					<dd>
+						{channelCtx.channel.archived
+							? 'Archived (read-only)'
+							: postPolicyLabel(channelCtx.channel.postPolicy)}
+					</dd>
+
+					<dt>History</dt>
+					<dd>
+						{channelCtx.channel.historyPolicy === 'shared'
+							? 'Shared history'
+							: 'From join only'}
+					</dd>
+
+					<dt>Binding</dt>
+					<dd
+						class:ws-binding-ok={channelCtx.bindingStatus.kind === 'verified'}
+						class:ws-binding-warn={channelCtx.bindingStatus.kind !== 'verified'}
+					>
+						{bindingStatusLabel(channelCtx.bindingStatus.kind)}
+					</dd>
+				</dl>
+
+				{#if channelHasDrift}
+					<button
+						type="button"
+						class="catmos-btn-primary ws-reconcile-inspector-btn"
+						disabled={channelReconciling}
+						onclick={handleInspectorReconcile}
+					>
+						<Icon name="refresh" size={14} />
+						<span>{channelReconciling ? 'Reconciling…' : 'Reconcile channel roster'}</span>
+					</button>
+				{/if}
+			</section>
+		{/if}
 
 		<!-- Preferences section -->
 		<section class="inspector-section" aria-label="Conversation preferences">
@@ -2366,6 +2489,61 @@
 		.member-more-btn {
 			min-inline-size: 44px;
 		}
+	}
+
+	.ws-inspector-dl {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: var(--space-1) var(--space-3);
+		font-size: var(--text-xs);
+		margin: 0;
+	}
+
+	.ws-inspector-dl dt {
+		color: var(--text-muted);
+		font-weight: 600;
+	}
+
+	.ws-inspector-dl dd {
+		color: var(--text-primary);
+		margin: 0;
+		text-align: end;
+		word-break: break-word;
+	}
+
+	.ws-inspector-sub {
+		display: block;
+		color: var(--text-secondary);
+		font-size: 0.6875rem;
+	}
+
+	.ws-inspector-pill {
+		display: inline-block;
+		margin-inline-start: 4px;
+		padding: 0 5px;
+		border-radius: var(--radius-full);
+		background: var(--badge-accent-bg);
+		color: var(--text-link);
+		font-size: 0.625rem;
+		font-weight: 700;
+	}
+
+	.ws-binding-ok {
+		color: var(--success-text);
+	}
+
+	.ws-binding-warn {
+		color: var(--warning-text);
+	}
+
+	.ws-reconcile-inspector-btn {
+		margin-block-start: var(--space-3);
+		inline-size: 100%;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+		font-size: var(--text-xs);
 	}
 
 	@media (forced-colors: active) {

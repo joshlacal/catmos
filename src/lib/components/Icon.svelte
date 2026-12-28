@@ -52,7 +52,16 @@
 		'link',
 		'qr-code',
 		'share',
-		'clock'
+		'clock',
+		'hash',
+		'megaphone',
+		'archive',
+		'globe',
+		'layers',
+		'message-circle',
+		'eye',
+		'eye-off',
+		'folder-plus'
 	] as const;
 
 	export type IconName = (typeof ICON_NAMES)[number];
@@ -315,6 +324,40 @@
 		{:else if name === 'clock'}
 			<circle cx="12" cy="12" r="10" />
 			<polyline points="12 6 12 12 16 14" />
+		{:else if name === 'hash'}
+			<line x1="4" x2="20" y1="9" y2="9" />
+			<line x1="4" x2="20" y1="15" y2="15" />
+			<line x1="10" x2="8" y1="3" y2="21" />
+			<line x1="16" x2="14" y1="3" y2="21" />
+		{:else if name === 'megaphone'}
+			<path d="m3 11 18-5v12L3 14v-3z" />
+			<path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+		{:else if name === 'archive'}
+			<rect width="20" height="5" x="2" y="3" rx="1" />
+			<path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+			<path d="M10 12h4" />
+		{:else if name === 'globe'}
+			<circle cx="12" cy="12" r="10" />
+			<path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+			<path d="M2 12h20" />
+		{:else if name === 'layers'}
+			<polygon points="12 2 2 7 12 12 22 7 12 2" />
+			<polyline points="2 17 12 22 22 17" />
+			<polyline points="2 12 12 17 22 12" />
+		{:else if name === 'message-circle'}
+			<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+		{:else if name === 'eye'}
+			<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+			<circle cx="12" cy="12" r="3" />
+		{:else if name === 'eye-off'}
+			<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+			<path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+			<path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+			<line x1="2" x2="22" y1="2" y2="22" />
+		{:else if name === 'folder-plus'}
+			<path d="M12 10v6" />
+			<path d="M9 13h6" />
+			<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
 		{/if}
 	</svg>
 {/if}

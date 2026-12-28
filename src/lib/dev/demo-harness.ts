@@ -57,13 +57,18 @@ import {
 	openCommandPalette,
 	openNewConversation,
 	openSettings,
+	openWorkspaceModal,
 	resetUi,
 	setShowInspector
 } from '#lib/stores/ui.ts';
+import { workspaces } from '#lib/stores/workspaces.ts';
 import {
 	createDemoDataset,
 	createDemoWorkerFactory,
+	createDemoWorkspaceFixtures,
+	DEMO_BLOCKED_CHANNEL_SENDER,
 	DEMO_BLUESKY_POSTS,
+	DEMO_CHANNEL_CONVO_IDS,
 	DEMO_CONVO_IDS,
 	DEMO_CURRENT_USER,
 	DEMO_MUTED_IDS,
@@ -71,6 +76,7 @@ import {
 	DEMO_QUARANTINE_STATE,
 	DEMO_SAVED_DRAFT,
 	DEMO_SESSION_ID,
+	DEMO_WORKSPACE_DIDS,
 	demoGetDevicesResponse,
 	demoGetFollowsResponse,
 	type DemoFixtureDataset
@@ -269,7 +275,69 @@ function resetAllDemoStores(): void {
 	quarantine.reset();
 	connection.reset();
 	drafts.reset();
+	workspaces.reset();
 	resetUi();
+}
+
+async function seedWorkspacesDemo(options: {
+	selectedWorkspaceDid?: string;
+	selectedChannelConvoId?: string;
+	showInspector?: boolean;
+	openModalTab?: 'create' | 'enable' | 'join';
+	openPalette?: boolean;
+	unauthenticatedGroupSession?: boolean;
+	unverifiedBinding?: boolean;
+} = {}): Promise<void> {
+	await seedAuthenticatedWorkspace({ selectedConvoId: null });
+	const wsFixtures = createDemoWorkspaceFixtures();
+	profiles.setProfile(DEMO_BLOCKED_CHANNEL_SENDER);
+
+	const existingConvos = (await import('svelte/store')).get(conversations).items;
+	const mergedConvos = [...wsFixtures.conversations, ...existingConvos];
+	const targetConvo = options.selectedChannelConvoId ?? DEMO_CHANNEL_CONVO_IDS.general;
+	conversations.setItems(mergedConvos, targetConvo);
+
+	for (const [convoId, list] of wsFixtures.messagesByConvo.entries()) {
+		messages.setConversationMessages(convoId, list, false);
+	}
+
+	const selectedWs = options.selectedWorkspaceDid ?? DEMO_WORKSPACE_DIDS.catbirdCore;
+	workspaces.seedState({
+		accountDid: DEMO_CURRENT_USER.did,
+		optedIn: true,
+		selectedWorkspaceDid: selectedWs,
+		workspaces: wsFixtures.workspaces,
+		groupsWithoutChannels: wsFixtures.groupsWithoutChannels,
+		driftByConvo: wsFixtures.driftByConvo,
+		localBlockedDids: wsFixtures.blockedDids,
+		...(options.unverifiedBinding
+			? {
+					channelBindingStatusByConvo: {
+						[targetConvo]: {
+							kind: 'unverified',
+							reason: 'Signed MLS workspaceBinding groupDid does not match directory record.'
+						}
+					},
+					driftByConvo: {}
+				}
+			: {}),
+		...(options.unauthenticatedGroupSession
+			? {
+					activeGroupSession: {
+						groupDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+						groupHandle: 'core.groups.catbird.blue',
+						groupDisplayName: 'Catbird Core',
+						memberDid: DEMO_CURRENT_USER.did,
+						memberHandle: DEMO_CURRENT_USER.handle,
+						memberAuthenticated: false
+					}
+				}
+			: {})
+	});
+
+	if (options.showInspector) setShowInspector(true);
+	if (options.openModalTab) openWorkspaceModal(options.openModalTab);
+	if (options.openPalette) openCommandPalette();
 }
 
 async function seedAuthenticatedWorkspace(options: {
@@ -568,6 +636,68 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 			await seedAuthenticatedWorkspace({
 				selectedConvoId: DEMO_CONVO_IDS.eng,
 				connectionMode: 'reauth'
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				showInspector: true
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-create': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				openModalTab: 'create'
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-enable': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				openModalTab: 'enable'
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-announcements': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.tidderByo,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.tidderAnnouncements
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-group-session': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				unauthenticatedGroupSession: true
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-unverified': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				unverifiedBinding: true
+			});
+			return { active: true, scenario };
+		}
+
+		case 'workspaces-switcher': {
+			await seedWorkspacesDemo({
+				selectedWorkspaceDid: DEMO_WORKSPACE_DIDS.catbirdCore,
+				selectedChannelConvoId: DEMO_CHANNEL_CONVO_IDS.general,
+				openPalette: true
 			});
 			return { active: true, scenario };
 		}

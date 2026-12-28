@@ -29,6 +29,19 @@ import type {
 	ResolveJoinRequestResult,
 	SearchResult
 } from '#lib/wasm.ts';
+import type {
+	CategoryRecordDto,
+	ChannelReconciliationOutcome,
+	ChannelRecordDto,
+	CreateChannelInput,
+	CreateWorkspaceInput,
+	EnableChannelsInput,
+	JoinChannelInput,
+	JoinedGroupWithoutChannels,
+	UpdateChannelCategoryInput,
+	WorkspaceDriftReport,
+	WorkspaceSummary
+} from '#lib/workspaces.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 import {
 	CANONICAL_INVITE_URL_PREFIX,
@@ -1023,6 +1036,10 @@ export function createDemoWorkerFactory(
 	const inviteLinksByConvo = new Map<string, InviteLinkInfo[]>();
 	const joinRequestsByConvo = new Map<string, JoinRequestInfo[]>();
 	const ownJoinRequests: OwnJoinRequestInfo[] = [];
+	const initialWorkspaceFixtures = createDemoWorkspaceFixtures();
+	const demoWorkspaces: WorkspaceSummary[] = initialWorkspaceFixtures.workspaces;
+	const demoGroupsWithoutChannels: JoinedGroupWithoutChannels[] =
+		initialWorkspaceFixtures.groupsWithoutChannels;
 	let nextInviteSeq = 1;
 
 	function buildDemoInviteUuid(seq: number): string {
@@ -1722,11 +1739,723 @@ export function createDemoWorkerFactory(
 		listOwnJoinRequests: async (includeResolved = false): Promise<OwnJoinRequestInfo[]> =>
 			ownJoinRequests
 				.filter((r) => includeResolved || r.status === 'pending')
-				.map((r) => ({ ...r }))
+				.map((r) => ({ ...r })),
+
+		// Workspaces & Channels (Phase 1 offline demo stubs)
+		setSessionMemberDid: async () => {},
+		sessionMlsRouting: async () => ({ PersonalAccount: { actor_did: dataset.user.did } }),
+		isGroupSession: async () => false,
+		setLocalBlockedDids: async () => {},
+		listLocalBlockedDids: async () => [DEMO_BLOCKED_CHANNEL_SENDER.did],
+		isSenderLocallyBlockedInChannel: async (_convoId: string, senderDid: string) =>
+			stripDidFragment(senderDid) === DEMO_BLOCKED_CHANNEL_SENDER.did,
+		listChannelMessagesWithBlockFlags: async (convoId: string) =>
+			(dataset.messagesByConvo.get(convoId) ?? []).map((m) => ({ ...m })),
+		listPostPolicyRejections: async () => [],
+		cacheWorkspaceHostHint: async () => {},
+		discoverJoinedGroupsPartitioned: async () => ({
+			workspaces: demoWorkspaces.map((w) => structuredClone(w)),
+			withoutChannels: demoGroupsWithoutChannels.map((g) => ({ ...g }))
+		}),
+		listWorkspaces: async () => demoWorkspaces.map((w) => structuredClone(w)),
+		listJoinedGroupsWithoutChannels: async () =>
+			demoGroupsWithoutChannels.map((g) => ({ ...g })),
+		createWorkspace: async (input: CreateWorkspaceInput): Promise<WorkspaceSummary> => {
+			const groupDid = `did:plc:demo-ws-${Date.now().toString(36)}`;
+			const convoId = `demo-ch-general-${Date.now().toString(36)}`;
+			const now = new Date().toISOString();
+			const created: WorkspaceSummary = {
+				groupDid,
+				handle: input.handle,
+				displayName: input.displayName,
+				description: input.description ?? null,
+				hostOrigin: input.hostOrigin,
+				hostDid: input.hostDid,
+				memberCount: 1,
+				viewerRoles: ['member', 'admin'],
+				viewerMlsRole: 'admin',
+				config: {
+					defaultSequencerDid: input.defaultSequencerDid,
+					archiveIndexerDid: null,
+					defaultChannelSpace: `at:space/${groupDid}/blue.catbird.chat.channels/default`,
+					defaultChannelId: convoId,
+					defaultHistoryVisibility: input.defaultHistoryVisibility ?? 'shared',
+					createdAt: now
+				},
+				categories: [
+					{ rkey: 'cat-general', name: 'General', order: 100, collapsedByDefault: false, createdAt: now }
+				],
+				channels: [
+					{
+						rkey: 'ch-general',
+						spaceUri: `at:space/${groupDid}/blue.catbird.chat.channels/default`,
+						channelMode: 'mls',
+						conversationId: convoId,
+						sequencerDid: input.defaultSequencerDid,
+						categoryRkey: 'cat-general',
+						name: 'general',
+						topic: 'General workspace chat',
+						order: 100,
+						historyPolicy: input.defaultHistoryVisibility ?? 'shared',
+						rollingDays: null,
+						postPolicy: 'allMembers',
+						inviteLinkId: 'demo-link-general',
+						inviteSecret: null,
+						inviteMode: 'open',
+						archived: false,
+						createdAt: now,
+						bindingStatus: 'Verified'
+					}
+				]
+			};
+			demoWorkspaces.push(created);
+			return structuredClone(created);
+		},
+		enableChannelsForGroup: async (input: EnableChannelsInput): Promise<WorkspaceSummary> => {
+			const idx = demoGroupsWithoutChannels.findIndex((g) => g.groupDid === input.groupDid);
+			const group = idx >= 0 ? demoGroupsWithoutChannels.splice(idx, 1)[0] : null;
+			const now = new Date().toISOString();
+			const convoId = `demo-ch-enabled-${Date.now().toString(36)}`;
+			const created: WorkspaceSummary = {
+				groupDid: input.groupDid,
+				handle: group?.handle ?? `${input.groupDid}.groups.catbird.blue`,
+				displayName: group?.displayName ?? 'Enabled Group',
+				description: group?.description ?? null,
+				hostOrigin: input.hostOrigin,
+				hostDid: input.hostDid,
+				memberCount: group?.memberCount ?? 5,
+				viewerRoles: group?.viewerRoles ?? ['member', 'admin'],
+				viewerMlsRole: 'admin',
+				config: {
+					defaultSequencerDid: input.defaultSequencerDid,
+					archiveIndexerDid: null,
+					defaultChannelSpace: `at:space/${input.groupDid}/blue.catbird.chat.channels/default`,
+					defaultChannelId: convoId,
+					defaultHistoryVisibility: input.defaultHistoryVisibility ?? 'shared',
+					createdAt: now
+				},
+				categories: [
+					{ rkey: 'cat-general', name: 'General', order: 100, collapsedByDefault: false, createdAt: now }
+				],
+				channels: [
+					{
+						rkey: 'ch-general',
+						spaceUri: `at:space/${input.groupDid}/blue.catbird.chat.channels/default`,
+						channelMode: 'mls',
+						conversationId: convoId,
+						sequencerDid: input.defaultSequencerDid,
+						categoryRkey: 'cat-general',
+						name: 'general',
+						topic: 'Team workspace chat',
+						order: 100,
+						historyPolicy: input.defaultHistoryVisibility ?? 'shared',
+						rollingDays: null,
+						postPolicy: 'allMembers',
+						inviteLinkId: null,
+						inviteSecret: null,
+						inviteMode: 'open',
+						archived: false,
+						createdAt: now,
+						bindingStatus: 'Verified'
+					}
+				]
+			};
+			demoWorkspaces.push(created);
+			return structuredClone(created);
+		},
+		createCategory: async (
+			groupDid: string,
+			_hostOrigin: string,
+			_hostDid: string,
+			name: string,
+			order: number,
+			collapsedByDefault: boolean
+		): Promise<CategoryRecordDto> => {
+			const cat: CategoryRecordDto = {
+				rkey: `cat-${Date.now().toString(36)}`,
+				name,
+				order,
+				collapsedByDefault,
+				createdAt: new Date().toISOString()
+			};
+			const ws = demoWorkspaces.find((w) => w.groupDid === groupDid);
+			if (ws) ws.categories.push(cat);
+			return { ...cat };
+		},
+		createChannel: async (input: CreateChannelInput): Promise<ChannelRecordDto> => {
+			const now = new Date().toISOString();
+			const ch: ChannelRecordDto = {
+				rkey: `ch-${Date.now().toString(36)}`,
+				spaceUri:
+					input.channelSpaceUri ??
+					(input.unlisted || input.allowedRoles.length > 0
+						? `at:space/${input.groupDid}/blue.catbird.chat.channels/tier-${Date.now().toString(36)}`
+						: `at:space/${input.groupDid}/blue.catbird.chat.channels/default`),
+				channelMode: 'mls',
+				conversationId: `demo-ch-${Date.now().toString(36)}`,
+				sequencerDid: input.sequencerDid,
+				categoryRkey: input.categoryRkey ?? null,
+				name: input.name,
+				topic: input.topic ?? null,
+				order: input.order,
+				historyPolicy: input.historyPolicy,
+				rollingDays: input.rollingDays ?? null,
+				postPolicy: input.postPolicy,
+				inviteLinkId: null,
+				inviteSecret: null,
+				inviteMode: input.approvalRequired ? 'approvalRequired' : 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			};
+			const ws = demoWorkspaces.find((w) => w.groupDid === input.groupDid);
+			if (ws) ws.channels.push(ch);
+			return { ...ch };
+		},
+		joinChannel: async (input: JoinChannelInput): Promise<RedeemInviteLinkResult> => ({
+			outcome: 'alreadyParticipant',
+			conversationId: input.conversationId,
+			sequencerDid: input.sequencerDid,
+			inviteLinkId: input.inviteLinkId
+		}),
+		updateChannelCategory: async (input: UpdateChannelCategoryInput): Promise<ChannelRecordDto> => {
+			const ws = demoWorkspaces.find((w) => w.groupDid === input.groupDid);
+			const ch = ws?.channels.find((c) => c.rkey === input.channelRkey);
+			if (!ch) throw new Error('Channel not found');
+			ch.categoryRkey = input.categoryRkey ?? null;
+			if (typeof input.order === 'number') ch.order = input.order;
+			return { ...ch };
+		},
+		fetchWorkspaceSnapshot: async (_origin: string, _did: string, groupDid: string) => {
+			const ws = demoWorkspaces.find((w) => w.groupDid === groupDid);
+			return {
+				groupDid,
+				members: [{ did: dataset.user.did, roles: ['member', 'admin'], mappedMlsRole: 'admin' }],
+				channelSpaces: ws
+					? [{ spaceUri: ws.config.defaultChannelSpace, channels: ws.channels }]
+					: []
+			};
+		},
+		inspectWorkspaceChannelDrift: async (
+			groupDid: string,
+			_hostOrigin: string,
+			_hostDid: string,
+			channelSpaceUri: string,
+			channelRkey: string,
+			conversationId: string
+		): Promise<WorkspaceDriftReport> => ({
+			groupDid,
+			conversationId,
+			channelSpaceUri,
+			channelRkey,
+			bindingStatus: 'Verified',
+			membersToRemove: [],
+			roleUpdates: [],
+			inviteLinkRotationNeeded: false,
+			affectedUnjoinedChannels: []
+		}),
+		reconcileWorkspaceChannel: async (
+			_groupDid: string,
+			_hostOrigin: string,
+			_hostDid: string,
+			channelSpaceUri: string,
+			channelRkey: string,
+			conversationId: string
+		): Promise<ChannelReconciliationOutcome> => ({
+			conversationId,
+			channelSpaceUri,
+			channelRkey,
+			removedDids: ['did:plc:demo-ejected-1', 'did:plc:demo-ejected-2'],
+			updatedRoles: [],
+			rotatedInviteLinkId: 'demo-rotated-link-01',
+			updatedChannelSpaceRecord: true
+		}),
+		reconcileWorkspaceEjection: async () => []
 	};
 
 	return () => ({
 		worker: demoWorker as unknown as Remote<WorkerApi>,
 		rawWorker: { terminate() {} }
 	});
+}
+
+// ---------------------------------------------------------------------------
+// Offline Workspace & `#channels` Demo Fixtures (DEV only)
+// ---------------------------------------------------------------------------
+
+export const DEMO_WORKSPACE_DIDS = {
+	catbirdCore: 'did:plc:demo-ws-catbird-core',
+	tidderByo: 'did:plc:demo-ws-tidder-community',
+	pendingDrive: 'did:plc:demo-grp-atprotodrive',
+	pendingGuild: 'did:plc:demo-grp-oss-guild'
+} as const;
+
+export const DEMO_CHANNEL_CONVO_IDS = {
+	general: 'demo-ch-catbird-general',
+	announcements: 'demo-ch-catbird-announcements',
+	mlsProtocol: 'demo-ch-catbird-mls-protocol',
+	mods: 'demo-ch-catbird-mods',
+	legacy: 'demo-ch-catbird-legacy',
+	tidderLobby: 'demo-ch-tidder-lobby',
+	tidderAnnouncements: 'demo-ch-tidder-announcements'
+} as const;
+
+export const DEMO_BLOCKED_CHANNEL_SENDER: ProfileView = {
+	did: 'did:plc:demo-blocked-spammer',
+	handle: 'noisy.bsky.social',
+	displayName: 'Noisy Account',
+	avatar: makeAvatarSvg('NA', '#6B7280', '#4B5563')
+};
+
+export function createDemoWorkspaceFixtures(): {
+	workspaces: WorkspaceSummary[];
+	groupsWithoutChannels: JoinedGroupWithoutChannels[];
+	conversations: Conversation[];
+	messagesByConvo: Map<string, Message[]>;
+	driftByConvo: Record<string, WorkspaceDriftReport>;
+	blockedDids: string[];
+} {
+	const now = new Date('2026-12-28T16:15:00.000Z').toISOString();
+	const catbirdDid = DEMO_WORKSPACE_DIDS.catbirdCore;
+	const tidderDid = DEMO_WORKSPACE_DIDS.tidderByo;
+
+	const catbirdWorkspace: WorkspaceSummary = {
+		groupDid: catbirdDid,
+		handle: 'core.groups.catbird.blue',
+		displayName: 'Catbird Core',
+		description: 'Encrypted engineering and product coordination',
+		hostOrigin: 'https://groups.catbird.blue',
+		hostDid: 'did:web:groups.catbird.blue',
+		memberCount: 14,
+		viewerRoles: ['member', 'admin'],
+		viewerMlsRole: 'admin',
+		config: {
+			defaultSequencerDid: 'did:web:chat.catbird.blue',
+			archiveIndexerDid: null,
+			defaultChannelSpace: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+			defaultChannelId: DEMO_CHANNEL_CONVO_IDS.general,
+			defaultHistoryVisibility: 'shared',
+			createdAt: now
+		},
+		categories: [
+			{ rkey: 'cat-core', name: 'Core', order: 100, collapsedByDefault: false, createdAt: now },
+			{
+				rkey: 'cat-eng',
+				name: 'Engineering',
+				order: 200,
+				collapsedByDefault: false,
+				createdAt: now
+			}
+		],
+		channels: [
+			{
+				rkey: 'ch-general',
+				spaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-core',
+				name: 'general',
+				topic: 'Daily team updates & Atmosphere Groups rollout',
+				order: 100,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'allMembers',
+				inviteLinkId: 'link-general-1',
+				inviteSecret: null,
+				inviteMode: 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			},
+			{
+				rkey: 'ch-announcements',
+				spaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.announcements,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-core',
+				name: 'announcements',
+				topic: 'Release notes and protocol milestones',
+				order: 200,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'adminsOnly',
+				inviteLinkId: 'link-ann-1',
+				inviteSecret: null,
+				inviteMode: 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			},
+			{
+				rkey: 'ch-mls',
+				spaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.mlsProtocol,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-eng',
+				name: 'mls-protocol',
+				topic: 'PQ 0x0010 tree healing, Partridge v2 & WASM',
+				order: 100,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'allMembers',
+				inviteLinkId: 'link-mls-1',
+				inviteSecret: null,
+				inviteMode: 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			},
+			{
+				rkey: 'ch-mods',
+				spaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/mods-private`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.mods,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-eng',
+				name: 'mods',
+				topic: 'Unlisted steward & moderator coordination',
+				order: 200,
+				historyPolicy: 'fromJoin',
+				rollingDays: null,
+				postPolicy: 'moderatorsAndAdmins',
+				inviteLinkId: 'link-mods-1',
+				inviteSecret: null,
+				inviteMode: 'approvalRequired',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			},
+			{
+				rkey: 'ch-legacy',
+				spaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.legacy,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-eng',
+				name: 'v1-archive',
+				topic: 'Historical prototype notes (read-only)',
+				order: 300,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'allMembers',
+				inviteLinkId: null,
+				inviteSecret: null,
+				inviteMode: null,
+				archived: true,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			}
+		]
+	};
+
+	const tidderWorkspace: WorkspaceSummary = {
+		groupDid: tidderDid,
+		handle: 'tidder.groups.tidder.online',
+		displayName: 'Tidder Community',
+		description: 'External BYO group-host community workspace',
+		hostOrigin: 'https://groups.tidder.online',
+		hostDid: 'did:web:groups.tidder.online',
+		memberCount: 42,
+		viewerRoles: ['member'],
+		viewerMlsRole: 'member',
+		config: {
+			defaultSequencerDid: 'did:web:chat.catbird.blue',
+			archiveIndexerDid: null,
+			defaultChannelSpace: `at:space/${tidderDid}/blue.catbird.chat.channels/default`,
+			defaultChannelId: DEMO_CHANNEL_CONVO_IDS.tidderLobby,
+			defaultHistoryVisibility: 'shared',
+			createdAt: now
+		},
+		categories: [
+			{
+				rkey: 'cat-community',
+				name: 'Community',
+				order: 100,
+				collapsedByDefault: false,
+				createdAt: now
+			}
+		],
+		channels: [
+			{
+				rkey: 'ch-lobby',
+				spaceUri: `at:space/${tidderDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.tidderLobby,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-community',
+				name: 'lobby',
+				topic: 'Welcome to Tidder on Atmosphere Groups',
+				order: 100,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'allMembers',
+				inviteLinkId: 'link-tidder-lobby',
+				inviteSecret: null,
+				inviteMode: 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			},
+			{
+				rkey: 'ch-tidder-ann',
+				spaceUri: `at:space/${tidderDid}/blue.catbird.chat.channels/default`,
+				channelMode: 'mls',
+				conversationId: DEMO_CHANNEL_CONVO_IDS.tidderAnnouncements,
+				sequencerDid: 'did:web:chat.catbird.blue',
+				categoryRkey: 'cat-community',
+				name: 'announcements',
+				topic: 'Official community updates',
+				order: 200,
+				historyPolicy: 'shared',
+				rollingDays: null,
+				postPolicy: 'adminsOnly',
+				inviteLinkId: 'link-tidder-ann',
+				inviteSecret: null,
+				inviteMode: 'open',
+				archived: false,
+				createdAt: now,
+				bindingStatus: 'Verified'
+			}
+		]
+	};
+
+	const groupsWithoutChannels: JoinedGroupWithoutChannels[] = [
+		{
+			groupDid: DEMO_WORKSPACE_DIDS.pendingDrive,
+			handle: 'drive-team.groups.catbird.blue',
+			displayName: 'ATProtoDrive Team',
+			description: 'Encrypted shared file drives',
+			hostOrigin: 'https://groups.catbird.blue',
+			hostDid: 'did:web:groups.catbird.blue',
+			memberCount: 8,
+			viewerRoles: ['member', 'admin'],
+			viewerIsAdmin: true
+		},
+		{
+			groupDid: DEMO_WORKSPACE_DIDS.pendingGuild,
+			handle: 'oss-guild.groups.tidder.online',
+			displayName: 'Open Source Guild',
+			description: 'Cross-app ATProto contributors',
+			hostOrigin: 'https://groups.tidder.online',
+			hostDid: 'did:web:groups.tidder.online',
+			memberCount: 64,
+			viewerRoles: ['member'],
+			viewerIsAdmin: false
+		}
+	];
+
+	const members = [
+		'did:plc:alice0001',
+		'did:plc:maya0002',
+		'did:plc:devon0005',
+		DEMO_BLOCKED_CHANNEL_SENDER.did
+	];
+
+	const channelConversations: Conversation[] = [
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.general,
+			groupId: 'a1b2c3d4e5f601',
+			displayName: '#general',
+			description: 'Daily team updates & Atmosphere Groups rollout',
+			members,
+			lastMessage: 'All 4 FFI/WASM/JNI targets passed verification!',
+			lastMessageAt: '2026-12-28T16:14:00.000Z',
+			unreadCount: 0,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.announcements,
+			groupId: 'a1b2c3d4e5f602',
+			displayName: '#announcements',
+			description: 'Release notes and protocol milestones',
+			members,
+			lastMessage: 'Wave 1 Workspaces & #channels is live across Catbird, Catmos, and Android.',
+			lastMessageAt: '2026-12-28T15:30:00.000Z',
+			unreadCount: 0,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.mlsProtocol,
+			groupId: 'a1b2c3d4e5f603',
+			displayName: '#mls-protocol',
+			description: 'PQ 0x0010 tree healing, Partridge v2 & WASM',
+			members,
+			lastMessage: '@alice confirmed burst-join recovery converged cleanly on round 2.',
+			lastMessageAt: '2026-12-28T16:10:00.000Z',
+			unreadCount: 4,
+			mentionCount: 2,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.mods,
+			groupId: 'a1b2c3d4e5f604',
+			displayName: '#mods',
+			description: 'Unlisted steward & moderator coordination',
+			members: members.slice(0, 3),
+			lastMessage: 'Role-gated Space verified — regular members cannot list #mods.',
+			lastMessageAt: '2026-12-28T14:55:00.000Z',
+			unreadCount: 1,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.legacy,
+			groupId: 'a1b2c3d4e5f605',
+			displayName: '#v1-archive',
+			description: 'Historical prototype notes (read-only)',
+			members: members.slice(0, 3),
+			lastMessage: 'Archiving this channel now that Wave 1 channels are live.',
+			lastMessageAt: '2026-12-24T19:00:00.000Z',
+			unreadCount: 0,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.tidderLobby,
+			groupId: 'b1b2c3d4e5f601',
+			displayName: '#lobby',
+			description: 'Welcome to Tidder on Atmosphere Groups',
+			members: members.slice(0, 3),
+			lastMessage: 'Cross-host BYO group-host federation works seamlessly.',
+			lastMessageAt: '2026-12-28T15:10:00.000Z',
+			unreadCount: 3,
+			isGroup: true,
+			conversationKind: 'channel'
+		},
+		{
+			id: DEMO_CHANNEL_CONVO_IDS.tidderAnnouncements,
+			groupId: 'b1b2c3d4e5f602',
+			displayName: '#announcements',
+			description: 'Official community updates',
+			members: members.slice(0, 3),
+			lastMessage: 'Encrypted channels are now enabled for Tidder Community!',
+			lastMessageAt: '2026-12-28T13:00:00.000Z',
+			unreadCount: 0,
+			isGroup: true,
+			conversationKind: 'channel'
+		}
+	];
+
+	const messagesByConvo = new Map<string, Message[]>([
+		[
+			DEMO_CHANNEL_CONVO_IDS.general,
+			[
+				{
+					id: 'ws-msg-1',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+					senderDid: 'did:plc:maya0002',
+					senderHandle: 'maya.bsky.social',
+					content:
+						'Welcome to Catbird Core on Atmosphere Groups! Every channel here is post-quantum MLS 0x0010 with verified two-way binding.',
+					timestamp: '2026-12-28T16:02:00.000Z',
+					sequenceNumber: 1,
+					status: 'read',
+					isOwn: false,
+					messageType: 'text'
+				},
+				{
+					id: 'ws-msg-blocked-2',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+					senderDid: DEMO_BLOCKED_CHANNEL_SENDER.did,
+					senderHandle: DEMO_BLOCKED_CHANNEL_SENDER.handle,
+					content: 'This message from a locally blocked Bluesky account stays collapsed by default.',
+					timestamp: '2026-12-28T16:06:00.000Z',
+					sequenceNumber: 2,
+					status: 'read',
+					isOwn: false,
+					messageType: 'text',
+					collapsedByLocalBlock: true
+				},
+				{
+					id: 'ws-msg-3',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+					senderDid: 'did:plc:devon0005',
+					senderHandle: 'devon.bsky.social',
+					content:
+						'Heads up: two former contractors were removed from @core.groups.catbird.blue — ready to reconcile #general and rotate links.',
+					timestamp: '2026-12-28T16:11:00.000Z',
+					sequenceNumber: 3,
+					status: 'read',
+					isOwn: false,
+					messageType: 'text'
+				},
+				{
+					id: 'ws-msg-4',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+					senderDid: 'did:plc:alice0001',
+					senderHandle: 'alice.bsky.social',
+					content: 'All 4 FFI/WASM/JNI targets passed verification! Reconciling roster now.',
+					timestamp: '2026-12-28T16:14:00.000Z',
+					sequenceNumber: 4,
+					status: 'read',
+					isOwn: true,
+					messageType: 'text'
+				}
+			]
+		],
+		[
+			DEMO_CHANNEL_CONVO_IDS.tidderAnnouncements,
+			[
+				{
+					id: 'ws-tidder-ann-1',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.tidderAnnouncements,
+					senderDid: 'did:plc:maya0002',
+					senderHandle: 'maya.bsky.social',
+					content:
+						'Encrypted channels are now enabled for Tidder Community! Posting here is restricted to workspace admins.',
+					timestamp: '2026-12-28T13:00:00.000Z',
+					sequenceNumber: 1,
+					status: 'read',
+					isOwn: false,
+					messageType: 'text'
+				}
+			]
+		],
+		[
+			DEMO_CHANNEL_CONVO_IDS.mlsProtocol,
+			[
+				{
+					id: 'ws-mls-1',
+					conversationId: DEMO_CHANNEL_CONVO_IDS.mlsProtocol,
+					senderDid: 'did:plc:devon0005',
+					senderHandle: 'devon.bsky.social',
+					content: '@alice confirmed burst-join recovery converged cleanly on round 2.',
+					timestamp: '2026-12-28T16:10:00.000Z',
+					sequenceNumber: 1,
+					status: 'read',
+					isOwn: false,
+					messageType: 'text'
+				}
+			]
+		]
+	]);
+
+	const driftByConvo: Record<string, WorkspaceDriftReport> = {
+		[DEMO_CHANNEL_CONVO_IDS.general]: {
+			groupDid: catbirdDid,
+			conversationId: DEMO_CHANNEL_CONVO_IDS.general,
+			channelSpaceUri: `at:space/${catbirdDid}/blue.catbird.chat.channels/default`,
+			channelRkey: 'ch-general',
+			bindingStatus: 'Verified',
+			membersToRemove: ['did:plc:demo-ejected-1', 'did:plc:demo-ejected-2'],
+			roleUpdates: [],
+			inviteLinkRotationNeeded: true,
+			affectedUnjoinedChannels: [DEMO_CHANNEL_CONVO_IDS.mlsProtocol]
+		}
+	};
+
+	return {
+		workspaces: [catbirdWorkspace, tidderWorkspace],
+		groupsWithoutChannels,
+		conversations: channelConversations,
+		messagesByConvo,
+		driftByConvo,
+		blockedDids: [DEMO_BLOCKED_CHANNEL_SENDER.did]
+	};
 }

@@ -30,6 +30,7 @@
 		toggleSidebar,
 		ui
 	} from '#lib/stores/ui.ts';
+	import { workspaces } from '#lib/stores/workspaces.ts';
 	import { focusSkipLinkTarget } from '#lib/skip-link.ts';
 	import { describeChatError } from '#lib/chat-errors.ts';
 	import * as api from '#lib/wasm.ts';
@@ -105,12 +106,20 @@
 			if (hasOpenDialog) return;
 			if (e.key === 'ArrowUp') {
 				e.preventDefault();
-				cycleConversation(-1);
+				if (get(workspaces).selectedWorkspaceDid !== null) {
+					workspaces.walkChannel(-1);
+				} else {
+					cycleConversation(-1);
+				}
 				return;
 			}
 			if (e.key === 'ArrowDown') {
 				e.preventDefault();
-				cycleConversation(1);
+				if (get(workspaces).selectedWorkspaceDid !== null) {
+					workspaces.walkChannel(1);
+				} else {
+					cycleConversation(1);
+				}
 				return;
 			}
 		}

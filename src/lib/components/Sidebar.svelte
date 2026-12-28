@@ -10,6 +10,7 @@
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
 	import { preferences, togglePin, toggleMute } from '#lib/stores/preferences.ts';
+	import { workspaceConversationIds } from '#lib/stores/workspaces.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
@@ -161,12 +162,15 @@
 
 	const sortedConversations = $derived.by(() => {
 		const pinned = pinnedSet;
-		return [...$conversations.items].sort((a, b) => {
-			const aPinned = pinned.has(a.id);
-			const bPinned = pinned.has(b.id);
-			if (aPinned !== bPinned) return aPinned ? -1 : 1;
-			return parseTimeMs(b.lastMessageAt) - parseTimeMs(a.lastMessageAt);
-		});
+		const channelIds = $workspaceConversationIds;
+		return $conversations.items
+			.filter((c) => c.conversationKind !== 'channel' && !channelIds.has(c.id))
+			.sort((a, b) => {
+				const aPinned = pinned.has(a.id);
+				const bPinned = pinned.has(b.id);
+				if (aPinned !== bPinned) return aPinned ? -1 : 1;
+				return parseTimeMs(b.lastMessageAt) - parseTimeMs(a.lastMessageAt);
+			});
 	});
 
 	const filteredConversations = $derived.by(() => {

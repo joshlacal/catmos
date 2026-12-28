@@ -5,6 +5,7 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import { workspaceConversationIds } from '#lib/stores/workspaces.ts';
 	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -43,6 +44,9 @@
 	let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
 	let list = $derived($messages.byConversation.get(conversation.id) ?? EMPTY_MESSAGES);
+	let isChannelConversation = $derived(
+		conversation.conversationKind === 'channel' || $workspaceConversationIds.has(conversation.id)
+	);
 	let typingUsers = $derived(
 		dedupeAccountDids(
 			($messages.typingByConversation.get(conversation.id) ?? []).filter(
@@ -441,6 +445,7 @@
 							message={row.message}
 							clusterPosition={row.clusterPosition}
 							isGroup={conversation.isGroup}
+							isChannel={isChannelConversation}
 							highlighted={activeHighlightId === row.message.id}
 							{onReply}
 							onJumpToMessage={(id) => void scrollToMessageById(id)}

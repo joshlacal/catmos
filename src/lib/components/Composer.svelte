@@ -105,8 +105,9 @@
 	);
 	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
 	const offlineHint = $derived(offline && !disabled ? 'composer-offline-hint' : undefined);
+	const disabledHint = $derived(disabled && disabledReason ? 'composer-disabled-hint' : undefined);
 	const inputDescribedBy = $derived(
-		[choiceHint, offlineHint].filter(Boolean).join(' ') || undefined
+		[choiceHint, offlineHint, disabledHint].filter(Boolean).join(' ') || undefined
 	);
 	const sendBlocked = $derived(disabled || offline);
 	const canSend = $derived(
@@ -995,10 +996,24 @@
 			<div
 				class="composer-dock"
 				class:has-top-strip={Boolean(
-					replyTo || pendingImage || pendingVoice || (offline && !disabled)
+					replyTo ||
+						pendingImage ||
+						pendingVoice ||
+						(offline && !disabled) ||
+						(disabled && disabledReason)
 				)}
 			>
-				{#if offline && !disabled}
+				{#if disabled && disabledReason}
+					<div
+						id="composer-disabled-hint"
+						class="disabled-strip"
+						role="status"
+						data-testid="composer-disabled-reason"
+					>
+						<Icon name="lock" size={14} />
+						<span>{disabledReason}</span>
+					</div>
+				{:else if offline && !disabled}
 					<div id="composer-offline-hint" class="offline-strip" role="status">
 						<Icon name="wifi-off" size={14} />
 						<span>
@@ -1203,6 +1218,17 @@
 		transition:
 			border-color var(--dur-fast) var(--ease-out),
 			box-shadow var(--dur-fast) var(--ease-out);
+	}
+
+	.disabled-strip {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-4);
+		border-block-end: 1px solid var(--border);
+		color: var(--text-secondary);
+		font-size: var(--text-xs);
+		font-weight: 500;
 	}
 
 	.composer-dock.has-top-strip {

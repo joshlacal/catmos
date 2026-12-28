@@ -7,6 +7,13 @@
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
+	import { workspaces } from '#lib/stores/workspaces.ts';
+	import {
+		isChannelAnnouncement,
+		isChannelRoleGated,
+		type ChannelRecordDto,
+		type WorkspaceSummary
+	} from '#lib/workspaces.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
@@ -17,16 +24,22 @@
 		open = false,
 		onClose,
 		onSelectConversation,
+		onSelectWorkspace,
+		onSelectWorkspaceChannel,
 		onJumpToMessage,
 		onOpenNewConversation,
+		onOpenWorkspaceModal,
 		onOpenSettings,
 		onToggleInspector
 	}: {
 		open: boolean;
 		onClose: () => void;
 		onSelectConversation: (convoId: string) => void;
+		onSelectWorkspace?: (groupDid: string) => void;
+		onSelectWorkspaceChannel?: (groupDid: string, channel: ChannelRecordDto) => void;
 		onJumpToMessage?: (convoId: string, messageId: string) => void;
 		onOpenNewConversation: () => void;
+		onOpenWorkspaceModal?: () => void;
 		onOpenSettings: () => void;
 		onToggleInspector: () => void;
 	} = $props();
@@ -37,6 +50,22 @@
 	};
 
 	type PaletteItem =
+		| {
+				id: string;
+				kind: 'channel';
+				workspace: WorkspaceSummary;
+				channel: ChannelRecordDto;
+				title: string;
+				subtitle: string;
+				icon: IconName;
+		  }
+		| {
+				id: string;
+				kind: 'workspace';
+				workspace: WorkspaceSummary;
+				title: string;
+				subtitle: string;
+		  }
 		| {
 				id: string;
 				kind: 'conversation';
@@ -164,6 +193,14 @@
 			run: () => onOpenNewConversation()
 		},
 		{
+			id: 'action-new-workspace',
+			label: 'Create or join workspace',
+			keywords: 'workspace server channels atmosphere group create join enable',
+			shortcut: '',
+			icon: 'layers',
+			run: () => onOpenWorkspaceModal?.()
+		},
+		{
 			id: 'action-settings',
 			label: 'Open settings',
 			keywords: 'settings preferences theme appearance notifications account',
@@ -264,7 +301,61 @@
 		});
 	});
 
-	const allItems = $derived<PaletteItem[]>([...conversationItems, ...messageItems, ...actionItems]);
+	const workspaceAndChannelItems = $derived.by<
+		Array<Extract<PaletteItem, { kind: 'channel' | 'workspace' }>>
+	>(() => {
+		const out: Array<Extract<PaletteItem, { kind: 'channel' | 'workspace' }>> = [];
+		const strippedQuery = lowerQuery.replace(/^#+/, '');
+
+		for (const ws of $workspaces.workspaces) {
+			const wsMatches =
+				!lowerQuery ||
+				ws.displayName.toLowerCase().includes(strippedQuery) ||
+				ws.handle.toLowerCase().includes(strippedQuery);
+			if (wsMatches && lowerQuery) {
+				out.push({
+					id: `palette-ws-${ws.groupDid}`,
+					kind: 'workspace',
+					workspace: ws,
+					title: ws.displayName,
+					subtitle: `@${ws.handle.replace(/^@/, '')} · ${ws.channels.length} ${ws.channels.length === 1 ? 'channel' : 'channels'}`
+				});
+			}
+
+			for (const ch of ws.channels) {
+				const chMatches =
+					!lowerQuery ||
+					ch.name.toLowerCase().includes(strippedQuery) ||
+					`#${ch.name.toLowerCase()}`.includes(lowerQuery) ||
+					(ch.topic?.toLowerCase().includes(strippedQuery) ?? false) ||
+					wsMatches;
+				if (chMatches) {
+					const icon: IconName = isChannelRoleGated(ch)
+						? 'lock'
+						: isChannelAnnouncement(ch)
+							? 'megaphone'
+							: 'hash';
+					out.push({
+						id: `palette-ch-${ch.conversationId}`,
+						kind: 'channel',
+						workspace: ws,
+						channel: ch,
+						title: `#${ch.name}`,
+						subtitle: ch.topic ? `${ws.displayName} · ${ch.topic}` : ws.displayName,
+						icon
+					});
+				}
+			}
+		}
+		return out.slice(0, 10);
+	});
+
+	const allItems = $derived<PaletteItem[]>([
+		...workspaceAndChannelItems,
+		...conversationItems,
+		...messageItems,
+		...actionItems
+	]);
 
 	// Keep activeIndex in bounds as results update
 	$effect(() => {
@@ -364,7 +455,19 @@
 
 	function activateItem(item: PaletteItem) {
 		closeWithReset(dialogEl, 'selected');
-		if (item.kind === 'conversation') {
+		if (item.kind === 'channel') {
+			if (onSelectWorkspaceChannel) {
+				onSelectWorkspaceChannel(item.workspace.groupDid, item.channel);
+			} else {
+				void workspaces.selectChannel(item.workspace.groupDid, item.channel);
+			}
+		} else if (item.kind === 'workspace') {
+			if (onSelectWorkspace) {
+				onSelectWorkspace(item.workspace.groupDid);
+			} else {
+				workspaces.selectWorkspace(item.workspace.groupDid);
+			}
+		} else if (item.kind === 'conversation') {
 			onSelectConversation(item.conversation.id);
 		} else if (item.kind === 'message') {
 			if (onJumpToMessage) {
@@ -465,7 +568,7 @@
 			bind:value={query}
 			oninput={handleInput}
 			onkeydown={handleInputKeydown}
-			placeholder="Search conversations, messages, or commands..."
+			placeholder="Search workspaces, #channels, conversations, or messages..."
 			aria-label="Search conversations and messages"
 			aria-controls="palette-results-list"
 			aria-activedescendant={activeItemId}
@@ -499,6 +602,46 @@
 	</search>
 
 	<div bind:this={resultsEl} id="palette-results-list" class="palette-results">
+		{#if workspaceAndChannelItems.length > 0}
+			<section class="palette-section" aria-label="Workspaces and channels">
+				<h2 class="section-heading">Workspaces &amp; channels</h2>
+				<ul role="list" class="palette-list">
+					{#each workspaceAndChannelItems as item (item.id)}
+						{@const idx = itemIndexById(item.id)}
+						<li>
+							<button
+								id={item.id}
+								type="button"
+								class="palette-item"
+								class:is-active={idx === activeIndex}
+								aria-current={idx === activeIndex ? 'true' : undefined}
+								onmouseenter={() => {
+									if (idx >= 0) activeIndex = idx;
+								}}
+								onclick={() => activateItem(item)}
+							>
+								<span class="action-icon" aria-hidden="true">
+									<Icon name={item.kind === 'channel' ? item.icon : 'layers'} size={16} />
+								</span>
+								<span class="item-main">
+									<span class="item-title">
+										{#each highlightSegments(item.title, trimmedQuery) as seg, segIdx (segIdx)}
+											{#if seg.match}
+												<mark>{seg.text}</mark>
+											{:else}
+												{seg.text}
+											{/if}
+										{/each}
+									</span>
+									<span class="item-sub">{item.subtitle}</span>
+								</span>
+							</button>
+						</li>
+					{/each}
+				</ul>
+			</section>
+		{/if}
+
 		{#if conversationItems.length > 0}
 			<section
 				class="palette-section"

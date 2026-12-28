@@ -14,6 +14,7 @@ import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
 import { resetChatEnrollment } from './enrollment.ts';
 import { inviteLinksUi } from './invite-links.ts';
 import { securityAlerts } from './security-alerts.ts';
+import { workspaces } from './workspaces.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -95,13 +96,22 @@ const initialState: AuthStore = {
 };
 
 function syncUserScope(user: AuthState | null) {
-	const accountDid = stripDidFragment(user?.did) || null;
+	const accountDid = stripDidFragment(user?.approvingMemberDid || user?.did) || null;
 	drafts.setActiveDid(accountDid);
 	setPreferencesActiveDid(accountDid);
+	workspaces.setAccount(user);
 }
 
 /** Starts Catbird Chat enrollment in the background; sign-in never waits on it or fails because of it. */
 function startChatEnrollment(user: AuthState) {
+	// Spec §9.2: never enroll a Group DID in MLS (`Session.member != nil`).
+	if (user.approvingMemberDid) {
+		if (user.approvingMemberAuthenticated === false) {
+			return;
+		}
+		void api.ensureChatEnrolled(user.approvingMemberDid, user.grantedScopes ?? []);
+		return;
+	}
 	void api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
 }
 
@@ -115,6 +125,7 @@ function resetClientStores(purgedDid?: string | null) {
 	connection.reset();
 	inviteLinksUi.reset();
 	securityAlerts.reset();
+	workspaces.reset();
 	setPreferencesActiveDid(null);
 	void api.unsubscribeAllEvents().catch(() => {});
 }

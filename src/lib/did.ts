@@ -141,16 +141,31 @@ export function applyReactionToMap(
 }
 
 export function foldGroupMembersByAccount<
-	T extends { did: string; handle: string; displayName?: string; role: 'admin' | 'member' }
+	T extends {
+		did: string;
+		handle: string;
+		displayName?: string;
+		role: 'admin' | 'moderator' | 'member';
+	}
 >(members: readonly T[]): T[] {
+	const roleRank = (role: string): number => {
+		const lower = role.toLowerCase();
+		if (lower.includes('admin')) return 2;
+		if (lower.includes('mod')) return 1;
+		return 0;
+	};
+	const normalizeRole = (role: string): 'admin' | 'moderator' | 'member' => {
+		const lower = role.toLowerCase();
+		if (lower.includes('admin')) return 'admin';
+		if (lower.includes('mod')) return 'moderator';
+		return 'member';
+	};
 	const byAccount = new Map<string, T>();
 	for (const member of members) {
 		const accountDid = tryNormalizeAccountDid(member.did);
 		if (!accountDid) continue;
 		const existing = byAccount.get(accountDid);
-		const normalizedRole: 'admin' | 'member' = member.role.toLowerCase().includes('admin')
-			? 'admin'
-			: 'member';
+		const normalizedRole = normalizeRole(member.role);
 		const normalizedHandle =
 			member.handle && !member.handle.includes('#')
 				? member.handle
@@ -160,12 +175,12 @@ export function foldGroupMembersByAccount<
 				...member,
 				did: accountDid,
 				handle: normalizedHandle,
-				role: normalizedRole
+				role: normalizedRole as T['role']
 			});
-		} else if (normalizedRole === 'admin' && existing.role !== 'admin') {
+		} else if (roleRank(normalizedRole) > roleRank(existing.role)) {
 			byAccount.set(accountDid, {
 				...existing,
-				role: 'admin',
+				role: normalizedRole as T['role'],
 				displayName: existing.displayName ?? member.displayName
 			});
 		}

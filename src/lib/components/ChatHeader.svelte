@@ -3,6 +3,8 @@
 	import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import { activeChannelContext } from '#lib/stores/workspaces.ts';
+	import { isChannelAnnouncement, isChannelRoleGated } from '#lib/workspaces.ts';
 	import { useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
@@ -76,6 +78,10 @@
 		return clean === title ? null : clean;
 	});
 
+	let channelCtx = $derived(
+		$activeChannelContext?.channel.conversationId === conversation.id ? $activeChannelContext : null
+	);
+
 	let memberCountText = $derived.by(() => {
 		const count = dedupeAccountDids(conversation.members).length || conversation.members.length;
 		return count === 1 ? '1 member' : `${count} members`;
@@ -106,23 +112,54 @@
 			</button>
 		{/if}
 
-		<Avatar
-			src={avatarSrc}
-			name={title}
-			id={otherDid ?? conversation.id}
-			size={34}
-			shape={conversation.isGroup ? 'squircle' : 'circle'}
-		/>
+		{#if channelCtx}
+			<span class="channel-header-badge" aria-hidden="true">
+				<Icon
+					name={isChannelRoleGated(channelCtx.channel)
+						? 'lock'
+						: isChannelAnnouncement(channelCtx.channel)
+							? 'megaphone'
+							: 'hash'}
+					size={17}
+				/>
+			</span>
+		{:else}
+			<Avatar
+				src={avatarSrc}
+				name={title}
+				id={otherDid ?? conversation.id}
+				size={34}
+				shape={conversation.isGroup ? 'squircle' : 'circle'}
+			/>
+		{/if}
 
 		<div class="chat-header-info">
-			<h1 class="chat-title">{title}</h1>
+			<div class="chat-title-row">
+				<h1 class="chat-title">
+					{channelCtx ? `#${channelCtx.channel.name}` : title}
+				</h1>
+				{#if channelCtx?.channel.archived}
+					<span class="header-policy-pill" data-testid="header-archived-pill">Archived</span>
+				{:else if channelCtx?.channel.postPolicy === 'adminsOnly'}
+					<span class="header-policy-pill" data-testid="header-post-policy-pill">Admins only</span>
+				{:else if channelCtx?.channel.postPolicy === 'moderatorsAndAdmins'}
+					<span class="header-policy-pill" data-testid="header-post-policy-pill">Mods & admins</span>
+				{/if}
+			</div>
 			<p class="chat-meta">
 				<span class="encryption-status">
 					<Icon name="shield-filled" size={12} class="encryption-shield" />
 					<span>Encrypted</span>
 				</span>
 
-				{#if conversation.isGroup}
+				{#if channelCtx}
+					<span class="meta-dot" aria-hidden="true">&middot;</span>
+					<span class="meta-detail">{channelCtx.workspace.displayName}</span>
+					{#if channelCtx.channel.topic}
+						<span class="meta-dot meta-description-sep" aria-hidden="true">&middot;</span>
+						<span class="meta-description">{channelCtx.channel.topic}</span>
+					{/if}
+				{:else if conversation.isGroup}
 					<span class="meta-dot" aria-hidden="true">&middot;</span>
 					<span class="meta-detail tabular-nums">{memberCountText}</span>
 					{#if conversation.description}
@@ -248,6 +285,37 @@
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
+	}
+
+	.channel-header-badge {
+		inline-size: 34px;
+		block-size: 34px;
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-link);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex-shrink: 0;
+	}
+
+	.chat-title-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-inline-size: 0;
+	}
+
+	.header-policy-pill {
+		padding: 1px 7px;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-secondary);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		flex-shrink: 0;
 	}
 
 	.chat-title {
