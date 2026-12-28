@@ -1,6 +1,6 @@
 import { get, writable } from 'svelte/store';
 import * as api from '#lib/wasm.ts';
-import { listenForEvent, isTauri } from '#lib/wasm.ts';
+import { IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR, listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
 import { isSameAccountDid, stripDidFragment, tryNormalizeAccountDid } from '#lib/did.ts';
 import type { AuthState } from '#lib/tauri.ts';
@@ -94,11 +94,20 @@ const initialState: AuthStore = {
 	restoreFailed: false
 };
 
+export { IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR };
+
+export const OAUTH_REAUTH_ACCOUNT_KEY = 'catmos_oauth_reauth_account';
+
+interface PendingBrowserReauth {
+	did: string;
+	user: AuthState | null;
+}
+
 export interface StartLoginOptions {
 	/**
 	 * When set, runs an in-place re-authentication for the active account DID:
 	 * preserves the active `user` on failure/cancellation, rejects mismatched
-	 * desktop OAuth payloads, and triggers `connection.retryNow()` on success.
+	 * desktop and browser OAuth payloads, and triggers `connection.retryNow()` on success.
 	 */
 	inPlaceReauthDid?: string;
 }
@@ -141,6 +150,75 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	let unlistenOAuthError: (() => void) | null = null;
 	let inFlightRestore: Promise<void> | null = null;
 	let inPlaceReauthActive = false;
+	let inPlaceReauthExpectedDid: string | null = null;
+	let loginAttemptId = 0;
+
+	function sanitizeAuthSnapshot(user: AuthState | null, expectedDid: string): AuthState | null {
+		if (!user || !isSameAccountDid(user.did, expectedDid)) return null;
+		const snapshot: AuthState = {
+			did: expectedDid,
+			handle:
+				typeof user.handle === 'string' && user.handle.trim() ? user.handle.trim() : expectedDid
+		};
+		if (typeof user.displayName === 'string') snapshot.displayName = user.displayName;
+		if (typeof user.avatar === 'string') snapshot.avatar = user.avatar;
+		if (Array.isArray(user.grantedScopes)) {
+			snapshot.grantedScopes = user.grantedScopes.filter(
+				(scope): scope is string => typeof scope === 'string'
+			);
+		}
+		return snapshot;
+	}
+
+	function persistPendingBrowserReauth(expectedDid: string, activeUser: AuthState | null) {
+		if (runtimeIsTauri || typeof sessionStorage === 'undefined') return;
+		const normalizedDid = tryNormalizeAccountDid(expectedDid);
+		if (!normalizedDid) {
+			clearPendingBrowserReauth();
+			return;
+		}
+		const payload: PendingBrowserReauth = {
+			did: normalizedDid,
+			user: sanitizeAuthSnapshot(activeUser, normalizedDid)
+		};
+		try {
+			sessionStorage.setItem(OAUTH_REAUTH_ACCOUNT_KEY, JSON.stringify(payload));
+		} catch {
+			// Ignore storage errors
+		}
+	}
+
+	function readPendingBrowserReauth(): PendingBrowserReauth | null {
+		if (runtimeIsTauri || typeof sessionStorage === 'undefined') return null;
+		try {
+			const raw = sessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY);
+			if (!raw) return null;
+			const parsed = JSON.parse(raw) as Partial<PendingBrowserReauth> | null;
+			if (!parsed || typeof parsed.did !== 'string') return null;
+			const normalizedDid = tryNormalizeAccountDid(parsed.did);
+			if (!normalizedDid) return null;
+			const rawUser =
+				parsed.user && typeof parsed.user === 'object' ? (parsed.user as AuthState) : null;
+			return {
+				did: normalizedDid,
+				user: sanitizeAuthSnapshot(rawUser, normalizedDid)
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	function clearPendingBrowserReauth(clearReturnTo = false) {
+		if (runtimeIsTauri || typeof sessionStorage === 'undefined') return;
+		try {
+			sessionStorage.removeItem(OAUTH_REAUTH_ACCOUNT_KEY);
+			if (clearReturnTo) {
+				sessionStorage.removeItem('catmos_oauth_return_to');
+			}
+		} catch {
+			// Ignore storage errors
+		}
+	}
 
 	function syncScope(user: AuthState | null) {
 		const accountDid = stripDidFragment(user?.did) || null;
@@ -191,6 +269,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 			unlistenOAuthError = null;
 		}
 		inPlaceReauthActive = false;
+		inPlaceReauthExpectedDid = null;
 	}
 
 	return {
@@ -215,9 +294,16 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				? tryNormalizeAccountDid(options.inPlaceReauthDid) || null
 				: null;
 			const preserveUser = Boolean(expectedDid);
+			const attemptId = ++loginAttemptId;
 
 			cleanupOAuthListeners();
 			inPlaceReauthActive = preserveUser;
+			inPlaceReauthExpectedDid = expectedDid;
+			if (expectedDid) {
+				persistPendingBrowserReauth(expectedDid, get({ subscribe }).user);
+			} else {
+				clearPendingBrowserReauth();
+			}
 			update((s) => ({
 				...s,
 				loading: true,
@@ -229,15 +315,14 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				if (runtimeIsTauri) {
 					// Tauri: the desktop backend finishes the OAuth flow itself and
 					// reports the signed-in account. Validate the IPC payload first.
-					unlistenOAuth = await runtimeListenForEvent<unknown>(
+					const stopSignedIn = await runtimeListenForEvent<unknown>(
 						'oauth-signed-in',
 						async (rawPayload) => {
+							if (attemptId !== loginAttemptId) return;
 							try {
 								const user = runtimeParseDesktopSignIn(rawPayload);
 								if (expectedDid && !isSameAccountDid(user.did, expectedDid)) {
-									throw new Error(
-										'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.'
-									);
+									throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
 								}
 								await loadOwnProfile(user);
 								syncScope(user);
@@ -266,7 +351,13 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 							}
 						}
 					);
-					unlistenOAuthError = await runtimeListenForEvent<string>('oauth-error', (rawErr) => {
+					if (attemptId !== loginAttemptId) {
+						stopSignedIn();
+						return;
+					}
+					unlistenOAuth = stopSignedIn;
+					const stopError = await runtimeListenForEvent<string>('oauth-error', (rawErr) => {
+						if (attemptId !== loginAttemptId) return;
 						const safeMessage =
 							typeof rawErr === 'string'
 								? rawErr
@@ -284,12 +375,19 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 						}));
 						cleanupOAuthListeners();
 					});
+					if (attemptId !== loginAttemptId) {
+						stopError();
+						return;
+					}
+					unlistenOAuthError = stopError;
 				}
 				// Desktop: opens the account's sign-in page in the system browser.
 				// Browser: startLogin redirects to nest OAuth and navigates away.
 				await runtimeStartLogin(validated.identifier);
 			} catch (e) {
+				if (attemptId !== loginAttemptId) return;
 				cleanupOAuthListeners();
+				clearPendingBrowserReauth(preserveUser);
 				const message = e instanceof Error ? e.message : String(e);
 				update((s) => ({
 					user: preserveUser ? s.user : null,
@@ -301,11 +399,15 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 			}
 		},
 		async cancelLogin() {
-			const preserveUser = inPlaceReauthActive;
+			const pendingReauth = readPendingBrowserReauth();
+			const preserveUser = inPlaceReauthActive || Boolean(pendingReauth);
+			loginAttemptId += 1;
 			cleanupOAuthListeners();
+			clearPendingBrowserReauth(preserveUser);
 			if (preserveUser) {
 				update((s) => ({
 					...s,
+					user: s.user ?? pendingReauth?.user ?? null,
 					loading: false,
 					waitingForOAuth: false,
 					restoreFailed: false
@@ -317,7 +419,9 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		},
 		async logout() {
 			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
+			loginAttemptId += 1;
 			cleanupOAuthListeners();
+			clearPendingBrowserReauth(true);
 			runtimeDrafts.purgeAccount(prevDid);
 			try {
 				await runtimeLogout();
@@ -329,7 +433,9 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		},
 		async deleteAccountData(did?: string) {
 			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
+			loginAttemptId += 1;
 			cleanupOAuthListeners();
+			clearPendingBrowserReauth(true);
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
 			await runtimeDeleteAccountData(did);
 			resetStores(prevDid);
@@ -431,25 +537,44 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		},
 		/** Complete direct Petrel CAB OAuth redirect callback on `/auth/callback`. */
 		async completeOAuthCallbackUrl(callbackUrl: string) {
+			const currentUser = get({ subscribe }).user;
+			const pendingReauth = readPendingBrowserReauth();
+			const expectedDid = inPlaceReauthExpectedDid ?? pendingReauth?.did ?? null;
+			const preservedUser = expectedDid
+				? currentUser && isSameAccountDid(currentUser.did, expectedDid)
+					? currentUser
+					: (pendingReauth?.user ?? { did: expectedDid, handle: expectedDid })
+				: null;
+
 			update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
 			try {
-				const user = await runtimeCompleteOAuthRedirect(callbackUrl);
+				const user = expectedDid
+					? await runtimeCompleteOAuthRedirect(callbackUrl, { expectedDid })
+					: await runtimeCompleteOAuthRedirect(callbackUrl);
+				if (expectedDid && !isSameAccountDid(user.did, expectedDid)) {
+					throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+				}
 				await loadOwnProfile(user);
 				syncScope(user);
 				set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
 				enrollChat(user);
+				if (expectedDid) {
+					runtimeConnection.retryNow();
+				}
 				return user;
 			} catch (e) {
 				const message = e instanceof Error ? e.message : String(e);
-				set({
-					user: null,
+				update((s) => ({
+					user: preservedUser ?? (expectedDid ? s.user : null),
 					loading: false,
 					error: message,
 					waitingForOAuth: false,
 					restoreFailed: false
-				});
+				}));
 				throw e;
 			} finally {
+				cleanupOAuthListeners();
+				clearPendingBrowserReauth();
 				authRestoreSettled.set(true);
 			}
 		},

@@ -4,15 +4,28 @@ import path from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { get } from 'svelte/store';
+import type { Remote } from 'comlink';
 
-import { createAuthStore } from '../src/lib/stores/auth.ts';
+import {
+	createAuthStore,
+	IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR,
+	OAUTH_REAUTH_ACCOUNT_KEY
+} from '../src/lib/stores/auth.ts';
 import { drafts } from '../src/lib/stores/drafts.ts';
 import {
 	OAUTH_RETURN_TO_KEY,
 	PENDING_INVITE_LINK_KEY,
 	resolveOAuthCallbackDestination
 } from '../src/lib/invite-links.ts';
-import { parseDesktopSignIn } from '../src/lib/wasm.ts';
+import {
+	__setWorkerFactoryForTests,
+	clearBrowserAuth,
+	completeOAuthRedirect,
+	parseDesktopSignIn,
+	persistBrowserAuth,
+	readBrowserAuth
+} from '../src/lib/wasm.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
@@ -68,6 +81,8 @@ describe('In-place OAuth re-authentication', () => {
 			configurable: true,
 			writable: true
 		});
+		__setWorkerFactoryForTests(null);
+		clearBrowserAuth();
 		drafts.reset();
 	});
 
@@ -145,9 +160,319 @@ describe('In-place OAuth re-authentication', () => {
 		assert.deepEqual(callOrder, ['flushPending', 'startLogin']);
 		assert.equal(startedWith, ALICE_DID, 'reauthenticate must start OAuth for active account DID');
 		assert.equal(fakeSessionStorage.getItem(OAUTH_RETURN_TO_KEY), '/');
+		assert.ok(
+			fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY),
+			'reauthenticate must persist the active account across the browser redirect'
+		);
 		assert.equal(logoutCalls, 0, 'reauthenticate must never call logout()');
 		assert.equal(purgeCalls, 0, 'reauthenticate must never purge drafts');
 		assert.equal(drafts.getDraft('convo-1'), 'unsent message before reauth');
+	});
+
+	it('browser completeOAuthCallbackUrl rejects mismatched account across redirect before switching any state', async () => {
+		persistBrowserAuth(ALICE_DID, 'petrel-oauth', {
+			handle: 'alice.bsky.social',
+			pds: 'https://bsky.social',
+			grantedScopes: ['atproto']
+		});
+
+		const initialStore = createAuthStore({
+			isTauri: false,
+			startLogin: async () => {},
+			drafts: {
+				...drafts,
+				setActiveDid: () => {},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts
+		});
+		initialStore.setUser({
+			did: ALICE_DID,
+			handle: 'alice.bsky.social',
+			displayName: 'Alice'
+		});
+		await initialStore.reauthenticate('/');
+		assert.ok(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY));
+
+		let workerReceivedExpectedDid: string | undefined;
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				oauthCompleteLogin: async (
+					_callbackUrl: string,
+					_config: unknown,
+					expectedDid?: string
+				) => {
+					workerReceivedExpectedDid = expectedDid;
+					return {
+						did: BOB_DID,
+						handle: 'bob.bsky.social',
+						pds: 'https://bsky.social',
+						grantedScopes: ['atproto']
+					};
+				},
+				clearAuth: async () => {},
+				clearContentRootKey: async () => {}
+			} as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+
+		// Simulate a fresh page load on /auth/callback after the OAuth redirect.
+		const activeDidSyncs: (string | null)[] = [];
+		let profileCalls = 0;
+		let enrollCalls = 0;
+		let retryNowCalls = 0;
+		const reloadedStore = createAuthStore({
+			isTauri: false,
+			completeOAuthRedirect,
+			getProfiles: async () => {
+				profileCalls += 1;
+				return [];
+			},
+			ensureChatEnrolled: async () => {
+				enrollCalls += 1;
+				return { did: BOB_DID, state: 'active' };
+			},
+			drafts: {
+				...drafts,
+				setActiveDid: (did: string | null) => {
+					activeDidSyncs.push(did);
+				},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts,
+			connection: {
+				retryNow() {
+					retryNowCalls += 1;
+				},
+				reset() {}
+			} as unknown as typeof import('../src/lib/stores/connection.ts').connection
+		});
+
+		await assert.rejects(
+			() =>
+				reloadedStore.completeOAuthCallbackUrl(
+					'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+				),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				assert.equal(err.message, IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+				return true;
+			}
+		);
+
+		assert.equal(workerReceivedExpectedDid, ALICE_DID);
+		assert.equal(
+			readBrowserAuth()?.did,
+			ALICE_DID,
+			'browser auth storage must stay on Alice and never switch to Bob'
+		);
+		const state = get(reloadedStore);
+		assert.equal(
+			state.user?.did,
+			ALICE_DID,
+			'active account must be preserved across the redirect on mismatch'
+		);
+		assert.equal(state.user?.handle, 'alice.bsky.social');
+		assert.equal(state.loading, false);
+		assert.equal(state.waitingForOAuth, false);
+		assert.equal(state.error, IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+		assert.deepEqual(activeDidSyncs, [], 'must not switch drafts/preferences scope to Bob');
+		assert.equal(profileCalls, 0, 'must not fetch profile for mismatched account');
+		assert.equal(enrollCalls, 0, 'must not enroll chat for mismatched account');
+		assert.equal(retryNowCalls, 0, 'must not retry connection on mismatch');
+		assert.equal(
+			fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY),
+			null,
+			'pending reauth marker should be cleared after callback settles'
+		);
+	});
+
+	it('browser completeOAuthCallbackUrl also guards against a mismatched account returned by a custom completeOAuthRedirect', async () => {
+		const activeDidSyncs: (string | null)[] = [];
+		let retryNowCalls = 0;
+
+		const store = createAuthStore({
+			isTauri: false,
+			startLogin: async () => {},
+			completeOAuthRedirect: async () => ({
+				did: BOB_DID,
+				handle: 'bob.bsky.social',
+				grantedScopes: ['atproto']
+			}),
+			getProfiles: async () => [],
+			ensureChatEnrolled: async () => ({ did: BOB_DID, state: 'active' }),
+			drafts: {
+				...drafts,
+				setActiveDid: (did: string | null) => {
+					activeDidSyncs.push(did);
+				},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts,
+			connection: {
+				retryNow() {
+					retryNowCalls += 1;
+				},
+				reset() {}
+			} as unknown as typeof import('../src/lib/stores/connection.ts').connection
+		});
+
+		store.setUser({ did: ALICE_DID, handle: 'alice.bsky.social' });
+		activeDidSyncs.length = 0;
+
+		await store.reauthenticate('/');
+		await assert.rejects(
+			() =>
+				store.completeOAuthCallbackUrl(
+					'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+				),
+			/different.*account/i
+		);
+
+		assert.equal(get(store).user?.did, ALICE_DID);
+		assert.equal(get(store).error, IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+		assert.deepEqual(activeDidSyncs, []);
+		assert.equal(retryNowCalls, 0);
+	});
+
+	it('browser completeOAuthCallbackUrl completes matching DID across redirect and triggers connection.retryNow()', async () => {
+		const initialStore = createAuthStore({
+			isTauri: false,
+			startLogin: async () => {},
+			drafts: {
+				...drafts,
+				setActiveDid: () => {},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts
+		});
+		initialStore.setUser({ did: ALICE_DID, handle: 'alice.bsky.social' });
+		await initialStore.reauthenticate('/');
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				oauthCompleteLogin: async () => ({
+					did: `${ALICE_DID}#device-1`,
+					handle: 'alice.bsky.social',
+					pds: 'https://bsky.social',
+					grantedScopes: ['atproto']
+				}),
+				clearAuth: async () => {},
+				clearContentRootKey: async () => {}
+			} as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+
+		let retryNowCalls = 0;
+		const reloadedStore = createAuthStore({
+			isTauri: false,
+			completeOAuthRedirect,
+			getProfiles: async () => [],
+			ensureChatEnrolled: async () => ({ did: ALICE_DID, state: 'active' }),
+			drafts: {
+				...drafts,
+				setActiveDid: () => {},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts,
+			connection: {
+				retryNow() {
+					retryNowCalls += 1;
+				},
+				reset() {}
+			} as unknown as typeof import('../src/lib/stores/connection.ts').connection
+		});
+
+		const signedIn = await reloadedStore.completeOAuthCallbackUrl(
+			'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+		);
+		assert.equal(signedIn.did, ALICE_DID);
+		assert.equal(get(reloadedStore).user?.did, ALICE_DID);
+		assert.equal(get(reloadedStore).error, null);
+		assert.equal(retryNowCalls, 1);
+		assert.equal(readBrowserAuth()?.did, ALICE_DID);
+		assert.equal(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY), null);
+	});
+
+	it('browser cancelled retry preserves active account, clears pending reauth state, and ignores stale startLogin failure', async () => {
+		let rejectRetryStart!: (err: Error) => void;
+		let startCount = 0;
+
+		const store = createAuthStore({
+			isTauri: false,
+			startLogin: async () => {
+				startCount += 1;
+				if (startCount === 2) {
+					return new Promise<void>((_resolve, reject) => {
+						rejectRetryStart = reject;
+					});
+				}
+			},
+			completeOAuthRedirect: async () => ({
+				did: BOB_DID,
+				handle: 'bob.bsky.social',
+				grantedScopes: ['atproto']
+			}),
+			getProfiles: async () => [],
+			ensureChatEnrolled: async () => ({ did: BOB_DID, state: 'active' }),
+			drafts: {
+				...drafts,
+				setActiveDid: () => {},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts
+		});
+
+		store.setUser({ did: ALICE_DID, handle: 'alice.bsky.social' });
+
+		// 1. First attempt ends with a mismatched browser callback.
+		await store.reauthenticate('/');
+		await assert.rejects(
+			() =>
+				store.completeOAuthCallbackUrl(
+					'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+				),
+			/different.*account/i
+		);
+		assert.equal(get(store).user?.did, ALICE_DID);
+
+		// 2. User retries reauthenticate() and cancels while the retry is in flight.
+		const retryPromise = store.reauthenticate('/');
+		await Promise.resolve();
+		assert.equal(get(store).waitingForOAuth, true);
+		assert.ok(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY));
+
+		await store.cancelLogin();
+		assert.equal(get(store).user?.did, ALICE_DID, 'cancelled retry must preserve active user');
+		assert.equal(get(store).waitingForOAuth, false);
+		assert.equal(get(store).loading, false);
+		assert.equal(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY), null);
+		assert.equal(fakeSessionStorage.getItem(OAUTH_RETURN_TO_KEY), null);
+
+		// Late rejection from the cancelled startLogin must not overwrite state.
+		rejectRetryStart(new Error('Redirect aborted'));
+		await retryPromise;
+		assert.equal(get(store).user?.did, ALICE_DID);
+		assert.equal(get(store).error, null);
+
+		// 3. Also verify post-redirect cancellation (e.g. ?error=access_denied on /auth/callback)
+		// restores the persisted active account snapshot and clears storage.
+		await store.reauthenticate('/');
+		assert.ok(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY));
+		const reloadedAfterCancel = createAuthStore({
+			isTauri: false,
+			drafts: {
+				...drafts,
+				setActiveDid: () => {},
+				flushPending: async () => {},
+				purgeAccount: () => {}
+			} as unknown as typeof drafts
+		});
+		await reloadedAfterCancel.cancelLogin();
+		assert.equal(get(reloadedAfterCancel).user?.did, ALICE_DID);
+		assert.equal(get(reloadedAfterCancel).user?.handle, 'alice.bsky.social');
+		assert.equal(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY), null);
+		assert.equal(fakeSessionStorage.getItem(OAUTH_RETURN_TO_KEY), null);
 	});
 
 	it('desktop auth.reauthenticate() updates user and calls connection.retryNow() when oauth-signed-in matches active DID', async () => {
