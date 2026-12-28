@@ -353,4 +353,68 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		await expect(rowTrigger).toHaveAttribute('aria-expanded', 'false');
 		await expect(rowTrigger).toBeFocused();
 	});
+
+	test('keeps conversation row action button in flex flow with zero overlap over metadata on hover and focus', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await bootDemo(page, '/?demo=inbox');
+
+		const rows = page.locator('.convo-row');
+		const rowCount = await rows.count();
+		expect(rowCount).toBeGreaterThan(0);
+
+		const assertNoOverlap = async (rowIndex: number, stateLabel: string) => {
+			const result = await rows.nth(rowIndex).evaluate((row) => {
+				const moreBtn = row.querySelector<HTMLElement>('.convo-more-btn');
+				const timeEl = row.querySelector<HTMLElement>('.convo-time');
+				const badgeEl = row.querySelector<HTMLElement>('.unread-badge');
+				if (!moreBtn) return { error: 'missing .convo-more-btn' };
+
+				const intersects = (a: DOMRect, b: DOMRect) =>
+					a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+				const moreRect = moreBtn.getBoundingClientRect();
+				const moreStyle = getComputedStyle(moreBtn);
+				const timeRect = timeEl?.getBoundingClientRect() ?? null;
+				const timeStyle = timeEl ? getComputedStyle(timeEl) : null;
+				const badgeRect = badgeEl?.getBoundingClientRect() ?? null;
+
+				return {
+					error: null,
+					morePosition: moreStyle.position,
+					morePointerEvents: moreStyle.pointerEvents,
+					timeOpacity: timeStyle?.opacity ?? null,
+					overlapsTime: timeRect ? intersects(moreRect, timeRect) : false,
+					overlapsBadge: badgeRect ? intersects(moreRect, badgeRect) : false
+				};
+			});
+
+			expect(result.error, `row ${rowIndex} (${stateLabel})`).toBeNull();
+			expect(result.morePosition, `row ${rowIndex} (${stateLabel})`).not.toBe('absolute');
+			expect(result.morePointerEvents, `row ${rowIndex} (${stateLabel})`).toBe('auto');
+			if (result.timeOpacity !== null) {
+				expect(Number(result.timeOpacity), `row ${rowIndex} (${stateLabel})`).toBe(1);
+			}
+			expect(result.overlapsTime, `row ${rowIndex} (${stateLabel}) overlaps .convo-time`).toBe(
+				false
+			);
+			expect(result.overlapsBadge, `row ${rowIndex} (${stateLabel}) overlaps .unread-badge`).toBe(
+				false
+			);
+		};
+
+		for (let i = 0; i < rowCount; i++) {
+			await assertNoOverlap(i, 'rest');
+
+			await rows.nth(i).hover();
+			await assertNoOverlap(i, 'hover');
+
+			await rows.nth(i).locator('.convo-main-btn').focus();
+			await assertNoOverlap(i, 'focus-main');
+
+			await rows.nth(i).locator('.convo-more-btn').focus();
+			await assertNoOverlap(i, 'focus-more');
+		}
+	});
 });
