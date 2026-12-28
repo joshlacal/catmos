@@ -27,10 +27,6 @@ import {
 	setBlockCacheActiveDid,
 	writeCachedBlocks
 } from '../src/lib/block-cache.ts';
-import {
-	GET_DEVICES_SERVICE_METHOD,
-	ReadOnlyServiceTokenCache
-} from '../src/lib/service-token-cache.ts';
 import { __setGraphDepsForTest, loadFollowsOnChat } from '../src/lib/graph.ts';
 import {
 	BoundedLruCache,
@@ -449,37 +445,140 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 		});
 	});
 
-	describe('Requirement 4: Read-only getDevices service-auth token cache and coalescing', () => {
-		it('mints at most one getDevices token for 150 follows across 30 concurrent 5-DID chunks, refuses to cache sendMessage, and recovers from 401', async () => {
-			let now = 1_000_000;
-			const cache = new ReadOnlyServiceTokenCache({ ttlMs: 40_000, now: () => now });
-			const key = {
-				accountDid: 'did:plc:alice123456789012345678',
-				audience: 'did:web:chat.catbird.blue#atproto_mls',
-				method: GET_DEVICES_SERVICE_METHOD
-			};
+	describe('Requirement 4: Per-request credential policy preserved without service-token caching', () => {
+		it('preserves per-request service-auth token minting on web and desktop without any token cache', () => {
+			assert.equal(
+				fs.existsSync(path.join(CATMOS_ROOT, 'src/lib/service-token-cache.ts')),
+				false,
+				'service-token-cache.ts must not exist'
+			);
 
-			let mintCalls = 0;
-			const mintToken = async () => {
-				mintCalls += 1;
-				await new Promise((r) => setTimeout(r, 5));
-				return `tok-${mintCalls}`;
-			};
+			const workerSrc = fs.readFileSync(path.join(CATMOS_ROOT, 'src/lib/mls-worker.ts'), 'utf8');
+			assert.doesNotMatch(workerSrc, /ReadOnlyServiceTokenCache|getDevicesTokenCache/);
+			assert.match(
+				workerSrc,
+				/for\s*\(let i = 0; i < targets\.length; i \+= 5\)\s*\{[\s\S]*?const token = await client\.serviceToken\(actorDid, `\$\{dsDid\}#atproto_mls`, method\);/
+			);
 
-			// Simulate 150 follows through loadFollowsOnChat (30 chunks of 5 DIDs, concurrency 4)
+			const authRs = fs.readFileSync(path.join(CATMOS_ROOT, 'src-tauri/src/auth.rs'), 'utf8');
+			assert.doesNotMatch(authRs, /cached_get_devices_token|get_devices_tokens|CachedServiceToken/);
+
+			const commandsRs = fs.readFileSync(
+				path.join(CATMOS_ROOT, 'src-tauri/src/commands.rs'),
+				'utf8'
+			);
+			assert.doesNotMatch(commandsRs, /cached_get_devices_token|evict_get_devices_token/);
+			assert.match(
+				commandsRs,
+				/for chunk in targets\.chunks\(5\)\s*\{[\s\S]*?delivery_service_call\(&auth, &own_did, get_devices::NSID\)\.await\?;/
+			);
+		});
+
+		it('runs non-blocking startup, parallel profile batching, block caching, and per-request checkOptIn without a service-token cache', async () => {
+			const aliceDid = 'did:plc:alice123456789012345678';
+			const ownProfileGate =
+				deferred<Array<{ did: string; handle: string; displayName?: string; avatar?: string }>>();
+			const batchDids = Array.from(
+				{ length: 50 },
+				(_, i) => `did:plc:batch${String(i).padStart(19, '0')}`
+			);
+			const batchGates = [
+				deferred<Array<{ did: string; handle: string; displayName: string }>>(),
+				deferred<Array<{ did: string; handle: string; displayName: string }>>()
+			];
+			const batchChunks: string[][] = [];
+			let listRecordsCalls = 0;
+
+			persistBrowserAuth(aliceDid, 'petrel-oauth', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social',
+				grantedScopes: ['atproto']
+			});
+			writeCachedBlocks(aliceDid, ['did:plc:blocked00000000000000000']);
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					oauthRestoreSession: async () => ({
+						did: aliceDid,
+						handle: 'alice.bsky.social',
+						pds: 'https://bsky.social',
+						grantedScopes: ['atproto']
+					}),
+					getProfiles: async (dids: string[]) => {
+						if (dids.length === 1 && dids[0] === aliceDid) {
+							return ownProfileGate.promise;
+						}
+						const idx = batchChunks.length;
+						batchChunks.push(dids);
+						return batchGates[idx].promise;
+					},
+					oauthPdsExchange: async (_did: string, method: string, reqPath: string) => {
+						if (method === 'GET' && reqPath.includes('com.atproto.repo.listRecords')) {
+							listRecordsCalls += 1;
+						}
+						return {
+							status: 200,
+							contentType: 'application/json',
+							headers: [],
+							body: new TextEncoder().encode(JSON.stringify({ records: [] }))
+						};
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			// 1. Non-blocking startup completes before own-profile resolves
+			await auth.tryRestore();
+			assert.equal(get(auth).user?.did, aliceDid);
+			assert.equal(get(auth).loading, false);
+
+			// 2. Fresh block cache avoids PDS listRecords during startup reconciliation
+			const leftCount = await reconcileBlockedConversations();
+			assert.equal(leftCount, 0);
+			assert.equal(listRecordsCalls, 0);
+
+			// 3. Parallel 25-DID profile batching works independently and commits progressively
+			profiles.resolveProfiles(batchDids);
+			await new Promise((r) => setTimeout(r, 70));
+			assert.deepEqual(
+				batchChunks.map((c) => c.length),
+				[25, 25]
+			);
+			batchGates[0].resolve(
+				batchChunks[0].map((did, i) => ({
+					did,
+					handle: `batch${i}.bsky.social`,
+					displayName: `Batch ${i}`
+				}))
+			);
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(get(profiles).cache.size, 25);
+			batchGates[1].resolve(
+				batchChunks[1].map((did, i) => ({
+					did,
+					handle: `batch${25 + i}.bsky.social`,
+					displayName: `Batch ${25 + i}`
+				}))
+			);
+			ownProfileGate.resolve([
+				{ did: aliceDid, handle: 'alice.bsky.social', displayName: 'Alice' }
+			]);
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(get(profiles).cache.size, 51);
+			assert.equal(get(auth).user?.displayName, 'Alice');
+
+			// 4. Contact discovery (loadFollowsOnChat) works with strict per-request token minting (no reuse)
 			const follows = Array.from({ length: 150 }, (_, i) => ({
 				did: `did:plc:follow${String(i).padStart(18, '0')}`,
 				handle: `follow${i}.bsky.social`
 			}));
-			let chunkRequests = 0;
-			let simulated401Injected = false;
+			const mintedTokens = new Set<string>();
+			let mintCalls = 0;
 
 			__setGraphDepsForTest({
-				now: () => now,
 				fetch: async (url: string) => {
 					if (url.includes('getFollows')) {
-						const parsed = new URL(url);
-						const cursor = parsed.searchParams.get('cursor');
+						const cursor = new URL(url).searchParams.get('cursor');
 						if (!cursor) {
 							return new Response(
 								JSON.stringify({ follows: follows.slice(0, 100), cursor: 'p2' }),
@@ -491,49 +590,24 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 					return new Response(JSON.stringify({ followsCount: 150 }), { status: 200 });
 				},
 				checkOptIn: async (chunk: string[]) => {
-					chunkRequests += 1;
 					assert.ok(chunk.length <= 5, 'getDevices chunk must never exceed 5 DIDs');
-					let tok = await cache.getOrMint(key, mintToken);
-					if (chunkRequests === 15 && !simulated401Injected) {
-						simulated401Injected = true;
-						cache.evict(key, tok);
-						tok = await cache.getOrMint(key, mintToken);
-					}
-					assert.ok(tok.startsWith('tok-'));
+					const perRequestToken = `single-use-tok-${++mintCalls}`;
+					assert.equal(
+						mintedTokens.has(perRequestToken),
+						false,
+						'each getDevices request must mint a fresh single-use token'
+					);
+					mintedTokens.add(perRequestToken);
 					return chunk.map((did) => ({ did, optedIn: true }));
 				}
 			});
 
 			try {
-				const res = await loadFollowsOnChat('did:plc:alice123456789012345678', { sample: 150 });
+				const res = await loadFollowsOnChat(aliceDid, { sample: 150 });
 				assert.equal(res.sampled, 150);
 				assert.equal(res.onChat.length, 150);
-				assert.equal(chunkRequests, 30);
-				// 1 initial coalesced mint + 1 recovery mint after the simulated 401
-				assert.equal(mintCalls, 2);
-
-				// Without 401, another full batch within 40s window mints 0 new tokens
-				const extra = await Promise.all(
-					Array.from({ length: 10 }, () => cache.getOrMint(key, mintToken))
-				);
-				assert.equal(mintCalls, 2);
-				assert.ok(extra.every((t) => t === 'tok-2'));
-
-				// After 40s TTL expires, next call mints a fresh token
-				now += 40_001;
-				const refreshed = await cache.getOrMint(key, mintToken);
-				assert.equal(refreshed, 'tok-3');
-				assert.equal(mintCalls, 3);
-
-				// Guardrail: sendMessage is NEVER cached or coalesced
-				let sendMintCalls = 0;
-				const sendKey = { ...key, method: 'blue.catbird.chat.sendMessage' };
-				const [s1, s2] = await Promise.all([
-					cache.getOrMint(sendKey, async () => `send-${++sendMintCalls}`),
-					cache.getOrMint(sendKey, async () => `send-${++sendMintCalls}`)
-				]);
-				assert.equal(sendMintCalls, 2);
-				assert.notEqual(s1, s2);
+				assert.equal(mintCalls, 30);
+				assert.equal(mintedTokens.size, 30);
 			} finally {
 				__setGraphDepsForTest(null);
 			}

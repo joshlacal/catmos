@@ -1901,63 +1901,21 @@ pub async fn check_opt_in_status(
         return Ok(vec![]);
     };
 
-    let audience = format!(
-        "{}#{}",
-        crate::mls::TauriMlsManager::home_ds_did(),
-        crate::auth::DELIVERY_SERVICE_ID
-    );
-    let ds = auth.public_client(&crate::mls::TauriMlsManager::home_ds_endpoint())?;
-
     let mut active_dids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for chunk in targets.chunks(5) {
         let parsed = chunk
             .iter()
             .map(|did| crate::auth::parse_did(did))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut params: Vec<(String, String)> = Vec::with_capacity(parsed.len() + 1);
-        params.push(("actorDeviceId".to_string(), device_id.clone()));
-        for did in &parsed {
-            params.push(("userDids".to_string(), did.as_str().to_string()));
-        }
-
-        let mut token = auth.cached_get_devices_token(&own_did, &audience).await?;
-        let mut response = {
-            let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| "service token is not a valid header value".to_string())?;
-            bearer.set_sensitive(true);
-            let mut options = CallOptions::default();
-            options.headers.insert(http::header::AUTHORIZATION, bearer);
-            ds.exchange(
-                http::Method::GET,
-                get_devices::NSID,
-                params.clone(),
-                None,
-                &options,
-            )
+        let (ds, options) = delivery_service_call(&auth, &own_did, get_devices::NSID).await?;
+        let query = std::iter::once(("actorDeviceId", device_id.as_str()))
+            .chain(parsed.iter().map(|did| ("userDids", did.as_str())));
+        let response = ds
+            .query(get_devices::NSID, query, &options)
             .await
-            .map_err(|e| format!("Chat availability check failed: {e}"))?
-        };
-        if response.status() == http::StatusCode::UNAUTHORIZED {
-            auth.evict_get_devices_token(&own_did, &audience, Some(&token));
-            token = auth.cached_get_devices_token(&own_did, &audience).await?;
-            let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| "service token is not a valid header value".to_string())?;
-            bearer.set_sensitive(true);
-            let mut options = CallOptions::default();
-            options.headers.insert(http::header::AUTHORIZATION, bearer);
-            response = ds
-                .exchange(http::Method::GET, get_devices::NSID, params, None, &options)
-                .await
-                .map_err(|e| format!("Chat availability check failed: {e}"))?;
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "Chat availability check failed ({}).",
-                response.status().as_u16()
-            ));
-        }
+            .map_err(|e| format!("Chat availability check failed: {e}"))?;
         let output: get_devices::Output =
-            petrel_core::from_json(response.body()).map_err(|e| e.to_string())?;
+            petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
         for device in &output.devices {
             active_dids.insert(device.user_did.as_str().to_string());
         }

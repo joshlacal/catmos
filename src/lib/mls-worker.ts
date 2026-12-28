@@ -12,10 +12,6 @@ import {
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
-import { GET_DEVICES_SERVICE_METHOD, ReadOnlyServiceTokenCache } from './service-token-cache.ts';
-
-const getDevicesTokenCache = new ReadOnlyServiceTokenCache();
-let lastGetDevicesEndpoint: string | null = null;
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -299,8 +295,6 @@ async function ensurePetrelAuthClient(config?: BrowserOAuthConfig): Promise<wasm
 		}
 		petrelAuthClient = null;
 	}
-	getDevicesTokenCache.clear();
-	lastGetDevicesEndpoint = null;
 	petrelAuthClient = new wasm.WasmAuthClient(
 		config?.clientId ?? null,
 		config?.redirectUri ?? null,
@@ -627,8 +621,6 @@ const api = {
 		// must never block sign-out from revoking/erasing `catmos-oauth-v1` (`acf_6f82c856`).
 		activeOAuthDid = null;
 		activeOAuthPds = null;
-		getDevicesTokenCache.clear();
-		lastGetDevicesEndpoint = null;
 		if (unifiedClient) {
 			try {
 				unifiedClient.clearPetrelAuth();
@@ -720,8 +712,6 @@ const api = {
 		latestAuthToken = null;
 		activeOAuthDid = null;
 		activeOAuthPds = null;
-		getDevicesTokenCache.clear();
-		lastGetDevicesEndpoint = null;
 		resetReadStateWatermarks();
 		if (backgroundSyncTimer) {
 			clearInterval(backgroundSyncTimer);
@@ -1539,33 +1529,17 @@ const api = {
 		const client = await ensurePetrelAuthClient(opts?.oauthConfig);
 		const dsDid = (opts?.homeDsDid ?? 'did:web:chat.catbird.blue').split('#')[0];
 		const endpoint = (opts?.homeDsEndpoint ?? 'https://chat.catbird.blue').replace(/\/+$/, '');
-		const audience = `${dsDid}#atproto_mls`;
-		const method = GET_DEVICES_SERVICE_METHOD;
-		if (lastGetDevicesEndpoint !== null && lastGetDevicesEndpoint !== endpoint) {
-			getDevicesTokenCache.clear();
-		}
-		lastGetDevicesEndpoint = endpoint;
-		const tokenKey = { accountDid: actorDid, audience, method };
-		const mintToken = () => client.serviceToken(actorDid, audience, method);
+		const method = 'blue.catbird.chat.getDevices';
 		const present = new Set<string>();
 		// The delivery service accepts 1 to 5 sorted DIDs per call.
 		for (let i = 0; i < targets.length; i += 5) {
 			const chunk = targets.slice(i, i + 5);
+			const token = await client.serviceToken(actorDid, `${dsDid}#atproto_mls`, method);
 			const query = new URLSearchParams({ actorDeviceId: deviceId });
 			for (const did of chunk) query.append('userDids', did);
-			const url = `${endpoint}/xrpc/${method}?${query.toString()}`;
-
-			let token = await getDevicesTokenCache.getOrMint(tokenKey, mintToken);
-			let response = await fetch(url, {
+			const response = await fetch(`${endpoint}/xrpc/${method}?${query.toString()}`, {
 				headers: { Authorization: `Bearer ${token}` }
 			});
-			if (response.status === 401) {
-				getDevicesTokenCache.evict(tokenKey, token);
-				token = await getDevicesTokenCache.getOrMint(tokenKey, mintToken);
-				response = await fetch(url, {
-					headers: { Authorization: `Bearer ${token}` }
-				});
-			}
 			if (!response.ok) {
 				throw new Error(`Chat availability check failed (${response.status}).`);
 			}
