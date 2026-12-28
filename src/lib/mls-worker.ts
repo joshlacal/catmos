@@ -16,6 +16,21 @@ import { createSerialQueue } from './wasm-recovery.ts';
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
 export const MAX_LIVE_EVENT_QUEUE_BYTES = 16 * 1024 * 1024;
+/**
+ * Pinned `catbird-mls-web` (`7550e4f7`) exposes a 10-argument
+ * `WasmMlsClient.prototype.sendMediaAttachmentMessage` ending at `transcript`.
+ * Image replies require the 11-argument signature accepting `reply_js`.
+ */
+export const MEDIA_ATTACHMENT_REPLY_ARITY = 11;
+
+export function wasmClientSupportsImageReplies(
+	client: { sendMediaAttachmentMessage?: unknown } | null | undefined
+): boolean {
+	return (
+		typeof client?.sendMediaAttachmentMessage === 'function' &&
+		client.sendMediaAttachmentMessage.length >= MEDIA_ATTACHMENT_REPLY_ARITY
+	);
+}
 
 function utf8ByteLength(text: string): number {
 	let bytes = 0;
@@ -364,7 +379,7 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed, reaction } = extractMessageDetails(
+	const { messageType, content, image, audio, embed, reaction, reply } = extractMessageDetails(
 		String(row.plaintext_json ?? '')
 	);
 	const createdMs = Number(row.created_at_ms ?? Date.now());
@@ -381,6 +396,7 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		isOwn,
 		messageType,
 		...(reaction ? { reaction } : {}),
+		...(reply ? { reply } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
 		...(embed ? { embed } : {})
@@ -861,28 +877,46 @@ const api = {
 		contentType: string,
 		width: number,
 		height: number,
-		altText?: string
+		altText?: string,
+		reply?: { messageId: string; senderDid: string; preview: string }
 	) => {
 		await wasmReady;
 		const client = requireUnified();
+		if (reply && !wasmClientSupportsImageReplies(client)) {
+			throw new Error('Image replies are not supported by this browser MLS client.');
+		}
 		const uploaded = await client.uploadConversationAttachment(
 			convoId,
 			data,
 			contentType || 'image/jpeg'
 		);
 		const msgId = crypto.randomUUID().toLowerCase();
-		const row = await client.sendMediaAttachmentMessage(
-			convoId,
-			msgId,
-			content,
-			uploaded,
-			width,
-			height,
-			altText ?? null,
-			null,
-			null,
-			null
-		);
+		const row = reply
+			? await (Reflect.apply(client.sendMediaAttachmentMessage, client, [
+					convoId,
+					msgId,
+					content,
+					uploaded,
+					width,
+					height,
+					altText ?? null,
+					null,
+					null,
+					null,
+					reply
+				]) as Promise<unknown>)
+			: await client.sendMediaAttachmentMessage(
+					convoId,
+					msgId,
+					content,
+					uploaded,
+					width,
+					height,
+					altText ?? null,
+					null,
+					null,
+					null
+				);
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
@@ -952,15 +986,34 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const reactionMsgId = crypto.randomUUID().toLowerCase();
-		const payload = JSON.stringify({
-			messageType: 'reaction',
-			reaction: {
-				messageId: msgId,
-				emoji,
-				action: action === 'remove' ? 'remove' : 'add'
-			}
-		});
-		await client.sendMessage(convoId, reactionMsgId, payload);
+		const normalizedAction = action === 'remove' ? 'remove' : 'add';
+		const typedClient = client as unknown as {
+			sendReaction?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				emoji: string,
+				action: string
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendReaction === 'function') {
+			await typedClient.sendReaction(convoId, reactionMsgId, msgId, emoji, normalizedAction);
+		} else {
+			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
+			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
+			// double-wrapping it as plain text for other clients.
+			const payload = JSON.stringify({
+				version: 1,
+				messageType: 'reaction',
+				text: '',
+				reaction: {
+					messageId: msgId,
+					emoji,
+					action: normalizedAction
+				}
+			});
+			await client.sendMessage(convoId, reactionMsgId, payload);
+		}
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
@@ -1408,8 +1461,13 @@ const api = {
 	demoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role demotion is not supported in Clean-Slate v1');
 	},
-	sendTyping: async (_convoId: string, _isTyping: boolean) => {
-		// Signed ephemeral typing transport is not yet wired in Clean-Slate v1.
+	sendTyping: async (convoId: string, isTyping: boolean) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			sendTyping?: (convoId: string, isTyping: boolean) => Promise<void>;
+		};
+		if (typeof client.sendTyping !== 'function') return;
+		await client.sendTyping(convoId, isTyping);
 	},
 	promoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role promotion is not supported in Clean-Slate v1');
@@ -1677,7 +1735,12 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}): Promise<{ accountDid: string; accountDidHash: string; localStateWasReset?: boolean }> =>
+	}): Promise<{
+		accountDid: string;
+		accountDidHash: string;
+		localStateWasReset?: boolean;
+		supportsImageReplies?: boolean;
+	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
 			if (params.authToken !== undefined) {
@@ -1699,7 +1762,8 @@ const api = {
 				return {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
-					localStateWasReset: false
+					localStateWasReset: false,
+					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -1737,7 +1801,8 @@ const api = {
 			return {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
-				localStateWasReset
+				localStateWasReset,
+				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>

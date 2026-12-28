@@ -4,6 +4,7 @@ import type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent
 } from '#lib/tauri.ts';
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
@@ -29,6 +30,7 @@ interface RetryAction {
 	content: string;
 	upload?: PreparedImageUpload;
 	uploadBlob?: Blob;
+	reply?: ReplyReference;
 	audioData?: Uint8Array;
 	audioBlob?: Blob;
 	previewUrl?: string;
@@ -369,7 +371,12 @@ function createMessagesStore() {
 				content
 			});
 		},
-		async sendImage(conversationId: string, content: string, upload: PreparedImageUpload) {
+		async sendImage(
+			conversationId: string,
+			content: string,
+			upload: PreparedImageUpload,
+			reply?: ReplyReference
+		) {
 			const byteLength = upload.data.byteLength;
 			const uploadBlob = new Blob([upload.data as BlobPart], { type: upload.contentType });
 			const optimistic: Message = {
@@ -382,6 +389,7 @@ function createMessagesStore() {
 				status: 'sending',
 				isOwn: true,
 				messageType: 'image',
+				...(reply ? { reply } : {}),
 				image: {
 					blobId: '',
 					keyB64: '',
@@ -405,9 +413,10 @@ function createMessagesStore() {
 						upload.contentType,
 						upload.width,
 						upload.height,
-						upload.altText
+						upload.altText,
+						reply
 					),
-				{ kind: 'image', content, upload, uploadBlob },
+				{ kind: 'image', content, upload, uploadBlob, reply },
 				(committed) => {
 					const blobId = committed.image?.blobId;
 					if (!blobId) return;
@@ -508,7 +517,7 @@ function createMessagesStore() {
 								data: new Uint8Array(await payload.uploadBlob.arrayBuffer())
 							}
 						: payload.upload;
-				await this.sendImage(conversationId, payload.content, retryUpload);
+				await this.sendImage(conversationId, payload.content, retryUpload, payload.reply);
 			} else if (payload?.kind === 'voice' && (payload.audioData || payload.audioBlob)) {
 				const retryAudioData =
 					payload.audioData && payload.audioData.byteLength > 0
