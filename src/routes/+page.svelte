@@ -19,7 +19,12 @@
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
-	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import {
+		formatWindowTitle,
+		notifyIncomingMessage,
+		setNotificationSelectHandler,
+		updateAppBadge
+	} from '#lib/notifications.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -28,7 +33,8 @@
 		conversations,
 		reconcileBlockedConversations,
 		selectedConversation,
-		selectedConversationId
+		selectedConversationId,
+		totalUnreadCount
 	} from '#lib/stores/conversations.ts';
 	import { saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -87,8 +93,13 @@
 	let unlistenQuarantined: (() => void) | null = null;
 	let unlistenQuarantineCleared: (() => void) | null = null;
 	let unlistenRecovery: (() => void) | null = null;
+	let unlistenWindowFocus: (() => void) | null = null;
 
 	let mounted = true;
+	let windowFocused =
+		typeof document !== 'undefined'
+			? !document.hidden && (typeof document.hasFocus === 'function' ? document.hasFocus() : true)
+			: true;
 	let subscribedConvoId: string | null = null;
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
@@ -233,6 +244,30 @@
 		return null;
 	}
 
+	function isWindowActiveForRead(): boolean {
+		if (typeof document === 'undefined') return true;
+		if (document.hidden) return false;
+		if (isTauri) {
+			return windowFocused;
+		}
+		return typeof document.hasFocus === 'function' ? document.hasFocus() : windowFocused;
+	}
+
+	function markSelectedConversationReadIfActive(): void {
+		if (!isWindowActiveForRead()) return;
+		const selectedId = get(conversations).selectedId;
+		if (!selectedId) return;
+		const room = get(conversations).items.find((c) => c.id === selectedId);
+		if (!room?.unreadCount) return;
+		conversations.markConversationRead(selectedId);
+		const latestConfirmed = findLatestConfirmedMessage(selectedId);
+		if (latestConfirmed) {
+			saveCursor(selectedId, latestConfirmed.id);
+			const cursorVal = latestConfirmed.seq > 0 ? String(latestConfirmed.seq) : latestConfirmed.id;
+			api.updateCursor(selectedId, cursorVal).catch(() => {});
+		}
+	}
+
 	function refreshRequestConsent() {
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
@@ -268,11 +303,13 @@
 					void messages.refreshLocal(convoId);
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
+					const silent = isSilentIncoming(incoming);
 					conversations.applyMessageActivity(convoId, {
 						text: incoming.content,
 						timestamp: incoming.timestamp,
 						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
-						isSelected: get(conversations).selectedId === convoId
+						isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
+						isSilent: silent
 					});
 					const senderLabel = resolveProfileName(
 						get(profiles).cache,
@@ -280,7 +317,7 @@
 						incoming.senderHandle
 					);
 					// Removed reactions, edits, receipts and unknown payloads have no words to show.
-					if (!isSilentIncoming(incoming)) {
+					if (!silent) {
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
@@ -513,9 +550,62 @@
 		}
 	}
 
+	function handleWindowFocus() {
+		windowFocused = true;
+		markSelectedConversationReadIfActive();
+	}
+
+	function handleWindowBlur() {
+		windowFocused = false;
+	}
+
+	function handleVisibilityChange() {
+		if (typeof document === 'undefined') return;
+		if (document.hidden) {
+			windowFocused = false;
+			return;
+		}
+		if (typeof document.hasFocus === 'function' ? document.hasFocus() : true) {
+			windowFocused = true;
+			markSelectedConversationReadIfActive();
+		}
+	}
+
 	onMount(() => {
 		mounted = true;
 		setNotificationSelectHandler(handleSelectConvo);
+		if (typeof window !== 'undefined') {
+			window.addEventListener('focus', handleWindowFocus);
+			window.addEventListener('blur', handleWindowBlur);
+		}
+		if (typeof document !== 'undefined') {
+			document.addEventListener('visibilitychange', handleVisibilityChange);
+		}
+		if (isTauri) {
+			void import('@tauri-apps/api/window')
+				.then(async ({ getCurrentWindow }) => {
+					const win = getCurrentWindow();
+					const focused = await win.isFocused().catch(() => windowFocused);
+					if (mounted) {
+						windowFocused = focused;
+						if (focused) {
+							markSelectedConversationReadIfActive();
+						}
+					}
+					const unlisten = await win.onFocusChanged(({ payload }) => {
+						windowFocused = payload;
+						if (payload) {
+							markSelectedConversationReadIfActive();
+						}
+					});
+					if (!mounted) {
+						unlisten();
+						return;
+					}
+					unlistenWindowFocus = unlisten;
+				})
+				.catch(() => {});
+		}
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
@@ -542,11 +632,14 @@
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
+			const silent = isSilentIncoming(payload);
 			conversations.applyMessageActivity(payload.conversationId, {
 				text: payload.content,
 				timestamp: payload.timestamp,
 				isOwn: isSameAccountDid(payload.senderDid, currentUserDid),
-				isSelected: get(conversations).selectedId === payload.conversationId
+				isSelected:
+					get(conversations).selectedId === payload.conversationId && isWindowActiveForRead(),
+				isSilent: silent
 			});
 			const senderLabel = resolveProfileName(
 				get(profiles).cache,
@@ -555,7 +648,7 @@
 			);
 			// Same rule as web: removed reactions and control payloads are never announced;
 			// an added reaction is announced as "Reacted X to a message".
-			if (isSilentIncoming(payload)) return;
+			if (silent) return;
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
@@ -718,10 +811,20 @@
 		}
 	});
 
-	// Window title (zero em-dashes)
+	// Window title with unread prefix (zero em-dashes)
 	$effect(() => {
 		if (typeof document === 'undefined') return;
-		document.title = currentConversation ? `${currentDisplayName} · Catbird Chat` : 'Catbird Chat';
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		document.title = formatWindowTitle(
+			unread,
+			$auth.user && currentConversation ? currentDisplayName : null
+		);
+	});
+
+	// Sync platform app icon badge (Tauri dock/taskbar or browser/PWA Badging API)
+	$effect(() => {
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		void updateAppBadge(unread);
 	});
 
 	// Drop stale reply context if the target message leaves the visible window
@@ -805,6 +908,14 @@
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
+		if (typeof window !== 'undefined') {
+			window.removeEventListener('focus', handleWindowFocus);
+			window.removeEventListener('blur', handleWindowBlur);
+		}
+		if (typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', handleVisibilityChange);
+		}
+		unlistenWindowFocus?.();
 		if (highlightClearTimer !== null) {
 			clearTimeout(highlightClearTimer);
 		}

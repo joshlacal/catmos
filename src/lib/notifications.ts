@@ -12,8 +12,18 @@ import { extractMessagePreview } from '#lib/stores/conversations.ts';
 import { getNotificationPrefs, isMuted } from '#lib/stores/preferences.ts';
 
 export const NOTIFICATION_CLICK_MESSAGE_TYPE = 'catmos:notification-click';
+export const DEFAULT_WINDOW_TITLE = 'Catbird Chat';
 
 export type NotificationPermissionState = NotificationPermission | 'unsupported';
+
+type BrowserNotificationOptions = NotificationOptions & {
+	renotify?: boolean;
+};
+
+type BadgingNavigator = Navigator & {
+	setAppBadge?: (contents?: number) => Promise<void>;
+	clearAppBadge?: () => Promise<void>;
+};
 
 export interface TauriNotificationActionEvent {
 	actionId?: string;
@@ -39,6 +49,7 @@ export interface TauriNotificationRuntime {
 	): Promise<{ unregister(): Promise<void> }>;
 	isWindowFocused(): Promise<boolean>;
 	focusWindow(): Promise<void>;
+	setBadgeCount?(count?: number): Promise<void>;
 }
 
 interface NotificationRuntimeOverrides {
@@ -81,8 +92,59 @@ async function getTauriRuntime(): Promise<TauriNotificationRuntime> {
 			await win.unminimize().catch(() => {});
 			await win.show().catch(() => {});
 			await win.setFocus().catch(() => {});
-		}
+		},
+		setBadgeCount: (count) => windowApi.getCurrentWindow().setBadgeCount(count)
 	};
+}
+
+/**
+ * Format the browser/window title with an unread count prefix when unreads exist.
+ */
+export function formatWindowTitle(unreadCount: number, conversationName?: string | null): string {
+	const trimmedName = conversationName?.trim();
+	const base = trimmedName ? `${trimmedName} · ${DEFAULT_WINDOW_TITLE}` : DEFAULT_WINDOW_TITLE;
+	const safeCount = Number.isFinite(unreadCount) ? Math.max(0, Math.floor(unreadCount)) : 0;
+	return safeCount > 0 ? `(${safeCount}) ${base}` : base;
+}
+
+/**
+ * Update the platform app icon badge (Tauri dock/taskbar or browser/PWA Badging API).
+ * Fails silently on platforms or browsers where badging is unsupported.
+ */
+export async function updateAppBadge(count: number): Promise<void> {
+	const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+
+	if (isTauriRuntime()) {
+		try {
+			const runtime = await getTauriRuntime();
+			if (typeof runtime.setBadgeCount === 'function') {
+				await runtime.setBadgeCount(safeCount > 0 ? safeCount : undefined);
+			}
+		} catch {
+			// Badging is unsupported on some desktop platforms (e.g. Windows); fail silently.
+		}
+		return;
+	}
+
+	if (typeof navigator === 'undefined') return;
+	const nav = navigator as BadgingNavigator;
+	try {
+		if (safeCount > 0) {
+			if (typeof nav.setAppBadge === 'function') {
+				await nav.setAppBadge(safeCount);
+			}
+		} else if (typeof nav.clearAppBadge === 'function') {
+			await nav.clearAppBadge();
+		} else if (typeof nav.setAppBadge === 'function') {
+			await nav.setAppBadge(0);
+		}
+	} catch {
+		// Badging is unsupported or disallowed in this browser context; fail silently.
+	}
+}
+
+export async function clearAppBadge(): Promise<void> {
+	await updateAppBadge(0);
 }
 
 function handleServiceWorkerMessage(event: MessageEvent): void {
@@ -243,12 +305,15 @@ async function shouldSuppressNotification(): Promise<boolean> {
 			const runtime = await getTauriRuntime();
 			return await runtime.isWindowFocused();
 		} catch {
-			return typeof document !== 'undefined' ? !document.hidden : false;
+			if (typeof document === 'undefined') return false;
+			const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+			return !document.hidden && hasFocus;
 		}
 	}
 
 	if (typeof document === 'undefined') return true;
-	return !document.hidden;
+	const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+	return !document.hidden && hasFocus;
 }
 
 async function getActiveServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
@@ -328,15 +393,18 @@ export async function notifyIncomingMessage(
 		return;
 	}
 
+	const browserOptions: BrowserNotificationOptions = {
+		body,
+		tag: `catmos-${convoId}`,
+		renotify: true,
+		icon: '/favicon.png',
+		data: { convoId }
+	};
+
 	const registration = await getActiveServiceWorkerRegistration();
 	if (registration) {
 		try {
-			await registration.showNotification(title, {
-				body,
-				tag: `catmos-${convoId}`,
-				icon: '/favicon.png',
-				data: { convoId }
-			});
+			await registration.showNotification(title, browserOptions);
 			return;
 		} catch {
 			// Fall back to direct Notification if the service worker rejects.
@@ -345,12 +413,7 @@ export async function notifyIncomingMessage(
 
 	if (typeof window === 'undefined' || !('Notification' in window)) return;
 
-	const notification = new Notification(title, {
-		body,
-		tag: `catmos-${convoId}`,
-		icon: '/favicon.png',
-		data: { convoId }
-	});
+	const notification = new Notification(title, browserOptions);
 
 	notification.onclick = () => {
 		window.focus();

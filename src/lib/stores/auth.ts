@@ -3,6 +3,7 @@ import * as api from '#lib/wasm.ts';
 import { listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
 import { stripDidFragment } from '#lib/did.ts';
+import { clearAppBadge, DEFAULT_WINDOW_TITLE } from '#lib/notifications.ts';
 import type { AuthState } from '#lib/tauri.ts';
 import { profiles } from './profiles.ts';
 import { conversations } from './conversations.ts';
@@ -116,6 +117,10 @@ function resetClientStores(purgedDid?: string | null) {
 	inviteLinksUi.reset();
 	securityAlerts.reset();
 	setPreferencesActiveDid(null);
+	void clearAppBadge();
+	if (typeof document !== 'undefined') {
+		document.title = DEFAULT_WINDOW_TITLE;
+	}
 	void api.unsubscribeAllEvents().catch(() => {});
 }
 

@@ -6,6 +6,7 @@ import * as api from '#lib/wasm.ts';
 import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
 import { inviteLinksUi } from './invite-links.ts';
+import { preferences } from './preferences.ts';
 
 export interface ConversationsStore {
 	items: Conversation[];
@@ -19,6 +20,7 @@ export interface MessageActivityUpdate {
 	timestamp: string;
 	isOwn: boolean;
 	isSelected?: boolean;
+	isSilent?: boolean;
 }
 
 /**
@@ -213,13 +215,19 @@ function createConversationsStore() {
 		},
 		applyMessageActivity(conversationId: string, activity: MessageActivityUpdate) {
 			const preview = extractMessagePreview(activity.text);
+			const isSilent = activity.isSilent === true || controlPayloadPreview(activity.text) === null;
 			update((s) => {
 				const idx = s.items.findIndex((c) => c.id === conversationId);
 				if (idx < 0) return s;
 				const isSelected = activity.isSelected ?? s.selectedId === conversationId;
 				const updated = s.items.map((c) => {
 					if (c.id !== conversationId) return c;
-					const nextUnread = activity.isOwn || isSelected ? 0 : (c.unreadCount ?? 0) + 1;
+					const nextUnread =
+						activity.isOwn || isSelected
+							? 0
+							: isSilent
+								? (c.unreadCount ?? 0)
+								: (c.unreadCount ?? 0) + 1;
 					return {
 						...c,
 						lastMessage: preview || c.lastMessage,
@@ -260,6 +268,31 @@ export const selectedConversationId = derived(conversations, ($state) => $state.
 export const selectedConversation = derived(
 	conversations,
 	($c) => $c.items.find((item) => item.id === $c.selectedId) ?? null
+);
+
+/**
+ * Sum unread message counts across all unmuted conversations.
+ */
+export function computeUnmutedUnreadCount(
+	items: readonly Pick<Conversation, 'id' | 'unreadCount'>[],
+	mutedIds: readonly string[] | ReadonlySet<string>
+): number {
+	const mutedSet = mutedIds instanceof Set ? mutedIds : new Set(mutedIds);
+	let total = 0;
+	for (const item of items) {
+		if (mutedSet.has(item.id)) continue;
+		const count = item.unreadCount ?? 0;
+		if (Number.isFinite(count) && count > 0) {
+			total += Math.floor(count);
+		}
+	}
+	return total;
+}
+
+export const totalUnreadCount = derived(
+	[conversations, preferences],
+	([$conversations, $preferences]) =>
+		computeUnmutedUnreadCount($conversations.items, $preferences.mutedIds)
 );
 
 export function affectedConversationsFor(did: string): Conversation[] {
