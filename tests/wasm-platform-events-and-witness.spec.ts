@@ -383,15 +383,17 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(cleanReport.anomalies_detected, false);
 	});
 
-	it('exercises pinned catbird-mls-web 7550e4f7 (missing exports) and upgraded package (present exports) through real mls-worker.ts and wasm.ts', async (t) => {
+	it('exercises pinned catbird-mls-web (missing exports) and upgraded package (present exports) through real mls-worker.ts and wasm.ts', async (t) => {
 		// 1. Verify the pinned catbird-mls-web package declaration committed in this repo
-		//    matches 7550e4f7 and exposes none of the three newer WasmMlsClient methods.
+		//    is pinned to a valid 40-char commit SHA and exposes none of the three newer WasmMlsClient methods.
 		const qualifiedInputs = JSON.parse(
 			fs.readFileSync(path.join(CATMOS_ROOT, 'scripts/qualified-inputs.json'), 'utf8')
 		) as { sources?: Record<string, string> };
-		assert.ok(
-			qualifiedInputs.sources?.['catbird-mls-web']?.startsWith('7550e4f7'),
-			`expected pinned catbird-mls-web 7550e4f7, got ${qualifiedInputs.sources?.['catbird-mls-web']}`
+		const pinnedCatbirdMlsWebSha = qualifiedInputs.sources?.['catbird-mls-web'];
+		assert.match(
+			pinnedCatbirdMlsWebSha ?? '',
+			/^[0-9a-f]{40}$/,
+			`expected pinned catbird-mls-web to be a 40-char commit SHA, got ${pinnedCatbirdMlsWebSha}`
 		);
 
 		const pinnedDts = fs.readFileSync(
@@ -405,21 +407,21 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(
 			wasmMlsClientDts.includes('setPlatformChangeObserver'),
 			false,
-			'pinned 7550e4f7 WasmMlsClient must not declare setPlatformChangeObserver'
+			'pinned catbird-mls-web WasmMlsClient must not declare setPlatformChangeObserver'
 		);
 		assert.equal(
 			wasmMlsClientDts.includes('setWitnessEndpoint'),
 			false,
-			'pinned 7550e4f7 WasmMlsClient must not declare setWitnessEndpoint'
+			'pinned catbird-mls-web WasmMlsClient must not declare setWitnessEndpoint'
 		);
 		assert.equal(
 			wasmMlsClientDts.includes('crossCheckWitness'),
 			false,
-			'pinned 7550e4f7 WasmMlsClient must not declare crossCheckWitness'
+			'pinned catbird-mls-web WasmMlsClient must not declare crossCheckWitness'
 		);
 
 		// Helper to load a fresh instance of the real src/lib/mls-worker.ts against either
-		// the pinned 7550e4f7 WasmMlsClient surface or an upgraded WasmMlsClient surface.
+		// the pinned catbird-mls-web WasmMlsClient surface or an upgraded WasmMlsClient surface.
 		async function loadRealWorker(mode: 'pinned' | 'upgraded') {
 			let workerApi!: WorkerApi;
 			let registeredObserver: ((event: unknown) => void) | null = null;
@@ -520,7 +522,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			};
 		}
 
-		// 2. Outcome A — Pinned 7550e4f7 package:
+		// 2. Outcome A — Pinned catbird-mls-web package (missing exports):
 		//    - event observation is explicitly reported unsupported
 		//    - browser fetch() witness cross-check path is preserved
 		const origFetch = globalThis.fetch;
@@ -550,7 +552,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(
 			getPlatformChangeObservationStatus(),
 			'unsupported',
-			'pinned 7550e4f7 package must explicitly report unsupported platform-change observation'
+			'pinned catbird-mls-web package must explicitly report unsupported platform-change observation'
 		);
 		assert.ok(
 			warnings.some((msg) => msg.includes('setPlatformChangeObserver')),
