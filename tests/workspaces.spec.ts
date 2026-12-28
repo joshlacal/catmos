@@ -23,11 +23,19 @@ import {
 } from '../src/lib/stores/workspaces.ts';
 import type { AuthState, Conversation } from '../src/lib/tauri.ts';
 import { liveMessages } from '../src/lib/utils/announcer.ts';
+import { resetChatEnrollment } from '../src/lib/stores/enrollment.ts';
 import {
 	__setWorkerFactoryForTests,
 	clearBrowserAuth,
-	persistBrowserAuth
+	ensureChatEnrolled,
+	initWasm,
+	listPostPolicyRejections,
+	persistBrowserAuth,
+	readBrowserAuth,
+	resolveEffectiveBrowserMlsDid,
+	suspendWorkerForTabHandoff
 } from '../src/lib/wasm.ts';
+import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '../src/lib/labyrinth-ui.ts';
 import {
 	buildChannelsSpaceUri,
 	buildWorkspaceSpaceUri,
@@ -46,12 +54,15 @@ import {
 	isChannelRoleGated,
 	normalizeHandleForHost,
 	normalizeWorkspaceBindingStatus,
+	REQUEST_ATGRP_JOIN_NSID,
 	REQUEST_WORKSPACE_ADMISSION_NSID,
+	requestAtgrpJoin,
 	requestWorkspaceAdmissionToken,
 	resolveSessionMlsRoutingLocal,
 	resolveWorkspaceAdmissionTarget,
 	type ChannelRecordDto,
 	type JoinedGroupWithoutChannels,
+	type PostPolicyRejectionRecord,
 	type WorkspaceDriftReport,
 	type WorkspaceSummary
 } from '../src/lib/workspaces.ts';
@@ -249,7 +260,9 @@ function installTestWorker(
 
 	return {
 		calls,
-		cleanup: () => {
+		cleanup: async () => {
+			await suspendWorkerForTabHandoff().catch(() => {});
+			resetChatEnrollment();
 			workspaces.reset();
 			conversations.reset();
 			clearBrowserAuth();
@@ -466,6 +479,272 @@ describe('Atmosphere Groups Workspaces & #channels (W1-6)', () => {
 				/Sign in as @alice\.bsky\.social/
 			);
 			assert.equal(env.calls.length, 0);
+		});
+
+		it('permits ensureUnifiedBrowserClientOpen & ensureChatEnrolled on @member under authenticated group session while blocking groupDid and unauthenticated @member', async (t) => {
+			const groupDid = 'did:plc:groupacct123456789012345';
+			const memberDid = 'did:plc:alice1234567890123456789';
+			const openedParams: Array<Record<string, unknown>> = [];
+			const pdsExchangeDids: string[] = [];
+
+			const env = installTestWorker({
+				openUnifiedClient: async (params: unknown) => {
+					openedParams.push(params as Record<string, unknown>);
+					return {
+						accountDid: String((params as Record<string, unknown>).accountDid),
+						accountDidHash: 'aa'.repeat(32),
+						localStateWasReset: false
+					};
+				},
+				oauthPdsExchange: async (did: unknown, _method: unknown, pdsPath: unknown) => {
+					pdsExchangeDids.push(String(did));
+					if (String(pdsPath).includes('com.atproto.space.getSpace')) {
+						return { status: 200, body: new TextEncoder().encode('{}') };
+					}
+					return { status: 200, body: new TextEncoder().encode('{}') };
+				},
+				enrollUnifiedDevice: async () => ({ enrolled: true }),
+				isDeviceRecordPending: async () => false,
+				installContentRootKey: async () => {},
+				setup: async () => {},
+				replenishKeyPackages: async () => 0,
+				startBackgroundTasks: async () => {},
+				labyrinthStatus: async () => ({
+					mailbox_space_uri: `at:space/${memberDid}/blue.catbird.partridge.mailbox/self`,
+					epoch_seq: 1,
+					current_device_id: 'dev-1',
+					active_device_ids: ['dev-1'],
+					pending_device_ids: [],
+					archive_established: true,
+					has_recovery_code: true,
+					has_passkey_prf: false
+				}),
+				listRegisteredLabyrinthDevices: async () => [
+					{ device_id: 'dev-1', status: 'active', is_current: true, pending_approval: false }
+				],
+				isLabyrinthDevicePendingApproval: async () => false,
+				listConversations: async () => [],
+				listConversationsDetailed: async () => []
+			});
+			t.after(env.cleanup);
+
+			// Case A: Authenticated @member under @group session
+			persistBrowserAuth(groupDid, 'petrel-oauth', {
+				handle: 'catbird.groups.catbird.blue',
+				pds: 'https://pds.example',
+				approvingMemberDid: memberDid,
+				approvingMemberHandle: 'alice.bsky.social',
+				approvingMemberAuthenticated: true
+			});
+
+			assert.equal(resolveEffectiveBrowserMlsDid(readBrowserAuth()), memberDid);
+
+			// Opening directly with groupDid is strictly forbidden.
+			await assert.rejects(() => initWasm(groupDid), /GroupSessionMlsForbidden/);
+			assert.equal(openedParams.length, 0);
+
+			// Opening with memberDid succeeds without "The signed-in account changed" and never opens groupDid.
+			await initWasm(memberDid);
+			assert.equal(openedParams.length, 1);
+			assert.equal(openedParams[0].accountDid, memberDid);
+			assert.equal(openedParams[0].approvingMemberDid, null);
+
+			// ensureChatEnrolled routes Spaces probe and enrollment strictly to memberDid (never groupDid).
+			const enrolled = await ensureChatEnrolled(memberDid, REQUIRED_LABYRINTH_OAUTH_SCOPES);
+			assert.equal(enrolled.did, memberDid);
+			assert.equal(enrolled.state, 'active');
+			assert.ok(pdsExchangeDids.length >= 1);
+			assert.equal(pdsExchangeDids.every((d) => d === memberDid), true);
+
+			// Case B: Unauthenticated @member blocks ensureUnifiedBrowserClientOpen cleanly.
+			persistBrowserAuth(groupDid, 'petrel-oauth', {
+				handle: 'catbird.groups.catbird.blue',
+				approvingMemberDid: memberDid,
+				approvingMemberHandle: 'alice.bsky.social',
+				approvingMemberAuthenticated: false
+			});
+			assert.throws(
+				() => resolveEffectiveBrowserMlsDid(readBrowserAuth()),
+				/Sign in as @alice\.bsky\.social/
+			);
+			const beforeCount = openedParams.length;
+			await assert.rejects(() => initWasm(memberDid), /Sign in as @alice\.bsky\.social/);
+			assert.equal(openedParams.length, beforeCount);
+		});
+	});
+
+	describe('org.atgrp.requestJoin & joinWorkspace handle/DID flow', () => {
+		it('calls POST /xrpc/org.atgrp.requestJoin with aud=${hostDid}#atgrp, handles joined/pending/alreadyMember, and loads real categories', async (t) => {
+			const groupDid = 'did:plc:tiddergrp123456789012345';
+			const actorDid = 'did:plc:alice1234567890123456789';
+			const hostOrigin = 'https://groups.tidder.online';
+			const hostDid = 'did:web:groups.tidder.online';
+
+			// 1) Pure helper checks aud, lxm, body, joined / pending / alreadyMember
+			const minted: Array<{ did: string; aud: string; lxm: string }> = [];
+			const seenRequests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+			const mkFetch = (status: number, jsonBody: unknown) =>
+				(async (url: RequestInfo | URL, init?: RequestInit) => {
+					const headers = new Headers(init?.headers);
+					seenRequests.push({
+						url: String(url),
+						auth: headers.get('Authorization'),
+						body: init?.body ? JSON.parse(String(init.body)) : null
+					});
+					return new Response(JSON.stringify(jsonBody), {
+						status,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}) as typeof fetch;
+
+			const joined = await requestAtgrpJoin({
+				actorDid,
+				groupDid,
+				hostOrigin,
+				hostDid,
+				mintServiceToken: async (did, aud, lxm) => {
+					minted.push({ did, aud, lxm });
+					return 'atgrp-service-jwt';
+				},
+				fetchFn: mkFetch(200, { status: 'joined' })
+			});
+			assert.equal(joined.status, 'joined');
+			assert.deepEqual(minted, [
+				{ did: actorDid, aud: 'did:web:groups.tidder.online#atgrp', lxm: REQUEST_ATGRP_JOIN_NSID }
+			]);
+			assert.equal(seenRequests[0].url, 'https://groups.tidder.online/xrpc/org.atgrp.requestJoin');
+			assert.equal(seenRequests[0].auth, 'Bearer atgrp-service-jwt');
+			assert.deepEqual(seenRequests[0].body, { group: groupDid });
+
+			const pending = await requestAtgrpJoin({
+				actorDid,
+				groupDid,
+				hostOrigin,
+				hostDid,
+				mintServiceToken: async () => 'atgrp-service-jwt',
+				fetchFn: mkFetch(200, { status: 'pending' })
+			});
+			assert.equal(pending.status, 'pending');
+
+			const already = await requestAtgrpJoin({
+				actorDid,
+				groupDid,
+				hostOrigin,
+				hostDid,
+				mintServiceToken: async () => 'atgrp-service-jwt',
+				fetchFn: mkFetch(409, { error: 'AlreadyMember', message: 'User is already a member' })
+			});
+			assert.equal(already.status, 'alreadyMember');
+
+			// 2) Full workspaces.joinWorkspace flow: resolves handle -> PLC -> org.atgrp.requestJoin -> refresh() real categories
+			const realWorkspace = makeSampleWorkspace({
+				groupDid,
+				handle: 'tidder.groups.tidder.online',
+				displayName: 'Tidder Community',
+				hostOrigin,
+				hostDid,
+				categories: [
+					{
+						rkey: 'cat-community',
+						name: 'Community',
+						order: 100,
+						collapsedByDefault: false,
+						createdAt: '2026-12-28T00:00:00.000Z'
+					}
+				]
+			});
+			let joinMode: 'joined' | 'pending' = 'joined';
+			const requestJoinUrls: string[] = [];
+			let snapshotCalls = 0;
+
+			const env = installTestWorker({
+				oauthServiceToken: async (did: unknown, audience: unknown, lxm: unknown) => {
+					assert.equal(did, actorDid);
+					assert.equal(audience, 'did:web:groups.tidder.online#atgrp');
+					assert.equal(lxm, REQUEST_ATGRP_JOIN_NSID);
+					return 'atgrp-join-jwt';
+				},
+				discoverJoinedGroupsPartitioned: async () => ({
+					workspaces: [realWorkspace],
+					withoutChannels: []
+				}),
+				fetchWorkspaceSnapshot: async () => {
+					snapshotCalls += 1;
+					return { groupDid, members: [], channelSpaces: [] };
+				}
+			});
+			t.after(env.cleanup);
+
+			workspaces.setAccount({ did: actorDid, handle: 'alice.bsky.social' });
+
+			const mockFetch = (async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.includes('com.atproto.identity.resolveHandle')) {
+					return new Response(JSON.stringify({ did: groupDid }), { status: 200 });
+				}
+				if (url.includes('plc.directory')) {
+					return new Response(
+						JSON.stringify({
+							alsoKnownAs: ['at://tidder.groups.tidder.online'],
+							service: [{ id: '#atproto_pds', serviceEndpoint: hostOrigin }]
+						}),
+						{ status: 200 }
+					);
+				}
+				if (url.endsWith('/xrpc/org.atgrp.requestJoin')) {
+					requestJoinUrls.push(url);
+					return new Response(JSON.stringify({ status: joinMode }), { status: 200 });
+				}
+				return new Response('Not found', { status: 404 });
+			}) as typeof fetch;
+
+			// Approval-pending join stops before snapshot/channel selection and announces pending status
+			joinMode = 'pending';
+			const pendingRes = await workspaces.joinWorkspace({
+				identifierOrInvite: '@tidder.groups.tidder.online',
+				fetchFn: mockFetch
+			});
+			assert.equal(pendingRes.kind, 'pending');
+			assert.equal(requestJoinUrls.length, 1);
+			assert.equal(snapshotCalls, 0);
+			assert.match(get(liveMessages).polite, /awaiting admin approval/);
+
+			// Approved join discovers real categories (`Community`) via refresh() instead of fabricating `General`
+			joinMode = 'joined';
+			const joinedRes = await workspaces.joinWorkspace({
+				identifierOrInvite: '@tidder.groups.tidder.online',
+				fetchFn: mockFetch
+			});
+			assert.equal(joinedRes.kind, 'workspace');
+			if (joinedRes.kind === 'workspace') {
+				assert.deepEqual(
+					joinedRes.workspace.categories.map((c) => c.name),
+					['Community']
+				);
+			}
+			assert.equal(snapshotCalls, 0);
+			assert.equal(get(activeWorkspace)?.groupDid, groupDid);
+		});
+	});
+
+	describe('PostPolicyRejectionRecord DTO parity', () => {
+		it('preserves exact catbird-mls camelCase fields through listPostPolicyRejections', async (t) => {
+			const record: PostPolicyRejectionRecord = {
+				conversationId: 'ws-convo-announcements',
+				messageId: 'msg-rejected-42',
+				seq: 42,
+				senderDid: 'did:plc:member1234567890123456',
+				senderRoleAtSeq: 'member',
+				requiredPolicy: 'adminsOnly',
+				rejectedAtMs: 1735400000000
+			};
+			const env = installTestWorker({
+				listPostPolicyRejections: async () => [record]
+			});
+			t.after(env.cleanup);
+
+			const out = await listPostPolicyRejections('ws-convo-announcements');
+			assert.deepEqual(out, [record]);
 		});
 	});
 
@@ -1017,6 +1296,16 @@ describe('Atmosphere Groups Workspaces & #channels (W1-6)', () => {
 			const bubble = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/MessageBubble.svelte'), 'utf8');
 			assert.match(bubble, /Show hidden message/);
 			assert.match(bubble, /Message from blocked user hidden/);
+			assert.match(bubble, /\$auth\.user\?\.approvingMemberDid \|\| \$auth\.user\?\.did/);
+
+			const sidebar = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/Sidebar.svelte'), 'utf8');
+			assert.match(sidebar, /user\.approvingMemberDid && user\.approvingMemberAuthenticated === false/);
+
+			const emptyWs = fs.readFileSync(
+				path.join(SRC_ROOT, 'lib/components/EmptyWorkspace.svelte'),
+				'utf8'
+			);
+			assert.match(emptyWs, /user\.approvingMemberDid && user\.approvingMemberAuthenticated === false/);
 
 			const composer = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/Composer.svelte'), 'utf8');
 			assert.match(composer, /data-testid="composer-disabled-reason"/);

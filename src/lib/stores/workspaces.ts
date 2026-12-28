@@ -629,12 +629,27 @@ function createWorkspacesStore() {
 
 		/**
 		 * Join an existing workspace by handle, DID, or invite link (`Spec §4.2`).
+		 *
+		 * For handle/DID inputs:
+		 * 1. Resolves handle -> DID (`com.atproto.identity.resolveHandle`) and DID -> host origin (`plc.directory`).
+		 * 2. Joins the Atmosphere Group via `POST ${hostOrigin}/xrpc/org.atgrp.requestJoin`
+		 *    (`aud = ${hostDid}#atgrp`, `lxm = org.atgrp.requestJoin`, `{ group: groupDid }`).
+		 * 3. Caches the host hint and refreshes real `blue.catbird.chat.workspace/self` categories & channels
+		 *    via `refresh({ force: true })` (falling back to `fetchWorkspaceSnapshot` with empty categories only
+		 *    if host discovery has not indexed the join yet).
 		 */
 		async joinWorkspace(params: {
 			identifierOrInvite: string;
 			customHostOrigin?: string;
+			inviteUri?: string;
+			message?: string;
 			fetchFn?: typeof fetch;
-		}): Promise<{ kind: 'invite'; conversationId: string } | { kind: 'workspace'; workspace: WorkspaceSummary }> {
+		}): Promise<
+			| { kind: 'invite'; conversationId: string }
+			| { kind: 'pending'; groupDid: string; handle: string; hostOrigin: string }
+			| { kind: 'withoutChannels'; group: JoinedGroupWithoutChannels }
+			| { kind: 'workspace'; workspace: WorkspaceSummary }
+		> {
 			const { actorDid } = assertPersonalMlsReady();
 			const raw = params.identifierOrInvite.trim();
 			if (!raw) {
@@ -706,9 +721,51 @@ function createWorkspacesStore() {
 			}
 
 			const hostDid = deriveHostDidFromOrigin(hostOrigin);
-			await api.cacheWorkspaceHostHint(groupDid, hostOrigin, hostDid);
-			const snapshot = await api.fetchWorkspaceSnapshot(hostOrigin, hostDid, groupDid, []);
 
+			// Join the Atmosphere Group on group-host BEFORE reading member-gated Spaces.
+			const joinOutcome = await api.requestAtgrpJoin({
+				actorDid,
+				groupDid,
+				hostOrigin,
+				hostDid,
+				inviteUri: params.inviteUri ?? null,
+				message: params.message ?? null,
+				fetchFn: fetchImpl
+			});
+			await api.cacheWorkspaceHostHint(groupDid, hostOrigin, hostDid);
+
+			if (joinOutcome.status === 'pending') {
+				announce(`Join request sent to @${handle}; awaiting admin approval`);
+				return { kind: 'pending', groupDid, handle, hostOrigin };
+			}
+
+			// Discover real `blue.catbird.chat.workspace/self` config, categories, and channels.
+			await this.refresh({ force: true });
+			const refreshed = get(store);
+			const discovered = refreshed.workspaces.find((w) => w.groupDid === groupDid);
+			if (discovered) {
+				this.selectWorkspace(discovered.groupDid);
+				const defaultChannel =
+					discovered.channels.find((c) => c.conversationId === discovered.config.defaultChannelId) ??
+					discovered.channels[0];
+				if (defaultChannel) {
+					await this.selectChannel(discovered.groupDid, defaultChannel);
+				}
+				announce(`Joined workspace ${discovered.displayName}`);
+				return { kind: 'workspace', workspace: discovered };
+			}
+
+			const withoutChannelsMatch = refreshed.groupsWithoutChannels.find(
+				(g) => g.groupDid === groupDid
+			);
+			if (withoutChannelsMatch) {
+				announce(`Joined ${withoutChannelsMatch.displayName}; channels are not enabled yet`);
+				return { kind: 'withoutChannels', group: withoutChannelsMatch };
+			}
+
+			// Fallback only if discovery didn't surface the newly-joined workspace yet: load snapshot
+			// without fabricating synthetic categories.
+			const snapshot = await api.fetchWorkspaceSnapshot(hostOrigin, hostDid, groupDid, []);
 			const channels = snapshot.channelSpaces.flatMap((sp) => sp.channels);
 			const viewerEntry = snapshot.members.find((m) => isSameAccountDid(m.did, actorDid));
 			const summary: WorkspaceSummary = {
@@ -729,15 +786,7 @@ function createWorkspacesStore() {
 					defaultHistoryVisibility: channels[0]?.historyPolicy ?? 'shared',
 					createdAt: channels[0]?.createdAt ?? new Date().toISOString()
 				},
-				categories: [
-					{
-						rkey: 'general',
-						name: 'General',
-						order: 100,
-						collapsedByDefault: false,
-						createdAt: new Date().toISOString()
-					}
-				],
+				categories: [],
 				channels
 			};
 

@@ -152,14 +152,28 @@
 		joining = true;
 		joinError = null;
 		try {
-			await workspaces.joinWorkspace({
+			const res = await workspaces.joinWorkspace({
 				identifierOrInvite: joinIdentifier,
 				customHostOrigin: joinCustomHost.trim() || undefined
 			});
 			joinIdentifier = '';
 			joinCustomHost = '';
-			showToast({ message: 'Joined workspace', tone: 'success' });
-			closeWithReset(dialogEl, 'joined');
+			if (res.kind === 'pending') {
+				showToast({
+					message: `Join request sent to @${res.handle}. Waiting for a workspace admin to approve.`,
+					tone: 'info'
+				});
+				closeWithReset(dialogEl, 'pending');
+			} else if (res.kind === 'withoutChannels') {
+				showToast({
+					message: `Joined ${res.group.displayName}. Channels are not enabled yet.`,
+					tone: 'info'
+				});
+				activeTab = 'enable';
+			} else {
+				showToast({ message: 'Joined workspace', tone: 'success' });
+				closeWithReset(dialogEl, 'joined');
+			}
 		} catch (err) {
 			joinError = describeChatError(err, 'Could not join workspace.').message;
 		} finally {

@@ -121,6 +121,7 @@ import {
 	type RuntimeCapabilities
 } from './capabilities.ts';
 import {
+	requestAtgrpJoin as requestAtgrpJoinToken,
 	requestWorkspaceAdmissionToken,
 	type CategoryRecordDto,
 	type ChannelReconciliationOutcome,
@@ -139,6 +140,7 @@ import {
 	type WorkspaceBindingStatus,
 	type WorkspaceDiscoveryResult,
 	type WorkspaceDriftReport,
+	type WorkspaceJoinRequestOutput,
 	type WorkspaceSnapshotDto,
 	type WorkspaceSummary
 } from './workspaces.ts';
@@ -351,15 +353,16 @@ async function callWorker<T>(
 			w = await ensureUnifiedBrowserClientOpen(options.did);
 		} else if (mode === 'client') {
 			const saved = readBrowserAuth();
+			const effectiveDid = resolveEffectiveBrowserMlsDid(saved);
 			if (_restoreAuthOnNextOpen) {
-				if (saved?.did) {
-					w = await ensureUnifiedBrowserClientOpen(saved.did);
+				if (effectiveDid) {
+					w = await ensureUnifiedBrowserClientOpen(effectiveDid);
 				} else {
 					w = getWorker();
 					await ensureWorkerAuthRestored(w);
 				}
-			} else if (saved?.did && (!_worker || _openUnifiedClientWorker !== _worker)) {
-				w = await ensureUnifiedBrowserClientOpen(saved.did);
+			} else if (effectiveDid && (!_worker || _openUnifiedClientWorker !== _worker)) {
+				w = await ensureUnifiedBrowserClientOpen(effectiveDid);
 			} else {
 				w = getWorker();
 			}
@@ -884,8 +887,11 @@ async function mintChatServiceAuthToken(did: string, lxm: string): Promise<strin
 export async function initWasm(did?: string): Promise<void> {
 	if (isTauri) return;
 
+	// Enforce `Session.member` guard unconditionally before returning any cached `_wasmReady`.
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(readBrowserAuth());
 	const resolvedDid = (
 		did ??
+		effectiveSavedDid ??
 		(typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SS_ACTIVE_DID) : null) ??
 		''
 	).trim();
@@ -954,6 +960,43 @@ export interface BrowserAuthSessionSummary {
 	handle?: string;
 	pds?: string;
 	grantedScopes?: string[];
+	approvingMemberDid?: string | null;
+	approvingMemberHandle?: string | null;
+	approvingMemberAuthenticated?: boolean;
+}
+
+/**
+ * Resolve the effective personal MLS account DID from a saved browser session (`Spec §9.2`).
+ *
+ * When acting as `@group via @member` (`approvingMemberDid` set):
+ * - Rejects whenever `approvingMemberAuthenticated === false` (sign in as `@member` first).
+ * - Rejects with `GroupSessionMlsForbidden` if `approvingMemberDid` equals `saved.did`.
+ * - Returns normalized `approvingMemberDid` so MLS never opens or enrolls `groupDid`.
+ */
+export function resolveEffectiveBrowserMlsDid(
+	saved: BrowserAuthSessionSummary | null
+): string | null {
+	if (!saved?.did) return null;
+	const sessionDid = normalizeAccountDid(saved.did);
+	const rawMember = saved.approvingMemberDid?.trim();
+	if (rawMember) {
+		if (saved.approvingMemberAuthenticated === false) {
+			const label = saved.approvingMemberHandle
+				? `@${saved.approvingMemberHandle.replace(/^@/, '')}`
+				: rawMember;
+			throw new Error(
+				`Sign in as ${label} on this device to use encrypted chat. Group accounts never hold encryption keys.`
+			);
+		}
+		const memberDid = normalizeAccountDid(rawMember);
+		if (memberDid === sessionDid) {
+			throw new Error(
+				`GroupSessionMlsForbidden: invalid group session where approving member DID equals group DID "${sessionDid}".`
+			);
+		}
+		return memberDid;
+	}
+	return sessionDid;
 }
 
 let _browserSession: BrowserAuthSessionSummary | null = null;
@@ -992,15 +1035,32 @@ function didKey(did: string, suffix: string): string {
 export function persistBrowserAuth(
 	did: string,
 	sessionId = 'petrel-oauth',
-	meta?: { handle?: string; pds?: string; grantedScopes?: string[] }
+	meta?: {
+		handle?: string;
+		pds?: string;
+		grantedScopes?: string[];
+		approvingMemberDid?: string | null;
+		approvingMemberHandle?: string | null;
+		approvingMemberAuthenticated?: boolean;
+	}
 ): void {
 	const canonicalDid = normalizeAccountDid(did);
+	const normalizedMember = meta?.approvingMemberDid?.trim()
+		? normalizeAccountDid(meta.approvingMemberDid)
+		: null;
 	_browserSession = {
 		did: canonicalDid,
 		sessionId,
 		handle: meta?.handle,
 		pds: meta?.pds,
-		grantedScopes: meta?.grantedScopes
+		grantedScopes: meta?.grantedScopes,
+		...(normalizedMember
+			? {
+					approvingMemberDid: normalizedMember,
+					approvingMemberHandle: meta?.approvingMemberHandle ?? null,
+					approvingMemberAuthenticated: meta?.approvingMemberAuthenticated !== false
+				}
+			: {})
 	};
 	if (typeof sessionStorage !== 'undefined') {
 		sessionStorage.setItem(SS_ACTIVE_DID, canonicalDid);
@@ -1079,11 +1139,18 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return 'unknown';
+	let actorDid: string | null;
+	try {
+		actorDid = resolveEffectiveBrowserMlsDid(saved);
+	} catch {
+		return 'unknown';
+	}
+	if (!actorDid) return 'unknown';
 	try {
 		const resp = await callWorker(
 			(w) =>
 				w.oauthPdsExchange(
-					saved.did,
+					actorDid,
 					'GET',
 					'/xrpc/com.atproto.space.getSpace',
 					[],
@@ -2253,10 +2320,11 @@ export async function reportSpam(
 		return tauriInvoke('report_spam', { conversationId, reportedDid, reason });
 	}
 	const saved = readBrowserAuth();
-	if (!saved) throw new Error('Not authenticated');
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
 	const body: Record<string, string> = { convoId: conversationId, reportedDid };
 	if (reason) body.reason = reason;
-	const serviceJwt = await mintChatServiceAuthToken(saved.did, 'blue.catbird.chat.reportSpam');
+	const serviceJwt = await mintChatServiceAuthToken(actorDid, 'blue.catbird.chat.reportSpam');
 	const resp = await fetch(`${HOME_DS_URL}/xrpc/blue.catbird.chat.reportSpam`, {
 		method: 'POST',
 		headers: {
@@ -2291,9 +2359,10 @@ export async function createBlock(targetDid: string): Promise<void> {
 		return;
 	}
 	const saved = readBrowserAuth();
-	if (!saved) throw new Error('Not authenticated');
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
 	const body = {
-		repo: saved.did,
+		repo: actorDid,
 		collection: 'app.bsky.graph.block',
 		record: {
 			$type: 'app.bsky.graph.block',
@@ -2304,7 +2373,7 @@ export async function createBlock(targetDid: string): Promise<void> {
 	const resp = await callWorker(
 		(w) =>
 			w.oauthPdsExchange(
-				saved.did,
+				actorDid,
 				'POST',
 				'/xrpc/com.atproto.repo.createRecord',
 				[],
@@ -2333,13 +2402,14 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		return blocked;
 	}
 	const saved = readBrowserAuth();
-	if (!saved) return blocked;
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) return blocked;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
 	for (let page = 0; page < 1000; page++) {
 		const params = new URLSearchParams({
-			repo: saved.did,
+			repo: actorDid,
 			collection: 'app.bsky.graph.block',
 			limit: '100'
 		});
@@ -2347,7 +2417,7 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		const resp = await callWorker(
 			(w) =>
 				w.oauthPdsExchange(
-					saved.did,
+					actorDid,
 					'GET',
 					`/xrpc/com.atproto.repo.listRecords?${params.toString()}`,
 					[],
@@ -2386,10 +2456,11 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
 	}
 	const saved = readBrowserAuth();
-	if (!saved) throw new Error('Not authenticated');
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+	return deleteBlockViaPdsExchange(actorDid, cleanTarget, (method, path, body, contentType) =>
+		callWorker((w) => w.oauthPdsExchange(actorDid, method, path, [], body, contentType, cfg), {
 			mode: 'auth'
 		})
 	);
@@ -2670,8 +2741,16 @@ export interface OtcPairingCompletionView {
 async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<WorkerApi>> {
 	const accountDid = normalizeAccountDid(did);
 	const savedAuth = readBrowserAuth();
-	if (savedAuth && normalizeAccountDid(savedAuth.did) !== accountDid) {
-		throw new Error('The signed-in account changed before the encrypted chat client opened.');
+	if (savedAuth) {
+		const effectiveSavedDid = resolveEffectiveBrowserMlsDid(savedAuth);
+		if (savedAuth.approvingMemberDid && accountDid === normalizeAccountDid(savedAuth.did)) {
+			throw new Error(
+				`GroupSessionMlsForbidden: cannot open encrypted chat client for group DID "${accountDid}"; route through approving member "${effectiveSavedDid}".`
+			);
+		}
+		if (effectiveSavedDid && effectiveSavedDid !== accountDid) {
+			throw new Error('The signed-in account changed before the encrypted chat client opened.');
+		}
 	}
 	if (
 		_worker &&
@@ -2696,6 +2775,9 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 		const w = getWorker();
 		try {
 			await ensureWorkerAuthRestored(w);
+			// Always open WasmMlsClient strictly on the personal `@member` DID (never `groupDid`).
+			// Pass `approvingMemberDid` only as metadata when distinct from `accountDid` (never equal
+			// to `accountDid`, which Rust `resolve_mls_actor_identity` forbids).
 			const openResult = await w.openUnifiedClient({
 				accountDid,
 				deviceId: getOrCreateBrowserDeviceId(didHash),
@@ -2704,7 +2786,8 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				pdsEndpoint: savedAuth?.pds ?? '',
 				dbKeyHex,
 				authToken,
-				oauthConfig: getBrowserOAuthConfig()
+				oauthConfig: getBrowserOAuthConfig(),
+				approvingMemberDid: null
 			});
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
@@ -2893,8 +2976,13 @@ async function retryDeviceRecord(
 	grantedScopes: readonly string[],
 	attempt: number
 ): Promise<void> {
-	const savedDid = readBrowserAuth()?.did;
-	if (!savedDid || normalizeAccountDid(savedDid) !== accountDid) return;
+	let effectiveSavedDid: string | null = null;
+	try {
+		effectiveSavedDid = resolveEffectiveBrowserMlsDid(readBrowserAuth());
+	} catch {
+		return;
+	}
+	if (!effectiveSavedDid || effectiveSavedDid !== accountDid) return;
 	if (!isMlsOptedInForDid(accountDid)) return;
 	try {
 		await callWorker(
@@ -4394,7 +4482,8 @@ export async function requestWorkspaceAdmission(options?: {
 	fetchFn?: typeof fetch;
 }): Promise<WorkspaceAdmissionOutput> {
 	const saved = readBrowserAuth();
-	const actorDid = stripDidFragment(options?.actorDid ?? saved?.did ?? '');
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(saved);
+	const actorDid = stripDidFragment(options?.actorDid ?? effectiveSavedDid ?? '');
 	if (!actorDid.startsWith('did:')) {
 		throw new Error('Sign in with your personal Bluesky account to create a workspace.');
 	}
@@ -4404,6 +4493,45 @@ export async function requestWorkspaceAdmission(options?: {
 		endpoint: options?.endpoint ?? null,
 		admissionDid: options?.admissionDid ?? null,
 		fetchFn: options?.fetchFn,
+		mintServiceToken: async (did, audience, lxm) => {
+			if (isTauri) {
+				throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+			}
+			return callWorker(
+				(w) => w.oauthServiceToken(did, audience, lxm, getBrowserOAuthConfig()),
+				{ mode: 'auth' }
+			);
+		}
+	});
+}
+
+/**
+ * Call `POST ${hostOrigin}/xrpc/org.atgrp.requestJoin` against the target `group-host`
+ * with a PDS `ServiceJWT` (`aud = ${hostDid}#atgrp`, `lxm = org.atgrp.requestJoin`).
+ */
+export async function requestAtgrpJoin(options: {
+	actorDid?: string;
+	groupDid: string;
+	hostOrigin: string;
+	hostDid: string;
+	inviteUri?: string | null;
+	message?: string | null;
+	fetchFn?: typeof fetch;
+}): Promise<WorkspaceJoinRequestOutput> {
+	const saved = readBrowserAuth();
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(saved);
+	const actorDid = stripDidFragment(options.actorDid ?? effectiveSavedDid ?? '');
+	if (!actorDid.startsWith('did:')) {
+		throw new Error('Sign in with your personal Bluesky account to join a workspace.');
+	}
+	return requestAtgrpJoinToken({
+		actorDid,
+		groupDid: options.groupDid,
+		hostOrigin: options.hostOrigin,
+		hostDid: options.hostDid,
+		inviteUri: options.inviteUri ?? null,
+		message: options.message ?? null,
+		fetchFn: options.fetchFn,
 		mintServiceToken: async (did, audience, lxm) => {
 			if (isTauri) {
 				throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);

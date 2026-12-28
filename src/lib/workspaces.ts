@@ -17,6 +17,8 @@ export const DEFAULT_WORKSPACE_ADMISSION_ENDPOINT = 'https://api.catbird.blue';
 export const DEFAULT_WORKSPACE_ADMISSION_DID = 'did:web:api.catbird.blue';
 export const WORKSPACE_ADMISSION_SERVICE_ID = 'atproto_gateway';
 export const REQUEST_WORKSPACE_ADMISSION_NSID = 'blue.catbird.chat.requestWorkspaceAdmission';
+export const ATGRP_SERVICE_ID = 'atgrp';
+export const REQUEST_ATGRP_JOIN_NSID = 'org.atgrp.requestJoin';
 
 export const DEFAULT_GROUP_HOST_ORIGIN = 'https://groups.catbird.blue';
 export const DEFAULT_GROUP_HOST_DID = 'did:web:groups.catbird.blue';
@@ -237,9 +239,11 @@ export interface WorkspaceSnapshotDto {
 }
 
 export interface PostPolicyRejectionRecord {
+	conversationId: string;
+	messageId: string;
 	seq: number;
 	senderDid: string;
-	senderRole: WorkspaceMemberRole;
+	senderRoleAtSeq?: WorkspaceMemberRole | null;
 	requiredPolicy: ChannelPostPolicy;
 	rejectedAtMs: number;
 }
@@ -272,6 +276,25 @@ export interface WorkspaceAdmissionOutput {
 	groupHostDid: string;
 	issuerDid: string;
 	remainingQuota?: number;
+}
+
+export interface WorkspaceJoinRequestOutput {
+	status: 'joined' | 'pending' | 'alreadyMember';
+	rawStatus: string;
+	groupDid: string;
+	hostOrigin: string;
+	hostDid: string;
+}
+
+export interface RequestAtgrpJoinParams {
+	actorDid: string;
+	groupDid: string;
+	hostOrigin: string;
+	hostDid: string;
+	inviteUri?: string | null;
+	message?: string | null;
+	mintServiceToken: (did: string, audience: string, lxm: string) => Promise<string>;
+	fetchFn?: typeof fetch;
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +454,109 @@ export async function requestWorkspaceAdmissionToken(
 				: (normalizedGroupHostDid ?? DEFAULT_GROUP_HOST_DID),
 		issuerDid: typeof parsed.issuerDid === 'string' ? parsed.issuerDid : target.serviceDid,
 		...(typeof parsed.remainingQuota === 'number' ? { remainingQuota: parsed.remainingQuota } : {})
+	};
+}
+
+/**
+ * Call `POST ${hostOrigin}/xrpc/org.atgrp.requestJoin` against the target `group-host`
+ * using a PDS `ServiceJWT` with `aud = ${bareHostDid}#atgrp` and `lxm = org.atgrp.requestJoin`
+ * (`Spec §4.2`, matching `catmos-desktop-core/src/mls.rs`).
+ */
+export async function requestAtgrpJoin(
+	params: RequestAtgrpJoinParams
+): Promise<WorkspaceJoinRequestOutput> {
+	const actorDid = stripDidFragment(params.actorDid);
+	if (!actorDid.startsWith('did:')) {
+		throw new Error('Joining a workspace requires a valid personal account DID.');
+	}
+	const groupDid = stripDidFragment(params.groupDid);
+	if (!groupDid.startsWith('did:')) {
+		throw new Error(`Invalid workspace group DID "${params.groupDid}".`);
+	}
+	const hostOrigin = params.hostOrigin.trim().replace(/\/+$/, '');
+	if (!hostOrigin.startsWith('http://') && !hostOrigin.startsWith('https://')) {
+		throw new Error(`Invalid workspace host origin "${params.hostOrigin}".`);
+	}
+	const bareHostDid = stripDidFragment(params.hostDid);
+	if (!bareHostDid.startsWith('did:')) {
+		throw new Error(`Invalid workspace host DID "${params.hostDid}".`);
+	}
+
+	const audience = `${bareHostDid}#${ATGRP_SERVICE_ID}`;
+	const serviceJwt = await params.mintServiceToken(actorDid, audience, REQUEST_ATGRP_JOIN_NSID);
+	if (!serviceJwt || typeof serviceJwt !== 'string' || serviceJwt.trim().length === 0) {
+		throw new Error('Could not obtain service authorization to join workspace.');
+	}
+
+	const payload: { group: string; invite?: string; message?: string } = {
+		group: groupDid
+	};
+	const inviteUri = params.inviteUri?.trim();
+	if (inviteUri) payload.invite = inviteUri;
+	const message = params.message?.trim();
+	if (message) payload.message = message;
+
+	const fetchImpl = params.fetchFn ?? globalThis.fetch;
+	const url = `${hostOrigin}/xrpc/${REQUEST_ATGRP_JOIN_NSID}`;
+	const resp = await fetchImpl(url, {
+		method: 'POST',
+		headers: {
+			Authorization: `Bearer ${serviceJwt}`,
+			'Content-Type': 'application/json',
+			Accept: 'application/json'
+		},
+		body: JSON.stringify(payload)
+	});
+
+	const rawText = await resp.text();
+	let parsed: Record<string, unknown> = {};
+	if (rawText.trim()) {
+		try {
+			parsed = JSON.parse(rawText) as Record<string, unknown>;
+		} catch {
+			parsed = {};
+		}
+	}
+
+	if (!resp.ok) {
+		const code = typeof parsed.error === 'string' ? parsed.error : `HTTP ${resp.status}`;
+		const msg = typeof parsed.message === 'string' ? parsed.message : rawText.trim();
+		const combined = `${code} ${msg}`.toLowerCase();
+		if (
+			resp.status === 409 ||
+			combined.includes('alreadymember') ||
+			combined.includes('already a member') ||
+			combined.includes('already joined')
+		) {
+			return {
+				status: 'alreadyMember',
+				rawStatus: 'alreadyMember',
+				groupDid,
+				hostOrigin,
+				hostDid: bareHostDid
+			};
+		}
+		throw new Error(`${code}: ${msg || 'Could not join workspace.'}`);
+	}
+
+	const rawStatus =
+		typeof parsed.status === 'string' && parsed.status.trim().length > 0
+			? parsed.status.trim()
+			: 'joined';
+	const lower = rawStatus.toLowerCase();
+	const normalizedStatus: WorkspaceJoinRequestOutput['status'] =
+		lower === 'pending' || lower === 'requested' || lower === 'approval_pending'
+			? 'pending'
+			: lower === 'alreadymember' || lower === 'already_member'
+				? 'alreadyMember'
+				: 'joined';
+
+	return {
+		status: normalizedStatus,
+		rawStatus,
+		groupDid,
+		hostOrigin,
+		hostDid: bareHostDid
 	};
 }
 

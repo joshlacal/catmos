@@ -1784,6 +1784,14 @@ const api = {
 				petrelAuthClient ??
 				(params.oauthConfig ? await ensurePetrelAuthClient(params.oauthConfig) : null);
 			const normalizedTarget = params.accountDid.trim().toLowerCase();
+			const normalizedApprovingMember = params.approvingMemberDid?.trim().toLowerCase() || null;
+			// Only attach `session_member_did` on WasmMlsClient when opening a distinct Group DID
+			// session; when already routed to the personal `@member` DID, pass `null` so
+			// `resolve_mls_actor_identity` treats it as the personal account (`member_did != session_did`).
+			const distinctApprovingMember =
+				normalizedApprovingMember && normalizedApprovingMember !== normalizedTarget
+					? params.approvingMemberDid!.trim()
+					: null;
 			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
 				unifiedDeviceId = params.deviceId;
 				const sessionClient = unifiedClient as unknown as {
@@ -1793,7 +1801,7 @@ const api = {
 					params.approvingMemberDid !== undefined &&
 					typeof sessionClient.setSessionMemberDid === 'function'
 				) {
-					sessionClient.setSessionMemberDid(params.approvingMemberDid);
+					sessionClient.setSessionMemberDid(distinctApprovingMember);
 				}
 				if (authClient && activeOAuthDid?.trim().toLowerCase() === normalizedTarget) {
 					unifiedClient.bindPetrelAuth(authClient);
@@ -1830,7 +1838,7 @@ const api = {
 				) => Promise<wasm.WasmMlsClient>;
 			};
 			if (
-				params.approvingMemberDid &&
+				distinctApprovingMember &&
 				typeof staticOpenClient.openForSessionAsync === 'function'
 			) {
 				unifiedClient = await staticOpenClient.openForSessionAsync(
@@ -1840,7 +1848,7 @@ const api = {
 					params.homeDsEndpoint,
 					effectivePds,
 					params.dbKeyHex,
-					params.approvingMemberDid
+					distinctApprovingMember
 				);
 			} else {
 				unifiedClient = await wasm.WasmMlsClient.openAsync(

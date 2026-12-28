@@ -247,7 +247,8 @@
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
 	let isOwn = $derived(
-		Boolean(message.isOwn) || isSameAccountDid(message.senderDid, $auth.user?.did)
+		Boolean(message.isOwn) ||
+			isSameAccountDid(message.senderDid, $auth.user?.approvingMemberDid || $auth.user?.did)
 	);
 	let isBlockedInChannel = $derived(
 		!isOwn &&
