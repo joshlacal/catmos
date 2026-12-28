@@ -2105,6 +2105,10 @@ const api = {
 		const client = requireUnified();
 		return plain(await client.revokeLabyrinthDevice(targetDeviceId));
 	},
+	flushLabyrinthQueue: async () => {
+		await wasmReady;
+		return Number(await requireUnified().flushLabyrinthQueue());
+	},
 	verifyAndReindexHistory: async (conversationId: string) => {
 		await wasmReady;
 		return Number(await requireUnified().verifyAndReindexHistory(conversationId));
