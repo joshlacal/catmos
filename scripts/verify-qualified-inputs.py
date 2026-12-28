@@ -1,9 +1,20 @@
 """Verify the source, package and lockfile inputs of a qualified desktop build."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "--no-wasm-hashes",
+    action="store_true",
+    help="verify that every recorded ../catbird-mls-web/pkg/* file exists and is "
+         "non-empty without requiring cross-host SHA-256 equality (rustc/wasm-bindgen "
+         "embed host- and path-dependent metadata hashes)",
+)
+args = parser.parse_args()
 
 root = Path(__file__).resolve().parents[1]
 pins = json.loads((root / "scripts/qualified-inputs.json").read_text())
@@ -108,9 +119,17 @@ for package, relative in {
     if manifests != [(root.parent / relative).resolve()]:
         sys.exit(f"Cargo selected an unexpected source for {package}")
 
+wasm_pkg_prefix = "../catbird-mls-web/pkg/"
 for relative, digest in pins["sha256"].items():
     path = root / relative
-    value = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not path.is_file():
+        sys.exit(f"{relative} is missing")
+    data = path.read_bytes()
+    if not data:
+        sys.exit(f"{relative} is empty")
+    if args.no_wasm_hashes and relative.startswith(wasm_pkg_prefix):
+        continue
+    value = hashlib.sha256(data).hexdigest()
     if value != digest:
         sys.exit(f"{relative} differs from the qualified artifact")
 

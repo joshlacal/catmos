@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '27 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -37,6 +39,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Audit npm dependencies
+        run: npm audit
+
       - name: Run ESLint
         run: npm run lint
 
@@ -51,6 +56,7 @@ jobs:
 
   build:
     name: Production frontend bundle
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -64,6 +70,48 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
@@ -75,54 +123,6 @@ jobs:
         with:
           path: catbird-mls-web/pkg
           key: catmos-wasm-pkg-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls-web
-          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
-          path: catbird-mls-web
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls
-          ref: ${{ env.CATBIRD_MLS_REF }}
-          path: catbird-mls
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REF }}
-          path: catbird-atproto
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REF }}
-          path: labyrinth
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REF }}
-          path: Petrel
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REF }}
-          path: PetrelCatbird
-          persist-credentials: false
 
       - if: steps.wasm-cache.outputs.cache-hit != 'true'
         name: Install Rust toolchain for WASM package
@@ -145,6 +145,14 @@ jobs:
           set -euo pipefail
           cargo install --locked --version 0.14.0 wasm-pack
           ./build.sh
+
+      - name: Verify qualified desktop and WASM inputs
+        working-directory: catmos
+        # Cross-host Linux CI WASM builds differ in embedded rustc/C metadata
+        # hashes from the macOS release host, so verify sibling pins, provenance
+        # fixture alignment, Cargo/npm lockfile SHA-256s, fallback .d.ts hash,
+        # and non-empty WASM artifact emission here.
+        run: python3 scripts/verify-qualified-inputs.py --no-wasm-hashes
 
       - name: Install npm dependencies
         working-directory: catmos

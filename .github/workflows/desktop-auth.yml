@@ -31,6 +31,33 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
+  audit:
+    name: Desktop Rust dependency audit (cargo-audit)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install checksum-verified cargo-audit
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT_VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$name.tgz"
+          echo "$CARGO_AUDIT_SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Run cargo-audit against src-tauri/.cargo/audit.toml
+        working-directory: src-tauri
+        run: cargo-audit audit --file Cargo.lock
+
   rust:
     # The pinned leg keeps the name it had before the matrix existed.
     name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers${{ matrix.siblings == 'heads' && ' (sibling main heads)' || '' }}
@@ -131,6 +158,20 @@ jobs:
       - name: Check formatting
         working-directory: catmos/src-tauri
         run: cargo fmt --check
+      - name: Run cargo-audit against src-tauri/.cargo/audit.toml
+        if: matrix.siblings == 'pinned'
+        working-directory: catmos/src-tauri
+        env:
+          CARGO_AUDIT_VERSION: '0.23.0'
+          CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT_VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$name.tgz"
+          echo "$CARGO_AUDIT_SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-audit" audit --file Cargo.lock
       - name: Check clippy lints
         working-directory: catmos/src-tauri
         run: cargo clippy $CARGO_LOCKED --all-targets -- -D warnings
