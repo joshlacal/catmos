@@ -36,6 +36,7 @@ export interface RuntimeCapabilityContext {
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
+const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -67,6 +68,10 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		};
 	}
 
+	const roleManagement = ctx.worker
+		? REQUIRED_ROLE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+		: true;
+
 	const inviteLinks = ctx.worker
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
@@ -74,7 +79,7 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
 
 	return {
-		roleManagement: false,
+		roleManagement,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,

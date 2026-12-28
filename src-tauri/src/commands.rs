@@ -581,6 +581,8 @@ pub struct GroupMember {
     pub handle: String,
     pub display_name: Option<String>,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 fn classify_pds_spaces_probe_response(status: u16, body: &[u8]) -> bool {
@@ -1435,6 +1437,20 @@ fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> 
             handle: String::new(),
             display_name: None,
             role,
+            status: None,
+        })
+        .collect()
+}
+
+fn group_members_from_roles_and_status(members: Vec<(String, String, String)>) -> Vec<GroupMember> {
+    members
+        .into_iter()
+        .map(|(member_did, role, status)| GroupMember {
+            did: member_did,
+            handle: String::new(),
+            display_name: None,
+            role,
+            status: Some(status),
         })
         .collect()
 }
@@ -1449,12 +1465,13 @@ pub async fn get_group_members(
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
-    let members =
-        tokio::task::spawn_blocking(move || mgr.list_members_with_roles(&did, &conversation_id))
-            .await
-            .map_err(|e| format!("task join error: {e}"))??;
+    let members = tokio::task::spawn_blocking(move || {
+        mgr.list_members_with_roles_and_status(&did, &conversation_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(group_members_from_roles(members))
+    Ok(group_members_from_roles_and_status(members))
 }
 
 async fn run_unified_sync_subscription(
@@ -1916,22 +1933,32 @@ pub async fn check_opt_in_status(
 
 #[tauri::command]
 pub async fn promote_member(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     target_did: String,
 ) -> Result<(), String> {
-    let _ = (&conversation_id, &target_did);
-    Err(actionable_error("Changing admin roles isn't supported yet"))
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("promote_member invoked");
+
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.promote_member(&did, &conversation_id, &target_did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
 pub async fn demote_member(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     target_did: String,
 ) -> Result<(), String> {
-    let _ = (&conversation_id, &target_did);
-    Err(actionable_error("Changing admin roles isn't supported yet"))
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("demote_member invoked");
+
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.demote_member(&did, &conversation_id, &target_did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]

@@ -1219,6 +1219,19 @@ export function createDemoWorkerFactory(
 		},
 
 		leaveConversation: async (conversationId: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo?.isGroup) {
+				const list = dataset.membersByConvo.get(conversationId) ?? [];
+				const activeAdmins = list.filter(
+					(m) => m.status?.toLowerCase() !== 'pending' && m.role.toLowerCase().includes('admin')
+				);
+				const otherMembers = list.filter((m) => !isSameAccountDid(m.did, dataset.user.did));
+				const isSelfSoleAdmin =
+					activeAdmins.length === 1 && isSameAccountDid(activeAdmins[0].did, dataset.user.did);
+				if (isSelfSoleAdmin && otherMembers.length > 0) {
+					throw new Error('LastAdminCannotLeave');
+				}
+			}
 			dataset.conversations = dataset.conversations.filter((c) => c.id !== conversationId);
 			dataset.messagesByConvo.delete(conversationId);
 			dataset.failedMessagesByConvo.delete(conversationId);
@@ -1424,7 +1437,26 @@ export function createDemoWorkerFactory(
 		},
 
 		promoteMember: async (conversationId: string, targetDid: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo && !convo.isGroup) {
+				throw new Error('Role changes are only supported in group conversations');
+			}
 			const list = dataset.membersByConvo.get(conversationId) ?? [];
+			const caller = list.find((m) => isSameAccountDid(m.did, dataset.user.did));
+			if (
+				!caller ||
+				caller.status?.toLowerCase() === 'pending' ||
+				!caller.role.toLowerCase().includes('admin')
+			) {
+				throw new Error('NotAdmin');
+			}
+			const target = list.find((m) => isSameAccountDid(m.did, targetDid));
+			if (!target) {
+				throw new Error('NotParticipant');
+			}
+			if (target.status?.toLowerCase() === 'pending') {
+				throw new Error('PendingParticipantRoleChangeForbidden');
+			}
 			dataset.membersByConvo.set(
 				conversationId,
 				list.map((m) => (isSameAccountDid(m.did, targetDid) ? { ...m, role: 'admin' } : m))
@@ -1432,7 +1464,35 @@ export function createDemoWorkerFactory(
 		},
 
 		demoteMember: async (conversationId: string, targetDid: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo && !convo.isGroup) {
+				throw new Error('Role changes are only supported in group conversations');
+			}
 			const list = dataset.membersByConvo.get(conversationId) ?? [];
+			const caller = list.find((m) => isSameAccountDid(m.did, dataset.user.did));
+			if (
+				!caller ||
+				caller.status?.toLowerCase() === 'pending' ||
+				!caller.role.toLowerCase().includes('admin')
+			) {
+				throw new Error('NotAdmin');
+			}
+			const target = list.find((m) => isSameAccountDid(m.did, targetDid));
+			if (!target) {
+				throw new Error('NotParticipant');
+			}
+			if (target.status?.toLowerCase() === 'pending') {
+				throw new Error('PendingParticipantRoleChangeForbidden');
+			}
+			const remainingActiveAdmins = list.filter(
+				(m) =>
+					!isSameAccountDid(m.did, targetDid) &&
+					m.status?.toLowerCase() !== 'pending' &&
+					m.role.toLowerCase().includes('admin')
+			);
+			if (remainingActiveAdmins.length === 0) {
+				throw new Error('LastAdminRequired');
+			}
 			dataset.membersByConvo.set(
 				conversationId,
 				list.map((m) => (isSameAccountDid(m.did, targetDid) ? { ...m, role: 'member' } : m))

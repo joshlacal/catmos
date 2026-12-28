@@ -26,31 +26,35 @@ describe('runtime capability manifest', () => {
 		});
 	});
 
-	it('hides unsupported desktop controls on browser builds and checks worker invite exports', () => {
+	it('hides unsupported desktop controls on browser builds and checks worker invite and role exports', () => {
 		const defaultWeb = resolveRuntimeCapabilities({ isTauri: false });
 		assert.deepEqual(defaultWeb, {
-			roleManagement: false,
+			roleManagement: true,
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			metadataBootstrap: false
 		});
 
-		const missingInvites = resolveRuntimeCapabilities({
+		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: { ping: () => 'pong' }
 		});
-		assert.equal(missingInvites.inviteLinks, false);
+		assert.equal(missingInvitesAndRoles.inviteLinks, false);
+		assert.equal(missingInvitesAndRoles.roleManagement, false);
 
 		const withMetadataExport = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: {
 				listInviteLinks: async () => [],
-				listJoinRequests: async () => []
+				listJoinRequests: async () => [],
+				promoteMember: async () => {},
+				demoteMember: async () => {}
 			},
 			hasMetadataBootstrapExport: true
 		});
 		assert.equal(withMetadataExport.inviteLinks, true);
+		assert.equal(withMetadataExport.roleManagement, true);
 		assert.equal(withMetadataExport.metadataBootstrap, true);
 	});
 
@@ -135,10 +139,10 @@ describe('demo fixture worker invite links & capabilities', () => {
 		assert.equal(plainWorker.decodeOpus, undefined);
 		assert.equal(typeof plainWorker.sendVoice, 'function');
 
-		// Capabilities report inviteLinks supported for demo worker
+		// Capabilities report inviteLinks and roleManagement supported for demo worker
 		const caps = resolveRuntimeCapabilities({ isTauri: false, worker });
 		assert.equal(caps.inviteLinks, true);
-		assert.equal(caps.roleManagement, false);
+		assert.equal(caps.roleManagement, true);
 		assert.equal(caps.encryptionReset, false);
 		assert.equal(caps.manualQuarantineReset, false);
 

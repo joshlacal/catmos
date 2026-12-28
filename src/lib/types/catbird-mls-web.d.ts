@@ -194,6 +194,8 @@ export class WasmMlsClient {
      * and ignored so JS callers cannot spoof admin privileges).
      */
     removeGroupMember(_is_admin: boolean, conversation_id: string, target_did: string): Promise<void>;
+    promoteMember(conversation_id: string, target_did: string): Promise<void>;
+    demoteMember(conversation_id: string, target_did: string): Promise<void>;
     repinPeer(peer_did: string, confirmed_head: Uint8Array | number[]): Promise<void>;
     replenishKeyPackages(count: number): Promise<number>;
     /**

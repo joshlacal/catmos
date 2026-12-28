@@ -1384,14 +1384,19 @@ const api = {
 						did: m,
 						handle: '',
 						displayName: undefined,
-						role: 'Member'
+						role: 'Member',
+						status: 'active' as const
 					}
 				: {
 						did: String(m?.did ?? ''),
 						handle: typeof m?.handle === 'string' ? m.handle : '',
 						displayName:
 							typeof m?.displayName === 'string' && m.displayName ? m.displayName : undefined,
-						role: typeof m?.role === 'string' && m.role ? m.role : 'Member'
+						role: typeof m?.role === 'string' && m.role ? m.role : 'Member',
+						status:
+							typeof m?.status === 'string' && m.status.toLowerCase() === 'pending'
+								? ('pending' as const)
+								: ('active' as const)
 					}
 		);
 	},
@@ -1405,14 +1410,18 @@ const api = {
 		const client = requireUnified();
 		await client.addGroupMembers(convoId, memberDids);
 	},
-	demoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role demotion is not supported in Clean-Slate v1');
+	demoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		await client.demoteMember(convoId, did);
 	},
 	sendTyping: async (_convoId: string, _isTyping: boolean) => {
 		// Signed ephemeral typing transport is not yet wired in Clean-Slate v1.
 	},
-	promoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role promotion is not supported in Clean-Slate v1');
+	promoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		await client.promoteMember(convoId, did);
 	},
 	removeParticipants: async (convoId: string, did: string) => {
 		await wasmReady;
