@@ -3,6 +3,7 @@
 	import type { AudioAttachment, Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import { mediaCache } from '#lib/media-cache.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -172,12 +173,17 @@
 		return url;
 	}
 
+	function releaseTrackedObjectUrl(url: string | null | undefined) {
+		if (!url) return;
+		ownedObjectUrls.delete(url);
+	}
+
 	function revokeTrackedObjectUrl(url: string | null | undefined) {
 		if (!url) return;
 		if (ownedObjectUrls.has(url)) {
 			ownedObjectUrls.delete(url);
 		}
-		if (url.startsWith('blob:')) {
+		if (url.startsWith('blob:') && !mediaCache.ownsUrl(url)) {
 			URL.revokeObjectURL(url);
 		}
 	}
@@ -763,11 +769,15 @@
 					uploadError = err instanceof Error ? err.message : 'Could not send message.';
 				}
 			} finally {
-				// Failed optimistic bubbles still need their preview, even while
-				// a different room is visible. Unused preparations have no owner.
+				// Hand off ownership to the shared media cache when seeded on commit; failed
+				// optimistic bubbles still need their preview, while unused preparations are revoked.
 				const url = prepared?.previewUrl;
-				if (url && !$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
-					revokeTrackedObjectUrl(url);
+				if (url) {
+					if (mediaCache.ownsUrl(url)) {
+						releaseTrackedObjectUrl(url);
+					} else if (!$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
+						revokeTrackedObjectUrl(url);
+					}
 				}
 				if (imageAttempt === attempt) cancelImageAttempt();
 			}
@@ -870,8 +880,13 @@
 				staged.data,
 				staged.durationMs,
 				staged.waveform,
-				staged.contentType
+				staged.contentType,
+				undefined,
+				staged.previewUrl
 			);
+			if (mediaCache.ownsUrl(staged.previewUrl)) {
+				releaseTrackedObjectUrl(staged.previewUrl);
+			}
 			if (session === composerSession) {
 				clearPendingVoice();
 				announce('Voice message sent');
@@ -898,7 +913,9 @@
 		emitTyping(prevConvoId ?? conversationId, false);
 		resetComposerSession();
 		for (const url of Array.from(ownedObjectUrls)) {
-			URL.revokeObjectURL(url);
+			if (!mediaCache.ownsUrl(url)) {
+				URL.revokeObjectURL(url);
+			}
 		}
 		ownedObjectUrls.clear();
 	});

@@ -82,6 +82,24 @@ export interface AudioAttachment {
 	durationMs: number;
 	waveform: number[];
 	transcript?: string;
+	localUrl?: string;
+}
+
+export interface SendImageIpcMeta {
+	conversationId: string;
+	content: string;
+	contentType: string;
+	width: number;
+	height: number;
+	altText?: string;
+}
+
+export interface SendVoiceIpcMeta {
+	conversationId: string;
+	durationMs: number;
+	waveform: number[];
+	contentType?: string;
+	transcript?: string;
 }
 
 export interface PreparedImageUpload {

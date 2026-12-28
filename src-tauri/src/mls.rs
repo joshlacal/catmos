@@ -531,12 +531,70 @@ async fn platform_response(resp: reqwest::Response) -> Result<PlatformHttpRespon
     })
 }
 
-struct WarmSendServiceAuth {
+const SERVICE_AUTH_CACHE_MAX_ENTRIES: usize = 64;
+const SERVICE_AUTH_REUSE_MAX_AGE_SECS: u64 = 40;
+const SERVICE_AUTH_EXP_SAFETY_MARGIN_SECS: u64 = 10;
+
+const SPACE_CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
+const MAX_CACHED_SPACE_CREDENTIALS: usize = 128;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn extract_jwt_exp_secs(jwt: &str) -> Option<u64> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    payload.get("exp").and_then(|v| v.as_u64())
+}
+
+fn is_reusable_service_auth_method(nsid: &str) -> bool {
+    matches!(
+        nsid,
+        "blue.catbird.chat.relaySpaceCredential" | "blue.catbird.chat.relaySpaceRead"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ServiceAuthCacheKey {
     account_did: Option<String>,
     audience: String,
+    nsid: String,
+}
+
+struct CachedServiceAuth {
     auth_ptr: usize,
     token: String,
     minted_at: std::time::Instant,
+    expires_at: Option<u64>,
+}
+
+impl CachedServiceAuth {
+    fn is_fresh(&self, auth_ptr: usize, max_age: std::time::Duration) -> bool {
+        if self.auth_ptr != auth_ptr || self.minted_at.elapsed() >= max_age {
+            return false;
+        }
+        if let Some(exp) = self.expires_at {
+            if now_unix_secs().saturating_add(SERVICE_AUTH_EXP_SAFETY_MARGIN_SECS) >= exp {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+struct CachedSpaceCredential {
+    credential_jwt: String,
+    pop_key: Arc<SigningKeyPair>,
+    expires_at: u64,
 }
 
 pub struct TauriTransport {
@@ -552,7 +610,8 @@ pub struct TauriTransport {
     offline_pds_spaces_override: RwLock<Option<bool>>,
     #[cfg(test)]
     offline_space_records: Mutex<std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>>,
-    warm_send_auth: Arc<Mutex<Option<WarmSendServiceAuth>>>,
+    service_auth_cache: Arc<Mutex<HashMap<ServiceAuthCacheKey, CachedServiceAuth>>>,
+    service_auth_generation: Arc<std::sync::atomic::AtomicU64>,
     warming_send_auth: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -583,18 +642,21 @@ impl TauriTransport {
             offline_pds_spaces_override: RwLock::new(offline_pds_spaces_override),
             #[cfg(test)]
             offline_space_records: Mutex::new(std::collections::BTreeMap::new()),
-            warm_send_auth: Arc::new(Mutex::new(None)),
+            service_auth_cache: Arc::new(Mutex::new(HashMap::new())),
+            service_auth_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             warming_send_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     pub fn clear_warm_send_auth(&self) {
-        if let Ok(mut guard) = self.warm_send_auth.lock() {
-            *guard = None;
+        self.service_auth_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut guard) = self.service_auth_cache.lock() {
+            guard.clear();
         }
     }
 
-    /// Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+    /// Pre-warm a bounded single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
     /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token (`WP-4`).
     pub async fn warm_send_service_auth_async(&self) -> Result<bool, String> {
         use std::sync::atomic::Ordering;
@@ -619,14 +681,15 @@ impl TauriTransport {
             .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
         let audience = format!("{home_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
         let auth_ptr = Arc::as_ptr(&auth) as *const () as usize;
+        let cache_key = ServiceAuthCacheKey {
+            account_did: account_did.clone(),
+            audience: audience.clone(),
+            nsid: "blue.catbird.chat.sendMessage".to_string(),
+        };
 
-        if let Ok(guard) = self.warm_send_auth.lock() {
-            if let Some(existing) = guard.as_ref() {
-                if existing.account_did == account_did
-                    && existing.audience == audience
-                    && existing.auth_ptr == auth_ptr
-                    && existing.minted_at.elapsed() < std::time::Duration::from_secs(30)
-                {
+        if let Ok(guard) = self.service_auth_cache.lock() {
+            if let Some(existing) = guard.get(&cache_key) {
+                if existing.is_fresh(auth_ptr, std::time::Duration::from_secs(30)) {
                     return Ok(true);
                 }
             }
@@ -642,10 +705,14 @@ impl TauriTransport {
         }
         let _guard = ResetWarming(&self.warming_send_auth);
 
+        let start_gen = self.service_auth_generation.load(Ordering::Acquire);
         let minted_at = std::time::Instant::now();
         let token = auth
             .service_token(&audience, "blue.catbird.chat.sendMessage")
             .await?;
+        if self.service_auth_generation.load(Ordering::Acquire) != start_gen {
+            return Ok(false);
+        }
         let cur_auth_ptr = self
             .account_auth
             .read()
@@ -661,14 +728,24 @@ impl TauriTransport {
         if cur_auth_ptr != Some(auth_ptr) || cur_did != account_did || cur_audience != audience {
             return Ok(false);
         }
-        if let Ok(mut guard) = self.warm_send_auth.lock() {
-            *guard = Some(WarmSendServiceAuth {
-                account_did,
-                audience,
-                auth_ptr,
-                token,
-                minted_at,
-            });
+        let expires_at = extract_jwt_exp_secs(&token);
+        if let Ok(mut guard) = self.service_auth_cache.lock() {
+            if guard.len() >= SERVICE_AUTH_CACHE_MAX_ENTRIES {
+                let max_age = std::time::Duration::from_secs(SERVICE_AUTH_REUSE_MAX_AGE_SECS);
+                guard.retain(|_, v| v.minted_at.elapsed() < max_age);
+                if guard.len() >= SERVICE_AUTH_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                cache_key,
+                CachedServiceAuth {
+                    auth_ptr,
+                    token,
+                    minted_at,
+                    expires_at,
+                },
+            );
         }
         Ok(true)
     }
@@ -1022,7 +1099,8 @@ impl PlatformTransport for TauriTransport {
         let account_auth = self.account_auth.read().ok().and_then(|g| g.clone());
         let account_did = self.account_did.read().ok().and_then(|g| g.clone());
         let account_did_for_auth = account_did.clone();
-        let warm_send_auth = self.warm_send_auth.clone();
+        let service_auth_cache = self.service_auth_cache.clone();
+        let service_auth_generation = self.service_auth_generation.clone();
         let cached_pds = account_did.as_ref().and_then(|did| {
             self.resolved_pds_cache
                 .read()
@@ -1121,36 +1199,89 @@ impl PlatformTransport for TauriTransport {
                             for h in &request.headers {
                                 builder = builder.header(&h.name, &h.value);
                             }
+                            let mut used_reusable_key: Option<ServiceAuthCacheKey> = None;
                             if let (Some(auth), Some(nsid)) = (account_auth, delivery_method) {
                                 // The delivery service accepts only a token the account's
                                 // server minted for this one method. There is no fallback.
                                 let audience =
                                     format!("{home_ds_did}#{}", crate::auth::DELIVERY_SERVICE_ID);
-                                let warm_jwt = if nsid == "blue.catbird.chat.sendMessage" {
-                                    warm_send_auth
+                                let auth_ptr = Arc::as_ptr(&auth) as *const () as usize;
+                                let cache_key = ServiceAuthCacheKey {
+                                    account_did: account_did_for_auth.clone(),
+                                    audience: audience.clone(),
+                                    nsid: nsid.clone(),
+                                };
+                                let reusable = is_reusable_service_auth_method(&nsid);
+                                let max_age =
+                                    std::time::Duration::from_secs(SERVICE_AUTH_REUSE_MAX_AGE_SECS);
+                                let cached_jwt = if reusable {
+                                    service_auth_cache.lock().ok().and_then(|mut g| {
+                                        if let Some(entry) = g.get(&cache_key) {
+                                            if entry.is_fresh(auth_ptr, max_age) {
+                                                return Some(entry.token.clone());
+                                            }
+                                            g.remove(&cache_key);
+                                        }
+                                        None
+                                    })
+                                } else if nsid == "blue.catbird.chat.sendMessage" {
+                                    // ENFORCE_JTI=true: consume single-use sendMessage token.
+                                    service_auth_cache
                                         .lock()
                                         .ok()
-                                        .and_then(|mut g| g.take())
-                                        .filter(|w| {
-                                            w.account_did == account_did_for_auth
-                                                && w.audience == audience
-                                                && w.auth_ptr
-                                                    == Arc::as_ptr(&auth) as *const () as usize
-                                                && w.minted_at.elapsed()
-                                                    < std::time::Duration::from_secs(40)
-                                        })
+                                        .and_then(|mut g| g.remove(&cache_key))
+                                        .filter(|w| w.is_fresh(auth_ptr, max_age))
                                         .map(|w| w.token)
                                 } else {
                                     None
                                 };
-                                let service_jwt = match warm_jwt {
-                                    Some(jwt) => jwt,
+                                let service_jwt = match cached_jwt {
+                                    Some(jwt) => {
+                                        if reusable {
+                                            used_reusable_key = Some(cache_key);
+                                        }
+                                        jwt
+                                    }
                                     None => {
-                                        auth.service_token(&audience, &nsid).await.map_err(|e| {
-                                            MLSError::Internal(format!(
-                                                "mint getServiceAuth `{nsid}` failed: {e}"
-                                            ))
-                                        })?
+                                        let start_gen = service_auth_generation
+                                            .load(std::sync::atomic::Ordering::Acquire);
+                                        let minted_at = std::time::Instant::now();
+                                        let jwt = auth
+                                            .service_token(&audience, &nsid)
+                                            .await
+                                            .map_err(|e| {
+                                                MLSError::Internal(format!(
+                                                    "mint getServiceAuth `{nsid}` failed: {e}"
+                                                ))
+                                            })?;
+                                        if reusable
+                                            && service_auth_generation
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                == start_gen
+                                        {
+                                            let expires_at = extract_jwt_exp_secs(&jwt);
+                                            if let Ok(mut g) = service_auth_cache.lock() {
+                                                if g.len() >= SERVICE_AUTH_CACHE_MAX_ENTRIES {
+                                                    g.retain(|_, v| {
+                                                        v.minted_at.elapsed() < max_age
+                                                    });
+                                                    if g.len() >= SERVICE_AUTH_CACHE_MAX_ENTRIES {
+                                                        g.clear();
+                                                    }
+                                                }
+                                                g.insert(
+                                                    cache_key.clone(),
+                                                    CachedServiceAuth {
+                                                        auth_ptr,
+                                                        token: jwt.clone(),
+                                                        minted_at,
+                                                        expires_at,
+                                                    },
+                                                );
+                                            }
+                                            used_reusable_key = Some(cache_key);
+                                        }
+                                        jwt
                                     }
                                 };
                                 builder = builder.bearer_auth(service_jwt);
@@ -1164,7 +1295,15 @@ impl PlatformTransport for TauriTransport {
                                     format_reqwest_error(&e)
                                 ))
                             })?;
-                            platform_response(resp).await?
+                            let out = platform_response(resp).await?;
+                            if out.status == 401 {
+                                if let Some(key) = used_reusable_key {
+                                    if let Ok(mut g) = service_auth_cache.lock() {
+                                        g.remove(&key);
+                                    }
+                                }
+                            }
+                            out
                         }
                     };
 
@@ -1303,6 +1442,7 @@ pub struct TauriMlsManager {
     observer: Arc<TauriChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    space_credential_cache: Mutex<HashMap<(String, String), CachedSpaceCredential>>,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1397,6 +1537,7 @@ impl TauriMlsManager {
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            space_credential_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1411,6 +1552,7 @@ impl TauriMlsManager {
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            space_credential_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1431,6 +1573,7 @@ impl TauriMlsManager {
             observer: Arc::new(TauriChangeObserver::new()),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            space_credential_cache: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1444,9 +1587,16 @@ impl TauriMlsManager {
         self.observer.set_app_handle(handle);
     }
 
+    pub fn clear_space_credential_cache(&self) {
+        if let Ok(mut cache) = self.space_credential_cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// Binds the transport to the signed-in account: its own server and the
     /// signer for requests sent there. `None` signs the transport out.
     pub(crate) fn set_account_auth(&self, account: Option<(String, Arc<dyn AccountAuth>)>) {
+        self.clear_space_credential_cache();
         match account {
             Some((pds_endpoint, auth)) => {
                 self.transport.set_pds_endpoint(&pds_endpoint);
@@ -1483,6 +1633,7 @@ impl TauriMlsManager {
     }
 
     pub fn set_account_did(&self, did: Option<String>) {
+        self.clear_space_credential_cache();
         self.transport.set_account_did(did);
     }
 
@@ -2179,49 +2330,42 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    pub fn download_conversation_attachment(
+    fn get_cached_space_credential(
         &self,
-        did: &str,
-        locator: &str,
-        key: &[u8],
-        iv: &[u8],
-        expected_sha256_hex: &str,
-        declared_size: Option<u64>,
-    ) -> Result<Vec<u8>, String> {
-        const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
-        const AEAD_OVERHEAD_BYTES: usize = 64;
-        if let Some(sz) = declared_size.filter(|s| *s > 0) {
-            if sz > (MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES) as u64 {
-                return Err(format!(
-                    "attachment declared size ({sz} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)"
-                ));
+        normalized_did: &str,
+        space_uri: &str,
+    ) -> Option<(String, Arc<SigningKeyPair>)> {
+        let now = now_unix_secs();
+        let key = (normalized_did.to_string(), space_uri.to_string());
+        let mut cache = self.space_credential_cache.lock().ok()?;
+        if let Some(entry) = cache.get(&key) {
+            if now.saturating_add(SPACE_CREDENTIAL_SAFETY_MARGIN_SECS) < entry.expires_at {
+                return Some((entry.credential_jwt.clone(), Arc::clone(&entry.pop_key)));
             }
+            cache.remove(&key);
         }
-        let (space_raw, repo_did, cid) = split_attachment_locator(locator).ok_or_else(|| {
-            format!(
-                "invalid Space attachment locator `{locator}`: expected \"{{spaceURI}}|{{repoDID}}|{{cid}}\" or \"{{spaceURI}}/{{repoDID}}#{{cid}}\""
-            )
-        })?;
-        if Did::parse(repo_did).is_err() {
-            return Err(format!("invalid Space attachment writer DID: {repo_did}"));
-        }
-        let space = attachment_space(space_raw)
-            .map_err(|e| format!("invalid Space attachment URI `{space_raw}`: {e}"))?;
-        if space.space_type().as_str() != "blue.catbird.partridge.conversation" {
-            return Err(format!(
-                "unsupported attachment Space type: {}",
-                space.space_type()
-            ));
-        }
+        None
+    }
 
-        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
-        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
-        let device_id = self.load_or_create_device_id(&did_hash)?;
-        let pds_endpoint = self.account_pds_endpoint()?;
-        let home_ds_endpoint = Self::home_ds_endpoint();
+    fn evict_space_credential(&self, normalized_did: &str, space_uri: &str) {
+        let key = (normalized_did.to_string(), space_uri.to_string());
+        if let Ok(mut cache) = self.space_credential_cache.lock() {
+            cache.remove(&key);
+        }
+    }
 
-        let pop_key = SigningKeyPair::generate_p256()
-            .map_err(|e| format!("generate Space attachment PoP key: {e}"))?;
+    fn mint_and_cache_space_credential(
+        &self,
+        normalized_did: &str,
+        device_id: &str,
+        pds_endpoint: &str,
+        home_ds_endpoint: &str,
+        space: &SpaceRef,
+    ) -> Result<(String, Arc<SigningKeyPair>), String> {
+        let pop_key = Arc::new(
+            SigningKeyPair::generate_p256()
+                .map_err(|e| format!("generate Space attachment PoP key: {e}"))?,
+        );
         let cnf_kid = pop_key
             .did_key()
             .map_err(|e| format!("encode Space attachment PoP key: {e}"))?;
@@ -2276,6 +2420,9 @@ impl TauriMlsManager {
                 body: Some(cred_body),
             })
             .map_err(|e| format!("relaySpaceCredential failed: {e}"))?;
+        if cred_resp.status == 403 {
+            self.evict_space_credential(normalized_did, space.as_str());
+        }
         if !(200..300).contains(&cred_resp.status) {
             return Err(format!(
                 "relaySpaceCredential returned HTTP {}: {}",
@@ -2288,42 +2435,148 @@ impl TauriMlsManager {
         let credential_jwt = cred_json["credential"]
             .as_str()
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| "relaySpaceCredential response missing credential".to_string())?;
+            .ok_or_else(|| "relaySpaceCredential response missing credential".to_string())?
+            .to_string();
 
-        let signed = sign_credential_request_minimal(credential_jwt, &pop_key, repo_did)
-            .map_err(|e| format!("sign Space getBlob credential PoP: {e}"))?;
+        let now = now_unix_secs();
+        if let Some(expires_at) = extract_jwt_exp_secs(&credential_jwt) {
+            if now.saturating_add(SPACE_CREDENTIAL_SAFETY_MARGIN_SECS) < expires_at {
+                let cache_key = (normalized_did.to_string(), space.as_str().to_string());
+                if let Ok(mut cache) = self.space_credential_cache.lock() {
+                    if cache.len() >= MAX_CACHED_SPACE_CREDENTIALS {
+                        cache.retain(|_, entry| {
+                            now.saturating_add(SPACE_CREDENTIAL_SAFETY_MARGIN_SECS)
+                                < entry.expires_at
+                        });
+                        if cache.len() >= MAX_CACHED_SPACE_CREDENTIALS {
+                            cache.clear();
+                        }
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedSpaceCredential {
+                            credential_jwt: credential_jwt.clone(),
+                            pop_key: Arc::clone(&pop_key),
+                            expires_at,
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok((credential_jwt, pop_key))
+    }
+
+    pub fn download_conversation_attachment(
+        &self,
+        did: &str,
+        locator: &str,
+        key: &[u8],
+        iv: &[u8],
+        expected_sha256_hex: &str,
+        declared_size: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
+        const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+        const AEAD_OVERHEAD_BYTES: usize = 64;
+        if let Some(sz) = declared_size.filter(|s| *s > 0) {
+            if sz > (MAX_ATTACHMENT_BYTES + AEAD_OVERHEAD_BYTES) as u64 {
+                return Err(format!(
+                    "attachment declared size ({sz} bytes) exceeds maximum allowed ({MAX_ATTACHMENT_BYTES} bytes)"
+                ));
+            }
+        }
+        let (space_raw, repo_did, cid) = split_attachment_locator(locator).ok_or_else(|| {
+            format!(
+                "invalid Space attachment locator `{locator}`: expected \"{{spaceURI}}|{{repoDID}}|{{cid}}\" or \"{{spaceURI}}/{{repoDID}}#{{cid}}\""
+            )
+        })?;
+        if Did::parse(repo_did).is_err() {
+            return Err(format!("invalid Space attachment writer DID: {repo_did}"));
+        }
+        let space = attachment_space(space_raw)
+            .map_err(|e| format!("invalid Space attachment URI `{space_raw}`: {e}"))?;
+        if space.space_type().as_str() != "blue.catbird.partridge.conversation" {
+            return Err(format!(
+                "unsupported attachment Space type: {}",
+                space.space_type()
+            ));
+        }
+
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let device_id = self.load_or_create_device_id(&did_hash)?;
+        let pds_endpoint = self.account_pds_endpoint()?;
+        let home_ds_endpoint = Self::home_ds_endpoint();
+
+        let (mut credential_jwt, mut pop_key, mut from_cache) =
+            match self.get_cached_space_credential(&normalized, space.as_str()) {
+                Some((jwt, cached_key)) => (jwt, cached_key, true),
+                None => {
+                    let (jwt, fresh_key) = self.mint_and_cache_space_credential(
+                        &normalized,
+                        &device_id,
+                        &pds_endpoint,
+                        &home_ds_endpoint,
+                        &space,
+                    )?;
+                    (jwt, fresh_key, false)
+                }
+            };
+
         let query = format!(
             "cid={}&repo={}&space={}",
             urlencoding::encode(cid),
             urlencoding::encode(repo_did),
             urlencoding::encode(space.as_str()),
         );
-        let read_body = serde_json::to_vec(&serde_json::json!({
-            "actorDeviceId": device_id,
-            "targetDid": repo_did,
-            "nsid": "com.atproto.space.getBlob",
-            "query": query,
-            "credential": credential_jwt,
-            "spaceAudience": signed.atproto_space_audience,
-            "signatureInput": signed.signature_input,
-            "signature": signed.signature,
-        }))
-        .map_err(|e| format!("encode relaySpaceRead body: {e}"))?;
-        let blob_resp = self
-            .transport
-            .execute_http(PlatformHttpRequest {
-                method: "POST".to_string(),
-                url: format!(
-                    "{}/xrpc/blue.catbird.chat.relaySpaceRead",
-                    home_ds_endpoint.trim_end_matches('/'),
-                ),
-                headers: vec![PlatformHttpHeader {
-                    name: "content-type".to_string(),
-                    value: "application/json".to_string(),
-                }],
-                body: Some(read_body),
-            })
-            .map_err(|e| format!("relaySpaceRead(getBlob) failed: {e}"))?;
+        let blob_resp = loop {
+            let signed = sign_credential_request_minimal(&credential_jwt, &pop_key, repo_did)
+                .map_err(|e| format!("sign Space getBlob credential PoP: {e}"))?;
+            let read_body = serde_json::to_vec(&serde_json::json!({
+                "actorDeviceId": device_id,
+                "targetDid": repo_did,
+                "nsid": "com.atproto.space.getBlob",
+                "query": query,
+                "credential": credential_jwt,
+                "spaceAudience": signed.atproto_space_audience,
+                "signatureInput": signed.signature_input,
+                "signature": signed.signature,
+            }))
+            .map_err(|e| format!("encode relaySpaceRead body: {e}"))?;
+            let resp = self
+                .transport
+                .execute_http(PlatformHttpRequest {
+                    method: "POST".to_string(),
+                    url: format!(
+                        "{}/xrpc/blue.catbird.chat.relaySpaceRead",
+                        home_ds_endpoint.trim_end_matches('/'),
+                    ),
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/json".to_string(),
+                    }],
+                    body: Some(read_body),
+                })
+                .map_err(|e| format!("relaySpaceRead(getBlob) failed: {e}"))?;
+
+            if resp.status == 403 {
+                self.evict_space_credential(&normalized, space.as_str());
+                if from_cache {
+                    let (fresh_jwt, fresh_key) = self.mint_and_cache_space_credential(
+                        &normalized,
+                        &device_id,
+                        &pds_endpoint,
+                        &home_ds_endpoint,
+                        &space,
+                    )?;
+                    credential_jwt = fresh_jwt;
+                    pop_key = fresh_key;
+                    from_cache = false;
+                    continue;
+                }
+            }
+            break resp;
+        };
         if !(200..300).contains(&blob_resp.status) {
             return Err(format!(
                 "relaySpaceRead(getBlob) returned HTTP {}: {}",
@@ -4146,7 +4399,181 @@ mod tests {
             .unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         transport.set_account_did(Some("did:plc:bobwarmtest0000000000002".to_string()));
-        assert!(transport.warm_send_auth.lock().unwrap().is_none());
+        assert!(transport.service_auth_cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn service_auth_cache_reuses_relay_space_tokens_and_clears_on_account_switch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAuth {
+            calls: Arc<AtomicUsize>,
+        }
+        impl AccountAuth for CountingAuth {
+            fn service_token<'a>(
+                &'a self,
+                audience: &'a str,
+                method: &'a str,
+            ) -> AuthFuture<'a, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let tok = format!("tok-{method}-{audience}-{n}");
+                Box::pin(async move { Ok(tok) })
+            }
+            fn pds_exchange<'a>(
+                &'a self,
+                _request: &'a PlatformHttpRequest,
+            ) -> AuthFuture<'a, PlatformHttpResponse> {
+                Box::pin(async {
+                    Ok(PlatformHttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: b"{}".to_vec(),
+                    })
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock DS");
+        let addr = listener.local_addr().expect("addr");
+        let seen_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_auths.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            for _ in 0..3 {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = raw
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                seen_clone.lock().unwrap().push(auth_line);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
+                    )
+                    .expect("write");
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = TauriTransport::new(None);
+        let ds_url = format!("http://{addr}");
+        transport.configure_endpoints(
+            "https://pds.example.test",
+            &ds_url,
+            "did:web:chat.catbird.blue",
+        );
+        transport.set_account_did(Some("did:plc:alicerelaytest0000000001".to_string()));
+        transport.set_account_auth(Some(Arc::new(CountingAuth {
+            calls: calls.clone(),
+        })));
+
+        let read_req = || PlatformHttpRequest {
+            method: "POST".to_string(),
+            url: format!("{ds_url}/xrpc/blue.catbird.chat.relaySpaceRead"),
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: Some(b"{}".to_vec()),
+        };
+
+        // 2 consecutive relaySpaceRead requests mint only 1 service auth token.
+        assert_eq!(transport.execute_http(read_req()).unwrap().status, 200);
+        assert_eq!(transport.execute_http(read_req()).unwrap().status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // relaySpaceCredential has its own per-method cache entry.
+        let cred_req = PlatformHttpRequest {
+            method: "POST".to_string(),
+            url: format!("{ds_url}/xrpc/blue.catbird.chat.relaySpaceCredential"),
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: Some(b"{}".to_vec()),
+        };
+        assert_eq!(transport.execute_http(cred_req).unwrap().status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server.join().expect("join server");
+        let auths = seen_auths.lock().unwrap().clone();
+        assert_eq!(auths.len(), 3);
+        assert_eq!(auths[0], auths[1], "relaySpaceRead token must be reused");
+        assert_ne!(auths[0], auths[2], "distinct NSIDs must not share tokens");
+
+        // Account switch immediately clears cached service auth tokens.
+        transport.set_account_did(Some("did:plc:bobrelaytest000000000002".to_string()));
+        assert!(transport.service_auth_cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn space_credential_cache_respects_expiry_margin_eviction_and_account_switch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new(tmp.path().to_path_buf());
+        let did = "did:plc:alicespacetest0000000001";
+        let space = "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1";
+        let key = Arc::new(SigningKeyPair::generate_p256().expect("pop key"));
+        let now = now_unix_secs();
+
+        // Entry with >30s remaining is returned.
+        {
+            let mut cache = mgr.space_credential_cache.lock().unwrap();
+            cache.insert(
+                (did.to_string(), space.to_string()),
+                CachedSpaceCredential {
+                    credential_jwt: "jwt-valid".to_string(),
+                    pop_key: Arc::clone(&key),
+                    expires_at: now + 120,
+                },
+            );
+        }
+        assert_eq!(
+            mgr.get_cached_space_credential(did, space).map(|(j, _)| j),
+            Some("jwt-valid".to_string())
+        );
+
+        // Entry within 30s safety margin is treated as expired and evicted.
+        {
+            let mut cache = mgr.space_credential_cache.lock().unwrap();
+            cache.insert(
+                (did.to_string(), space.to_string()),
+                CachedSpaceCredential {
+                    credential_jwt: "jwt-expiring".to_string(),
+                    pop_key: Arc::clone(&key),
+                    expires_at: now + 15,
+                },
+            );
+        }
+        assert!(mgr.get_cached_space_credential(did, space).is_none());
+
+        // Account switch clears all cached Space credentials.
+        {
+            let mut cache = mgr.space_credential_cache.lock().unwrap();
+            cache.insert(
+                (did.to_string(), space.to_string()),
+                CachedSpaceCredential {
+                    credential_jwt: "jwt-valid-2".to_string(),
+                    pop_key: Arc::clone(&key),
+                    expires_at: now + 120,
+                },
+            );
+        }
+        mgr.set_account_did(Some("did:plc:bobspacetest000000000002".to_string()));
+        assert!(mgr.space_credential_cache.lock().unwrap().is_empty());
+
+        // JWT exp extraction helper parses standard base64url payloads.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"at:space/...","exp":1900000000}"#);
+        assert_eq!(
+            extract_jwt_exp_secs(&format!("eyJhbGciOiJFUzI1NiJ9.{payload}.sig")),
+            Some(1_900_000_000)
+        );
     }
 }
 

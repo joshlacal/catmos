@@ -1,5 +1,5 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
-import { expose } from 'comlink';
+import * as Comlink from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
 import {
 	decodeBase64Bytes,
@@ -1654,7 +1654,15 @@ const api = {
 				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
 			);
 		}
-		return bytes;
+		const transferable =
+			bytes.byteOffset === 0 &&
+			bytes.byteLength === bytes.buffer.byteLength &&
+			bytes.buffer instanceof ArrayBuffer
+				? bytes
+				: bytes.slice();
+		return typeof Comlink.transfer === 'function'
+			? Comlink.transfer(transferable, [transferable.buffer])
+			: transferable;
 	},
 
 	// -----------------------------------------------------------------------
@@ -2160,4 +2168,4 @@ const api = {
 };
 
 export type WorkerApi = typeof api;
-expose(api);
+Comlink.expose(api);

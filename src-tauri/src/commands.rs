@@ -118,6 +118,7 @@ pub(crate) fn normalize_waveform(raw: &[f32], max_samples: usize) -> Vec<f32> {
     out
 }
 
+#[cfg(test)]
 fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
     let normalized = content_type
         .split(';')
@@ -1231,21 +1232,68 @@ pub async fn warm_send_service_auth(
     state.mls_manager.warm_send_service_auth(&did).await
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn send_image(
-    state: State<'_, AppState>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendImageMeta {
     conversation_id: String,
+    #[serde(default)]
     content: String,
-    data: Vec<u8>,
     content_type: String,
     width: u32,
     height: u32,
+    #[serde(default)]
     alt_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendVoiceMeta {
+    conversation_id: String,
+    duration_ms: u64,
+    #[serde(default)]
+    waveform: Vec<f32>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    transcript: Option<String>,
+}
+
+fn decode_ipc_meta_header<T: serde::de::DeserializeOwned>(
+    request: &tauri::ipc::Request<'_>,
+) -> Result<T, String> {
+    let raw = request
+        .headers()
+        .get("x-catmos-meta")
+        .ok_or_else(|| "Missing attachment metadata header".to_string())?
+        .to_str()
+        .map_err(|e| format!("Invalid attachment metadata header encoding: {e}"))?;
+    let json_bytes = B64
+        .decode(raw.trim())
+        .map_err(|e| format!("Invalid attachment metadata base64: {e}"))?;
+    serde_json::from_slice(&json_bytes)
+        .map_err(|e| format!("Invalid attachment metadata JSON: {e}"))
+}
+
+fn extract_raw_ipc_body(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => Err("Expected raw binary IPC payload".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn send_image(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
-    if !content_type.starts_with("image/") {
-        return Err(format!("Unsupported image content type: {content_type}"));
+    let meta: SendImageMeta = decode_ipc_meta_header(&request)?;
+    let data = extract_raw_ipc_body(&request)?;
+    if !meta.content_type.starts_with("image/") {
+        return Err(format!(
+            "Unsupported image content type: {}",
+            meta.content_type
+        ));
     }
     if data.len() > 10 * 1024 * 1024 {
         return Err("Image too large (max 10MB)".to_string());
@@ -1253,7 +1301,12 @@ pub async fn send_image(
     log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
     let mgr = state.mls_manager.clone();
-    let convo_id = conversation_id.clone();
+    let convo_id = meta.conversation_id;
+    let content = meta.content;
+    let content_type = meta.content_type;
+    let width = meta.width;
+    let height = meta.height;
+    let alt_text = meta.alt_text;
     let row = tokio::task::spawn_blocking(move || {
         mgr.send_image_message(
             &did,
@@ -1276,25 +1329,24 @@ pub async fn send_image(
 #[tauri::command]
 pub async fn send_voice(
     state: State<'_, AppState>,
-    conversation_id: String,
-    audio_data: Vec<u8>,
-    duration_ms: u64,
-    waveform: Vec<f32>,
-    content_type: Option<String>,
-    transcript: Option<String>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
-    let _ = transcript;
+    let meta: SendVoiceMeta = decode_ipc_meta_header(&request)?;
+    let audio_data = extract_raw_ipc_body(&request)?;
+    let _ = meta.transcript;
     if audio_data.is_empty() {
         return Err("Voice recording is empty".to_string());
     }
     if audio_data.len() > 15 * 1024 * 1024 {
         return Err("Voice message too large (max 15MB)".to_string());
     }
-    let bounded_waveform = normalize_waveform(&waveform, MAX_WAVEFORM_SEND_SAMPLES);
-    let mime = content_type
+    let bounded_waveform = normalize_waveform(&meta.waveform, MAX_WAVEFORM_SEND_SAMPLES);
+    let mime = meta
+        .content_type
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "audio/webm;codecs=opus".to_string());
+    let duration_ms = meta.duration_ms;
     log_catmos!(
         " send_voice (Space attachment): bytes={} duration_ms={}",
         audio_data.len(),
@@ -1302,7 +1354,7 @@ pub async fn send_voice(
     );
 
     let mgr = state.mls_manager.clone();
-    let convo_id = conversation_id.clone();
+    let convo_id = meta.conversation_id;
     let row = tokio::task::spawn_blocking(move || {
         mgr.send_voice_message(
             &did,
@@ -1321,39 +1373,6 @@ pub async fn send_voice(
 }
 
 #[tauri::command]
-pub async fn get_image_attachment(
-    state: State<'_, AppState>,
-    blob_id: String,
-    key_b64: String,
-    iv_b64: String,
-    sha256: String,
-    content_type: String,
-    declared_size: Option<u64>,
-) -> Result<String, String> {
-    let did = require_authenticated_did(&state)?;
-    let key = B64
-        .decode(key_b64)
-        .map_err(|e| format!("Invalid image key: {e}"))?;
-    let iv = B64
-        .decode(iv_b64)
-        .map_err(|e| format!("Invalid image IV: {e}"))?;
-    let mgr = state.mls_manager.clone();
-    let plaintext = tokio::task::spawn_blocking(move || {
-        mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256, declared_size)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))?
-    .map_err(actionable_error)?;
-
-    let safe_mime = sanitize_raster_image_mime(&content_type);
-    Ok(format!(
-        "data:{};base64,{}",
-        safe_mime,
-        B64.encode(plaintext)
-    ))
-}
-
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_and_decrypt_blob(
     state: State<'_, AppState>,
@@ -1364,7 +1383,7 @@ pub async fn fetch_and_decrypt_blob(
     iv_b64: Option<String>,
     sha256: String,
     declared_size: Option<u64>,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let did = require_authenticated_did(&state)?;
     let key_bytes = match (key, key_b64) {
         (Some(k), _) => k,
@@ -1381,7 +1400,7 @@ pub async fn fetch_and_decrypt_blob(
         (None, None) => return Err("Missing attachment decryption IV".to_string()),
     };
     let mgr = state.mls_manager.clone();
-    tokio::task::spawn_blocking(move || {
+    let plaintext = tokio::task::spawn_blocking(move || {
         mgr.download_conversation_attachment(
             &did,
             &blob_id,
@@ -1393,7 +1412,9 @@ pub async fn fetch_and_decrypt_blob(
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
-    .map_err(actionable_error)
+    .map_err(actionable_error)?;
+
+    Ok(tauri::ipc::Response::new(plaintext))
 }
 
 #[tauri::command]

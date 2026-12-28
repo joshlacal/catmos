@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob } from '#lib/wasm.ts';
-	import { decodeBase64Bytes } from '#lib/message-embed.ts';
+	import { getAudioAttachment } from '#lib/wasm.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
 
@@ -22,7 +21,6 @@
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
-	let createdObjectUrl: string | null = null;
 
 	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
 
@@ -38,9 +36,8 @@
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {
-		const record = audio as unknown as Record<string, unknown>;
-		if (typeof record.localUrl === 'string' && record.localUrl.length > 0) {
-			return record.localUrl;
+		if (audio.localUrl) {
+			return audio.localUrl;
 		}
 		if (audio.blobId && (audio.blobId.startsWith('data:') || audio.blobId.startsWith('blob:'))) {
 			return audio.blobId;
@@ -60,10 +57,6 @@
 			audioElement.src = '';
 			audioElement = null;
 		}
-		if (createdObjectUrl) {
-			URL.revokeObjectURL(createdObjectUrl);
-			createdObjectUrl = null;
-		}
 		isPlaying = false;
 		isLoading = false;
 	}
@@ -82,24 +75,12 @@
 		};
 	});
 
-	function resolveBytes(raw: Uint8Array | number[] | undefined, b64?: string): Uint8Array {
-		if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
-		if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
-		return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
-	}
-
 	async function ensureAudioElement(): Promise<HTMLAudioElement> {
 		if (audioElement) return audioElement;
 
 		let srcUrl = directUrl;
 		if (!srcUrl) {
-			const keyBytes = resolveBytes(audio.key, audio.keyB64);
-			const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-			const decrypted = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
-			const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
-			const blob = new Blob([decrypted as BlobPart], { type: mime });
-			createdObjectUrl = URL.createObjectURL(blob);
-			srcUrl = createdObjectUrl;
+			srcUrl = await getAudioAttachment(audio);
 		}
 
 		const el = new Audio(srcUrl);

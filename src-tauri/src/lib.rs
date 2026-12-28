@@ -177,7 +177,6 @@ pub fn run() {
             commands::send_image,
             commands::send_voice,
             commands::get_messages,
-            commands::get_image_attachment,
             commands::fetch_and_decrypt_blob,
             commands::get_group_members,
             commands::subscribe_conversation,

@@ -8,6 +8,7 @@ import type {
 } from '#lib/tauri.ts';
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
 import { describeChatError } from '#lib/chat-errors.ts';
+import { mediaCache } from '#lib/media-cache.ts';
 import { readMessageWindow, reconcileMessages } from '../message-window.ts';
 import { conversations } from './conversations.ts';
 import * as api from '#lib/wasm.ts';
@@ -27,7 +28,10 @@ interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
 	content: string;
 	upload?: PreparedImageUpload;
+	uploadBlob?: Blob;
 	audioData?: Uint8Array;
+	audioBlob?: Blob;
+	previewUrl?: string;
 	durationMs?: number;
 	waveform?: number[];
 	contentType?: string;
@@ -212,7 +216,8 @@ function createMessagesStore() {
 	async function submit(
 		optimistic: Message,
 		send: () => Promise<Message>,
-		retryAction: RetryAction
+		retryAction: RetryAction,
+		onCommitted?: (committed: Message) => void
 	) {
 		const owner = session;
 		const cid = optimistic.conversationId;
@@ -239,10 +244,11 @@ function createMessagesStore() {
 		const chained = priorSend.then(() => currentTurn);
 		sendQueues.set(cid, chained);
 
+		let committed: Message;
 		try {
 			await priorSend;
 			if (owner !== session) return;
-			await send();
+			committed = await send();
 		} catch (error) {
 			if (owner !== session) return;
 			console.error('[catmos] Message send failed', error);
@@ -261,6 +267,7 @@ function createMessagesStore() {
 		}
 		if (owner !== session) return;
 		retryPayloads.delete(optimistic.id);
+		onCommitted?.(committed);
 		// Swap optimistic -> committed stored rows atomically inside refresh() so the bubble never
 		// flashes out of the DOM while still honoring erasures committed before/after the response.
 		const settled = settledByRoom.get(cid) ?? new Set<string>();
@@ -272,8 +279,10 @@ function createMessagesStore() {
 	return {
 		subscribe,
 		setAccount(did: string | undefined) {
+			if (!did) mediaCache.clear();
 			if (did === accountDid) return;
 			accountDid = did;
+			mediaCache.setAccount(did);
 			session = Symbol();
 			latest.clear();
 			inFlightLocal.clear();
@@ -361,6 +370,8 @@ function createMessagesStore() {
 			});
 		},
 		async sendImage(conversationId: string, content: string, upload: PreparedImageUpload) {
+			const byteLength = upload.data.byteLength;
+			const uploadBlob = new Blob([upload.data as BlobPart], { type: upload.contentType });
 			const optimistic: Message = {
 				id: `temp-image-${crypto.randomUUID()}`,
 				conversationId,
@@ -377,7 +388,7 @@ function createMessagesStore() {
 					ivB64: '',
 					sha256: '',
 					contentType: upload.contentType,
-					size: upload.data.length,
+					size: byteLength,
 					width: upload.width,
 					height: upload.height,
 					altText: upload.altText,
@@ -396,7 +407,21 @@ function createMessagesStore() {
 						upload.height,
 						upload.altText
 					),
-				{ kind: 'image', content, upload }
+				{ kind: 'image', content, upload, uploadBlob },
+				(committed) => {
+					const blobId = committed.image?.blobId;
+					if (!blobId) return;
+					const key = {
+						accountDid,
+						blobId,
+						sha256: committed.image?.sha256 ?? ''
+					};
+					if (upload.previewUrl && upload.previewUrl.startsWith('blob:')) {
+						mediaCache.seedUrl(key, upload.previewUrl, byteLength);
+					} else {
+						mediaCache.seedUrl(key, URL.createObjectURL(uploadBlob), byteLength);
+					}
+				}
 			);
 		},
 		async sendVoice(
@@ -405,18 +430,22 @@ function createMessagesStore() {
 			durationMs: number,
 			waveform: number[],
 			contentType = 'audio/webm;codecs=opus',
-			transcript?: string
+			transcript?: string,
+			previewUrl?: string
 		) {
+			const byteLength = audioData.byteLength;
+			const audioBlob = new Blob([audioData as BlobPart], { type: contentType });
 			const audioPayload: AudioAttachment = {
 				blobId: '',
 				key: new Uint8Array(),
 				iv: new Uint8Array(),
 				sha256: '',
 				contentType,
-				size: audioData.length,
+				size: byteLength,
 				durationMs,
 				waveform,
-				transcript
+				transcript,
+				localUrl: previewUrl
 			};
 			const optimistic: Message = {
 				id: `temp-voice-${crypto.randomUUID()}`,
@@ -435,7 +464,32 @@ function createMessagesStore() {
 				optimistic,
 				() =>
 					api.sendVoice(conversationId, audioData, contentType, durationMs, waveform, transcript),
-				{ kind: 'voice', content: '', audioData, durationMs, waveform, contentType, transcript }
+				{
+					kind: 'voice',
+					content: '',
+					audioData,
+					audioBlob,
+					previewUrl,
+					durationMs,
+					waveform,
+					contentType,
+					transcript
+				},
+				(committed) => {
+					const committedAudio = committed.audio ?? committed.audioAttachment;
+					const blobId = committedAudio?.blobId;
+					if (!blobId) return;
+					const key = {
+						accountDid,
+						blobId,
+						sha256: committedAudio?.sha256 ?? ''
+					};
+					if (previewUrl && previewUrl.startsWith('blob:')) {
+						mediaCache.seedUrl(key, previewUrl, byteLength);
+					} else {
+						mediaCache.seedUrl(key, URL.createObjectURL(audioBlob), byteLength);
+					}
+				}
 			);
 		},
 		async retryMessage(conversationId: string, messageId: string) {
@@ -447,15 +501,29 @@ function createMessagesStore() {
 			updateRoom(conversationId, (rows) => rows.filter((r) => r.id !== messageId));
 
 			if (payload?.kind === 'image' && payload.upload) {
-				await this.sendImage(conversationId, payload.content, payload.upload);
-			} else if (payload?.kind === 'voice' && payload.audioData) {
+				const retryUpload =
+					payload.upload.data.byteLength === 0 && payload.uploadBlob
+						? {
+								...payload.upload,
+								data: new Uint8Array(await payload.uploadBlob.arrayBuffer())
+							}
+						: payload.upload;
+				await this.sendImage(conversationId, payload.content, retryUpload);
+			} else if (payload?.kind === 'voice' && (payload.audioData || payload.audioBlob)) {
+				const retryAudioData =
+					payload.audioData && payload.audioData.byteLength > 0
+						? payload.audioData
+						: payload.audioBlob
+							? new Uint8Array(await payload.audioBlob.arrayBuffer())
+							: new Uint8Array();
 				await this.sendVoice(
 					conversationId,
-					payload.audioData,
+					retryAudioData,
 					payload.durationMs ?? 0,
 					payload.waveform ?? [],
 					payload.contentType,
-					payload.transcript
+					payload.transcript,
+					payload.previewUrl
 				);
 			} else if (payload?.kind === 'text') {
 				await this.send(conversationId, payload.content);
@@ -518,6 +586,7 @@ function createMessagesStore() {
 		},
 		reset() {
 			session = Symbol();
+			mediaCache.clear();
 			latest.clear();
 			inFlightLocal.clear();
 			inFlightLocalSameTick.clear();
