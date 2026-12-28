@@ -318,9 +318,6 @@
 		syncPopoverOpenState();
 		if (toggleEvent.newState === 'open' && reactPopoverEl && reactTriggerEl) {
 			positionPopoverFallback(reactPopoverEl, reactTriggerEl, reactPlacement, 6);
-			requestAnimationFrame(() => {
-				reactPopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
 		}
 	}
 
@@ -334,9 +331,6 @@
 				clearManualPopoverPosition(morePopoverEl);
 				positionPopoverFallback(morePopoverEl, moreTriggerEl, morePlacement, 6);
 			}
-			requestAnimationFrame(() => {
-				morePopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
 		} else if (toggleEvent.newState === 'closed') {
 			moreOpenedAtPoint = false;
 			clearManualPopoverPosition(morePopoverEl);
@@ -626,11 +620,12 @@
 						id={reactPopoverId}
 						popover="auto"
 						class="catmos-popover quick-react-popover"
+						aria-label="Quick reactions"
 						data-anchored="true"
 						data-placement={reactPlacement}
 						style={`position-anchor: ${reactAnchorName};`}
 						ontoggle={handleReactToggle}
-						use:useRovingMenu={{ orientation: 'horizontal' }}
+						use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
 					>
 						{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 							{@const reacted = hasReacted(emoji)}
@@ -663,19 +658,30 @@
 						id={morePopoverId}
 						popover="auto"
 						class="catmos-popover more-menu-popover"
+						aria-label="Message actions"
 						data-anchored="true"
 						data-placement={morePlacement}
 						style={`position-anchor: ${moreAnchorName};`}
 						ontoggle={handleMoreToggle}
-						use:useRovingMenu={{ orientation: 'vertical' }}
+						use:useRovingMenu={{
+							role: 'menu',
+							orientation: 'vertical',
+							horizontalGroupSelector: '.more-quick-react'
+						}}
 					>
-						<div class="more-quick-react" role="group" aria-label="Quick reactions">
+						<div
+							class="more-quick-react"
+							role="group"
+							aria-label="Quick reactions"
+							data-roving-orientation="horizontal"
+						>
 							{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 								{@const reacted = hasReacted(emoji)}
 								<button
 									type="button"
+									role="menuitemcheckbox"
 									class="more-emoji-btn"
-									aria-pressed={reacted}
+									aria-checked={reacted}
 									onclick={() => toggleQuickReaction(emoji)}
 									aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
 								>
@@ -1274,7 +1280,7 @@
 		background: var(--bg-hover);
 	}
 
-	.more-emoji-btn[aria-pressed='true'] {
+	.more-emoji-btn[aria-checked='true'] {
 		background: var(--bg-selected);
 	}
 

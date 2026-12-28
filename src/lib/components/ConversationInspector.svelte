@@ -1225,10 +1225,11 @@
 										id={popoverId}
 										popover="auto"
 										class="catmos-popover member-popover"
+										aria-label={`Actions for ${displayName}`}
 										data-anchored="true"
 										data-placement="bottom-end"
 										style={`position-anchor: ${anchorName};`}
-										use:useRovingMenu
+										use:useRovingMenu={{ role: 'menu', orientation: 'vertical' }}
 										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
 									>
 										{#if isCurrentUserAdmin}

@@ -99,10 +99,6 @@
 		const toggleEvent = event as ToggleEvent;
 		if (toggleEvent.newState === 'open' && pickerEl && triggerEl) {
 			positionPopoverFallback(pickerEl, triggerEl, placement, 6);
-			requestAnimationFrame(() => {
-				const firstBtn = pickerEl?.querySelector<HTMLButtonElement>('button');
-				firstBtn?.focus();
-			});
 		}
 	}
 
@@ -177,11 +173,12 @@
 				id={pickerId}
 				popover="auto"
 				class="catmos-popover reaction-picker"
+				aria-label="Quick reactions"
 				data-anchored="true"
 				data-placement={placement}
 				style={`position-anchor: ${anchorName};`}
 				ontoggle={handlePickerToggle}
-				use:useRovingMenu={{ orientation: 'horizontal' }}
+				use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
 			>
 				{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 					{@const active = hasReacted(emoji)}
