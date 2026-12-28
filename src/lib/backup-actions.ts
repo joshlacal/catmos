@@ -32,7 +32,10 @@ import {
 	resolveLabyrinthPasskeyRpId
 } from '#lib/labyrinth-ui.ts';
 import { getChatEnrollment } from '#lib/stores/enrollment.ts';
-import { backupCreationBlockedMessage } from '#lib/components/welcome/welcome-flow.ts';
+import {
+	backupCreationBlockedMessage,
+	cleanRecoveryCode
+} from '#lib/components/welcome/welcome-flow.ts';
 
 export interface DevicePairingOffer {
 	/** Six digits, no separators. */
@@ -276,12 +279,12 @@ export async function createRecoveryCode(did: string): Promise<string> {
 	return code;
 }
 
-/** Unlock the backup with a recovery code. Spaces and dashes in `code` are ignored. */
+/** Unlock the backup with a recovery code. Legacy group labels, spaces, and dashes are ignored. */
 export async function restoreWithRecoveryCode(
 	did: string,
 	code: string
 ): Promise<LabyrinthBackupStatusView> {
-	const cleaned = code.replace(/[\s-]+/g, '');
+	const cleaned = cleanRecoveryCode(code);
 	if (!cleaned) {
 		throw new Error('Enter your recovery code.');
 	}
