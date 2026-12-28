@@ -19,6 +19,7 @@ export interface Conversation {
 	members: string[];
 	lastMessage?: string;
 	lastMessageAt?: string;
+	lastMessageSeq?: number;
 	unreadCount: number;
 	isGroup: boolean;
 	mutedUntil?: string;

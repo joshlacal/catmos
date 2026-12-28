@@ -104,11 +104,11 @@ function createConversationsStore() {
 			});
 			return match?.id ?? null;
 		},
-		async load() {
+		async load(sync = true) {
 			const revision = ++loadRevision;
 			update((s) => ({ ...s, loading: true, error: null }));
 			try {
-				const raw = await api.getConversations();
+				const raw = await api.getConversations(sync);
 				if (revision !== loadRevision) return;
 				const seen = new Set<string>();
 				const items: Conversation[] = raw

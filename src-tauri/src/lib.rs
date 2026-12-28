@@ -9,7 +9,6 @@ pub(crate) mod native_archive_auth;
 mod native_keyring;
 mod recovery;
 
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
@@ -33,15 +32,10 @@ fn resolve_data_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("catmos")
 }
 
-/// Per-conversation or global sync subscription handle.
-pub struct WsHandle {
-    pub shutdown: tokio::sync::watch::Sender<bool>,
-}
-
-impl WsHandle {
-    pub(crate) fn owns(&self, sender: &tokio::sync::watch::Sender<bool>) -> bool {
-        self.shutdown.same_channel(sender)
-    }
+/// Single background sync loop handle scoped to the active account DID.
+pub struct SyncLoopHandle {
+    pub did: String,
+    pub task: tokio::task::JoinHandle<()>,
 }
 
 pub(crate) struct PendingQrInitiatorState {
@@ -62,9 +56,8 @@ pub struct AppState {
     pub(crate) session_did: RwLock<Option<String>>,
     /// The OAuth client, opened on first use because it needs the OS keyring.
     auth: std::sync::Mutex<Option<Arc<auth::DesktopAuth>>>,
-    pub ws_handles: Arc<Mutex<HashMap<String, WsHandle>>>,
     pub kp_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub sync_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub sync_loop: Mutex<Option<SyncLoopHandle>>,
     pub data_dir: std::path::PathBuf,
     /// Bumped whenever a pending desktop sign-in stops being the current one:
     /// a new sign-in, Cancel, or sign-out. A flow only finishes, emits or
@@ -145,7 +138,6 @@ pub fn run() {
         mls_manager,
         session_did: RwLock::new(None),
         auth: std::sync::Mutex::new(None),
-        ws_handles: Arc::new(Mutex::new(HashMap::new())),
         kp_monitor: Mutex::new(None),
         sync_loop: Mutex::new(None),
         data_dir,

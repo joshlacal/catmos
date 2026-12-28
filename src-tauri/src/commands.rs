@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::chat_payload::{classify_control_payload, ReactionRef};
 use crate::recovery::actionable_error;
-use crate::{AppState, WsHandle};
+use crate::{AppState, SyncLoopHandle};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WAVEFORM_READ_SAMPLES: usize = 128;
@@ -133,17 +133,6 @@ fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
     }
 }
 
-async fn cleanup_ws_handle(
-    handles: &Arc<tokio::sync::Mutex<std::collections::HashMap<String, WsHandle>>>,
-    key: &str,
-    owner: &tokio::sync::watch::Sender<bool>,
-) {
-    let mut handles = handles.lock().await;
-    if handles.get(key).is_some_and(|handle| handle.owns(owner)) {
-        handles.remove(key);
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileView {
@@ -196,8 +185,10 @@ fn spawn_unified_sync_loop(
 ) -> tokio::task::JoinHandle<()> {
     use catbird_mls::constants::SYNC_INTERVAL_SECS;
     tokio::spawn(async move {
+        // Run an initial asynchronous sync right away off the activate_session critical path,
+        // then continue on the periodic interval. Single-flight + cooldown in TauriMlsManager::sync
+        // ensures concurrent triggers share one remote call.
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -206,6 +197,7 @@ fn spawn_unified_sync_loop(
                 }
             })
             .await;
+            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         }
     })
 }
@@ -213,9 +205,32 @@ fn spawn_unified_sync_loop(
 async fn start_sync_loop(state: &AppState, did: String) {
     let mut guard = state.sync_loop.lock().await;
     if let Some(handle) = guard.take() {
-        handle.abort();
+        handle.task.abort();
     }
-    *guard = Some(spawn_unified_sync_loop(state.mls_manager.clone(), did));
+    let task = spawn_unified_sync_loop(state.mls_manager.clone(), did.clone());
+    *guard = Some(SyncLoopHandle { did, task });
+}
+
+async fn ensure_sync_loop_running(state: &AppState, did: String) {
+    let mut guard = state.sync_loop.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        if existing.did == did && !existing.task.is_finished() {
+            return;
+        }
+    }
+    if let Some(handle) = guard.take() {
+        handle.task.abort();
+    }
+    let task = spawn_unified_sync_loop(state.mls_manager.clone(), did.clone());
+    *guard = Some(SyncLoopHandle { did, task });
+}
+
+fn trigger_background_sync(mgr: Arc<crate::mls::TauriMlsManager>, did: String) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = mgr.sync(&did) {
+            tracing::debug!("Background unified sync warning: {}", e);
+        }
+    });
 }
 
 async fn stop_background_tasks_and_subscriptions(state: &AppState) {
@@ -223,11 +238,7 @@ async fn stop_background_tasks_and_subscriptions(state: &AppState) {
         handle.abort();
     }
     if let Some(handle) = state.sync_loop.lock().await.take() {
-        handle.abort();
-    }
-    let mut handles = state.ws_handles.lock().await;
-    for (_, handle) in handles.drain() {
-        let _ = handle.shutdown.send(true);
+        handle.task.abort();
     }
 }
 
@@ -451,12 +462,16 @@ fn ui_conversation_from_row(
         .as_ref()
         .and_then(|m| m.description.clone())
         .filter(|s| !s.trim().is_empty());
-    let (last_message, last_message_at) = match last_msg {
+    let (last_message, last_message_at, last_message_seq) = match last_msg {
         Some(m) => {
             let (_mt, txt) = extract_message_text_and_type(&m.plaintext_json);
-            (Some(txt), Some(rfc3339_from_ms(m.created_at_ms)))
+            (
+                Some(txt),
+                Some(rfc3339_from_ms(m.created_at_ms)),
+                Some(m.seq.max(0) as u64),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let is_group = members.len() > 2 || members.len() <= 1 || meta.is_some();
     Conversation {
@@ -467,7 +482,45 @@ fn ui_conversation_from_row(
         members,
         last_message,
         last_message_at,
+        last_message_seq,
         unread_count: row.unread_count.max(0) as u32,
+        is_group,
+        avatar_data_url: None,
+    }
+}
+
+fn ui_conversation_from_summary(summary: crate::mls::ConversationSummary) -> Conversation {
+    let meta_title = summary.meta_title.filter(|s| !s.trim().is_empty());
+    let row_title = summary.title.filter(|s| !s.trim().is_empty());
+    let display_name = meta_title.or(row_title).unwrap_or_else(|| {
+        if summary.members.is_empty() {
+            summary.conversation_id.clone()
+        } else {
+            summary.members.join(", ")
+        }
+    });
+    let description = summary.meta_description.filter(|s| !s.trim().is_empty());
+    let (last_message, last_message_at) = match (
+        summary.last_message_plaintext_json,
+        summary.last_message_created_at_ms,
+    ) {
+        (Some(plaintext_json), Some(created_at_ms)) => {
+            let (_mt, txt) = extract_message_text_and_type(&plaintext_json);
+            (Some(txt), Some(rfc3339_from_ms(created_at_ms)))
+        }
+        _ => (None, None),
+    };
+    let is_group = summary.members.len() > 2 || summary.members.len() <= 1 || summary.has_meta;
+    Conversation {
+        id: summary.conversation_id,
+        group_id: hex::encode(&summary.group_id),
+        display_name,
+        description,
+        members: summary.members,
+        last_message,
+        last_message_at,
+        last_message_seq: summary.last_message_seq,
+        unread_count: summary.unread_count,
         is_group,
         avatar_data_url: None,
     }
@@ -502,6 +555,8 @@ pub struct Conversation {
     pub members: Vec<String>,
     pub last_message: Option<String>,
     pub last_message_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_seq: Option<u64>,
     pub unread_count: u32,
     pub is_group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -946,14 +1001,6 @@ async fn activate_session(
 
     // ctl #2: Chat/Spaces is strictly OFF by default on fresh sign-ins.
     if state.mls_manager.is_opted_in(&signed_in.did) {
-        let mgr = state.mls_manager.clone();
-        let did_for_sync = signed_in.did.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = mgr.sync(&did_for_sync) {
-                log_catmos!("Initial unified MLS sync warning: {}", e);
-            }
-        })
-        .await;
         start_kp_monitor(state, signed_in.did.clone()).await;
         start_sync_loop(state, signed_in.did.clone()).await;
     }
@@ -1092,27 +1139,29 @@ pub async fn delete_account_data(
 }
 
 #[tauri::command]
-pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
+pub async fn get_conversations(
+    state: State<'_, AppState>,
+    sync: Option<bool>,
+) -> Result<Vec<Conversation>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
 
     let mgr = state.mls_manager.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in get_conversations: {}", e);
-        }
-        mgr.list_conversations_detailed(&did, 100)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))??;
+    let did_for_read = did.clone();
+    let summaries =
+        tokio::task::spawn_blocking(move || mgr.list_conversation_summaries(&did_for_read, 100))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(rows
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(summaries
         .into_iter()
-        .map(|(row, members, meta, last_msg)| {
-            ui_conversation_from_row(row, members, meta, last_msg)
-        })
+        .map(ui_conversation_from_summary)
         .collect())
 }
 
@@ -1120,21 +1169,26 @@ pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Convers
 pub async fn list_direct_requests(
     state: State<'_, AppState>,
     consent_filter: Option<String>,
+    sync: Option<bool>,
 ) -> Result<Vec<catbird_mls::storage::RequestRow>, String> {
     let did = state.current_did().ok_or("Not authenticated")?;
     let manager = state.mls_manager.clone();
     if !manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = manager.sync(&did) {
-            tracing::debug!("Could not refresh direct requests: {error}");
-        }
-        manager.list_requests(&did, consent_filter.as_deref())
+    let did_for_read = did.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        manager.list_requests(&did_for_read, consent_filter.as_deref())
     })
     .await
     .map_err(|error| format!("task join error: {error}"))?
-    .map_err(actionable_error)
+    .map_err(actionable_error)?;
+
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -1457,190 +1511,44 @@ pub async fn get_group_members(
     Ok(group_members_from_roles(members))
 }
 
-async fn run_unified_sync_subscription(
-    app: tauri::AppHandle,
-    mgr: std::sync::Arc<crate::mls::TauriMlsManager>,
-    did: String,
-    target_convo: Option<String>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut seen_ids = std::collections::HashSet::<(String, String)>::new();
-    {
-        let mgr_seed = mgr.clone();
-        let did_seed = did.clone();
-        let target_seed = target_convo.clone();
-        if let Ok(Ok(seeded)) =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>, String> {
-                let mut pairs = Vec::new();
-                let convos: Vec<String> = match target_seed {
-                    Some(cid) => vec![cid],
-                    None => mgr_seed
-                        .list_conversations_detailed(&did_seed, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                for cid in convos {
-                    if let Ok(msgs) = mgr_seed.list_messages(&did_seed, &cid, None, 50) {
-                        for m in msgs {
-                            pairs.push((cid.clone(), m.message_id));
-                        }
-                    }
-                }
-                Ok(pairs)
-            })
-            .await
-        {
-            seen_ids.extend(seeded);
-        }
-    }
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
-            _ = shutdown.changed() => {
-                break;
-            }
-        }
-        if *shutdown.borrow() {
-            break;
-        }
-
-        let mgr_tick = mgr.clone();
-        let did_tick = did.clone();
-        let target_tick = target_convo.clone();
-        let sync_res = tokio::task::spawn_blocking(
-            move || -> Result<Vec<catbird_mls::storage::MessageRow>, String> {
-                let _ = mgr_tick.sync(&did_tick)?;
-                let convos: Vec<String> = match target_tick {
-                    Some(cid) => vec![cid],
-                    None => mgr_tick
-                        .list_conversations_detailed(&did_tick, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                let mut rows = Vec::new();
-                for cid in convos {
-                    if let Ok(mut msgs) = mgr_tick.list_messages(&did_tick, &cid, None, 20) {
-                        msgs.sort_by_key(|m| m.seq);
-                        rows.extend(msgs);
-                    }
-                }
-                Ok(rows)
-            },
-        )
-        .await;
-
-        if let Ok(Ok(rows)) = sync_res {
-            for row in rows {
-                let key = (row.conversation_id.clone(), row.message_id.clone());
-                if seen_ids.insert(key) {
-                    let cid = row.conversation_id.clone();
-                    let ui_msg = ui_message_from_row(row);
-                    let _ = app.emit("mls-incoming-message", &ui_msg);
-                    let _ = app.emit("mls-refresh-group", &cid);
-                }
-            }
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn subscribe_conversation(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(&conversation_id) {
-            return Ok(());
-        }
-    }
-
+    let _ = conversation_id;
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        conversation_id.clone(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    let convo_id = conversation_id.clone();
-    let task_convo_id = convo_id.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, Some(task_convo_id), shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, &convo_id, &owner).await;
-    });
-    log_catmos!(" subscribe_conversation (unified) opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_conversation(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove(&conversation_id) {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_conversation closed");
-    }
+    let _ = conversation_id;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn subscribe_all_events(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    const GLOBAL_KEY: &str = "__global__";
-
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(GLOBAL_KEY) {
-            return Ok(());
-        }
-    }
-
+pub async fn subscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        GLOBAL_KEY.to_string(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, None, shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, GLOBAL_KEY, &owner).await;
-    });
-    log_catmos!(" subscribe_all_events (unified): global sync loop opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove("__global__") {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_all_events: global sync loop torn down");
+    if let Some(handle) = state.sync_loop.lock().await.take() {
+        handle.task.abort();
+        log_catmos!(" unsubscribe_all_events: background sync loop stopped");
     }
     Ok(())
 }
@@ -1649,25 +1557,28 @@ pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), St
 pub async fn fetch_new_messages(
     state: State<'_, AppState>,
     conversation_id: String,
+    sync: Option<bool>,
 ) -> Result<Vec<Message>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
+    let did_for_read = did.clone();
     let convo_id = conversation_id.clone();
     let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
-        }
-        let listed = mgr.list_messages(&did, &convo_id, None, 50)?;
+        let listed = mgr.list_messages(&did_for_read, &convo_id, None, 50)?;
         if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
-            let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
+            let _ = mgr.advance_read_state(&did_for_read, &convo_id, max_seq as u64);
         }
         Ok::<_, String>(listed)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))??;
+
+    if sync.unwrap_or(true) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
 
     let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
     messages.sort_by_key(|m| m.sequence_number);
@@ -2075,34 +1986,27 @@ pub async fn search_messages(
     let mgr = state.mls_manager.clone();
     let lower_query = query.to_lowercase();
     tokio::task::spawn_blocking(move || {
-        let convos = mgr.list_conversations_detailed(&did, 200)?;
+        let convo_ids = mgr.list_conversation_ids(&did, 200)?;
         let mut hits = Vec::new();
-        for (row, members, meta, _) in convos {
-            let convo_name = meta
-                .as_ref()
-                .and_then(|m| m.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| row.title.clone().filter(|t| !t.trim().is_empty()))
-                .unwrap_or_else(|| {
-                    if members.is_empty() {
-                        row.conversation_id.clone()
-                    } else {
-                        members.join(", ")
-                    }
-                });
-            if let Ok(msgs) = mgr.list_messages(&did, &row.conversation_id, None, 500) {
-                for msg in msgs {
-                    let (_mt, content) = extract_message_text_and_type(&msg.plaintext_json);
-                    if content.to_lowercase().contains(&lower_query) {
-                        hits.push(SearchHit {
-                            message_id: msg.message_id,
-                            conversation_id: msg.conversation_id,
-                            conversation_name: convo_name.clone(),
-                            sender_did: msg.sender_did,
-                            content,
-                            timestamp: rfc3339_from_ms(msg.created_at_ms),
-                        });
-                    }
+        for convo_id in convo_ids {
+            let Ok(msgs) = mgr.list_messages(&did, &convo_id, None, 500) else {
+                continue;
+            };
+            let mut convo_name: Option<String> = None;
+            for msg in msgs {
+                let (_mt, content) = extract_message_text_and_type(&msg.plaintext_json);
+                if content.to_lowercase().contains(&lower_query) {
+                    let resolved_name = convo_name.get_or_insert_with(|| {
+                        mgr.resolve_conversation_display_name(&did, &convo_id)
+                    });
+                    hits.push(SearchHit {
+                        message_id: msg.message_id,
+                        conversation_id: msg.conversation_id,
+                        conversation_name: resolved_name.clone(),
+                        sender_did: msg.sender_did,
+                        content,
+                        timestamp: rfc3339_from_ms(msg.created_at_ms),
+                    });
                 }
             }
         }
