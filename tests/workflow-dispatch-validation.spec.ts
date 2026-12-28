@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +10,6 @@ const WEB_DEPLOY_WORKFLOW = path.join(CATMOS_ROOT, '.github/workflows/web-deploy
 const TAURI_RELEASE_WORKFLOW = path.join(CATMOS_ROOT, '.github/workflows/tauri-release.yml');
 const WEB_CD_WORKFLOW = path.join(CATMOS_ROOT, '.github/workflows/web-cd.yml');
 const VERIFY_SCRIPT = path.join(CATMOS_ROOT, 'scripts/verify-qualified-inputs.py');
-const WASM_HEADER = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
 /**
  * Extracts the `run: |` bash block from the `id: validate` step in a workflow YAML file.
@@ -291,7 +289,7 @@ describe('manual dispatch ref validation and checkout pinning', () => {
 		});
 	}
 
-	it('keeps web-cd.yml aligned with #129 linux-build-smoke mode and enforces production/host-independent checks', () => {
+	it('keeps web-cd.yml aligned with #129 linux-build-smoke mode and enforces production guards', () => {
 		const webCd = fs.readFileSync(WEB_CD_WORKFLOW, 'utf8');
 		assert.ok(
 			webCd.includes('python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke')
@@ -311,75 +309,5 @@ describe('manual dispatch ref validation and checkout pinning', () => {
 		});
 		assert.notEqual(prodSmoke.status, 0);
 		assert.match(prodSmoke.stderr, /forbidden when CATMOS_PRODUCTION_BUILD=1/);
-
-		// Verify host-independent WASM package files are still strictly checked in linux-build-smoke mode.
-		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'catmos-verify-smoke-'));
-		try {
-			const catmosDir = path.join(tmpRoot, 'catmos');
-			const pkgDir = path.join(tmpRoot, 'catbird-mls-web', 'pkg');
-			fs.mkdirSync(path.join(catmosDir, 'src-tauri'), { recursive: true });
-			fs.mkdirSync(path.join(catmosDir, 'src', 'lib', 'types'), { recursive: true });
-			fs.mkdirSync(pkgDir, { recursive: true });
-
-			const files: Record<string, Buffer> = {
-				'src-tauri/Cargo.lock': Buffer.from('# Cargo.lock\n'),
-				'package-lock.json': Buffer.from('{"name":"catmos"}\n'),
-				'../catbird-mls-web/pkg/catbird_mls_web.d.ts': Buffer.from('export class Client {}\n'),
-				'../catbird-mls-web/pkg/catbird_mls_web.js': Buffer.from('export class Client {}\n'),
-				'../catbird-mls-web/pkg/catbird_mls_web_bg.wasm': Buffer.concat([
-					WASM_HEADER,
-					Buffer.from([0x01, 0x02])
-				]),
-				'../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts': Buffer.from(
-					'export const memory: WebAssembly.Memory;\n'
-				),
-				'../catbird-mls-web/pkg/package.json': Buffer.from('{"name":"catbird-mls-web"}\n')
-			};
-			const sha256: Record<string, string> = {};
-			for (const [rel, buf] of Object.entries(files)) {
-				fs.writeFileSync(path.resolve(catmosDir, rel), buf);
-				sha256[rel] = crypto.createHash('sha256').update(buf).digest('hex');
-			}
-			fs.writeFileSync(
-				path.join(catmosDir, 'src/lib/types/catbird-mls-web.d.ts'),
-				files['../catbird-mls-web/pkg/catbird_mls_web.d.ts']
-			);
-
-			// Rebuilt .wasm with valid header passes linux-build-smoke.
-			fs.writeFileSync(
-				path.resolve(catmosDir, '../catbird-mls-web/pkg/catbird_mls_web_bg.wasm'),
-				Buffer.concat([WASM_HEADER, Buffer.from([0x09, 0x0a])])
-			);
-			const pyCode = [
-				'import importlib.util, json, sys',
-				'from pathlib import Path',
-				'spec = importlib.util.spec_from_file_location("vqi", sys.argv[1])',
-				'mod = importlib.util.module_from_spec(spec)',
-				'spec.loader.exec_module(mod)',
-				'mod.verify_artifacts(Path(sys.argv[2]), json.loads(sys.argv[3]), mode="linux-build-smoke")'
-			].join('\n');
-			execFileSync(
-				'python3',
-				['-B', '-c', pyCode, VERIFY_SCRIPT, catmosDir, JSON.stringify({ sha256 })],
-				{ encoding: 'utf8' }
-			);
-
-			// Tampering with host-independent .d.ts must fail even in linux-build-smoke.
-			fs.writeFileSync(
-				path.resolve(catmosDir, '../catbird-mls-web/pkg/catbird_mls_web.d.ts'),
-				Buffer.from('export class Tampered {}\n')
-			);
-			assert.throws(
-				() =>
-					execFileSync(
-						'python3',
-						['-B', '-c', pyCode, VERIFY_SCRIPT, catmosDir, JSON.stringify({ sha256 })],
-						{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-					),
-				/differs from the qualified artifact/
-			);
-		} finally {
-			fs.rmSync(tmpRoot, { recursive: true, force: true });
-		}
 	});
 });

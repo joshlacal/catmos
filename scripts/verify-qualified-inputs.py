@@ -11,15 +11,28 @@ import sys
 MODE_STRICT = "strict"
 MODE_LINUX_BUILD_SMOKE = "linux-build-smoke"
 
-# Only the compiled WebAssembly binary can vary across build hosts (macOS vs
-# Linux clang/rustc/wasm-opt toolchains). Generated TypeScript declarations
-# (.d.ts, _bg.wasm.d.ts), JS bindings (.js), package.json, and lockfiles are
-# host-independent and must always match their recorded SHA-256 digests.
-HOST_DEPENDENT_WASM_BINARIES = frozenset({
-    "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm",
+WASM_PKG_PREFIX = "../catbird-mls-web/pkg/"
+WASM_BINARY_REL = "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm"
+WASM_JS_REL = "../catbird-mls-web/pkg/catbird_mls_web.js"
+WASM_DTS_REL = "../catbird-mls-web/pkg/catbird_mls_web.d.ts"
+WASM_BG_DTS_REL = "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm.d.ts"
+FALLBACK_DTS_REL = "src/lib/types/catbird-mls-web.d.ts"
+
+# Fresh wasm-pack rebuilds across hosts (macOS vs Linux) or checkout paths can
+# change Cargo crate metadata hashes (SVH) embedded in wasm-bindgen closure
+# exports (.d.ts, _bg.wasm.d.ts, .js), wasm-bindgen import shim hashes
+# (__wbg_<name>_<16hex> in .js), and the compiled .wasm binary itself.
+# package.json, lockfiles, and src/lib/types/catbird-mls-web.d.ts remain
+# strictly byte-for-byte SHA-256 verified in every mode.
+SMOKE_REBUILT_WASM_ARTIFACTS = frozenset({
+    WASM_BINARY_REL,
+    WASM_JS_REL,
+    WASM_DTS_REL,
+    WASM_BG_DTS_REL,
 })
 WASM_BINARY_HEADER = b"\x00asm\x01\x00\x00\x00"
-WASM_PKG_PREFIX = "../catbird-mls-web/pkg/"
+WASM_IMPORT_MODULE = "./catbird_mls_web_bg.js"
+CRATE_SVH_RE = re.compile(r"(?<![0-9A-Za-z])(wasm_bindgen|js_sys|web_sys|core)_[0-9a-f]{16}(?=_)")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -32,14 +45,16 @@ def parse_args(argv=None):
         help=(
             "Verification mode (default: strict). "
             "'strict' performs full artifact qualification and requires exact SHA-256 "
-            "digests for every recorded file, including the compiled WASM binary. "
+            "digests for every recorded file, including all WASM package files. "
             "'linux-build-smoke' is a non-release Linux CI build smoke check only: "
-            "it still strictly verifies all sibling revisions, provenance fixture "
-            "alignment, Cargo metadata, lockfiles, and host-independent WASM package "
-            "files (.d.ts, .js, .wasm.d.ts, package.json) against their recorded "
-            "digests, while validating the cross-host compiled .wasm binary header "
-            "instead of requiring byte-for-byte macOS SHA-256 identity. Refused when "
-            "CATMOS_PRODUCTION_BUILD=1."
+            "it strictly verifies all sibling revisions, provenance fixture alignment, "
+            "Cargo metadata, lockfiles, pkg/package.json, and src/lib/types/catbird-mls-web.d.ts "
+            "by exact SHA-256, verifies pkg/catbird_mls_web.d.ts matches the qualified "
+            "declaration byte-for-byte after normalizing only Cargo crate SVH hashes, "
+            "verifies pkg/catbird_mls_web_bg.wasm.d.ts matches InitOutput and WASM exports, "
+            "and verifies pkg/catbird_mls_web.js has exact wasm-bindgen web loader structure, "
+            "declared public exports, and 1-to-1 import/export binding parity with the "
+            "compiled WebAssembly v1 binary. Refused when CATMOS_PRODUCTION_BUILD=1."
         ),
     )
     parser.add_argument(
@@ -193,6 +208,245 @@ def check_cargo_metadata(root):
             sys.exit(f"Cargo selected an unexpected source for {package}")
 
 
+def normalize_crate_svh(text):
+    return CRATE_SVH_RE.sub(r"\1_<svh>", text)
+
+
+def _read_uleb128(data, pos):
+    val = 0
+    shift = 0
+    while True:
+        if pos >= len(data) or shift > 35:
+            raise ValueError("truncated or invalid LEB128 integer")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _read_wasm_name(data, pos):
+    length, pos = _read_uleb128(data, pos)
+    end = pos + length
+    if end > len(data):
+        raise ValueError("truncated WebAssembly UTF-8 name")
+    return data[pos:end].decode("utf-8"), end
+
+
+def parse_wasm_imports_and_exports(data):
+    if not data.startswith(WASM_BINARY_HEADER):
+        sys.exit(f"{WASM_BINARY_REL} is not a valid WebAssembly v1 binary")
+    pos = len(WASM_BINARY_HEADER)
+    imports = []
+    exports = set()
+    try:
+        while pos < len(data):
+            sec_id = data[pos]
+            pos += 1
+            sec_len, pos = _read_uleb128(data, pos)
+            sec_end = pos + sec_len
+            if sec_end > len(data):
+                raise ValueError("truncated WebAssembly section")
+            if sec_id == 2:  # Import section
+                count, p = _read_uleb128(data, pos)
+                for _ in range(count):
+                    mod, p = _read_wasm_name(data, p)
+                    name, p = _read_wasm_name(data, p)
+                    if p >= sec_end:
+                        raise ValueError("truncated WebAssembly import descriptor")
+                    kind = data[p]
+                    p += 1
+                    if kind == 0:  # func
+                        _, p = _read_uleb128(data, p)
+                    elif kind == 1:  # table
+                        p += 1  # elemtype
+                        flags = data[p]
+                        p += 1
+                        _, p = _read_uleb128(data, p)
+                        if flags & 1:
+                            _, p = _read_uleb128(data, p)
+                    elif kind == 2:  # memory
+                        flags = data[p]
+                        p += 1
+                        _, p = _read_uleb128(data, p)
+                        if flags & 1:
+                            _, p = _read_uleb128(data, p)
+                    elif kind == 3:  # global
+                        p += 2  # valtype + mutability
+                    elif kind == 4:  # tag
+                        p += 1  # attribute
+                        _, p = _read_uleb128(data, p)
+                    else:
+                        raise ValueError(f"unsupported WebAssembly import kind: {kind}")
+                    if p > sec_end:
+                        raise ValueError("WebAssembly import overran section")
+                    imports.append((mod, name))
+            elif sec_id == 7:  # Export section
+                count, p = _read_uleb128(data, pos)
+                for _ in range(count):
+                    name, p = _read_wasm_name(data, p)
+                    if p >= sec_end:
+                        raise ValueError("truncated WebAssembly export descriptor")
+                    p += 1  # kind
+                    _, p = _read_uleb128(data, p)
+                    if p > sec_end:
+                        raise ValueError("WebAssembly export overran section")
+                    exports.add(name)
+            pos = sec_end
+    except (IndexError, ValueError, UnicodeDecodeError) as exc:
+        sys.exit(f"{WASM_BINARY_REL} has an invalid WebAssembly v1 binary structure: {exc}")
+    return imports, exports
+
+
+def extract_init_output_entries(dts_text):
+    match = re.search(r"export interface InitOutput \{\n(.*?)\n\}", dts_text, re.S)
+    if not match:
+        sys.exit(f"{WASM_DTS_REL} is missing 'export interface InitOutput'")
+    entries = []
+    for raw_line in match.group(1).splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("readonly "):
+            sys.exit(f"{WASM_DTS_REL} has unexpected InitOutput entry: {stripped}")
+        entries.append(stripped.removeprefix("readonly "))
+    if not entries:
+        sys.exit(f"{WASM_DTS_REL} has an empty InitOutput interface")
+    return entries
+
+
+def extract_bg_dts_entries(bg_dts_text):
+    entries = []
+    names = set()
+    for raw_line in bg_dts_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("//"):
+            continue
+        if not stripped.startswith("export const "):
+            sys.exit(f"{WASM_BG_DTS_REL} has unexpected declaration line: {stripped}")
+        entry = stripped.removeprefix("export const ")
+        entries.append(entry)
+        name = entry.split(":", 1)[0].strip()
+        if not name:
+            sys.exit(f"{WASM_BG_DTS_REL} has an unnamed export: {stripped}")
+        names.add(name)
+    if not entries:
+        sys.exit(f"{WASM_BG_DTS_REL} has no exported symbols")
+    return entries, names
+
+
+def verify_smoke_wasm_package(fallback_dts_text, smoke_raw_bytes):
+    missing_smoke = sorted(SMOKE_REBUILT_WASM_ARTIFACTS - set(smoke_raw_bytes))
+    if missing_smoke:
+        sys.exit(f"Missing WASM package artifacts for smoke verification: {missing_smoke}")
+
+    try:
+        pkg_dts_text = smoke_raw_bytes[WASM_DTS_REL].decode("utf-8")
+        bg_dts_text = smoke_raw_bytes[WASM_BG_DTS_REL].decode("utf-8")
+        js_text = smoke_raw_bytes[WASM_JS_REL].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        sys.exit(f"Generated WASM package text artifact is not valid UTF-8: {exc}")
+
+    # 1. Declared TypeScript interface must match the SHA-256-verified fallback
+    # declaration byte-for-byte once only Cargo crate SVH suffixes are normalized.
+    if normalize_crate_svh(pkg_dts_text) != normalize_crate_svh(fallback_dts_text):
+        sys.exit(
+            f"{WASM_DTS_REL} declared TypeScript interface differs from qualified "
+            f"{FALLBACK_DTS_REL} (beyond Cargo crate SVH hashes)"
+        )
+
+    # 2. Parse compiled WebAssembly v1 binary imports and exports.
+    wasm_imports, wasm_exports = parse_wasm_imports_and_exports(smoke_raw_bytes[WASM_BINARY_REL])
+    if not wasm_imports or not wasm_exports:
+        sys.exit(f"{WASM_BINARY_REL} must declare non-empty WebAssembly imports and exports")
+    bad_import_modules = sorted({mod for mod, _ in wasm_imports if mod != WASM_IMPORT_MODULE})
+    if bad_import_modules:
+        sys.exit(
+            f"{WASM_BINARY_REL} imports from unexpected modules {bad_import_modules}; "
+            f"expected only {WASM_IMPORT_MODULE!r}"
+        )
+    wasm_import_names = {name for _, name in wasm_imports}
+
+    # 3. catbird_mls_web_bg.wasm.d.ts must match InitOutput identically and
+    # every declared symbol must be an actual export of catbird_mls_web_bg.wasm.
+    init_output_entries = extract_init_output_entries(pkg_dts_text)
+    bg_dts_entries, bg_dts_names = extract_bg_dts_entries(bg_dts_text)
+    if bg_dts_entries != init_output_entries:
+        sys.exit(f"{WASM_BG_DTS_REL} differs from InitOutput in {WASM_DTS_REL}")
+    missing_bg_exports = sorted(bg_dts_names - wasm_exports)
+    if missing_bg_exports:
+        sys.exit(
+            f"{WASM_BG_DTS_REL} declares symbols not exported by {WASM_BINARY_REL}: "
+            f"{missing_bg_exports[:5]}"
+        )
+
+    # 4. Generated catbird_mls_web.js must be a genuine wasm-bindgen --target web
+    # wrapper with exact import/export binding parity against the compiled WASM
+    # binary and exact public export parity against the qualified .d.ts interface.
+    if not js_text.startswith('/* @ts-self-types="./catbird_mls_web.d.ts" */'):
+        sys.exit(f"{WASM_JS_REL} is missing the wasm-bindgen @ts-self-types header")
+    if "new URL('catbird_mls_web_bg.wasm', import.meta.url)" not in js_text:
+        sys.exit(f"{WASM_JS_REL} is missing the wasm-bindgen web loader for catbird_mls_web_bg.wasm")
+    if "function __wbg_get_imports(" not in js_text:
+        sys.exit(f"{WASM_JS_REL} is missing __wbg_get_imports()")
+    if "export { initSync, __wbg_init as default };" not in js_text:
+        sys.exit(f"{WASM_JS_REL} is missing the wasm-bindgen initSync/default export")
+
+    js_import_keys = set(
+        re.findall(r"^\s+(__wbg_[A-Za-z0-9_$]+|__wbindgen_[A-Za-z0-9_$]+):\s*function\b", js_text, re.M)
+    )
+    if js_import_keys != wasm_import_names:
+        missing_in_js = sorted(wasm_import_names - js_import_keys)
+        extra_in_js = sorted(js_import_keys - wasm_import_names)
+        sys.exit(
+            f"{WASM_JS_REL} import shims diverge from {WASM_BINARY_REL} imports "
+            f"(missing={missing_in_js[:5]}, extra={extra_in_js[:5]})"
+        )
+
+    js_wasm_refs = set(re.findall(r"\bwasm\.([A-Za-z0-9_$]+)\b", js_text))
+    if not js_wasm_refs:
+        sys.exit(f"{WASM_JS_REL} does not call any exports on the WebAssembly instance")
+    missing_wasm_refs = sorted(js_wasm_refs - wasm_exports)
+    if missing_wasm_refs:
+        sys.exit(
+            f"{WASM_JS_REL} references exports not present in {WASM_BINARY_REL}: "
+            f"{missing_wasm_refs[:5]}"
+        )
+
+    dts_classes = set(re.findall(r"^export class ([A-Za-z0-9_$]+)\b", fallback_dts_text, re.M))
+    dts_funcs = set(re.findall(r"^export function ([A-Za-z0-9_$]+)\b", fallback_dts_text, re.M)) - {"initSync"}
+    js_classes = set()
+    js_funcs = set()
+    saw_init_export = False
+    for line in re.findall(r"^export\s+.*$", js_text, re.M):
+        cls_m = re.match(r"^export class ([A-Za-z0-9_$]+)\s*\{", line)
+        if cls_m:
+            js_classes.add(cls_m.group(1))
+            continue
+        fn_m = re.match(r"^export function ([A-Za-z0-9_$]+)\s*\(", line)
+        if fn_m:
+            js_funcs.add(fn_m.group(1))
+            continue
+        if line.strip() == "export { initSync, __wbg_init as default };":
+            saw_init_export = True
+            continue
+        sys.exit(f"{WASM_JS_REL} contains unexpected export statement: {line.strip()}")
+
+    if not saw_init_export:
+        sys.exit(f"{WASM_JS_REL} is missing 'export {{ initSync, __wbg_init as default }};'")
+    if js_classes != dts_classes:
+        sys.exit(
+            f"{WASM_JS_REL} exported classes ({sorted(js_classes)}) diverge from "
+            f"{FALLBACK_DTS_REL} ({sorted(dts_classes)})"
+        )
+    if js_funcs != dts_funcs:
+        sys.exit(
+            f"{WASM_JS_REL} exported functions ({sorted(js_funcs)}) diverge from "
+            f"{FALLBACK_DTS_REL} ({sorted(dts_funcs)})"
+        )
+
+
 def verify_artifacts(
     root,
     pins,
@@ -201,7 +455,20 @@ def verify_artifacts(
     wasm_manifest_target=None,
     wasm_manifest_arg=None,
 ):
+    fallback_dts_path = root / FALLBACK_DTS_REL
+    if not fallback_dts_path.is_file():
+        sys.exit(f"{FALLBACK_DTS_REL} is missing; run `npm run sync:wasm-types`")
+    fallback_dts_bytes = fallback_dts_path.read_bytes()
+    fallback_dts_value = hashlib.sha256(fallback_dts_bytes).hexdigest()
+    if fallback_dts_value != pins["sha256"][WASM_DTS_REL]:
+        sys.exit(
+            f"{FALLBACK_DTS_REL} differs from the qualified {WASM_DTS_REL} artifact; "
+            "run `npm run sync:wasm-types`"
+        )
+    fallback_dts_text = fallback_dts_bytes.decode("utf-8")
+
     smoke_wasm_digests = {}
+    smoke_raw_bytes = {}
     for relative, digest in pins["sha256"].items():
         path = root / relative
         if not path.is_file():
@@ -210,10 +477,9 @@ def verify_artifacts(
         if not data:
             sys.exit(f"{relative} is empty")
         value = hashlib.sha256(data).hexdigest()
-        if mode == MODE_LINUX_BUILD_SMOKE and relative in HOST_DEPENDENT_WASM_BINARIES:
-            if not data.startswith(WASM_BINARY_HEADER):
-                sys.exit(f"{relative} is not a valid WebAssembly v1 binary")
+        if mode == MODE_LINUX_BUILD_SMOKE and relative in SMOKE_REBUILT_WASM_ARTIFACTS:
             smoke_wasm_digests[relative] = value
+            smoke_raw_bytes[relative] = data
             continue
         expected_digest = (
             wasm_manifest_digests[relative]
@@ -228,17 +494,16 @@ def verify_artifacts(
                 )
             sys.exit(f"{relative} differs from the qualified artifact")
 
-    fallback_dts_source = "../catbird-mls-web/pkg/catbird_mls_web.d.ts"
-    fallback_dts_relative = "src/lib/types/catbird-mls-web.d.ts"
-    fallback_dts_path = root / fallback_dts_relative
-    if not fallback_dts_path.is_file():
-        sys.exit(f"{fallback_dts_relative} is missing; run `npm run sync:wasm-types`")
-    fallback_dts_value = hashlib.sha256(fallback_dts_path.read_bytes()).hexdigest()
-    if fallback_dts_value != pins["sha256"][fallback_dts_source]:
-        sys.exit(
-            f"{fallback_dts_relative} differs from the qualified {fallback_dts_source} artifact; "
-            "run `npm run sync:wasm-types`"
-        )
+    if mode == MODE_LINUX_BUILD_SMOKE:
+        verify_smoke_wasm_package(fallback_dts_text, smoke_raw_bytes)
+    elif wasm_manifest_digests is not None:
+        pkg_dts_text = (root / WASM_DTS_REL).read_text(encoding="utf-8")
+        if normalize_crate_svh(pkg_dts_text) != normalize_crate_svh(fallback_dts_text):
+            sys.exit(
+                f"{WASM_DTS_REL} in {wasm_manifest_target} manifest ({wasm_manifest_arg}) "
+                f"declared TypeScript interface differs from qualified {FALLBACK_DTS_REL}"
+            )
+
     return smoke_wasm_digests
 
 
@@ -273,8 +538,9 @@ def main(argv=None):
         print(
             "Linux build smoke check passed (NOT full artifact qualification): "
             "verified pinned sibling sources, provenance fixture alignment, Cargo metadata, "
-            "lockfiles, and host-independent WASM package files; validated compiled WASM binary "
-            f"header only ({details})."
+            "lockfiles, pkg/package.json, and fallback .d.ts by exact SHA-256; verified "
+            "SVH-normalized .d.ts interface and exact wasm-bindgen JS/WASM binding parity "
+            f"({details})."
         )
     elif wasm_manifest_target is not None:
         print(
