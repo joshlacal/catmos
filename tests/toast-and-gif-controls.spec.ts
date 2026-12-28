@@ -12,6 +12,7 @@ import {
 	showToast,
 	toasts
 } from '../src/lib/utils/announcer.ts';
+import { isAllowedGifMediaMime, normalizeGifEmbed } from '../src/lib/message-embed.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../src');
@@ -179,10 +180,16 @@ describe('ToastHost and MessageBubble accessibility markup (WCAG 2.2 SC 2.2.1 / 
 		);
 
 		assert.match(source, /<div class="gif-embed-wrap">/);
+		assert.match(source, /normalizeGifEmbed/);
+		assert.match(source, /URL\.createObjectURL/);
+		assert.match(source, /URL\.revokeObjectURL/);
 		assert.match(source, /bind:this=\{gifVideoEl\}/);
+		assert.match(source, /src=\{gifResolvedSrc\}/);
 		assert.match(source, /autoplay=\{!prefersReducedMotion\}/);
 		assert.match(source, /onplay=\{/);
 		assert.match(source, /onpause=\{/);
+		assert.match(source, /onerror=\{handleGifError\}/);
+		assert.match(source, /class="gif-fallback"/);
 		assert.match(source, /<button[\s\S]*?type="button"[\s\S]*?class="gif-toggle"/);
 		assert.match(source, /aria-pressed=\{gifPaused\}/);
 		assert.match(source, /aria-label=\{gifPaused\s*\?/);
@@ -192,5 +199,74 @@ describe('ToastHost and MessageBubble accessibility markup (WCAG 2.2 SC 2.2.1 / 
 			/await video\.play\(\)[\s\S]*?catch\s*\{[\s\S]*?gifPaused = video\.paused/,
 			'MessageBubble must catch rejected video.play() promises and sync gifPaused to video.paused'
 		);
+	});
+});
+
+describe('GIF media source classification under media-src self blob: data:', () => {
+	it('classifies direct approved sources, cross-origin HTTPS fetch-blob sources, and unsupported URLs', () => {
+		const dataGif = normalizeGifEmbed(
+			{ mp4_url: 'data:video/webm;base64,AAAA', title: 'Wave', width: 320, height: 240 },
+			'http://localhost:1420'
+		);
+		assert.deepEqual(dataGif, {
+			rawUrl: 'data:video/webm;base64,AAAA',
+			sourceKind: 'direct',
+			directSrc: 'data:video/webm;base64,AAAA',
+			title: 'Wave',
+			width: 320,
+			height: 240
+		});
+
+		const blobGif = normalizeGifEmbed(
+			{ mp4_url: 'blob:http://localhost:1420/1234-5678' },
+			'http://localhost:1420'
+		);
+		assert.equal(blobGif?.sourceKind, 'direct');
+		assert.equal(blobGif?.directSrc, 'blob:http://localhost:1420/1234-5678');
+
+		const relativeGif = normalizeGifEmbed(
+			{ mp4_url: '/fixtures/loop.webm' },
+			'http://localhost:1420'
+		);
+		assert.equal(relativeGif?.sourceKind, 'direct');
+		assert.equal(relativeGif?.directSrc, '/fixtures/loop.webm');
+
+		const sameOriginGif = normalizeGifEmbed(
+			{ mp4_url: 'http://localhost:1420/media/loop.mp4' },
+			'http://localhost:1420'
+		);
+		assert.equal(sameOriginGif?.sourceKind, 'direct');
+		assert.equal(sameOriginGif?.directSrc, 'http://localhost:1420/media/loop.mp4');
+
+		const remoteHttpsGif = normalizeGifEmbed(
+			{ mp4_url: 'https://media.tenor.com/x.mp4', title: 'Cat' },
+			'http://localhost:1420'
+		);
+		assert.equal(remoteHttpsGif?.sourceKind, 'fetch-blob');
+		assert.equal(remoteHttpsGif?.directSrc, null);
+		assert.equal(remoteHttpsGif?.rawUrl, 'https://media.tenor.com/x.mp4');
+
+		for (const badUrl of [
+			'',
+			'http://insecure.example/x.mp4',
+			'//media.tenor.com/x.mp4',
+			'javascript:alert(1)',
+			'data:text/html,<script>alert(1)</script>',
+			'https://user:pass@media.tenor.com/x.mp4'
+		]) {
+			const result = normalizeGifEmbed({ mp4_url: badUrl }, 'http://localhost:1420');
+			assert.equal(result?.sourceKind, 'unsupported', `expected unsupported for ${badUrl}`);
+			assert.equal(result?.directSrc, null);
+		}
+	});
+
+	it('validates fetched GIF media MIME types safely', () => {
+		assert.equal(isAllowedGifMediaMime('video/mp4'), true);
+		assert.equal(isAllowedGifMediaMime('video/webm; codecs="vp9"'), true);
+		assert.equal(isAllowedGifMediaMime('application/octet-stream'), true);
+		assert.equal(isAllowedGifMediaMime(null), true);
+		assert.equal(isAllowedGifMediaMime('text/html; charset=utf-8'), false);
+		assert.equal(isAllowedGifMediaMime('image/svg+xml'), false);
+		assert.equal(isAllowedGifMediaMime('application/json'), false);
 	});
 });

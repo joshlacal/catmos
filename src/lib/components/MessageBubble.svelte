@@ -36,6 +36,7 @@
 </script>
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import type { Message } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import {
@@ -48,7 +49,12 @@
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
-	import { normalizeLinkEmbed } from '#lib/message-embed.ts';
+	import {
+		isAllowedGifMediaMime,
+		MAX_GIF_EMBED_BYTES,
+		normalizeGifEmbed,
+		normalizeLinkEmbed
+	} from '#lib/message-embed.ts';
 	import { formatClockTime } from '#lib/utils/time.ts';
 	import {
 		positionPopoverAtPoint,
@@ -95,6 +101,10 @@
 	let morePopoverEl: HTMLDivElement | undefined = $state();
 	let gifVideoEl: HTMLVideoElement | undefined = $state();
 	let gifPaused = $state(false);
+	let gifResolvedSrc = $state('');
+	let gifLoading = $state(false);
+	let gifError = $state<string | null>(null);
+	let ownedGifObjectUrl: string | null = null;
 	let anyPopoverOpen = $state(false);
 	let moreOpenedAtPoint = false;
 	let contextPoint = { x: 0, y: 0 };
@@ -102,8 +112,95 @@
 	ensureSharedReducedMotionListener();
 	let prefersReducedMotion = $derived(sharedReducedMotion);
 
+	function revokeGifObjectUrl() {
+		if (ownedGifObjectUrl) {
+			URL.revokeObjectURL(ownedGifObjectUrl);
+			ownedGifObjectUrl = null;
+		}
+	}
+
+	onDestroy(() => {
+		revokeGifObjectUrl();
+	});
+
 	$effect(() => {
-		void gifEmbed?.mp4;
+		const currentGif = gifEmbed;
+		revokeGifObjectUrl();
+		gifError = null;
+
+		if (!currentGif) {
+			gifResolvedSrc = '';
+			gifLoading = false;
+			return;
+		}
+
+		if (currentGif.sourceKind === 'direct' && currentGif.directSrc) {
+			gifResolvedSrc = currentGif.directSrc;
+			gifLoading = false;
+			return;
+		}
+
+		if (currentGif.sourceKind !== 'fetch-blob') {
+			gifResolvedSrc = '';
+			gifLoading = false;
+			gifError = 'GIF unavailable';
+			return;
+		}
+
+		let active = true;
+		const abortController = new AbortController();
+		gifResolvedSrc = '';
+		gifLoading = true;
+
+		(async () => {
+			try {
+				const response = await fetch(currentGif.rawUrl, {
+					mode: 'cors',
+					credentials: 'omit',
+					signal: abortController.signal
+				});
+				if (!response.ok) {
+					throw new Error(`HTTP ${response.status}`);
+				}
+				if (!isAllowedGifMediaMime(response.headers.get('content-type'))) {
+					throw new Error('Unsupported media content type');
+				}
+				const contentLengthHeader = response.headers.get('content-length');
+				if (contentLengthHeader) {
+					const declaredLength = Number(contentLengthHeader);
+					if (Number.isFinite(declaredLength) && declaredLength > MAX_GIF_EMBED_BYTES) {
+						throw new Error('Media exceeds maximum size');
+					}
+				}
+				const blob = await response.blob();
+				if (blob.size === 0 || blob.size > MAX_GIF_EMBED_BYTES) {
+					throw new Error('Invalid media payload size');
+				}
+				const objectUrl = URL.createObjectURL(blob);
+				if (!active) {
+					URL.revokeObjectURL(objectUrl);
+					return;
+				}
+				ownedGifObjectUrl = objectUrl;
+				gifResolvedSrc = objectUrl;
+				gifLoading = false;
+			} catch {
+				if (!active || abortController.signal.aborted) return;
+				gifResolvedSrc = '';
+				gifLoading = false;
+				gifError = 'GIF unavailable';
+			}
+		})();
+
+		return () => {
+			active = false;
+			abortController.abort();
+			revokeGifObjectUrl();
+		};
+	});
+
+	$effect(() => {
+		void gifResolvedSrc;
 		if (prefersReducedMotion) {
 			if (gifVideoEl && !gifVideoEl.paused) {
 				gifVideoEl.pause();
@@ -115,6 +212,14 @@
 			gifPaused = false;
 		}
 	});
+
+	function handleGifError() {
+		revokeGifObjectUrl();
+		gifResolvedSrc = '';
+		gifLoading = false;
+		gifPaused = true;
+		gifError = 'GIF unavailable';
+	}
 
 	async function toggleGifPlayback() {
 		const video = gifVideoEl;
@@ -223,17 +328,7 @@
 
 	let gifEmbed = $derived.by(() => {
 		if (embed?.type !== 'gif') return null;
-		const d = embed.data;
-		const mp4 = d.mp4_url ?? d.mp4URL;
-		if (typeof mp4 !== 'string' || !/^https:\/\//i.test(mp4)) return null;
-		const widthNum = Number(d.width ?? 0);
-		const heightNum = Number(d.height ?? 0);
-		return {
-			mp4,
-			title: typeof d.title === 'string' && d.title.trim() ? d.title.trim() : 'GIF',
-			width: Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 1,
-			height: Number.isFinite(heightNum) && heightNum > 0 ? heightNum : 1
-		};
+		return normalizeGifEmbed(embed.data);
 	});
 
 	let blueskyUrl = $derived.by(() => {
@@ -588,35 +683,59 @@
 
 					{#if gifEmbed}
 						<div class="gif-embed-wrap">
-							<video
-								bind:this={gifVideoEl}
-								class="gif-embed"
-								src={gifEmbed.mp4}
-								title={gifEmbed.title}
-								aria-label={gifEmbed.title}
-								style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-								autoplay={!prefersReducedMotion}
-								controls={prefersReducedMotion}
-								loop
-								muted
-								playsinline
-								onplay={() => {
-									gifPaused = false;
-								}}
-								onpause={() => {
-									gifPaused = true;
-								}}
-							></video>
-							<button
-								type="button"
-								class="gif-toggle"
-								aria-pressed={gifPaused}
-								aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
-								title={gifPaused ? 'Play GIF' : 'Pause GIF'}
-								onclick={toggleGifPlayback}
-							>
-								<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
-							</button>
+							{#if gifResolvedSrc && !gifError}
+								<video
+									bind:this={gifVideoEl}
+									class="gif-embed"
+									src={gifResolvedSrc}
+									title={gifEmbed.title}
+									aria-label={gifEmbed.title}
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									autoplay={!prefersReducedMotion}
+									controls={prefersReducedMotion}
+									loop
+									muted
+									playsinline
+									onplay={() => {
+										gifPaused = false;
+									}}
+									onpause={() => {
+										gifPaused = true;
+									}}
+									onerror={handleGifError}
+								></video>
+								<button
+									type="button"
+									class="gif-toggle"
+									aria-pressed={gifPaused}
+									aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
+									title={gifPaused ? 'Play GIF' : 'Pause GIF'}
+									onclick={toggleGifPlayback}
+								>
+									<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
+								</button>
+							{:else if gifLoading}
+								<div
+									class="gif-placeholder"
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								>
+									<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
+									></progress>
+								</div>
+							{:else}
+								<div
+									class="gif-fallback"
+									role="group"
+									aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								>
+									<Icon name="alert-triangle" size={20} />
+									<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
+									{#if gifEmbed.title !== 'GIF'}
+										<span class="gif-fallback-title">{gifEmbed.title}</span>
+									{/if}
+								</div>
+							{/if}
 						</div>
 					{/if}
 
@@ -1065,6 +1184,7 @@
 		position: relative;
 		display: block;
 		inline-size: 100%;
+		min-inline-size: 12rem;
 		max-inline-size: min(20rem, 100%);
 		margin-block-start: var(--space-2);
 	}
@@ -1076,6 +1196,39 @@
 		border-radius: var(--radius-md);
 		object-fit: cover;
 		background: var(--bg-surface);
+	}
+
+	.gif-placeholder,
+	.gif-fallback {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-1);
+		inline-size: 100%;
+		min-block-size: 7rem;
+		max-block-size: 20rem;
+		padding: var(--space-4);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-surface);
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		text-align: center;
+	}
+
+	.gif-fallback {
+		color: var(--danger-text);
+	}
+
+	.gif-fallback-status {
+		font-weight: 600;
+	}
+
+	.gif-fallback-title {
+		color: var(--text-secondary);
+		font-size: var(--text-xs);
+		overflow-wrap: anywhere;
 	}
 
 	.gif-toggle {
