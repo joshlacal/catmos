@@ -166,8 +166,16 @@ test('historical double-wrapped reaction payloads classify as reaction and fold 
 		messageType: 'text',
 		...extra
 	});
-	const addRow = baseMsg('r-add', 2, { senderDid: 'did:plc:bob', ...addDetails });
-	const rmRow = baseMsg('r-rm', 3, { senderDid: 'did:plc:bob', ...rmDetails });
+	const addRow = baseMsg('r-add', 2, {
+		senderDid: 'did:plc:bob',
+		...addDetails,
+		messageType: addDetails.messageType as Message['messageType']
+	});
+	const rmRow = baseMsg('r-rm', 3, {
+		senderDid: 'did:plc:bob',
+		...rmDetails,
+		messageType: rmDetails.messageType as Message['messageType']
+	});
 	assert.equal(isHiddenRow(addRow), true);
 	assert.equal(isHiddenRow(rmRow), true);
 

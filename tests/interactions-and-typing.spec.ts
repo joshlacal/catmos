@@ -235,7 +235,6 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 			contentType: 'image/png',
 			width: 100,
 			height: 100,
-			size: 3,
 			previewUrl: 'blob:preview-1',
 			altText: 'photo'
 		};
