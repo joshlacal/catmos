@@ -1,7 +1,10 @@
 import type { Message } from './tauri.ts';
 import { applyReactionToMap, foldReactionsByAccount } from './did.ts';
 
-type ReadPage = (before: string) => Promise<Message[]>;
+type ReadPage = (before: string, limit?: number) => Promise<Message[]>;
+
+export const DEFAULT_MESSAGE_PAGE_SIZE = 50;
+export const MAX_MESSAGE_WINDOW_LIMIT = 500;
 
 const timestampMsCache = new Map<string, number>();
 
@@ -72,6 +75,32 @@ function isMessageEquivalent(
 	);
 }
 
+/**
+ * Compute a single bounded row limit large enough to refresh the currently loaded window
+ * in one worker RPC while capping very deep scrollback at `MAX_MESSAGE_WINDOW_LIMIT`.
+ */
+export function computeMessageWindowLimit(previous: Message[]): number {
+	let confirmedCount = 0;
+	let minSeq = Infinity;
+	let maxSeq = 0;
+	for (let i = 0; i < previous.length; i += 1) {
+		const row = previous[i];
+		if (row.id.startsWith('temp-')) continue;
+		confirmedCount += 1;
+		const seq = row.sequenceNumber;
+		if (seq && seq > 0) {
+			if (seq < minSeq) minSeq = seq;
+			if (seq > maxSeq) maxSeq = seq;
+		}
+	}
+	if (confirmedCount <= DEFAULT_MESSAGE_PAGE_SIZE) {
+		return DEFAULT_MESSAGE_PAGE_SIZE;
+	}
+	const seqSpan = maxSeq > 0 && minSeq <= maxSeq ? maxSeq - minSeq + 1 : confirmedCount;
+	const target = Math.max(confirmedCount, seqSpan) + DEFAULT_MESSAGE_PAGE_SIZE;
+	return Math.max(DEFAULT_MESSAGE_PAGE_SIZE, Math.min(MAX_MESSAGE_WINDOW_LIMIT, target));
+}
+
 /** Reload the full range already visible, including rows beyond the most recent page. */
 export async function readMessageWindow(
 	previous: Message[],
@@ -90,14 +119,20 @@ export async function readMessageWindow(
 		for (let i = 0; i < page.length; i += 1) {
 			rows.set(page[i].id, page[i]);
 		}
+		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) break;
 		let oldest = Infinity;
 		for (let i = 0; i < page.length; i += 1) {
 			const seq = page[i].sequenceNumber || Infinity;
 			if (seq < oldest) oldest = seq;
 		}
-		if (page.length < 50 || oldest <= floor || oldest >= before) break;
+		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE || oldest <= floor || oldest >= before) break;
 		before = oldest;
-		page = await readOlder(String(before));
+		const remainingBudget = MAX_MESSAGE_WINDOW_LIMIT - rows.size;
+		const neededSpan = Number.isFinite(floor)
+			? Math.max(DEFAULT_MESSAGE_PAGE_SIZE, oldest - floor)
+			: DEFAULT_MESSAGE_PAGE_SIZE;
+		const nextLimit = Math.max(1, Math.min(remainingBudget, neededSpan));
+		page = await readOlder(String(before), nextLimit);
 	}
 	return Array.from(rows.values());
 }
@@ -148,6 +183,64 @@ export function foldReactionRows(rows: Message[]): Message[] {
 	});
 }
 
+function compareMessages(a: Message, b: Message): number {
+	const aHasSeq = !a.id.startsWith('temp-') && (a.sequenceNumber ?? 0) > 0;
+	const bHasSeq = !b.id.startsWith('temp-') && (b.sequenceNumber ?? 0) > 0;
+	if (aHasSeq && bHasSeq) {
+		return a.sequenceNumber! - b.sequenceNumber! || a.id.localeCompare(b.id);
+	}
+	if (aHasSeq !== bHasSeq) {
+		return aHasSeq ? -1 : 1;
+	}
+	return parseTimestampMs(a.timestamp) - parseTimestampMs(b.timestamp) || a.id.localeCompare(b.id);
+}
+
+/**
+ * Swap an optimistic row for its committed server/worker `Message` in place while preserving
+ * any folded reactions already attached to that message ID and maintaining strict weak order.
+ */
+export function reconcileCommittedSend(
+	current: Message[],
+	optimisticId: string,
+	committed: Message
+): Message[] {
+	const existingCommitted = current.find((row) => row.id === committed.id);
+	const rawReactions = committed.reactions ?? existingCommitted?.reactions;
+	const folded = rawReactions ? foldReactionsByAccount(rawReactions) : undefined;
+	const normalized: Message =
+		existingCommitted && isMessageEquivalent(existingCommitted, committed, folded)
+			? existingCommitted
+			: folded
+				? { ...committed, reactions: folded }
+				: committed;
+
+	const result: Message[] = [];
+	let placed = false;
+	for (let i = 0; i < current.length; i += 1) {
+		const row = current[i];
+		if (row.id === optimisticId) {
+			if (!placed) {
+				result.push(normalized);
+				placed = true;
+			}
+			continue;
+		}
+		if (row.id === committed.id) {
+			if (!placed) {
+				result.push(normalized);
+				placed = true;
+			}
+			continue;
+		}
+		result.push(row);
+	}
+	if (!placed) {
+		result.push(normalized);
+	}
+	result.sort(compareMessages);
+	return result;
+}
+
 export function reconcileMessages(current: Message[], storedRows: Message[]): Message[] {
 	const stored = foldReactionRows(storedRows);
 	const previous = new Map<string, Message>();
@@ -172,18 +265,6 @@ export function reconcileMessages(current: Message[], storedRows: Message[]): Me
 			result.push(row);
 		}
 	}
-	result.sort((a, b) => {
-		const aHasSeq = !a.id.startsWith('temp-') && (a.sequenceNumber ?? 0) > 0;
-		const bHasSeq = !b.id.startsWith('temp-') && (b.sequenceNumber ?? 0) > 0;
-		if (aHasSeq && bHasSeq) {
-			return a.sequenceNumber! - b.sequenceNumber! || a.id.localeCompare(b.id);
-		}
-		if (aHasSeq !== bHasSeq) {
-			return aHasSeq ? -1 : 1;
-		}
-		return (
-			parseTimestampMs(a.timestamp) - parseTimestampMs(b.timestamp) || a.id.localeCompare(b.id)
-		);
-	});
+	result.sort(compareMessages);
 	return result;
 }

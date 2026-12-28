@@ -81,6 +81,7 @@ function createConversationsStore() {
 	});
 
 	let loadRevision = 0;
+	let backgroundSyncRevision = 0;
 	let requestRevision = 0;
 	let currentState: ConversationsStore = {
 		items: [],
@@ -91,6 +92,43 @@ function createConversationsStore() {
 	subscribe((s) => {
 		currentState = s;
 	});
+
+	function normalizeConversations(raw: Conversation[]): Conversation[] {
+		const seen = new Set<string>();
+		const items: Conversation[] = raw
+			.filter((c) => {
+				if (seen.has(c.id)) return false;
+				seen.add(c.id);
+				return true;
+			})
+			.map((c) => ({
+				...c,
+				lastMessage: c.lastMessage ? extractMessagePreview(c.lastMessage) : c.lastMessage
+			}));
+		const awaitingMap = get(inviteLinksUi).awaitingWelcome;
+		for (const item of items) {
+			if (!item.awaitingLeaf && item.id in awaitingMap) {
+				inviteLinksUi.clearAwaitingWelcome(item.id);
+			}
+		}
+		for (const entry of Object.values(get(inviteLinksUi).awaitingWelcome)) {
+			if (!seen.has(entry.conversationId)) {
+				seen.add(entry.conversationId);
+				items.unshift({
+					id: entry.conversationId,
+					displayName: entry.title,
+					description: entry.description,
+					members: [],
+					lastMessage: 'Waiting for encryption setup…',
+					lastMessageAt: new Date(entry.joinedAtMs).toISOString(),
+					unreadCount: 0,
+					isGroup: true,
+					awaitingLeaf: true
+				});
+			}
+		}
+		return items;
+	}
 
 	return {
 		subscribe,
@@ -104,46 +142,37 @@ function createConversationsStore() {
 			});
 			return match?.id ?? null;
 		},
-		async load() {
+		async load(options: { forceSync?: boolean; backgroundSync?: boolean } = {}) {
+			const { forceSync = false, backgroundSync = true } = options;
 			const revision = ++loadRevision;
+			const bgRevision = ++backgroundSyncRevision;
 			update((s) => ({ ...s, loading: true, error: null }));
 			try {
-				const raw = await api.getConversations();
+				if (forceSync) {
+					const raw = await api.getConversations(true);
+					if (revision !== loadRevision) return;
+					const items = normalizeConversations(raw);
+					update((s) => ({ ...s, items, loading: false, error: null }));
+					return;
+				}
+				const rawLocal = await api.getConversations(false);
 				if (revision !== loadRevision) return;
-				const seen = new Set<string>();
-				const items: Conversation[] = raw
-					.filter((c) => {
-						if (seen.has(c.id)) return false;
-						seen.add(c.id);
-						return true;
-					})
-					.map((c) => ({
-						...c,
-						lastMessage: c.lastMessage ? extractMessagePreview(c.lastMessage) : c.lastMessage
-					}));
-				const awaitingMap = get(inviteLinksUi).awaitingWelcome;
-				for (const item of items) {
-					if (!item.awaitingLeaf && item.id in awaitingMap) {
-						inviteLinksUi.clearAwaitingWelcome(item.id);
-					}
-				}
-				for (const entry of Object.values(get(inviteLinksUi).awaitingWelcome)) {
-					if (!seen.has(entry.conversationId)) {
-						seen.add(entry.conversationId);
-						items.unshift({
-							id: entry.conversationId,
-							displayName: entry.title,
-							description: entry.description,
-							members: [],
-							lastMessage: 'Waiting for encryption setup…',
-							lastMessageAt: new Date(entry.joinedAtMs).toISOString(),
-							unreadCount: 0,
-							isGroup: true,
-							awaitingLeaf: true
+				const localItems = normalizeConversations(rawLocal);
+				update((s) => ({ ...s, items: localItems, loading: false, error: null }));
+
+				if (backgroundSync && !api.isTauri) {
+					void api
+						.getConversations(true)
+						.then((rawSynced) => {
+							if (revision !== loadRevision || bgRevision !== backgroundSyncRevision) return;
+							const syncedItems = normalizeConversations(rawSynced);
+							update((s) => ({ ...s, items: syncedItems, error: null }));
+						})
+						.catch((err) => {
+							if (revision !== loadRevision || bgRevision !== backgroundSyncRevision) return;
+							console.warn('[catmos] Background conversation sync failed:', err);
 						});
-					}
 				}
-				update((s) => ({ ...s, items, loading: false, error: null }));
 			} catch (err) {
 				if (revision !== loadRevision) return;
 				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
@@ -154,6 +183,7 @@ function createConversationsStore() {
 		async refreshDirectRequests() {
 			const revision = ++requestRevision;
 			const accountRevision = loadRevision;
+			backgroundSyncRevision += 1;
 			const rows = await api.listDirectRequests();
 			if (revision !== requestRevision || accountRevision !== loadRevision) return;
 			update((s) => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
@@ -162,6 +192,7 @@ function createConversationsStore() {
 			update((s) => ({ ...s, selectedId: id }));
 		},
 		setItems(items: Conversation[], selectedId?: string | null) {
+			backgroundSyncRevision += 1;
 			update((s) => ({
 				...s,
 				items,
@@ -171,6 +202,7 @@ function createConversationsStore() {
 			}));
 		},
 		async createGroup(name: string, memberDids: string[], description?: string) {
+			backgroundSyncRevision += 1;
 			const conversation = await api.createGroup(name, memberDids, description);
 			update((s) => ({
 				...s,
@@ -238,6 +270,7 @@ function createConversationsStore() {
 			}));
 		},
 		async leaveConversation(id: string) {
+			backgroundSyncRevision += 1;
 			await api.leaveConversation(id);
 			update((s) => ({
 				...s,
@@ -247,6 +280,7 @@ function createConversationsStore() {
 		},
 		reset() {
 			loadRevision += 1;
+			backgroundSyncRevision += 1;
 			set({ items: [], selectedId: null, loading: false, error: null });
 		}
 	};

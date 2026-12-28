@@ -8,7 +8,14 @@ import type {
 } from '#lib/tauri.ts';
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
 import { describeChatError } from '#lib/chat-errors.ts';
-import { readMessageWindow, reconcileMessages } from '../message-window.ts';
+import {
+	computeMessageWindowLimit,
+	DEFAULT_MESSAGE_PAGE_SIZE,
+	isHiddenRow,
+	readMessageWindow,
+	reconcileCommittedSend,
+	reconcileMessages
+} from '../message-window.ts';
 import { conversations } from './conversations.ts';
 import * as api from '#lib/wasm.ts';
 
@@ -21,7 +28,8 @@ export interface MessagesStore {
 	loading: boolean;
 }
 
-const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_PAGE_SIZE = DEFAULT_MESSAGE_PAGE_SIZE;
+export const ROOM_SYNC_STALENESS_MS = 60_000;
 
 interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
@@ -56,6 +64,8 @@ function createMessagesStore() {
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
+	const lastSyncedAtByRoom = new Map<string, number>();
+	const dirtyRooms = new Set<string>();
 	let accountDid: string | undefined;
 	let session = Symbol();
 
@@ -155,24 +165,34 @@ function createMessagesStore() {
 			const request = Symbol();
 			latest.set(conversationId, request);
 			const previous = get(store).byConversation.get(conversationId) ?? [];
+			const windowLimit = computeMessageWindowLimit(previous);
 			if (source === 'open') update((s) => (s.loading ? s : { ...s, loading: true }));
 			try {
 				const page =
 					source === 'server'
-						? await api.fetchNewMessages(conversationId)
-						: await api.getMessages(conversationId, undefined, source === 'open');
+						? await api.fetchNewMessages(conversationId, windowLimit)
+						: await api.getMessages(
+								conversationId,
+								undefined,
+								source === 'open',
+								windowLimit === DEFAULT_PAGE_SIZE ? undefined : windowLimit
+							);
 				if (source === 'local' && inFlightLocal.get(conversationId) === holder.run) {
 					inFlightLocal.delete(conversationId);
 					inFlightLocalSameTick.delete(conversationId);
 				}
-				const stored = await readMessageWindow(previous, page, (before) =>
-					api.getMessages(conversationId, before, false)
+				const stored = await readMessageWindow(previous, page, (before, limit) =>
+					api.getMessages(conversationId, before, false, limit)
 				);
 				if (latest.get(conversationId) !== request) {
 					// A parallel local read may have completed before the server sync committed.
 					if (owner === session && source === 'server')
 						await refresh(conversationId, 'local', true);
 					return;
+				}
+				dirtyRooms.delete(conversationId);
+				if (source === 'server') {
+					lastSyncedAtByRoom.set(conversationId, Date.now());
 				}
 				const hasMore = page.length >= DEFAULT_PAGE_SIZE;
 				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, stored), {
@@ -209,6 +229,22 @@ function createMessagesStore() {
 		return run;
 	}
 
+	function isCompleteCommittedMessage(
+		committed: Message | undefined | null,
+		optimistic: Message
+	): committed is Message {
+		if (!committed || typeof committed !== 'object') return false;
+		if (typeof committed.id !== 'string' || !committed.id || committed.id.startsWith('temp-')) {
+			return false;
+		}
+		if (isHiddenRow(committed)) return false;
+		if (optimistic.messageType === 'image' && !committed.image) return false;
+		if (optimistic.messageType === 'voice' && !committed.audio && !committed.audioAttachment) {
+			return false;
+		}
+		return true;
+	}
+
 	async function submit(
 		optimistic: Message,
 		send: () => Promise<Message>,
@@ -239,10 +275,11 @@ function createMessagesStore() {
 		const chained = priorSend.then(() => currentTurn);
 		sendQueues.set(cid, chained);
 
+		let committed: Message | undefined;
 		try {
 			await priorSend;
 			if (owner !== session) return;
-			await send();
+			committed = await send();
 		} catch (error) {
 			if (owner !== session) return;
 			console.error('[catmos] Message send failed', error);
@@ -261,8 +298,27 @@ function createMessagesStore() {
 		}
 		if (owner !== session) return;
 		retryPayloads.delete(optimistic.id);
-		// Swap optimistic -> committed stored rows atomically inside refresh() so the bubble never
-		// flashes out of the DOM while still honoring erasures committed before/after the response.
+
+		if (isCompleteCommittedMessage(committed, optimistic)) {
+			const normalized: Message = {
+				...committed,
+				conversationId: committed.conversationId || cid,
+				status: committed.status ?? 'sent',
+				isOwn: committed.isOwn ?? true,
+				...(optimistic.image?.localUrl && committed.image && !committed.image.localUrl
+					? { image: { ...committed.image, localUrl: optimistic.image.localUrl } }
+					: {})
+			};
+			updateRoom(cid, (rows) => reconcileCommittedSend(rows, optimistic.id, normalized));
+			// If a local refresh was already in flight, queue one coalesced trailing read so an
+			// older SQLite snapshot cannot drop this newly committed message.
+			if (inFlightLocal.has(cid)) {
+				void refresh(cid, 'local');
+			}
+			return;
+		}
+
+		// Fallback: incomplete payload or hidden/control row (e.g. erasure) requires local read.
 		const settled = settledByRoom.get(cid) ?? new Set<string>();
 		settled.add(optimistic.id);
 		settledByRoom.set(cid, settled);
@@ -282,6 +338,8 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			lastSyncedAtByRoom.clear();
+			dirtyRooms.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -290,6 +348,30 @@ function createMessagesStore() {
 		load: (cid: string) => refresh(cid, 'open'),
 		fetchFromServer: (cid: string) => refresh(cid, 'server'),
 		refreshLocal: (cid: string) => refresh(cid, 'local'),
+		isRoomSyncFresh(cid: string, stalenessMs = ROOM_SYNC_STALENESS_MS): boolean {
+			const syncedAt = lastSyncedAtByRoom.get(cid);
+			return syncedAt !== undefined && Date.now() - syncedAt < stalenessMs;
+		},
+		shouldFetchFromServer(
+			cid: string,
+			wsConnected: boolean,
+			stalenessMs = ROOM_SYNC_STALENESS_MS
+		): boolean {
+			if (!wsConnected) return true;
+			const syncedAt = lastSyncedAtByRoom.get(cid);
+			return syncedAt === undefined || Date.now() - syncedAt >= stalenessMs;
+		},
+		markRoomSynced(cid: string, syncedAt = Date.now()) {
+			lastSyncedAtByRoom.set(cid, syncedAt);
+		},
+		markRoomDirty(cid: string) {
+			if (get(store).byConversation.has(cid)) {
+				dirtyRooms.add(cid);
+			}
+		},
+		isRoomDirty(cid: string): boolean {
+			return dirtyRooms.has(cid);
+		},
 		async loadOlder(conversationId: string): Promise<number> {
 			const current = get(store);
 			if (current.loadingOlderByConversation.get(conversationId)) return 0;
@@ -339,9 +421,15 @@ function createMessagesStore() {
 			}
 		},
 		async refreshCached(active?: string) {
-			const rooms = new Set(get(store).byConversation.keys());
-			if (active) rooms.add(active);
-			await Promise.all(Array.from(rooms, (cid) => refresh(cid, 'local', true)));
+			for (const cid of get(store).byConversation.keys()) {
+				if (cid !== active) {
+					dirtyRooms.add(cid);
+				}
+			}
+			if (active) {
+				dirtyRooms.delete(active);
+				await refresh(active, 'local', true);
+			}
 		},
 		async send(conversationId: string, content: string) {
 			const optimistic: Message = {
@@ -523,6 +611,10 @@ function createMessagesStore() {
 			inFlightLocalSameTick.clear();
 			pendingLocalRerun.clear();
 			retryPayloads.clear();
+			sendQueues.clear();
+			settledByRoom.clear();
+			lastSyncedAtByRoom.clear();
+			dirtyRooms.clear();
 			store.set(createInitialState());
 		}
 	};
