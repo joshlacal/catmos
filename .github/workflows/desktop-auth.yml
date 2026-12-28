@@ -5,10 +5,11 @@ name: Desktop sign-in
 # assertion backend (CAB), run locally in the job. The sign-in test fails
 # rather than skips here (PETREL_E2E_REQUIRED=1).
 #
-# The job runs twice. The `pinned` leg uses the sibling commits recorded in
-# scripts/qualified-inputs.json and is the merge gate. The `heads` leg uses each
-# sibling's current `main`, so a sibling change that breaks this backend shows up
-# before the pins move. The `heads` leg also runs every day.
+# The `pinned` leg uses the sibling commits recorded in
+# scripts/qualified-inputs.json and gates pull requests and pushes to `main`.
+# The `heads` leg uses each sibling's current `main` so upstream drift shows up
+# before the pins move; it runs on the daily schedule and on manual
+# `workflow_dispatch` (which runs both `pinned` and `heads`).
 
 'on':
   push:
@@ -37,8 +38,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A scheduled run exists for the heads leg only.
-        siblings: ${{ fromJSON(github.event_name == 'schedule' && '["heads"]' || '["pinned", "heads"]') }}
+        # PRs and main pushes run only the pinned merge gate; scheduled runs
+        # check sibling main heads, and manual dispatch runs both legs.
+        siblings: ${{ fromJSON(github.event_name == 'schedule' && '["heads"]' || github.event_name == 'workflow_dispatch' && '["pinned", "heads"]' || '["pinned"]') }}
     runs-on: ubuntu-24.04
     container: swift:6.4.2-jammy@sha256:c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4
     timeout-minutes: 45
