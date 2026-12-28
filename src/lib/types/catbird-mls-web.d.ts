@@ -189,6 +189,11 @@ export class WasmMlsClient {
     redeemInviteLink(raw_url_or_fragment: string): Promise<any>;
     registerPasskeyPrfLive(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[], rp_id?: string | null): Promise<any>;
     /**
+     * Pause the OPFS SAH pool and release the origin-wide Web Lock after all
+     * `WasmMlsClient` handles in this Worker have been closed.
+     */
+    static releaseOpfsLock(): void;
+    /**
      * Enforce `D3` (`M-F01`) admin-only member removal derived strictly from the stored verified
      * roster (`acf_5ce94929`; `_is_admin` is retained at the WASM boundary for ABI compatibility
      * and ignored so JS callers cannot spoof admin privileges).
@@ -300,23 +305,25 @@ export function catbird_mls_ciphersuite_name(): string;
 
 export function catbird_mls_clear_auth(): void;
 
-export function catbird_mls_clear_signer_bridge(): void;
+/**
+ * Configure the MLS delivery service base URL and optional `atproto-proxy` DID
+ * used by standalone public helpers such as `catbird_mls_check_opt_in_status`.
+ */
+export function catbird_mls_configure_public_api(base_url: string, proxy_did?: string | null): void;
 
 export function catbird_mls_get_profiles(dids: Array<any>): Promise<any>;
 
-export function catbird_mls_has_signer_bridge(): boolean;
-
 export function catbird_mls_ping(): string;
 
-export function catbird_mls_prepare_signed_request(operation: string, request_json: string): Promise<any>;
-
-export function catbird_mls_prepare_unsigned_request(operation: string, request_json: string): any;
+/**
+ * Pause the OPFS SAH pool and release the origin-wide Web Lock after closing
+ * all databases in this Worker (for clean multi-tab hand-off before termination).
+ */
+export function catbird_mls_release_opfs_lock(): void;
 
 export function catbird_mls_search_users(query: string): Promise<any>;
 
 export function catbird_mls_set_auth(_did: string, token: string): void;
-
-export function catbird_mls_set_signer_bridge(callback: Function, key: any, actor_did: string, device_id: string, dpop_jkt: string, public_key: Uint8Array, auth_generation?: bigint | null): void;
 
 export function init(): void;
 
@@ -357,15 +364,12 @@ export interface InitOutput {
     readonly catbird_mls_check_opt_in_status: (a: any) => any;
     readonly catbird_mls_ciphersuite_name: () => [number, number];
     readonly catbird_mls_clear_auth: () => [number, number];
-    readonly catbird_mls_clear_signer_bridge: () => void;
+    readonly catbird_mls_configure_public_api: (a: number, b: number, c: number, d: number) => [number, number];
     readonly catbird_mls_get_profiles: (a: any) => any;
-    readonly catbird_mls_has_signer_bridge: () => number;
     readonly catbird_mls_ping: () => [number, number];
-    readonly catbird_mls_prepare_signed_request: (a: number, b: number, c: number, d: number) => any;
-    readonly catbird_mls_prepare_unsigned_request: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly catbird_mls_release_opfs_lock: () => [number, number];
     readonly catbird_mls_search_users: (a: number, b: number) => any;
     readonly catbird_mls_set_auth: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly catbird_mls_set_signer_bridge: (a: any, b: any, c: number, d: number, e: number, f: number, g: number, h: number, i: any, j: number, k: bigint) => [number, number];
     readonly init: () => void;
     readonly intounderlyingbytesource_autoAllocateChunkSize: (a: number) => number;
     readonly intounderlyingbytesource_cancel: (a: number) => void;
@@ -451,6 +455,7 @@ export interface InitOutput {
     readonly wasmmlsclient_purgeLegacyCredentialDatabases: (a: number, b: number) => any;
     readonly wasmmlsclient_redeemInviteLink: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_registerPasskeyPrfLive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_releaseOpfsLock: () => [number, number];
     readonly wasmmlsclient_removeGroupMember: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmlsclient_repinPeer: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_replenishKeyPackages: (a: number, b: number) => any;

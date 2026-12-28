@@ -23,7 +23,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["query", "
 keyring = { package = "keyring-core", version = "1.0.1" }
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.29.0", features = ["v4"] }
-rusqlite = { version = "0.41", default-features = false, features = ["cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "fallible_uint"] }
 base64 = "0.23.1"
 tracing = "0.1.44"
 bytes = "1.12.1"
@@ -64,10 +64,10 @@ serde_ipld_dagcbor = "0.6"
 sha2 = "0.11.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
