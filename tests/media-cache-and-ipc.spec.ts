@@ -193,6 +193,176 @@ describe('Bounded in-memory media cache and binary IPC', () => {
 			const imgUrl3 = await getImageAttachment(img);
 			assert.notEqual(imgUrl3, imgUrl1);
 			assert.equal(fetchCalls, 3);
+
+			// Sign-out (undefined account) and reset both clear and revoke cached URLs.
+			messages.setAccount(undefined);
+			assert.ok(tracker.revoked.includes(imgUrl3));
+			assert.equal(mediaCache.size, 0);
+			assert.equal(mediaCache.totalBytes, 0);
+		} finally {
+			tracker.restore();
+		}
+	});
+
+	it('does not retain entries exceeding maxBytes and revokes stale in-flight loads after account switch', async () => {
+		const tracker = trackObjectUrls();
+		try {
+			const cache = createMediaCache(64);
+			cache.setAccount('did:plc:alice001');
+
+			const kept = cache.seedUrl({ blobId: 'small', sha256: 's1' }, 'blob:small-1', 32);
+			const oversized = cache.seedUrl({ blobId: 'huge', sha256: 's2' }, 'blob:huge-1', 128);
+			assert.equal(oversized, 'blob:huge-1');
+			assert.equal(cache.ownsUrl(oversized), false);
+			assert.equal(cache.peek({ blobId: 'huge', sha256: 's2' }), undefined);
+			assert.equal(cache.peek({ blobId: 'small', sha256: 's1' }), kept);
+			assert.equal(cache.totalBytes, 32);
+
+			// Start an in-flight load, switch accounts before it resolves, and verify the late blob URL is revoked.
+			let resolveLate!: (val: { url: string; byteLength: number }) => void;
+			let loaderAborted = false;
+			const pending = cache.getOrLoad({ blobId: 'inflight', sha256: 's3' }, (sig) => {
+				sig.addEventListener('abort', () => {
+					loaderAborted = true;
+				});
+				return new Promise((resolve) => {
+					resolveLate = resolve;
+				});
+			});
+
+			cache.setAccount('did:plc:bob002');
+			assert.equal(loaderAborted, true);
+			assert.ok(tracker.revoked.includes(kept));
+
+			resolveLate({ url: 'blob:stale-late-1', byteLength: 16 });
+			await assert.rejects(pending, /Media cache reset during load/);
+			assert.ok(tracker.revoked.includes('blob:stale-late-1'));
+			assert.equal(cache.size, 0);
+			assert.equal(cache.totalBytes, 0);
+		} finally {
+			tracker.restore();
+		}
+	});
+
+	it('retries image and voice delivery using preserved Blob copies even if transferred buffers are detached', async () => {
+		const tracker = trackObjectUrls();
+		try {
+			const did = 'did:plc:retry001';
+			let imageAttempts = 0;
+			let voiceAttempts = 0;
+			const receivedImageLengths: number[] = [];
+			const receivedVoiceLengths: number[] = [];
+			const persisted: Message[] = [];
+
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					init: async () => {},
+					getMessages: async () => [...persisted],
+					sendImage: async (convoId: string, content: string, data: Uint8Array) => {
+						imageAttempts += 1;
+						receivedImageLengths.push(data.byteLength);
+						if (imageAttempts === 1) {
+							throw new Error('transient upload error');
+						}
+						const msg: Message = {
+							id: 'msg-retry-img',
+							conversationId: convoId,
+							senderDid: did,
+							senderHandle: 'alice',
+							content,
+							timestamp: '2026-12-28T00:00:00.000Z',
+							status: 'sent',
+							isOwn: true,
+							messageType: 'image',
+							image: {
+								blobId: 'bafy-retry-img',
+								keyB64: 'AQID',
+								ivB64: 'BAUG',
+								sha256: 'cc'.repeat(32),
+								contentType: 'image/png',
+								size: data.byteLength,
+								width: 10,
+								height: 10
+							}
+						};
+						persisted.push(msg);
+						return msg;
+					},
+					sendVoice: async (convoId: string, audioData: Uint8Array) => {
+						voiceAttempts += 1;
+						receivedVoiceLengths.push(audioData.byteLength);
+						if (voiceAttempts === 1) {
+							throw new Error('transient voice error');
+						}
+						const audio: AudioAttachment = {
+							blobId: 'bafy-retry-voice',
+							key: new Uint8Array(32),
+							iv: new Uint8Array(12),
+							sha256: 'dd'.repeat(32),
+							contentType: 'audio/webm;codecs=opus',
+							size: audioData.byteLength,
+							durationMs: 1000,
+							waveform: [0.5]
+						};
+						const msg: Message = {
+							id: 'msg-retry-voice',
+							conversationId: convoId,
+							senderDid: did,
+							senderHandle: 'alice',
+							content: '',
+							timestamp: '2026-12-28T00:00:01.000Z',
+							status: 'sent',
+							isOwn: true,
+							messageType: 'voice',
+							audio,
+							audioAttachment: audio
+						};
+						persisted.push(msg);
+						return msg;
+					}
+				} as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			}));
+
+			messages.setAccount(did);
+			let latestRows: Message[] = [];
+			const unsub = messages.subscribe((m) => {
+				latestRows = m.byConversation.get('convo-retry') ?? [];
+			});
+
+			try {
+				const imgPreview = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3, 4])]));
+				await messages.sendImage('convo-retry', 'retry-img', {
+					data: new Uint8Array([1, 2, 3, 4]),
+					contentType: 'image/png',
+					width: 10,
+					height: 10,
+					previewUrl: imgPreview
+				});
+				const failedImg = latestRows.find((r) => r.status === 'failed');
+				assert.ok(failedImg, 'first image send should be marked failed');
+				await messages.retryMessage('convo-retry', failedImg.id);
+				assert.deepEqual(receivedImageLengths, [4, 4]);
+				assert.equal(mediaCache.ownsUrl(imgPreview), true);
+
+				const voicePreview = URL.createObjectURL(new Blob([new Uint8Array([5, 6, 7, 8, 9])]));
+				await messages.sendVoice(
+					'convo-retry',
+					new Uint8Array([5, 6, 7, 8, 9]),
+					1000,
+					[0.5],
+					'audio/webm;codecs=opus',
+					undefined,
+					voicePreview
+				);
+				const failedVoice = latestRows.find((r) => r.status === 'failed');
+				assert.ok(failedVoice, 'first voice send should be marked failed');
+				await messages.retryMessage('convo-retry', failedVoice.id);
+				assert.deepEqual(receivedVoiceLengths, [5, 5]);
+				assert.equal(mediaCache.ownsUrl(voicePreview), true);
+			} finally {
+				unsub();
+			}
 		} finally {
 			tracker.restore();
 		}
