@@ -81,7 +81,6 @@
 		padding: max(var(--space-4), env(safe-area-inset-top, 0px)) var(--space-5)
 			max(var(--space-6), env(safe-area-inset-bottom, 0px));
 		background: var(--bg-app);
-		overflow-y: auto;
 	}
 
 	.wl-topbar {
@@ -104,7 +103,7 @@
 	.wl-center {
 		flex: 1;
 		display: flex;
-		align-items: center;
+		align-items: safe center;
 		justify-content: center;
 		padding-block: var(--space-5);
 	}
