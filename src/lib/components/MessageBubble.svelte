@@ -93,12 +93,44 @@
 	let reactPopoverEl: HTMLDivElement | undefined = $state();
 	let moreTriggerEl: HTMLButtonElement | undefined = $state();
 	let morePopoverEl: HTMLDivElement | undefined = $state();
+	let gifVideoEl: HTMLVideoElement | undefined = $state();
+	let gifPaused = $state(false);
 	let anyPopoverOpen = $state(false);
 	let moreOpenedAtPoint = false;
 	let contextPoint = { x: 0, y: 0 };
 
 	ensureSharedReducedMotionListener();
 	let prefersReducedMotion = $derived(sharedReducedMotion);
+
+	$effect(() => {
+		void gifEmbed?.mp4;
+		if (prefersReducedMotion) {
+			if (gifVideoEl && !gifVideoEl.paused) {
+				gifVideoEl.pause();
+			}
+			gifPaused = true;
+		} else if (gifVideoEl) {
+			gifPaused = gifVideoEl.paused;
+		} else {
+			gifPaused = false;
+		}
+	});
+
+	async function toggleGifPlayback() {
+		const video = gifVideoEl;
+		if (!video) return;
+		if (video.paused) {
+			try {
+				await video.play();
+				gifPaused = video.paused;
+			} catch {
+				gifPaused = video.paused;
+			}
+		} else {
+			video.pause();
+			gifPaused = video.paused;
+		}
+	}
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
@@ -555,18 +587,37 @@
 					{/if}
 
 					{#if gifEmbed}
-						<video
-							class="gif-embed"
-							src={gifEmbed.mp4}
-							title={gifEmbed.title}
-							aria-label={gifEmbed.title}
-							style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-							autoplay={!prefersReducedMotion}
-							controls={prefersReducedMotion}
-							loop
-							muted
-							playsinline
-						></video>
+						<div class="gif-embed-wrap">
+							<video
+								bind:this={gifVideoEl}
+								class="gif-embed"
+								src={gifEmbed.mp4}
+								title={gifEmbed.title}
+								aria-label={gifEmbed.title}
+								style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								autoplay={!prefersReducedMotion}
+								controls={prefersReducedMotion}
+								loop
+								muted
+								playsinline
+								onplay={() => {
+									gifPaused = false;
+								}}
+								onpause={() => {
+									gifPaused = true;
+								}}
+							></video>
+							<button
+								type="button"
+								class="gif-toggle"
+								aria-pressed={gifPaused}
+								aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
+								title={gifPaused ? 'Play GIF' : 'Pause GIF'}
+								onclick={toggleGifPlayback}
+							>
+								<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
+							</button>
+						</div>
 					{/if}
 
 					<div class="bubble-meta">
@@ -1010,15 +1061,59 @@
 	}
 
 	/* Hydrated GIF video embed */
-	.gif-embed {
+	.gif-embed-wrap {
+		position: relative;
 		display: block;
 		inline-size: 100%;
 		max-inline-size: min(20rem, 100%);
+		margin-block-start: var(--space-2);
+	}
+
+	.gif-embed {
+		display: block;
+		inline-size: 100%;
 		max-block-size: 20rem;
 		border-radius: var(--radius-md);
-		margin-block-start: var(--space-2);
 		object-fit: cover;
 		background: var(--bg-surface);
+	}
+
+	.gif-toggle {
+		position: absolute;
+		inset-block-start: var(--space-2);
+		inset-inline-end: var(--space-2);
+		z-index: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-inline-size: max(1.75rem, var(--touch-min));
+		min-block-size: max(1.75rem, var(--touch-min));
+		padding: 0;
+		border: 1px solid rgb(255 255 255 / 0.25);
+		border-radius: var(--radius-full);
+		background: rgb(15 23 42 / 0.72);
+		color: #ffffff;
+		cursor: pointer;
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			transform var(--dur-fast) var(--ease-out);
+	}
+
+	.gif-toggle:hover {
+		background: rgb(15 23 42 / 0.88);
+	}
+
+	.gif-toggle:focus-visible {
+		outline: 2px solid var(--focus-ring, #ffffff);
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.gif-toggle {
+			background: ButtonFace;
+			color: ButtonText;
+			border: 2px solid ButtonText;
+		}
 	}
 
 	/* Quoted reply inside bubble */
