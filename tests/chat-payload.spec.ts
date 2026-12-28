@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { controlPayloadPreview, isSilentIncoming } from '../src/lib/chat-payload.ts';
 import { extractMessageDetails } from '../src/lib/message-embed.ts';
 import { foldReactionRows, reconcileMessages } from '../src/lib/message-window.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import type { Message } from '../src/lib/tauri.ts';
 
@@ -174,4 +176,158 @@ test('incoming reaction rows: added ones are announced in words, removed ones ar
 	// Web worker rows carry the same shape.
 	assert.equal(isSilentIncoming(reactionRow('r4', 4, 'did:plc:bob', 'remove')), true);
 	assert.equal(isSilentIncoming(reactionRow('r5', 5, 'did:plc:bob', 'add')), false);
+});
+
+const UUID_V4_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+test('worker sendReaction calls typed WasmMlsClient.sendReaction, never sendMessage, and propagates errors', async (t) => {
+	let api!: WorkerApi;
+	const sendReactionCalls: Array<[string, string, string, string, string]> = [];
+	const sendMessageCalls: Array<unknown[]> = [];
+	let flushCalls = 0;
+	let failNext = false;
+
+	const client = {
+		accountDid: () => 'did:plc:alice',
+		accountDidHash: () => 'alice-hash',
+		setAuthToken: () => {},
+		listMessages: () => [],
+		sendMessage: async (...args: unknown[]) => {
+			sendMessageCalls.push(args);
+		},
+		sendReaction: async (
+			conversationId: string,
+			messageId: string,
+			targetMessageId: string,
+			emoji: string,
+			action: string
+		) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error('unsupported reaction action: invalid');
+			}
+			sendReactionCalls.push([conversationId, messageId, targetMessageId, emoji, action]);
+			return {
+				message_id: messageId,
+				conversation_id: conversationId,
+				plaintext_json: JSON.stringify({
+					version: 1,
+					messageType: 'reaction',
+					reaction: { messageId: targetMessageId, emoji, action }
+				})
+			};
+		},
+		warmSendServiceAuth: async () => true,
+		flushLabyrinthQueue: async () => {
+			flushCalls += 1;
+		}
+	};
+
+	const capture = (worker: WorkerApi) => {
+		api = worker;
+	};
+	Object.assign(globalThis, { catmosReactionTestBindings: { capture, client } });
+	const modules: Record<string, string> = {
+		comlink: 'export const expose = globalThis.catmosReactionTestBindings.capture;',
+		'catbird-mls-web':
+			'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosReactionTestBindings.client };'
+	};
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const source = modules[specifier];
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+				: nextResolve(specifier, context);
+		}
+	});
+	t.after(() => {
+		hooks.deregister();
+		Reflect.deleteProperty(globalThis, 'catmosReactionTestBindings');
+	});
+
+	await import(`../src/lib/mls-worker.ts?reaction=${Date.now()}`);
+	await api.openUnifiedClient({
+		accountDid: client.accountDid(),
+		deviceId: 'device-1',
+		homeDsDid: '',
+		homeDsEndpoint: '',
+		pdsEndpoint: '',
+		dbKeyHex: '',
+		authToken: 'token'
+	});
+
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	await api.sendReaction(convoId, target, '❤️', 'add');
+	await api.sendReaction(convoId, target, '❤️', 'remove');
+
+	assert.equal(sendMessageCalls.length, 0, 'sendReaction must never route through sendMessage');
+	assert.equal(sendReactionCalls.length, 2);
+	assert.equal(sendReactionCalls[0][0], convoId);
+	assert.match(sendReactionCalls[0][1], UUID_V4_LOWER_RE);
+	assert.equal(sendReactionCalls[0][2], target);
+	assert.equal(sendReactionCalls[0][3], '❤️');
+	assert.equal(sendReactionCalls[0][4], 'add');
+
+	assert.equal(sendReactionCalls[1][0], convoId);
+	assert.match(sendReactionCalls[1][1], UUID_V4_LOWER_RE);
+	assert.notEqual(sendReactionCalls[0][1], sendReactionCalls[1][1]);
+	assert.equal(sendReactionCalls[1][2], target);
+	assert.equal(sendReactionCalls[1][3], '❤️');
+	assert.equal(sendReactionCalls[1][4], 'remove');
+	assert.equal(flushCalls, 2);
+
+	failNext = true;
+	await assert.rejects(
+		api.sendReaction(convoId, target, '❤️', 'invalid'),
+		/unsupported reaction action/
+	);
+});
+
+test('typed WasmMlsClient reaction payload (no text wrapper) folds and persists across reload', () => {
+	// Exact wire shape serialized by MLSMessagePayload::reaction in catbird-mls-web.
+	const wasmReactionFrame = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			reaction: { messageId: target, emoji: '🔥', action }
+		});
+
+	const addDetails = extractMessageDetails(wasmReactionFrame('add'));
+	assert.equal(addDetails.messageType, 'reaction');
+	assert.deepEqual(addDetails.reaction, { messageId: target, emoji: '🔥', action: 'add' });
+	assert.ok(!addDetails.content.includes('{'));
+
+	const removeDetails = extractMessageDetails(wasmReactionFrame('remove'));
+	assert.equal(removeDetails.messageType, 'reaction');
+	assert.deepEqual(removeDetails.reaction, { messageId: target, emoji: '🔥', action: 'remove' });
+	assert.equal(removeDetails.content, '');
+
+	// Simulate full reload from stored rows: added reaction folds onto target and hides its row.
+	const afterAdd = reconcileMessages(
+		[],
+		[
+			msg(target, 1),
+			msg('r-add', 2, { senderDid: 'did:plc:alice', ...addDetails } as Partial<Message>)
+		]
+	);
+	assert.deepEqual(
+		afterAdd.map((m) => m.id),
+		[target]
+	);
+	assert.deepEqual(afterAdd[0].reactions, { '🔥': ['did:plc:alice'] });
+
+	// Simulate reload after toggling reaction off: badge is removed and no raw JSON bubble appears.
+	const afterRemove = reconcileMessages(
+		[],
+		[
+			msg(target, 1),
+			msg('r-add', 2, { senderDid: 'did:plc:alice', ...addDetails } as Partial<Message>),
+			msg('r-rem', 3, { senderDid: 'did:plc:alice', ...removeDetails } as Partial<Message>)
+		]
+	);
+	assert.deepEqual(
+		afterRemove.map((m) => m.id),
+		[target]
+	);
+	assert.deepEqual(afterRemove[0].reactions, {});
 });
