@@ -202,6 +202,7 @@ function terminateWorkerInstance(): void {
 	_openUnifiedClientWorker = null;
 	_openUnifiedClientPromise = null;
 	_subscriptionsWorker = null;
+	_platformChangeObserverWorker = null;
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -249,6 +250,44 @@ interface ActiveConversationSubscription {
 /** Active browser conversation subscriptions preserved across worker trap restarts. */
 const _activeSubscriptions = new Map<string, ActiveConversationSubscription>();
 let _subscriptionsWorker: Remote<WorkerApi> | null = null;
+
+/** Browser-mode event bus listeners registered via `listenForEvent`. */
+const _browserEventListeners = new Map<string, Set<(payload: unknown) => void>>();
+let _platformChangeObserverWorker: Remote<WorkerApi> | null = null;
+
+function dispatchBrowserEvent(event: string, payload: unknown): void {
+	const listeners = _browserEventListeners.get(event);
+	if (!listeners || listeners.size === 0) return;
+	for (const listener of Array.from(listeners)) {
+		try {
+			listener(payload);
+		} catch (err) {
+			console.warn(`[catmos] Browser event listener for ${event} failed:`, err);
+		}
+	}
+}
+
+async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promise<void> {
+	const listeners = _browserEventListeners.get('mls://platform-change');
+	if (!listeners || listeners.size === 0 || _platformChangeObserverWorker === w) return;
+	if (typeof w.setPlatformChangeObserver !== 'function') return;
+	_platformChangeObserverWorker = w;
+	try {
+		await w.setPlatformChangeObserver(
+			proxy((payload: unknown) => {
+				dispatchBrowserEvent('mls://platform-change', payload);
+			})
+		);
+	} catch (err) {
+		if (_platformChangeObserverWorker === w) {
+			_platformChangeObserverWorker = null;
+		}
+		if (resetWorkerAfterWasmTrap(err)) {
+			throw err;
+		}
+		console.warn('[catmos] Failed to attach worker platform-change observer:', err);
+	}
+}
 
 async function restoreActiveSubscriptions(w: Remote<WorkerApi>): Promise<void> {
 	if (_activeSubscriptions.size === 0 || _subscriptionsWorker === w) return;
@@ -874,7 +913,7 @@ export async function initWasm(did?: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Event listeners (Tauri IPC events on desktop, no-op in browser)
+// Event listeners (Tauri IPC events on desktop, worker-bridged event bus in browser)
 // ---------------------------------------------------------------------------
 
 export async function listenForEvent<T>(
@@ -885,7 +924,37 @@ export async function listenForEvent<T>(
 		const { listen } = await import('@tauri-apps/api/event');
 		return listen<T>(event, (e) => handler(e.payload));
 	}
-	return () => {};
+	let listeners = _browserEventListeners.get(event);
+	if (!listeners) {
+		listeners = new Set();
+		_browserEventListeners.set(event, listeners);
+	}
+	const wrapped = handler as (payload: unknown) => void;
+	listeners.add(wrapped);
+
+	if (event === 'mls://platform-change' && _worker && _platformChangeObserverWorker !== _worker) {
+		await ensurePlatformChangeObserverAttached(_worker);
+	}
+
+	return () => {
+		const current = _browserEventListeners.get(event);
+		if (!current) return;
+		current.delete(wrapped);
+		if (current.size === 0) {
+			_browserEventListeners.delete(event);
+			if (
+				event === 'mls://platform-change' &&
+				_worker &&
+				_platformChangeObserverWorker === _worker
+			) {
+				const activeWorker = _worker;
+				_platformChangeObserverWorker = null;
+				if (typeof activeWorker.setPlatformChangeObserver === 'function') {
+					void activeWorker.setPlatformChangeObserver(null).catch(() => {});
+				}
+			}
+		}
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -2663,6 +2732,7 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_openUnifiedClientWorker = w;
 				_workerDid = accountDid;
 				await restoreActiveSubscriptions(w);
+				await ensurePlatformChangeObserverAttached(w);
 			} else {
 				_openUnifiedClientDid = null;
 				_openUnifiedClientWorker = null;
@@ -3564,7 +3634,61 @@ export async function setWitnessEndpoint(did: string, endpoint: string | null): 
 	}
 	if (isTauri) {
 		await tauriInvoke('set_witness_endpoint', { did, endpoint: cleaned });
+		return;
 	}
+	if (did.trim()) {
+		try {
+			await callWorker(
+				async (w) => {
+					if (typeof w.setWitnessEndpoint === 'function') {
+						await w.setWitnessEndpoint(cleaned);
+					}
+				},
+				{ did }
+			);
+		} catch {
+			// Best-effort worker persistence; localStorage remains authoritative for browser calls.
+		}
+	}
+}
+
+const UNAVAILABLE_WITNESS_REPORT: WitnessCrossCheckReportView = {
+	witness_available: false,
+	anomalies_detected: false,
+	missing_from_pds_devices: [],
+	divergent_device_keys: [],
+	recorded_anomalies: []
+};
+
+function normalizeWitnessCrossCheckReport(raw: unknown): WitnessCrossCheckReportView {
+	if (!raw || typeof raw !== 'object') {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+	const r = raw as Partial<WitnessCrossCheckReportView>;
+	const witnessAvailable = Boolean(r.witness_available);
+	if (!witnessAvailable) {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+	const missing = Array.isArray(r.missing_from_pds_devices)
+		? r.missing_from_pds_devices.map(String).filter(Boolean)
+		: [];
+	const divergent = Array.isArray(r.divergent_device_keys)
+		? r.divergent_device_keys.map(String).filter(Boolean)
+		: [];
+	const recorded = Array.isArray(r.recorded_anomalies)
+		? r.recorded_anomalies.map(String).filter(Boolean)
+		: [];
+	return {
+		witness_available: true,
+		anomalies_detected:
+			Boolean(r.anomalies_detected) ||
+			missing.length > 0 ||
+			divergent.length > 0 ||
+			recorded.length > 0,
+		missing_from_pds_devices: missing,
+		divergent_device_keys: divergent,
+		recorded_anomalies: recorded
+	};
 }
 
 export async function crossCheckWitness(
@@ -3577,53 +3701,21 @@ export async function crossCheckWitness(
 	}
 	const endpoint = getConfiguredWitnessEndpoint();
 	if (!endpoint) {
-		return {
-			witness_available: false,
-			anomalies_detected: false,
-			missing_from_pds_devices: [],
-			divergent_device_keys: [],
-			recorded_anomalies: []
-		};
+		return { ...UNAVAILABLE_WITNESS_REPORT };
 	}
 	try {
-		const url = `${endpoint.replace(/\/+$/, '')}/witness/v1/actor?did=${encodeURIComponent(subjectDid)}`;
-		const resp = await fetch(url, { headers: { Accept: 'application/json' } });
-		if (!resp.ok) {
-			return {
-				witness_available: false,
-				anomalies_detected: false,
-				missing_from_pds_devices: [],
-				divergent_device_keys: [],
-				recorded_anomalies: []
-			};
-		}
-		const snapshot = (await resp.json()) as {
-			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
-			devices?: Array<{
-				rkey?: string;
-				deviceId?: string;
-				revoked?: boolean;
-				revokedAt?: string | null;
-			}>;
-		};
-		const recorded = (snapshot.anomalies ?? [])
-			.map((a) => String(a.kind ?? a.anomalyKind ?? '').trim())
-			.filter(Boolean);
-		return {
-			witness_available: true,
-			anomalies_detected: recorded.length > 0,
-			missing_from_pds_devices: [],
-			divergent_device_keys: [],
-			recorded_anomalies: recorded
-		};
+		const raw = await callWorker(
+			async (w) => {
+				if (typeof w.crossCheckWitness !== 'function') {
+					return { ...UNAVAILABLE_WITNESS_REPORT };
+				}
+				return w.crossCheckWitness(subjectDid, endpoint);
+			},
+			{ did }
+		);
+		return normalizeWitnessCrossCheckReport(raw);
 	} catch {
-		return {
-			witness_available: false,
-			anomalies_detected: false,
-			missing_from_pds_devices: [],
-			divergent_device_keys: [],
-			recorded_anomalies: []
-		};
+		return { ...UNAVAILABLE_WITNESS_REPORT };
 	}
 }
 

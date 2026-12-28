@@ -1132,6 +1132,15 @@ export function createDemoWorkerFactory(
 			hold_remaining_ms: 0
 		}),
 		repinPeer: async () => {},
+		setPlatformChangeObserver: async () => {},
+		setWitnessEndpoint: async () => {},
+		crossCheckWitness: async () => ({
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		}),
 		signSiblingLeafApproval: async () => '{}',
 		issuedSiblingLeafApproval: async () => null,
 		storeOwnAdmissionProof: async () => {},

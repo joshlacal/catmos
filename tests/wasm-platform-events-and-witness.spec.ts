@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { get } from 'svelte/store';
+import type { Remote } from 'comlink';
+
+import { REQUIRED_LABYRINTH_OAUTH_SCOPES, setMlsOptedInForDid } from '../src/lib/labyrinth-ui.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import {
+	securityAlerts,
+	type PlatformSecurityEventPayload
+} from '../src/lib/stores/security-alerts.ts';
+import {
+	__setWorkerFactoryForTests,
+	clearBrowserAuth,
+	crossCheckWitness,
+	getMessages,
+	listenForEvent,
+	logout,
+	persistBrowserAuth,
+	setWitnessEndpoint,
+	type WitnessCrossCheckReportView
+} from '../src/lib/wasm.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
+
+class MemoryStorage implements Storage {
+	#map = new Map<string, string>();
+	get length(): number {
+		return this.#map.size;
+	}
+	clear(): void {
+		this.#map.clear();
+	}
+	getItem(key: string): string | null {
+		return this.#map.get(key) ?? null;
+	}
+	key(index: number): string | null {
+		return Array.from(this.#map.keys())[index] ?? null;
+	}
+	removeItem(key: string): void {
+		this.#map.delete(key);
+	}
+	setItem(key: string, value: string): void {
+		this.#map.set(key, String(value));
+	}
+}
+
+const DID = 'did:plc:wasmsecurity0001';
+const PEER_DID = 'did:plc:peerrotate0002';
+const CONVO_ID = '11111111-1111-4111-8111-111111111111';
+const SCOPES = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
+
+interface MockWorkerHarness {
+	index: number;
+	terminated: boolean;
+	observer: ((event: unknown) => void) | null;
+	observerRegistrations: number;
+	witnessEndpoints: Array<string | null>;
+	witnessCalls: Array<{ targetDid?: string | null; endpointOverride?: string | null }>;
+}
+
+describe('Browser WASM platform-change event bus and witness cross-check', () => {
+	beforeEach(() => {
+		for (const name of ['localStorage', 'sessionStorage']) {
+			Object.defineProperty(globalThis, name, {
+				value: new MemoryStorage(),
+				configurable: true,
+				writable: true
+			});
+		}
+		resetKeyStoreMemoryFallbackForTests();
+		securityAlerts.reset();
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.example.test',
+			pds: 'https://pds.example.test',
+			grantedScopes: SCOPES
+		});
+		setMlsOptedInForDid(DID, true);
+	});
+
+	afterEach(async () => {
+		securityAlerts.reset();
+		await logout().catch(() => {});
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+	});
+
+	it('delivers all 4 security PlatformChangeEvent variants through listenForEvent and detaches on unsubscribe', async () => {
+		const workers: MockWorkerHarness[] = [];
+
+		__setWorkerFactoryForTests(() => {
+			const harness: MockWorkerHarness = {
+				index: workers.length,
+				terminated: false,
+				observer: null,
+				observerRegistrations: 0,
+				witnessEndpoints: [],
+				witnessCalls: []
+			};
+			workers.push(harness);
+
+			const api: Partial<WorkerApi> = {
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setPlatformChangeObserver: async (handler) => {
+					harness.observer = handler;
+					if (handler) harness.observerRegistrations += 1;
+				},
+				getMessages: (async () => []) as unknown as WorkerApi['getMessages']
+			};
+
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: {
+					terminate() {
+						harness.terminated = true;
+					}
+				}
+			};
+		});
+
+		const receivedPage: PlatformSecurityEventPayload[] = [];
+		const receivedLayout: unknown[] = [];
+
+		const unlistenPage = await listenForEvent<PlatformSecurityEventPayload>(
+			'mls://platform-change',
+			(event) => {
+				receivedPage.push(event);
+				securityAlerts.applyPlatformChangeEvent(event);
+			}
+		);
+		const unlistenLayout = await listenForEvent<unknown>('mls://platform-change', (event) => {
+			receivedLayout.push(event);
+		});
+
+		// Trigger worker open so ensurePlatformChangeObserverAttached runs.
+		await getMessages(CONVO_ID);
+
+		assert.equal(workers.length, 1);
+		assert.equal(workers[0]?.observerRegistrations, 1);
+		assert.ok(workers[0]?.observer, 'worker observer callback must be registered');
+
+		const emit = workers[0]!.observer!;
+		emit({
+			UnrecognizedOwnDeviceDetected: {
+				device_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+				status: 'pds_only'
+			}
+		});
+		emit({
+			UnexpectedOwnLeafAdded: {
+				conversation_id: CONVO_ID,
+				device_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+			}
+		});
+		emit({
+			PeerDeviceAdded: {
+				conversation_id: CONVO_ID,
+				peer_did: PEER_DID,
+				device_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+			}
+		});
+		emit({
+			PeerIdentityKeyChanged: {
+				peer_did: PEER_DID
+			}
+		});
+
+		assert.equal(receivedPage.length, 4);
+		assert.equal(receivedLayout.length, 4);
+
+		const snap = get(securityAlerts);
+		assert.equal(snap.alertDevices.length, 2);
+		assert.equal(snap.alertDevices[0]?.deviceId, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+		assert.equal(snap.alertDevices[1]?.status, 'pds_only');
+		assert.equal(snap.peerKeyChangedDids.has(PEER_DID), true);
+		const notices = snap.noticesByConversation.get(CONVO_ID) ?? [];
+		assert.deepEqual(
+			notices.map((n) => n.kind),
+			['unexpected_own_leaf', 'peer_device_added']
+		);
+
+		unlistenPage();
+		assert.ok(workers[0]?.observer, 'observer stays attached while another listener remains');
+		unlistenLayout();
+		assert.equal(workers[0]?.observer, null, 'observer detaches when last listener unsubscribes');
+	});
+
+	it('re-attaches platform-change observer automatically after a WASM trap restart', async () => {
+		const workers: MockWorkerHarness[] = [];
+		let trapNextCall = false;
+
+		__setWorkerFactoryForTests(() => {
+			const harness: MockWorkerHarness = {
+				index: workers.length,
+				terminated: false,
+				observer: null,
+				observerRegistrations: 0,
+				witnessEndpoints: [],
+				witnessCalls: []
+			};
+			workers.push(harness);
+
+			const api: Partial<WorkerApi> = {
+				oauthRestoreSession: async () => ({
+					did: DID,
+					handle: 'alice.example.test',
+					pds: 'https://pds.example.test',
+					grantedScopes: SCOPES
+				}),
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setPlatformChangeObserver: async (handler) => {
+					harness.observer = handler;
+					if (handler) harness.observerRegistrations += 1;
+				},
+				getMessages: (async () => {
+					if (trapNextCall) {
+						trapNextCall = false;
+						throw new WebAssembly.RuntimeError('unreachable');
+					}
+					return [];
+				}) as unknown as WorkerApi['getMessages']
+			};
+
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: {
+					terminate() {
+						harness.terminated = true;
+					}
+				}
+			};
+		});
+
+		const received: PlatformSecurityEventPayload[] = [];
+		const unlisten = await listenForEvent<PlatformSecurityEventPayload>(
+			'mls://platform-change',
+			(event) => {
+				received.push(event);
+			}
+		);
+
+		await getMessages(CONVO_ID);
+		assert.equal(workers.length, 1);
+		assert.equal(workers[0]?.observerRegistrations, 1);
+
+		// Force a WASM trap so worker 0 is terminated.
+		trapNextCall = true;
+		await assert.rejects(() => getMessages(CONVO_ID));
+		assert.equal(workers[0]?.terminated, true);
+
+		// Next call spawns worker 1 and restores the platform-change observer.
+		await getMessages(CONVO_ID);
+		assert.equal(workers.length, 2);
+		assert.equal(workers[1]?.observerRegistrations, 1);
+		assert.ok(workers[1]?.observer, 'replacement worker must re-attach platform-change observer');
+
+		workers[1]!.observer!({ PeerIdentityKeyChanged: { peer_did: PEER_DID } });
+		assert.equal(received.length, 1);
+		assert.equal(received[0]?.PeerIdentityKeyChanged?.peer_did, PEER_DID);
+
+		unlisten();
+	});
+
+	it('delegates browser crossCheckWitness to worker and fails safely when unset or unavailable', async () => {
+		const workers: MockWorkerHarness[] = [];
+		let nextReport: WitnessCrossCheckReportView = {
+			witness_available: true,
+			anomalies_detected: true,
+			missing_from_pds_devices: ['missing-dev-1'],
+			divergent_device_keys: ['divergent-dev-2'],
+			recorded_anomalies: ['ChatDeviceSplitViewEquivocation']
+		};
+		let throwOnCrossCheck = false;
+
+		__setWorkerFactoryForTests(() => {
+			const harness: MockWorkerHarness = {
+				index: workers.length,
+				terminated: false,
+				observer: null,
+				observerRegistrations: 0,
+				witnessEndpoints: [],
+				witnessCalls: []
+			};
+			workers.push(harness);
+
+			const api: Partial<WorkerApi> = {
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setWitnessEndpoint: async (endpoint) => {
+					harness.witnessEndpoints.push(endpoint);
+				},
+				crossCheckWitness: async (targetDid, endpointOverride) => {
+					harness.witnessCalls.push({ targetDid, endpointOverride });
+					if (throwOnCrossCheck) {
+						throw new Error('witness network error');
+					}
+					return nextReport;
+				},
+				currentDeviceId: async () => 'current-dev-0',
+				listRegisteredDevices: async () => []
+			};
+
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: {
+					terminate() {
+						harness.terminated = true;
+					}
+				}
+			};
+		});
+
+		// Unset witness endpoint must fail safely with witness_available: false.
+		const unsetReport = await crossCheckWitness(DID);
+		assert.deepEqual(unsetReport, {
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		});
+		assert.equal(workers.length, 0, 'unset endpoint should not call worker');
+
+		// Configure witness endpoint and verify anomalies are returned verbatim.
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		assert.deepEqual(workers[0]?.witnessEndpoints, ['https://witness.example.test']);
+
+		const anomalyReport = await crossCheckWitness(DID);
+		assert.equal(anomalyReport.witness_available, true);
+		assert.equal(anomalyReport.anomalies_detected, true);
+		assert.deepEqual(anomalyReport.missing_from_pds_devices, ['missing-dev-1']);
+		assert.deepEqual(anomalyReport.divergent_device_keys, ['divergent-dev-2']);
+		assert.deepEqual(anomalyReport.recorded_anomalies, ['ChatDeviceSplitViewEquivocation']);
+		assert.deepEqual(workers[0]?.witnessCalls[0], {
+			targetDid: DID,
+			endpointOverride: 'https://witness.example.test'
+		});
+
+		// Refreshing security alerts surfaces the witness report for DeviceSecurityBanner.
+		await securityAlerts.refreshDevicesAndWitness(DID);
+		const snap = get(securityAlerts);
+		assert.equal(snap.witnessReport?.anomalies_detected, true);
+		assert.deepEqual(snap.witnessReport?.missing_from_pds_devices, ['missing-dev-1']);
+		assert.deepEqual(snap.witnessReport?.divergent_device_keys, ['divergent-dev-2']);
+
+		// Worker errors fail safely with witness_available: false rather than a false passing status.
+		throwOnCrossCheck = true;
+		const errorReport = await crossCheckWitness(DID);
+		assert.equal(errorReport.witness_available, false);
+		assert.equal(errorReport.anomalies_detected, false);
+
+		// Clean passing report clears witnessReport on refresh.
+		throwOnCrossCheck = false;
+		nextReport = {
+			witness_available: true,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+		const cleanReport = await crossCheckWitness(DID);
+		assert.equal(cleanReport.witness_available, true);
+		assert.equal(cleanReport.anomalies_detected, false);
+	});
+});

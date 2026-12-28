@@ -81,6 +81,65 @@ let latestAuthToken: string | null = null;
 let backgroundSyncTimer: ReturnType<typeof setInterval> | null = null;
 let activeQrInitiator: wasm.WasmQrRendezvousInitiator | null = null;
 let activeQrResponder: wasm.WasmQrRendezvousResponder | null = null;
+let platformChangeHandler: ((event: unknown) => void) | null = null;
+
+interface WasmMlsClientSecurityExtensions {
+	setPlatformChangeObserver?: (callback: ((event: unknown) => void) | null) => void;
+	setWitnessEndpoint?: (endpoint: string | null) => void;
+	crossCheckWitness?: (
+		targetDid?: string | null,
+		endpointOverride?: string | null
+	) => Promise<unknown>;
+}
+
+function attachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
+	if (!client) return;
+	const ext = client as unknown as WasmMlsClientSecurityExtensions;
+	if (typeof ext.setPlatformChangeObserver !== 'function') return;
+	const handler = platformChangeHandler;
+	if (!handler) {
+		try {
+			ext.setPlatformChangeObserver(null);
+		} catch {
+			// Ignore observer detach errors on closed handles
+		}
+		return;
+	}
+	ext.setPlatformChangeObserver((rawEvent: unknown) => {
+		let parsed: unknown = rawEvent;
+		if (typeof rawEvent === 'string') {
+			const trimmed = rawEvent.trim();
+			if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					parsed = rawEvent;
+				}
+			}
+		}
+		const payload = plain(parsed);
+		// Dispatch asynchronously so a slow or throwing UI listener never stalls OPFS SQLite
+		// transactions or MLS commit processing inside the worker.
+		queueMicrotask(() => {
+			try {
+				void Promise.resolve(handler(payload)).catch(() => {});
+			} catch {
+				// Swallow listener exceptions
+			}
+		});
+	});
+}
+
+function detachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
+	if (!client) return;
+	const ext = client as unknown as WasmMlsClientSecurityExtensions;
+	if (typeof ext.setPlatformChangeObserver !== 'function') return;
+	try {
+		ext.setPlatformChangeObserver(null);
+	} catch {
+		// Ignore observer detach errors on closed handles
+	}
+}
 
 export interface BrowserOAuthConfig {
 	clientId?: string;
@@ -1688,6 +1747,7 @@ const api = {
 				if (latestAuthToken !== null) {
 					unifiedClient.setAuthToken(latestAuthToken);
 				}
+				attachPlatformChangeObserver(unifiedClient);
 				return {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
@@ -1695,6 +1755,7 @@ const api = {
 				};
 			}
 			if (unifiedClient) {
+				detachPlatformChangeObserver(unifiedClient);
 				try {
 					unifiedClient.close();
 				} catch {
@@ -1726,6 +1787,7 @@ const api = {
 			if (latestAuthToken !== null) {
 				unifiedClient.setAuthToken(latestAuthToken);
 			}
+			attachPlatformChangeObserver(unifiedClient);
 			return {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
@@ -1737,6 +1799,7 @@ const api = {
 			await wasmReady;
 			const normalizedTarget = accountDid.trim().toLowerCase();
 			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				detachPlatformChangeObserver(unifiedClient);
 				try {
 					unifiedClient.close();
 				} catch {
@@ -1911,6 +1974,32 @@ const api = {
 	repinPeer: async (peerDid: string, confirmedHead: Uint8Array) => {
 		await wasmReady;
 		await requireUnified().repinPeer(peerDid, confirmedHead);
+	},
+	setPlatformChangeObserver: async (handler: ((event: unknown) => void) | null) => {
+		await wasmReady;
+		platformChangeHandler = handler;
+		attachPlatformChangeObserver(unifiedClient);
+	},
+	setWitnessEndpoint: async (endpoint: string | null) => {
+		await wasmReady;
+		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
+		if (typeof ext.setWitnessEndpoint === 'function') {
+			ext.setWitnessEndpoint(endpoint);
+		}
+	},
+	crossCheckWitness: async (targetDid?: string | null, endpointOverride?: string | null) => {
+		await wasmReady;
+		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
+		if (typeof ext.crossCheckWitness !== 'function') {
+			return {
+				witness_available: false,
+				anomalies_detected: false,
+				missing_from_pds_devices: [],
+				divergent_device_keys: [],
+				recorded_anomalies: []
+			};
+		}
+		return plain(await ext.crossCheckWitness(targetDid ?? null, endpointOverride ?? null));
 	},
 	signSiblingLeafApproval: async (
 		targetDeviceId: string,
@@ -2142,6 +2231,7 @@ const api = {
 			subscriptions.clear();
 			resetReadStateWatermarks();
 			if (unifiedClient) {
+				detachPlatformChangeObserver(unifiedClient);
 				unifiedClient.close();
 				unifiedClient = null;
 			}
