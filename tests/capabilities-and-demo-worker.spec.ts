@@ -16,7 +16,8 @@ describe('runtime capability manifest', () => {
 			roleManagement: true,
 			encryptionReset: true,
 			manualQuarantineReset: true,
-			inviteLinks: true
+			inviteLinks: true,
+			imageReplies: true
 		});
 	});
 
@@ -26,7 +27,8 @@ describe('runtime capability manifest', () => {
 			roleManagement: false,
 			encryptionReset: false,
 			manualQuarantineReset: false,
-			inviteLinks: true
+			inviteLinks: true,
+			imageReplies: false
 		});
 
 		const missingInvites = resolveRuntimeCapabilities({
@@ -40,9 +42,11 @@ describe('runtime capability manifest', () => {
 			worker: {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => []
-			}
+			},
+			hasImageRepliesSupport: true
 		});
 		assert.equal(withInvites.inviteLinks, true);
+		assert.equal(withInvites.imageReplies, true);
 	});
 
 	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {

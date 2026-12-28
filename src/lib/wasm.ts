@@ -21,6 +21,7 @@ export type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent,
 	GroupResetEvent,
 	AuthState,
@@ -53,6 +54,7 @@ import { createReplenishGate } from './key-package-replenish.ts';
 import type {
 	Conversation,
 	Message,
+	ReplyReference,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -137,6 +139,8 @@ declare global {
  */
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+let _workerImageRepliesSupported = false;
+
 /**
  * Return the typed runtime capability manifest for the active environment
  * (Tauri desktop vs. browser WASM / mock worker).
@@ -144,7 +148,8 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 export function getRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
-		worker: _worker
+		worker: _worker,
+		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
 
@@ -210,6 +215,7 @@ function terminateWorkerInstance(): void {
 	_worker = null;
 	_workerDid = null;
 	_wasmReady = null;
+	_workerImageRepliesSupported = false;
 	cancelDeviceRecordRetry();
 }
 
@@ -1769,7 +1775,8 @@ export async function sendImage(
 	contentType: string,
 	width: number,
 	height: number,
-	altText?: string
+	altText?: string,
+	reply?: ReplyReference
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
@@ -1780,11 +1787,12 @@ export async function sendImage(
 			contentType,
 			width,
 			height,
-			altText
+			altText,
+			reply
 		});
 	}
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText)
+		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
 	) as Promise<Message>;
 }
 
@@ -2602,6 +2610,9 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			});
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
+			);
+			_workerImageRepliesSupported = Boolean(
+				(openResult as { supportsImageReplies?: boolean } | null | undefined)?.supportsImageReplies
 			);
 			if (!_lastClientOpenResetLocalState && _worker === w) {
 				_openUnifiedClientDid = accountDid;

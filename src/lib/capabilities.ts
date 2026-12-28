@@ -15,6 +15,8 @@ export interface RuntimeCapabilities {
 	manualQuarantineReset: boolean;
 	/** Manage group invite links and join requests. */
 	inviteLinks: boolean;
+	/** Send an image attachment with an attached reply reference. */
+	imageReplies: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -26,6 +28,12 @@ export interface RuntimeCapabilityContext {
 	 * (`inviteLinks`) are assumed available once the worker spawns.
 	 */
 	worker?: unknown;
+	/**
+	 * Explicit indicator for whether the active browser WASM client supports
+	 * image replies (`WasmMlsClient.prototype.sendMediaAttachmentMessage.length >= 11`).
+	 * Defaults to `false`.
+	 */
+	hasImageRepliesSupport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
@@ -54,7 +62,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			roleManagement: true,
 			encryptionReset: true,
 			manualQuarantineReset: true,
-			inviteLinks: true
+			inviteLinks: true,
+			imageReplies: true
 		};
 	}
 
@@ -62,10 +71,13 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
 
+	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
+
 	return {
 		roleManagement: false,
 		encryptionReset: false,
 		manualQuarantineReset: false,
-		inviteLinks
+		inviteLinks,
+		imageReplies
 	};
 }
