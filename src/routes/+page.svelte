@@ -97,7 +97,6 @@
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
 	let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
-	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
 	const signedInDid = $derived($auth.user?.did);
@@ -408,37 +407,6 @@
 		conversations.markConversationRead(convoId);
 	}
 
-	async function bootstrapMetadataIfNeeded(convoId: string, switchToken: number) {
-		if (isDemoActive() || !api.getRuntimeCapabilities().metadataBootstrap) return;
-		const convo = get(conversations).items.find((c) => c.id === convoId);
-		if (!convo || !convo.isGroup || !convo.groupId) return;
-		if (bootstrappedGroupIds.has(convo.groupId)) return;
-		if (convo.avatarDataUrl && convo.description) {
-			bootstrappedGroupIds.add(convo.groupId);
-			return;
-		}
-
-		bootstrappedGroupIds.add(convo.groupId);
-		try {
-			const meta = await api.bootstrapGroupMetadata(convo.groupId);
-			if (switchToken !== activeSwitchToken || !meta) return;
-			const latest = get(conversations).items.find((c) => c.id === convoId);
-			if (!latest) return;
-			const avatarDataUrl =
-				meta.avatarBytesBase64 && meta.avatarContentType
-					? `data:${meta.avatarContentType};base64,${meta.avatarBytesBase64}`
-					: latest.avatarDataUrl;
-			conversations.updateConversation({
-				...latest,
-				displayName: meta.title || latest.displayName,
-				description: meta.description || latest.description,
-				avatarDataUrl
-			});
-		} catch {
-			bootstrappedGroupIds.delete(convo.groupId);
-		}
-	}
-
 	async function checkWelcome() {
 		if (checkingWelcome) return;
 		checkingWelcome = true;
@@ -499,7 +467,6 @@
 			replyingTo = null;
 			blockReconcileRan = false;
 			lastInitializedDid = null;
-			bootstrappedGroupIds.clear();
 			await auth.logout();
 			resetUi();
 			announce('Signed out of Catbird Chat');
@@ -764,8 +731,6 @@
 
 			if (!demo) {
 				await quarantine.refresh(selectedId);
-				if (!active || switchToken !== activeSwitchToken) return;
-				await bootstrapMetadataIfNeeded(selectedId, switchToken);
 			}
 		})();
 

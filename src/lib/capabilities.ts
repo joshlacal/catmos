@@ -15,8 +15,6 @@ export interface RuntimeCapabilities {
 	manualQuarantineReset: boolean;
 	/** Manage group invite links and join requests. */
 	inviteLinks: boolean;
-	/** Legacy browser `wasm_bootstrap_group_metadata` export availability. */
-	metadataBootstrap: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -28,11 +26,6 @@ export interface RuntimeCapabilityContext {
 	 * (`inviteLinks`) are assumed available once the worker spawns.
 	 */
 	worker?: unknown;
-	/**
-	 * Explicit indicator for whether the browser WASM module exports legacy
-	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
-	 */
-	hasMetadataBootstrapExport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
@@ -61,9 +54,7 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			roleManagement: true,
 			encryptionReset: true,
 			manualQuarantineReset: true,
-			inviteLinks: true,
-			// Tauri desktop bootstraps group metadata natively in Rust.
-			metadataBootstrap: false
+			inviteLinks: true
 		};
 	}
 
@@ -71,13 +62,10 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
 
-	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
-
 	return {
 		roleManagement: false,
 		encryptionReset: false,
 		manualQuarantineReset: false,
-		inviteLinks,
-		metadataBootstrap
+		inviteLinks
 	};
 }
