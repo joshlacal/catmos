@@ -15,12 +15,12 @@ import {
 } from '#lib/wasm.ts';
 
 describe('runtime capability manifest', () => {
-	it('enables desktop-only actions on Tauri and disables legacy browser metadata bootstrap', () => {
+	it('advertises only working desktop actions on Tauri and disables legacy browser metadata bootstrap', () => {
 		const caps = resolveRuntimeCapabilities({ isTauri: true });
 		assert.deepEqual(caps, {
-			roleManagement: true,
-			encryptionReset: true,
-			manualQuarantineReset: true,
+			roleManagement: false,
+			encryptionReset: false,
+			manualQuarantineReset: false,
 			inviteLinks: true,
 			metadataBootstrap: false
 		});

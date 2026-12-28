@@ -58,9 +58,9 @@ export function hasWorkerMethod(worker: unknown, method: string): boolean {
 export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): RuntimeCapabilities {
 	if (ctx.isTauri) {
 		return {
-			roleManagement: true,
-			encryptionReset: true,
-			manualQuarantineReset: true,
+			roleManagement: false,
+			encryptionReset: false,
+			manualQuarantineReset: false,
 			inviteLinks: true,
 			// Tauri desktop bootstraps group metadata natively in Rust.
 			metadataBootstrap: false
