@@ -203,6 +203,8 @@ function terminateWorkerInstance(): void {
 	_openUnifiedClientPromise = null;
 	_subscriptionsWorker = null;
 	_platformChangeObserverWorker = null;
+	_platformChangeUnsupportedWorker = null;
+	_platformChangeObservationStatus = 'unknown';
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -251,9 +253,18 @@ interface ActiveConversationSubscription {
 const _activeSubscriptions = new Map<string, ActiveConversationSubscription>();
 let _subscriptionsWorker: Remote<WorkerApi> | null = null;
 
+export type PlatformChangeObservationStatus = 'tauri' | 'unknown' | 'attached' | 'unsupported';
+
 /** Browser-mode event bus listeners registered via `listenForEvent`. */
 const _browserEventListeners = new Map<string, Set<(payload: unknown) => void>>();
 let _platformChangeObserverWorker: Remote<WorkerApi> | null = null;
+let _platformChangeUnsupportedWorker: Remote<WorkerApi> | null = null;
+let _platformChangeObservationStatus: PlatformChangeObservationStatus = 'unknown';
+
+export function getPlatformChangeObservationStatus(): PlatformChangeObservationStatus {
+	if (isTauri) return 'tauri';
+	return _platformChangeObservationStatus;
+}
 
 function dispatchBrowserEvent(event: string, payload: unknown): void {
 	const listeners = _browserEventListeners.get(event);
@@ -269,15 +280,47 @@ function dispatchBrowserEvent(event: string, payload: unknown): void {
 
 async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promise<void> {
 	const listeners = _browserEventListeners.get('mls://platform-change');
-	if (!listeners || listeners.size === 0 || _platformChangeObserverWorker === w) return;
-	if (typeof w.setPlatformChangeObserver !== 'function') return;
+	if (
+		!listeners ||
+		listeners.size === 0 ||
+		_platformChangeObserverWorker === w ||
+		_platformChangeUnsupportedWorker === w
+	) {
+		return;
+	}
+	if (typeof w.setPlatformChangeObserver !== 'function') {
+		_platformChangeObserverWorker = null;
+		_platformChangeUnsupportedWorker = w;
+		_platformChangeObservationStatus = 'unsupported';
+		console.warn(
+			'[catmos] Browser worker does not expose setPlatformChangeObserver; live mls://platform-change events are unavailable.'
+		);
+		return;
+	}
 	_platformChangeObserverWorker = w;
 	try {
-		await w.setPlatformChangeObserver(
+		const result = await w.setPlatformChangeObserver(
 			proxy((payload: unknown) => {
 				dispatchBrowserEvent('mls://platform-change', payload);
 			})
 		);
+		const supported =
+			result && typeof result === 'object' && 'supported' in result
+				? Boolean((result as { supported?: unknown }).supported)
+				: true;
+		if (!supported) {
+			if (_platformChangeObserverWorker === w) {
+				_platformChangeObserverWorker = null;
+			}
+			_platformChangeUnsupportedWorker = w;
+			_platformChangeObservationStatus = 'unsupported';
+			console.warn(
+				'[catmos] Pinned browser WASM package does not expose WasmMlsClient.setPlatformChangeObserver; live mls://platform-change events are unavailable.'
+			);
+			return;
+		}
+		_platformChangeUnsupportedWorker = null;
+		_platformChangeObservationStatus = 'attached';
 	} catch (err) {
 		if (_platformChangeObserverWorker === w) {
 			_platformChangeObserverWorker = null;
@@ -942,15 +985,17 @@ export async function listenForEvent<T>(
 		current.delete(wrapped);
 		if (current.size === 0) {
 			_browserEventListeners.delete(event);
-			if (
-				event === 'mls://platform-change' &&
-				_worker &&
-				_platformChangeObserverWorker === _worker
-			) {
-				const activeWorker = _worker;
-				_platformChangeObserverWorker = null;
-				if (typeof activeWorker.setPlatformChangeObserver === 'function') {
-					void activeWorker.setPlatformChangeObserver(null).catch(() => {});
+			if (event === 'mls://platform-change') {
+				if (_worker && _platformChangeObserverWorker === _worker) {
+					const activeWorker = _worker;
+					_platformChangeObserverWorker = null;
+					_platformChangeObservationStatus = 'unknown';
+					if (typeof activeWorker.setPlatformChangeObserver === 'function') {
+						void activeWorker.setPlatformChangeObserver(null).catch(() => {});
+					}
+				} else {
+					_platformChangeUnsupportedWorker = null;
+					_platformChangeObservationStatus = 'unknown';
 				}
 			}
 		}
@@ -3691,6 +3736,40 @@ function normalizeWitnessCrossCheckReport(raw: unknown): WitnessCrossCheckReport
 	};
 }
 
+async function crossCheckWitnessViaBrowserFetch(
+	subjectDid: string,
+	endpoint: string
+): Promise<WitnessCrossCheckReportView> {
+	try {
+		const url = `${endpoint.replace(/\/+$/, '')}/witness/v1/actor?did=${encodeURIComponent(subjectDid)}`;
+		const resp = await fetch(url, { headers: { Accept: 'application/json' } });
+		if (!resp.ok) {
+			return { ...UNAVAILABLE_WITNESS_REPORT };
+		}
+		const snapshot = (await resp.json()) as {
+			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
+			devices?: Array<{
+				rkey?: string;
+				deviceId?: string;
+				revoked?: boolean;
+				revokedAt?: string | null;
+			}>;
+		};
+		const recorded = (snapshot.anomalies ?? [])
+			.map((a) => String(a.kind ?? a.anomalyKind ?? '').trim())
+			.filter(Boolean);
+		return {
+			witness_available: true,
+			anomalies_detected: recorded.length > 0,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: recorded
+		};
+	} catch {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+}
+
 export async function crossCheckWitness(
 	did: string,
 	targetDid?: string
@@ -3707,12 +3786,15 @@ export async function crossCheckWitness(
 		const raw = await callWorker(
 			async (w) => {
 				if (typeof w.crossCheckWitness !== 'function') {
-					return { ...UNAVAILABLE_WITNESS_REPORT };
+					return null;
 				}
 				return w.crossCheckWitness(subjectDid, endpoint);
 			},
 			{ did }
 		);
+		if (raw === null || raw === undefined) {
+			return crossCheckWitnessViaBrowserFetch(subjectDid, endpoint);
+		}
 		return normalizeWitnessCrossCheckReport(raw);
 	} catch {
 		return { ...UNAVAILABLE_WITNESS_REPORT };

@@ -83,6 +83,11 @@ let activeQrInitiator: wasm.WasmQrRendezvousInitiator | null = null;
 let activeQrResponder: wasm.WasmQrRendezvousResponder | null = null;
 let platformChangeHandler: ((event: unknown) => void) | null = null;
 
+export interface PlatformChangeObserverResult {
+	supported: boolean;
+	attached: boolean;
+}
+
 interface WasmMlsClientSecurityExtensions {
 	setPlatformChangeObserver?: (callback: ((event: unknown) => void) | null) => void;
 	setWitnessEndpoint?: (endpoint: string | null) => void;
@@ -92,20 +97,38 @@ interface WasmMlsClientSecurityExtensions {
 	) => Promise<unknown>;
 }
 
-function attachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
-	if (!client) return;
+function hasWasmClientSecurityExport(
+	client: wasm.WasmMlsClient | null,
+	method: keyof WasmMlsClientSecurityExtensions
+): boolean {
+	if (client) {
+		return typeof (client as unknown as WasmMlsClientSecurityExtensions)[method] === 'function';
+	}
+	const proto = (wasm.WasmMlsClient as { prototype?: WasmMlsClientSecurityExtensions } | undefined)
+		?.prototype;
+	return typeof proto?.[method] === 'function';
+}
+
+function attachPlatformChangeObserver(
+	client: wasm.WasmMlsClient | null
+): PlatformChangeObserverResult {
+	if (!hasWasmClientSecurityExport(client, 'setPlatformChangeObserver')) {
+		return { supported: false, attached: false };
+	}
+	if (!client) {
+		return { supported: true, attached: false };
+	}
 	const ext = client as unknown as WasmMlsClientSecurityExtensions;
-	if (typeof ext.setPlatformChangeObserver !== 'function') return;
 	const handler = platformChangeHandler;
 	if (!handler) {
 		try {
-			ext.setPlatformChangeObserver(null);
+			ext.setPlatformChangeObserver?.(null);
 		} catch {
 			// Ignore observer detach errors on closed handles
 		}
-		return;
+		return { supported: true, attached: false };
 	}
-	ext.setPlatformChangeObserver((rawEvent: unknown) => {
+	ext.setPlatformChangeObserver?.((rawEvent: unknown) => {
 		let parsed: unknown = rawEvent;
 		if (typeof rawEvent === 'string') {
 			const trimmed = rawEvent.trim();
@@ -128,6 +151,7 @@ function attachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
 			}
 		});
 	});
+	return { supported: true, attached: true };
 }
 
 function detachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
@@ -1975,31 +1999,37 @@ const api = {
 		await wasmReady;
 		await requireUnified().repinPeer(peerDid, confirmedHead);
 	},
-	setPlatformChangeObserver: async (handler: ((event: unknown) => void) | null) => {
+	setPlatformChangeObserver: async (
+		handler: ((event: unknown) => void) | null
+	): Promise<PlatformChangeObserverResult> => {
 		await wasmReady;
+		if (!hasWasmClientSecurityExport(unifiedClient, 'setPlatformChangeObserver')) {
+			platformChangeHandler = null;
+			return { supported: false, attached: false };
+		}
 		platformChangeHandler = handler;
-		attachPlatformChangeObserver(unifiedClient);
+		return attachPlatformChangeObserver(unifiedClient);
 	},
-	setWitnessEndpoint: async (endpoint: string | null) => {
+	setWitnessEndpoint: async (endpoint: string | null): Promise<boolean> => {
 		await wasmReady;
 		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
-		if (typeof ext.setWitnessEndpoint === 'function') {
-			ext.setWitnessEndpoint(endpoint);
+		if (typeof ext.setWitnessEndpoint !== 'function') {
+			return false;
 		}
+		ext.setWitnessEndpoint(endpoint);
+		return true;
 	},
-	crossCheckWitness: async (targetDid?: string | null, endpointOverride?: string | null) => {
+	crossCheckWitness: async (
+		targetDid?: string | null,
+		endpointOverride?: string | null
+	): Promise<object | null> => {
 		await wasmReady;
 		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
 		if (typeof ext.crossCheckWitness !== 'function') {
-			return {
-				witness_available: false,
-				anomalies_detected: false,
-				missing_from_pds_devices: [],
-				divergent_device_keys: [],
-				recorded_anomalies: []
-			};
+			return null;
 		}
-		return plain(await ext.crossCheckWitness(targetDid ?? null, endpointOverride ?? null));
+		return plain(await ext.crossCheckWitness(targetDid ?? null, endpointOverride ?? null)) as
+			object | null;
 	},
 	signSiblingLeafApproval: async (
 		targetDeviceId: string,

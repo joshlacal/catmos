@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { get } from 'svelte/store';
 import type { Remote } from 'comlink';
@@ -14,6 +17,7 @@ import {
 	clearBrowserAuth,
 	crossCheckWitness,
 	getMessages,
+	getPlatformChangeObservationStatus,
 	listenForEvent,
 	logout,
 	persistBrowserAuth,
@@ -24,6 +28,8 @@ import {
 	accountDidHashHex,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
+
+const CATMOS_ROOT = path.resolve(import.meta.dirname, '..');
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -109,6 +115,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 				setPlatformChangeObserver: async (handler) => {
 					harness.observer = handler;
 					if (handler) harness.observerRegistrations += 1;
+					return { supported: true, attached: Boolean(handler) };
 				},
 				getMessages: (async () => []) as unknown as WorkerApi['getMessages']
 			};
@@ -143,6 +150,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(workers.length, 1);
 		assert.equal(workers[0]?.observerRegistrations, 1);
 		assert.ok(workers[0]?.observer, 'worker observer callback must be registered');
+		assert.equal(getPlatformChangeObservationStatus(), 'attached');
 
 		const emit = workers[0]!.observer!;
 		emit({
@@ -219,6 +227,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 				setPlatformChangeObserver: async (handler) => {
 					harness.observer = handler;
 					if (handler) harness.observerRegistrations += 1;
+					return { supported: true, attached: Boolean(handler) };
 				},
 				getMessages: (async () => {
 					if (trapNextCall) {
@@ -298,6 +307,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 				}),
 				setWitnessEndpoint: async (endpoint) => {
 					harness.witnessEndpoints.push(endpoint);
+					return true;
 				},
 				crossCheckWitness: async (targetDid, endpointOverride) => {
 					harness.witnessCalls.push({ targetDid, endpointOverride });
@@ -371,5 +381,299 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		const cleanReport = await crossCheckWitness(DID);
 		assert.equal(cleanReport.witness_available, true);
 		assert.equal(cleanReport.anomalies_detected, false);
+	});
+
+	it('exercises pinned catbird-mls-web 7550e4f7 (missing exports) and upgraded package (present exports) through real mls-worker.ts and wasm.ts', async (t) => {
+		// 1. Verify the pinned catbird-mls-web package declaration committed in this repo
+		//    matches 7550e4f7 and exposes none of the three newer WasmMlsClient methods.
+		const qualifiedInputs = JSON.parse(
+			fs.readFileSync(path.join(CATMOS_ROOT, 'scripts/qualified-inputs.json'), 'utf8')
+		) as { sources?: Record<string, string> };
+		assert.ok(
+			qualifiedInputs.sources?.['catbird-mls-web']?.startsWith('7550e4f7'),
+			`expected pinned catbird-mls-web 7550e4f7, got ${qualifiedInputs.sources?.['catbird-mls-web']}`
+		);
+
+		const pinnedDts = fs.readFileSync(
+			path.join(CATMOS_ROOT, 'src/lib/types/catbird-mls-web.d.ts'),
+			'utf8'
+		);
+		const classStart = pinnedDts.indexOf('export class WasmMlsClient {');
+		assert.notEqual(classStart, -1, 'pinned .d.ts must declare WasmMlsClient');
+		const classEnd = pinnedDts.indexOf('\n}', classStart);
+		const wasmMlsClientDts = pinnedDts.slice(classStart, classEnd);
+		assert.equal(
+			wasmMlsClientDts.includes('setPlatformChangeObserver'),
+			false,
+			'pinned 7550e4f7 WasmMlsClient must not declare setPlatformChangeObserver'
+		);
+		assert.equal(
+			wasmMlsClientDts.includes('setWitnessEndpoint'),
+			false,
+			'pinned 7550e4f7 WasmMlsClient must not declare setWitnessEndpoint'
+		);
+		assert.equal(
+			wasmMlsClientDts.includes('crossCheckWitness'),
+			false,
+			'pinned 7550e4f7 WasmMlsClient must not declare crossCheckWitness'
+		);
+
+		// Helper to load a fresh instance of the real src/lib/mls-worker.ts against either
+		// the pinned 7550e4f7 WasmMlsClient surface or an upgraded WasmMlsClient surface.
+		async function loadRealWorker(mode: 'pinned' | 'upgraded') {
+			let workerApi!: WorkerApi;
+			let registeredObserver: ((event: unknown) => void) | null = null;
+			const wasmWitnessEndpoints: Array<string | null> = [];
+			const wasmWitnessCalls: Array<{
+				targetDid: string | null;
+				endpointOverride: string | null;
+			}> = [];
+			const didHash = await accountDidHashHex(DID);
+
+			class PinnedWasmMlsClient {
+				accountDid() {
+					return DID;
+				}
+				accountDidHash() {
+					return didHash;
+				}
+				setAuthToken() {}
+				currentDeviceId() {
+					return 'pinned-dev-0';
+				}
+				async listRegisteredDevices() {
+					return [];
+				}
+				listMessages() {
+					return [];
+				}
+				close() {}
+				static async openAsync() {
+					return new PinnedWasmMlsClient();
+				}
+			}
+
+			class UpgradedWasmMlsClient extends PinnedWasmMlsClient {
+				setPlatformChangeObserver(cb: ((event: unknown) => void) | null) {
+					registeredObserver = cb;
+				}
+				setWitnessEndpoint(endpoint: string | null) {
+					wasmWitnessEndpoints.push(endpoint);
+				}
+				async crossCheckWitness(targetDid: string | null, endpointOverride: string | null) {
+					wasmWitnessCalls.push({ targetDid, endpointOverride });
+					return {
+						witness_available: true,
+						anomalies_detected: true,
+						missing_from_pds_devices: ['worker-missing-dev'],
+						divergent_device_keys: ['worker-divergent-dev'],
+						recorded_anomalies: ['WorkerDetectedEquivocation']
+					};
+				}
+				static override async openAsync() {
+					return new UpgradedWasmMlsClient();
+				}
+			}
+
+			const bindingsKey = `__catmosPinnedPkgTest_${mode}_${Date.now()}`;
+			Object.assign(globalThis, {
+				[bindingsKey]: {
+					capture: (api: WorkerApi) => {
+						workerApi = api;
+					},
+					WasmMlsClient: mode === 'pinned' ? PinnedWasmMlsClient : UpgradedWasmMlsClient
+				}
+			});
+
+			const modules: Record<string, string> = {
+				comlink: `export const expose = globalThis[${JSON.stringify(bindingsKey)}].capture;`,
+				'catbird-mls-web': `
+					export default async function init() {}
+					export class WasmAuthClient {
+						async logout() {}
+					}
+					export const WasmMlsClient = globalThis[${JSON.stringify(bindingsKey)}].WasmMlsClient;
+				`
+			};
+
+			const hooks = registerHooks({
+				resolve(specifier, context, nextResolve) {
+					const source = modules[specifier];
+					return source
+						? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+						: nextResolve(specifier, context);
+				}
+			});
+
+			try {
+				await import(`../src/lib/mls-worker.ts?pkgMode=${mode}&t=${Date.now()}`);
+			} finally {
+				hooks.deregister();
+				Reflect.deleteProperty(globalThis, bindingsKey);
+			}
+
+			return {
+				workerApi,
+				getRegisteredObserver: () => registeredObserver,
+				wasmWitnessEndpoints,
+				wasmWitnessCalls
+			};
+		}
+
+		// 2. Outcome A — Pinned 7550e4f7 package:
+		//    - event observation is explicitly reported unsupported
+		//    - browser fetch() witness cross-check path is preserved
+		const origFetch = globalThis.fetch;
+		const origWarn = console.warn;
+		t.after(() => {
+			globalThis.fetch = origFetch;
+			console.warn = origWarn;
+		});
+
+		const warnings: string[] = [];
+		console.warn = (...args: unknown[]) => {
+			warnings.push(args.map(String).join(' '));
+		};
+
+		const pinned = await loadRealWorker('pinned');
+		__setWorkerFactoryForTests(() => ({
+			worker: pinned.workerApi as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+
+		const unlistenPinned = await listenForEvent<PlatformSecurityEventPayload>(
+			'mls://platform-change',
+			() => {}
+		);
+		await getMessages(CONVO_ID);
+
+		assert.equal(
+			getPlatformChangeObservationStatus(),
+			'unsupported',
+			'pinned 7550e4f7 package must explicitly report unsupported platform-change observation'
+		);
+		assert.ok(
+			warnings.some((msg) => msg.includes('setPlatformChangeObserver')),
+			'unsupported platform-change observation must emit an explicit warning'
+		);
+
+		const directObserverResult = await pinned.workerApi.setPlatformChangeObserver(() => {});
+		assert.deepEqual(directObserverResult, { supported: false, attached: false });
+
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		assert.equal(
+			await pinned.workerApi.crossCheckWitness(DID, 'https://witness.example.test'),
+			null,
+			'worker crossCheckWitness must return null when pinned WASM package lacks the export'
+		);
+
+		const fetchedUrls: string[] = [];
+		let fetchMode: 'anomaly' | 'clean' | 'error' = 'anomaly';
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			fetchedUrls.push(String(input));
+			if (fetchMode === 'error') {
+				return new Response('unavailable', { status: 503 });
+			}
+			const body =
+				fetchMode === 'anomaly'
+					? { anomalies: [{ kind: 'ChatDeviceSplitViewEquivocation' }] }
+					: { anomalies: [] };
+			return new Response(JSON.stringify(body), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}) as typeof fetch;
+
+		const fetchedAnomaly = await crossCheckWitness(DID);
+		assert.deepEqual(fetchedAnomaly, {
+			witness_available: true,
+			anomalies_detected: true,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: ['ChatDeviceSplitViewEquivocation']
+		});
+		assert.equal(fetchedUrls.length, 1);
+		assert.equal(
+			fetchedUrls[0],
+			`https://witness.example.test/witness/v1/actor?did=${encodeURIComponent(DID)}`
+		);
+
+		await securityAlerts.refreshDevicesAndWitness(DID);
+		assert.deepEqual(get(securityAlerts).witnessReport?.recorded_anomalies, [
+			'ChatDeviceSplitViewEquivocation'
+		]);
+
+		fetchMode = 'clean';
+		const fetchedClean = await crossCheckWitness(DID);
+		assert.equal(fetchedClean.witness_available, true);
+		assert.equal(fetchedClean.anomalies_detected, false);
+
+		fetchMode = 'error';
+		const fetchedError = await crossCheckWitness(DID);
+		assert.equal(fetchedError.witness_available, false);
+		assert.equal(fetchedError.anomalies_detected, false);
+
+		unlistenPinned();
+		await logout().catch(() => {});
+
+		// 3. Outcome B — Upgraded package exposing all 3 WasmMlsClient methods:
+		//    - event observation attaches and delivers events into securityAlerts
+		//    - witness cross-check delegates to WASM without calling browser fetch()
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.example.test',
+			pds: 'https://pds.example.test',
+			grantedScopes: SCOPES
+		});
+		setMlsOptedInForDid(DID, true);
+		securityAlerts.reset();
+
+		const upgraded = await loadRealWorker('upgraded');
+		__setWorkerFactoryForTests(() => ({
+			worker: upgraded.workerApi as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+
+		let browserFetchCalls = 0;
+		globalThis.fetch = (async () => {
+			browserFetchCalls += 1;
+			throw new Error('browser fetch should not be called when worker crossCheckWitness exists');
+		}) as typeof fetch;
+
+		const receivedUpgraded: PlatformSecurityEventPayload[] = [];
+		const unlistenUpgraded = await listenForEvent<PlatformSecurityEventPayload>(
+			'mls://platform-change',
+			(event) => {
+				receivedUpgraded.push(event);
+				securityAlerts.applyPlatformChangeEvent(event);
+			}
+		);
+		await getMessages(CONVO_ID);
+
+		assert.equal(getPlatformChangeObservationStatus(), 'attached');
+		const observer = upgraded.getRegisteredObserver();
+		assert.ok(observer, 'upgraded WasmMlsClient must receive the platform-change observer');
+		observer!({ PeerIdentityKeyChanged: { peer_did: PEER_DID } });
+		// mls-worker dispatches observer events asynchronously via queueMicrotask.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(receivedUpgraded.length, 1);
+		assert.equal(get(securityAlerts).peerKeyChangedDids.has(PEER_DID), true);
+
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		assert.deepEqual(upgraded.wasmWitnessEndpoints, ['https://witness.example.test']);
+
+		const workerReport = await crossCheckWitness(DID);
+		assert.deepEqual(workerReport, {
+			witness_available: true,
+			anomalies_detected: true,
+			missing_from_pds_devices: ['worker-missing-dev'],
+			divergent_device_keys: ['worker-divergent-dev'],
+			recorded_anomalies: ['WorkerDetectedEquivocation']
+		});
+		assert.equal(browserFetchCalls, 0, 'upgraded worker export must bypass browser fetch fallback');
+		assert.deepEqual(upgraded.wasmWitnessCalls, [
+			{ targetDid: DID, endpointOverride: 'https://witness.example.test' }
+		]);
+
+		unlistenUpgraded();
 	});
 });

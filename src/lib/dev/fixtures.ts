@@ -1132,8 +1132,8 @@ export function createDemoWorkerFactory(
 			hold_remaining_ms: 0
 		}),
 		repinPeer: async () => {},
-		setPlatformChangeObserver: async () => {},
-		setWitnessEndpoint: async () => {},
+		setPlatformChangeObserver: async () => ({ supported: false, attached: false }),
+		setWitnessEndpoint: async () => false,
 		crossCheckWitness: async () => ({
 			witness_available: false,
 			anomalies_detected: false,
