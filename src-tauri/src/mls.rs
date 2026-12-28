@@ -2966,8 +2966,7 @@ impl TauriMlsManager {
                 .get("public")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .ok_or_else(|| "enrolled signer missing public key bytes".to_string())?;
-            let key_id =
-                catbird_mls::orchestrator::canonical_transport::derive_key_id(&public_key_bytes);
+            let key_id = catbird_mls::canonical_transport::derive_key_id(&public_key_bytes);
 
             let prior_raw_str = coords_json.ok_or_else(|| {
                 "conversation coordinates are not synced yet; try again after sync".to_string()
@@ -3014,7 +3013,7 @@ impl TauriMlsManager {
                 &normalized_self,
                 &device_id,
                 Some(auth_gen),
-                catbird_mls::orchestrator::canonical_transport::CanonicalOperation::SubmitTransition,
+                catbird_mls::canonical_transport::CanonicalOperation::SubmitTransition,
                 &policy_body,
                 &signer,
             )
@@ -4691,7 +4690,7 @@ mod attachment_locator_tests {
             "admin",
         )
         .expect_err("direct conversation must reject role transition");
-        assert!(direct_err.contains("direct conversations"));
+        assert!(direct_err.contains("DirectParticipantMutationForbidden"));
 
         // Non-admin caller cannot promote.
         let non_admin_err = super::validate_desktop_role_transition_request(
@@ -4702,7 +4701,7 @@ mod attachment_locator_tests {
             "member",
         )
         .expect_err("non-admin caller must be rejected");
-        assert!(non_admin_err.contains("NotAdmin"));
+        assert!(non_admin_err.contains("Forbidden"));
 
         // Pending target cannot be promoted.
         let pending_err = super::validate_desktop_role_transition_request(

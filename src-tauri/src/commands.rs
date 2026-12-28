@@ -1429,6 +1429,7 @@ pub async fn get_messages(
     Ok(messages)
 }
 
+#[cfg(test)]
 fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> {
     members
         .into_iter()
