@@ -26,8 +26,8 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		assert.ok(dts.includes('export class WasmMlsClient'));
 		assert.ok(dts.includes('export class WasmAuthClient'));
 		assert.ok(dts.includes('export function initSync('));
-		assert.ok(dts.includes('export function verifyGoldenManifest('));
-		assert.ok(dts.includes('export function verifyGoldenTranscriptJson('));
+		assert.equal(dts.includes('verifyGoldenManifest'), false);
+		assert.equal(dts.includes('verifyGoldenTranscriptJson'), false);
 		assert.ok(dts.includes('export default function __wbg_init'));
 
 		const pkg = JSON.parse(fs.readFileSync(path.join(CATMOS_ROOT, 'package.json'), 'utf8')) as {

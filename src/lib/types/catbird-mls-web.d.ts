@@ -83,6 +83,14 @@ export class WasmMlsClient {
      */
     createInviteLink(input_js: any): Promise<any>;
     createRecoveryCodeLive(): Promise<string>;
+    /**
+     * Cross-check verified PDS `authorized_device_keys:{did}` from OPFS SQLite against the
+     * configured firehose witness snapshot (`P0 S4` / `Y-6`).
+     *
+     * Fails safely with `witness_available: false` whenever the witness endpoint is unset,
+     * invalid, unreachable, returns a non-OK HTTP status, or returns malformed JSON.
+     */
+    crossCheckWitness(target_did?: string | null, endpoint_override?: string | null): Promise<any>;
     declineDirectRequest(request_id: string): Promise<void>;
     /**
      * Fail-closed `D-3` account deletion: purges `OwnerMailbox`, `mailboxKeys` PDS records,
@@ -189,6 +197,11 @@ export class WasmMlsClient {
     redeemInviteLink(raw_url_or_fragment: string): Promise<any>;
     registerPasskeyPrfLive(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[], rp_id?: string | null): Promise<any>;
     /**
+     * Pause the OPFS SAH pool and release the origin-wide Web Lock after all
+     * `WasmMlsClient` handles in this Worker have been closed.
+     */
+    static releaseOpfsLock(): void;
+    /**
      * Enforce `D3` (`M-F01`) admin-only member removal derived strictly from the stored verified
      * roster (`acf_5ce94929`; `_is_admin` is retained at the WASM boundary for ABI compatibility
      * and ignored so JS callers cannot spoof admin privileges).
@@ -207,6 +220,8 @@ export class WasmMlsClient {
      */
     resolveJoinRequest(conversation_id: string, join_request_id: string, approve: boolean): Promise<any>;
     respondOtcPairing(session_id_hex: string, six_digit_code?: string | null): Promise<void>;
+    restoreArchivedConversations(): Promise<any>;
+    restoreConversationFromOwnerMailbox(conversation_id: string): Promise<number>;
     restoreWithPasskeyPrf(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[]): Promise<any>;
     restoreWithRecoveryCodeLive(code: string): Promise<any>;
     retireCurrentDevice(): Promise<void>;
@@ -216,21 +231,34 @@ export class WasmMlsClient {
      */
     revokeInviteLink(conversation_id: string, invite_link_id: string): Promise<void>;
     revokeLabyrinthDevice(target_device_id: string): Promise<any>;
-    sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null): Promise<any>;
+    sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null, reply_js?: any | null): Promise<any>;
     sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
+    sendReaction(conversation_id: string, message_id: string, target_message_id: string, emoji: string, action: string): Promise<any>;
+    sendTyping(conversation_id: string, is_typing: boolean): Promise<void>;
     /**
      * Inject or refresh the legacy bearer session token for live XRPC dispatches.
      */
     setAuthToken(token?: string | null): void;
     /**
      * Publish an MLS-authenticated policy change. The control message itself never enters
-     * history backup, while its sequenced setting applies to later messages.
+     * history backup, while its sequenced setting applies to later messages. Any active
+     * member (including either peer in a direct conversation) may tighten backup to off;
+     * loosening backup to on requires a verified active admin in the stored roster.
      */
     setHistoryBackupEnabled(conversation_id: string, enabled: boolean): Promise<any>;
     /**
      * Attach Petrel's direct DPoP-bound OAuth session for PDS XRPC and service auth.
      */
     setPetrelAuth(auth?: WasmAuthClient | null): void;
+    /**
+     * Register or clear the JS observer callback receiving desktop-compatible
+     * `PlatformChangeEvent` JSON payloads (`P0 S4`).
+     */
+    setPlatformChangeObserver(callback?: Function | null): void;
+    /**
+     * Persist or clear the read-only firehose witness base URL in OPFS `account_meta` (`P0 S4`).
+     */
+    setWitnessEndpoint(endpoint?: string | null): void;
     signSiblingLeafApproval(target_device_id: string, target_signature_public_key: Uint8Array | number[], target_auth_generation: bigint): string;
     startOtcPairingWithGeneratedCode(): Promise<any>;
     startOtcPairing(six_digit_code: string): Promise<any>;
@@ -300,23 +328,25 @@ export function catbird_mls_ciphersuite_name(): string;
 
 export function catbird_mls_clear_auth(): void;
 
-export function catbird_mls_clear_signer_bridge(): void;
+/**
+ * Configure the MLS delivery service base URL and optional `atproto-proxy` DID
+ * used by standalone public helpers such as `catbird_mls_check_opt_in_status`.
+ */
+export function catbird_mls_configure_public_api(base_url: string, proxy_did?: string | null): void;
 
 export function catbird_mls_get_profiles(dids: Array<any>): Promise<any>;
 
-export function catbird_mls_has_signer_bridge(): boolean;
-
 export function catbird_mls_ping(): string;
 
-export function catbird_mls_prepare_signed_request(operation: string, request_json: string): Promise<any>;
-
-export function catbird_mls_prepare_unsigned_request(operation: string, request_json: string): any;
+/**
+ * Pause the OPFS SAH pool and release the origin-wide Web Lock after closing
+ * all databases in this Worker (for clean multi-tab hand-off before termination).
+ */
+export function catbird_mls_release_opfs_lock(): void;
 
 export function catbird_mls_search_users(query: string): Promise<any>;
 
 export function catbird_mls_set_auth(_did: string, token: string): void;
-
-export function catbird_mls_set_signer_bridge(callback: Function, key: any, actor_did: string, device_id: string, dpop_jkt: string, public_key: Uint8Array, auth_generation?: bigint | null): void;
 
 export function init(): void;
 
@@ -329,18 +359,6 @@ export function init(): void;
 export function parseInviteLinkUrl(raw_url_or_fragment: string): any;
 
 export function parseQrRendezvousPayload(qr_json: string): any;
-
-/**
- * Verify `MANIFEST.sha256` and raw SHA-256 digests of all 50 `T7-GOLDEN-50` transcripts inside WASM (`C5`).
- */
-export function verifyGoldenManifest(manifest_raw: string, entries_js: any): any;
-
-/**
- * Cryptographically verify a `T7-GOLDEN-50` transcript JSON inside compiled WASM (`C5`),
- * including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x0010`
- * artifact decoding, and unified `WasmAccountDb<SqliteConn>` SQLite round-trip projection.
- */
-export function verifyGoldenTranscriptJson(raw_json: string): any;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -357,15 +375,12 @@ export interface InitOutput {
     readonly catbird_mls_check_opt_in_status: (a: any) => any;
     readonly catbird_mls_ciphersuite_name: () => [number, number];
     readonly catbird_mls_clear_auth: () => [number, number];
-    readonly catbird_mls_clear_signer_bridge: () => void;
+    readonly catbird_mls_configure_public_api: (a: number, b: number, c: number, d: number) => [number, number];
     readonly catbird_mls_get_profiles: (a: any) => any;
-    readonly catbird_mls_has_signer_bridge: () => number;
     readonly catbird_mls_ping: () => [number, number];
-    readonly catbird_mls_prepare_signed_request: (a: number, b: number, c: number, d: number) => any;
-    readonly catbird_mls_prepare_unsigned_request: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly catbird_mls_release_opfs_lock: () => [number, number];
     readonly catbird_mls_search_users: (a: number, b: number) => any;
     readonly catbird_mls_set_auth: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly catbird_mls_set_signer_bridge: (a: any, b: any, c: number, d: number, e: number, f: number, g: number, h: number, i: any, j: number, k: bigint) => [number, number];
     readonly init: () => void;
     readonly intounderlyingbytesource_autoAllocateChunkSize: (a: number) => number;
     readonly intounderlyingbytesource_cancel: (a: number) => void;
@@ -379,8 +394,6 @@ export interface InitOutput {
     readonly intounderlyingsource_pull: (a: number, b: any) => any;
     readonly parseInviteLinkUrl: (a: number, b: number) => [number, number, number];
     readonly parseQrRendezvousPayload: (a: number, b: number) => [number, number, number];
-    readonly verifyGoldenManifest: (a: number, b: number, c: any) => [number, number, number];
-    readonly verifyGoldenTranscriptJson: (a: number, b: number) => [number, number, number];
     readonly wasmauthclient_checkOptInStatus: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => any;
     readonly wasmauthclient_completeLogin: (a: number, b: number, c: number) => any;
     readonly wasmauthclient_logout: (a: number, b: number, c: number) => any;
@@ -408,6 +421,7 @@ export interface InitOutput {
     readonly wasmmlsclient_createGroup: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number, j: number) => any;
     readonly wasmmlsclient_createInviteLink: (a: number, b: any) => any;
     readonly wasmmlsclient_createRecoveryCodeLive: (a: number) => any;
+    readonly wasmmlsclient_crossCheckWitness: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_declineDirectRequest: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_deleteAccountData: (a: number) => any;
     readonly wasmmlsclient_deviceId: (a: number) => [number, number];
@@ -451,23 +465,30 @@ export interface InitOutput {
     readonly wasmmlsclient_purgeLegacyCredentialDatabases: (a: number, b: number) => any;
     readonly wasmmlsclient_redeemInviteLink: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_registerPasskeyPrfLive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_releaseOpfsLock: () => [number, number];
     readonly wasmmlsclient_removeGroupMember: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmlsclient_repinPeer: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_replenishKeyPackages: (a: number, b: number) => any;
     readonly wasmmlsclient_resetLocalDatabase: (a: number, b: number) => any;
     readonly wasmmlsclient_resolveJoinRequest: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmlsclient_respondOtcPairing: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_restoreArchivedConversations: (a: number) => any;
+    readonly wasmmlsclient_restoreConversationFromOwnerMailbox: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_restoreWithPasskeyPrf: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_restoreWithRecoveryCodeLive: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_retireCurrentDevice: (a: number) => any;
     readonly wasmmlsclient_revokeDevice: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_revokeInviteLink: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_revokeLabyrinthDevice: (a: number, b: number, c: number) => any;
-    readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number) => any;
+    readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number, r: number) => any;
     readonly wasmmlsclient_sendMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_sendReaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
+    readonly wasmmlsclient_sendTyping: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmlsclient_setAuthToken: (a: number, b: number, c: number) => void;
     readonly wasmmlsclient_setHistoryBackupEnabled: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmlsclient_setPetrelAuth: (a: number, b: number) => void;
+    readonly wasmmlsclient_setPlatformChangeObserver: (a: number, b: number) => void;
+    readonly wasmmlsclient_setWitnessEndpoint: (a: number, b: number, c: number) => [number, number];
     readonly wasmmlsclient_signSiblingLeafApproval: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number, number, number];
     readonly wasmmlsclient_startOtcPairing: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_startOtcPairingWithGeneratedCode: (a: number) => any;
@@ -507,13 +528,13 @@ export interface InitOutput {
     readonly rust_sqlite_wasm_realloc: (a: number, b: number) => number;
     readonly sqlite3_os_end: () => number;
     readonly sqlite3_os_init: () => number;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___js_sys_7c170043dd4c7dbe___Function_fn_wasm_bindgen_691fb8ee86bbf9b7___JsValue_____wasm_bindgen_691fb8ee86bbf9b7___sys__Undefined___js_sys_7c170043dd4c7dbe___Function_fn_wasm_bindgen_691fb8ee86bbf9b7___JsValue_____wasm_bindgen_691fb8ee86bbf9b7___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_691fb8ee86bbf9b7___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue__wasm_bindgen_691fb8ee86bbf9b7___JsValue__true_: (a: number, b: number, c: any) => any;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___web_sys_46b0514c909de427___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke_______true_: (a: number, b: number) => void;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___js_sys_ad01a51e496907ed___Function_fn_wasm_bindgen_8b0bf9fb9f55df72___JsValue_____wasm_bindgen_8b0bf9fb9f55df72___sys__Undefined___js_sys_ad01a51e496907ed___Function_fn_wasm_bindgen_8b0bf9fb9f55df72___JsValue_____wasm_bindgen_8b0bf9fb9f55df72___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_8b0bf9fb9f55df72___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue__wasm_bindgen_8b0bf9fb9f55df72___JsValue__true_: (a: number, b: number, c: any) => any;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___wasm_bindgen_8b0bf9fb9f55df72___JsValue______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke___web_sys_5c90e061c721a8d2___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke_______true_: (a: number, b: number) => void;
+    readonly wasm_bindgen_8b0bf9fb9f55df72___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

@@ -2,30 +2,58 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { wasmPkgEntry } from '../scripts/wasm-package.ts';
 import { describe, it } from 'node:test';
 
-let initSync: typeof import('catbird-mls-web').initSync;
-let verifyGoldenManifest: typeof import('catbird-mls-web').verifyGoldenManifest;
-let verifyGoldenTranscriptJson: typeof import('catbird-mls-web').verifyGoldenTranscriptJson;
+interface GoldenConformanceWasmModule {
+	initSync: typeof import('catbird-mls-web').initSync;
+	verifyGoldenManifest: (
+		manifestRaw: string,
+		entries: Array<{ filename: string; bytes: number[] }>
+	) => unknown;
+	verifyGoldenTranscriptJson: (rawJson: string) => unknown;
+}
+
+let initSync: GoldenConformanceWasmModule['initSync'];
+let verifyGoldenManifest: GoldenConformanceWasmModule['verifyGoldenManifest'];
+let verifyGoldenTranscriptJson: GoldenConformanceWasmModule['verifyGoldenTranscriptJson'];
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WASM_BINARY_PATH = path.join(path.dirname(wasmPkgEntry), 'catbird_mls_web_bg.wasm');
+const CONFORMANCE_PKG_DIR = process.env.T7_GOLDEN_WASM_PKG_DIR
+	? path.resolve(process.env.T7_GOLDEN_WASM_PKG_DIR)
+	: path.resolve(__dirname, '../../catbird-mls-web/pkg-conformance');
+const CONFORMANCE_JS_PATH = path.join(CONFORMANCE_PKG_DIR, 'catbird_mls_web.js');
+const WASM_BINARY_PATH = path.join(CONFORMANCE_PKG_DIR, 'catbird_mls_web_bg.wasm');
 const GOLDEN_DIR = process.env.T7_GOLDEN_CORPUS_DIR
 	? path.resolve(process.env.T7_GOLDEN_CORPUS_DIR)
 	: path.resolve(__dirname, '../../catbird-sim/fixtures/golden_50');
 
 const GOLDEN_MANIFEST = path.join(GOLDEN_DIR, 'MANIFEST.sha256');
-// The corpus lives in the sibling catbird-sim checkout; skip loudly instead of failing when it is absent.
-const GOLDEN_SKIP = fs.existsSync(GOLDEN_MANIFEST)
-	? false
-	: `golden_50 fixtures not found at ${GOLDEN_DIR} (check out catbird-sim beside catmos or set T7_GOLDEN_CORPUS_DIR)`;
+const HAS_CONFORMANCE_PKG = fs.existsSync(CONFORMANCE_JS_PATH) && fs.existsSync(WASM_BINARY_PATH);
+// The corpus lives in the sibling catbird-sim checkout and the verifiers live in the opt-in
+// golden-conformance WASM package; skip loudly with remediation steps when either is absent.
+const GOLDEN_SKIP = !fs.existsSync(GOLDEN_MANIFEST)
+	? `golden_50 fixtures not found at ${GOLDEN_DIR} (check out catbird-sim beside catmos or set T7_GOLDEN_CORPUS_DIR)`
+	: !HAS_CONFORMANCE_PKG
+		? `golden-conformance WASM package not found at ${CONFORMANCE_PKG_DIR} (build with \`(cd ../catbird-mls-web && ./build.sh --conformance)\` or set T7_GOLDEN_WASM_PKG_DIR)`
+		: false;
 if (GOLDEN_SKIP) console.warn(`[golden-50] skipping: ${GOLDEN_SKIP}`);
 
 let wasmInitialized = false;
 async function ensureRealWasmLoaded(): Promise<void> {
 	if (!wasmInitialized) {
-		const mod: typeof import('catbird-mls-web') = await import(pathToFileURL(wasmPkgEntry).href);
+		const mod = (await import(
+			pathToFileURL(CONFORMANCE_JS_PATH).href
+		)) as Partial<GoldenConformanceWasmModule>;
+		if (
+			typeof mod.initSync !== 'function' ||
+			typeof mod.verifyGoldenManifest !== 'function' ||
+			typeof mod.verifyGoldenTranscriptJson !== 'function'
+		) {
+			throw new Error(
+				`WASM package at ${CONFORMANCE_PKG_DIR} does not export golden-conformance verifiers ` +
+					'(rebuild with `(cd ../catbird-mls-web && ./build.sh --conformance)`)'
+			);
+		}
 		initSync = mod.initSync;
 		verifyGoldenManifest = mod.verifyGoldenManifest;
 		verifyGoldenTranscriptJson = mod.verifyGoldenTranscriptJson;
