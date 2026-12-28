@@ -1430,6 +1430,11 @@ impl TauriMlsManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn cached_client_count(&self) -> usize {
+        self.clients.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_with_live_transport_for_testing(
         data_dir: PathBuf,
         transport: Arc<dyn PlatformTransport>,

@@ -528,11 +528,25 @@ pub struct AuthResponse {
     pub granted_scopes: Vec<String>,
 }
 
-fn clear_saved_session_credentials() {
-    for key in ["session_id", "user_did", "chat_dpop_jkt"] {
-        if let Ok(entry) = crate::native_keyring::entry("catmos", key) {
+const SAVED_SESSION_CREDENTIAL_KEYS: [&str; 3] = ["session_id", "user_did", "chat_dpop_jkt"];
+
+trait SessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str);
+}
+
+struct NativeSessionCredentialStore;
+
+impl SessionCredentialStore for NativeSessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str) {
+        if let Ok(entry) = crate::native_keyring::entry(service, key) {
             let _ = entry.delete_credential();
         }
+    }
+}
+
+fn clear_saved_session_credentials_in(store: &dyn SessionCredentialStore) {
+    for key in SAVED_SESSION_CREDENTIAL_KEYS {
+        store.delete_credential("catmos", key);
     }
 }
 
@@ -1018,11 +1032,19 @@ async fn activate_session(
     }
 }
 
-fn sign_out_locally(state: &AppState) {
+fn clear_in_memory_session_state(state: &AppState) {
     state.mls_manager.set_account_did(None);
     state.mls_manager.set_account_auth(None);
     state.clear_session_auth();
-    clear_saved_session_credentials();
+}
+
+fn sign_out_locally_with_store(state: &AppState, credential_store: &dyn SessionCredentialStore) {
+    clear_in_memory_session_state(state);
+    clear_saved_session_credentials_in(credential_store);
+}
+
+fn sign_out_locally(state: &AppState) {
+    sign_out_locally_with_store(state, &NativeSessionCredentialStore);
 }
 
 #[tauri::command]
@@ -4085,14 +4107,61 @@ mod login_flow_tests {
 
 #[cfg(test)]
 mod session_did_binding_tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use super::{require_optional_session_did, require_session_did, sign_out_locally};
+    use super::{
+        require_optional_session_did, require_session_did, sign_out_locally_with_store,
+        SessionCredentialStore,
+    };
     use crate::mls::TauriMlsManager;
     use crate::AppState;
 
+    struct DisposableSessionCredentialStore {
+        entries: RefCell<HashMap<(String, String), String>>,
+        deleted: RefCell<Vec<(String, String)>>,
+    }
+
+    impl DisposableSessionCredentialStore {
+        fn with_entries(entries: &[(&str, &str, &str)]) -> Self {
+            let map = entries
+                .iter()
+                .map(|(service, key, value)| {
+                    (
+                        ((*service).to_string(), (*key).to_string()),
+                        (*value).to_string(),
+                    )
+                })
+                .collect();
+            Self {
+                entries: RefCell::new(map),
+                deleted: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn contains(&self, service: &str, key: &str) -> bool {
+            self.entries
+                .borrow()
+                .contains_key(&(service.to_string(), key.to_string()))
+        }
+
+        fn deleted_keys(&self) -> Vec<(String, String)> {
+            self.deleted.borrow().clone()
+        }
+    }
+
+    impl SessionCredentialStore for DisposableSessionCredentialStore {
+        fn delete_credential(&self, service: &str, key: &str) {
+            let entry_key = (service.to_string(), key.to_string());
+            self.entries.borrow_mut().remove(&entry_key);
+            self.deleted.borrow_mut().push(entry_key);
+        }
+    }
+
     #[test]
     fn require_session_did_rejects_unauthenticated_and_mismatched_dids_without_keyring_fallback() {
+        let native_calls_before = crate::native_keyring::call_count();
         let tmp = tempfile::tempdir().expect("tempdir");
         let mgr = Arc::new(
             TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
@@ -4149,10 +4218,16 @@ mod session_did_binding_tests {
             opt_mismatch.contains("Unauthorized"),
             "unexpected: {opt_mismatch}"
         );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "session DID checks must not touch the native credential store"
+        );
     }
 
     #[test]
     fn sign_out_locally_clears_session_did_and_cached_mls_clients() {
+        let native_calls_before = crate::native_keyring::call_count();
         let tmp = tempfile::tempdir().expect("tempdir");
         let mgr = Arc::new(
             TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
@@ -4160,15 +4235,23 @@ mod session_did_binding_tests {
         );
         let state = AppState::new_for_testing(tmp.path().to_path_buf(), Arc::clone(&mgr));
         let alice = "did:plc:catmossignoutalice000001";
+        let store = DisposableSessionCredentialStore::with_entries(&[
+            ("catmos", "session_id", "sess-1"),
+            ("catmos", "user_did", alice),
+            ("catmos", "chat_dpop_jkt", "jkt-1"),
+            ("catmos", "unrelated_key", "keep-me"),
+        ]);
 
         state.set_session_did(alice.to_string());
         mgr.set_account_did(Some(alice.to_string()));
         mgr.open_or_get_client(alice)
             .expect("open active session client");
+        assert_eq!(mgr.cached_client_count(), 1);
 
-        sign_out_locally(&state);
+        sign_out_locally_with_store(&state, &store);
 
         assert_eq!(state.current_did(), None);
+        assert_eq!(mgr.cached_client_count(), 0);
         assert_eq!(
             require_session_did(&state, alice).unwrap_err(),
             "Not authenticated"
@@ -4178,5 +4261,22 @@ mod session_did_binding_tests {
             .err()
             .expect("signed-out manager must reject open_or_get_client");
         assert!(err.contains("Not authenticated"), "unexpected: {err}");
+        assert!(!store.contains("catmos", "session_id"));
+        assert!(!store.contains("catmos", "user_did"));
+        assert!(!store.contains("catmos", "chat_dpop_jkt"));
+        assert!(store.contains("catmos", "unrelated_key"));
+        assert_eq!(
+            store.deleted_keys(),
+            vec![
+                ("catmos".to_string(), "session_id".to_string()),
+                ("catmos".to_string(), "user_did".to_string()),
+                ("catmos".to_string(), "chat_dpop_jkt".to_string()),
+            ]
+        );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "unit test must not touch the native credential store"
+        );
     }
 }
