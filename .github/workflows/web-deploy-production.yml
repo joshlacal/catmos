@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       wasm_manifest:
-        description: 'Optional repo-relative path under scripts/ to a separately qualified target WASM manifest (leave empty to enforce scripts/qualified-inputs.json)'
+        description: 'Optional repo-relative path under scripts/ to a separately qualified ubuntu-24.04-x86_64 WASM manifest (leave empty to enforce scripts/qualified-inputs.json)'
         required: false
         default: ''
         type: string
@@ -35,6 +35,7 @@ env:
   PKL_VERSION: '0.33.2'
   PKL_LINUX_AMD64_SHA256: 'bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce'
   WASM_PACK_VERSION: '0.14.0'
+  WASM_PRODUCER_PLATFORM: 'ubuntu-24.04-x86_64'
 
 jobs:
   build-web:
@@ -226,7 +227,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${WASM_MANIFEST:-}" ]]; then
-            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
           else
             python3 scripts/verify-qualified-inputs.py
           fi

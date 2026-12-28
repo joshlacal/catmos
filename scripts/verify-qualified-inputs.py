@@ -63,9 +63,18 @@ def parse_args(argv=None):
         help=(
             "Path to a separately qualified target WASM manifest JSON file (for cross-host "
             "rebuilds such as ubuntu-24.04 in strict/production mode). The manifest must "
-            "match the pinned sibling revisions in scripts/qualified-inputs.json and cover "
-            "the exact ../catbird-mls-web/pkg/* file set; every rebuilt WASM artifact is "
-            "strictly SHA-256 verified against it."
+            "match --wasm-manifest-target and the pinned sibling revisions in "
+            "scripts/qualified-inputs.json, and cover the exact ../catbird-mls-web/pkg/* "
+            "file set; every rebuilt WASM artifact is strictly SHA-256 verified against it."
+        ),
+    )
+    parser.add_argument(
+        "--wasm-manifest-target",
+        metavar="PLATFORM",
+        help=(
+            "Expected WebAssembly producer platform (e.g. ubuntu-24.04-x86_64) that must "
+            "match the 'target' field in --wasm-manifest. Required whenever --wasm-manifest "
+            "is specified."
         ),
     )
     args = parser.parse_args(argv)
@@ -76,10 +85,27 @@ def parse_args(argv=None):
         )
     if args.wasm_manifest and args.mode != MODE_STRICT:
         sys.exit("--wasm-manifest can only be used with --mode strict")
+    if args.wasm_manifest_target is not None:
+        args.wasm_manifest_target = args.wasm_manifest_target.strip()
+        if not args.wasm_manifest:
+            sys.exit("--wasm-manifest-target can only be used with --wasm-manifest")
+        if not args.wasm_manifest_target:
+            sys.exit("--wasm-manifest-target must be a non-empty platform identifier")
+    elif args.wasm_manifest:
+        sys.exit(
+            "--wasm-manifest requires --wasm-manifest-target to validate the WebAssembly "
+            "producer platform"
+        )
     return args
 
 
-def load_wasm_manifest(root, pins, manifest_arg):
+def load_wasm_manifest(root, pins, manifest_arg, expected_target=None):
+    if not isinstance(expected_target, str) or not expected_target.strip():
+        sys.exit(
+            "Expected WebAssembly producer platform target must be a non-empty string "
+            "when loading a qualified target WASM manifest"
+        )
+    expected_target = expected_target.strip()
     manifest_path = Path(manifest_arg)
     if not manifest_path.is_absolute():
         manifest_path = (root / manifest_path).resolve()
@@ -91,6 +117,12 @@ def load_wasm_manifest(root, pins, manifest_arg):
     target = manifest.get("target")
     if not isinstance(target, str) or not target.strip():
         sys.exit(f"Qualified target WASM manifest is missing a non-empty 'target': {manifest_arg}")
+    target = target.strip()
+    if target != expected_target:
+        sys.exit(
+            f"Qualified target WASM manifest ({manifest_arg}) target '{target}' "
+            f"does not match expected WebAssembly producer platform '{expected_target}'"
+        )
     if manifest.get("sources") != pins["sources"]:
         sys.exit(
             f"Qualified target WASM manifest ({manifest_arg}) sources diverge from "
@@ -111,7 +143,7 @@ def load_wasm_manifest(root, pins, manifest_arg):
                 f"Qualified target WASM manifest ({manifest_arg}) has invalid SHA-256 digest "
                 f"for {rel}"
             )
-    return target.strip(), manifest_sha256
+    return target, manifest_sha256
 
 
 def run(repo, *args):
@@ -516,7 +548,7 @@ def main(argv=None):
     wasm_manifest_digests = None
     if args.wasm_manifest:
         wasm_manifest_target, wasm_manifest_digests = load_wasm_manifest(
-            root, pins, args.wasm_manifest
+            root, pins, args.wasm_manifest, args.wasm_manifest_target
         )
 
     for name, revision in pins["sources"].items():

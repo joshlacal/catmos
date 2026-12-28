@@ -285,6 +285,36 @@ describe('manual dispatch ref validation and checkout pinning', () => {
 				);
 				assert.equal(content.includes('--allow-rebuilt-wasm'), false);
 				assert.equal(content.includes('linux-build-smoke'), false);
+				assert.ok(
+					content.includes("WASM_PRODUCER_PLATFORM: 'ubuntu-24.04-x86_64'"),
+					`${wf.name} must declare ubuntu-24.04-x86_64 as the WebAssembly producer platform`
+				);
+				const manifestInvocations = content.match(/--wasm-manifest "\$WASM_MANIFEST"/g) ?? [];
+				const targetInvocations =
+					content.match(/--wasm-manifest-target "\$WASM_PRODUCER_PLATFORM"/g) ?? [];
+				assert.ok(manifestInvocations.length > 0, `${wf.name} must wire --wasm-manifest`);
+				assert.equal(
+					targetInvocations.length,
+					manifestInvocations.length,
+					`${wf.name} must pass --wasm-manifest-target "$WASM_PRODUCER_PLATFORM" on every --wasm-manifest invocation`
+				);
+				if (wf.name === 'tauri-release.yml') {
+					assert.equal(manifestInvocations.length, 5);
+					assert.ok(
+						content.includes(
+							'wasm_producer_platform: ${{ steps.resolve.outputs.wasm_producer_platform }}'
+						)
+					);
+					const downstreamConsumerRefs =
+						content.match(
+							/WASM_PRODUCER_PLATFORM: \$\{\{ needs\.build-frontend-and-wasm\.outputs\.wasm_producer_platform \}\}/g
+						) ?? [];
+					assert.equal(
+						downstreamConsumerRefs.length,
+						4,
+						'all 4 downstream Tauri packaging jobs must use the Ubuntu producer platform output'
+					);
+				}
 			});
 		});
 	}

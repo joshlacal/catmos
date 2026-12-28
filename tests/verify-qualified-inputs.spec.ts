@@ -234,7 +234,8 @@ function runVerifyArtifacts(
 	catmosDir: string,
 	pins: { sources: Record<string, string>; sha256: Record<string, string> },
 	mode: string,
-	wasmManifestArg?: string
+	wasmManifestArg?: string,
+	expectedTarget?: string
 ) {
 	const pyCode = [
 		'import importlib.util, json, sys',
@@ -246,9 +247,10 @@ function runVerifyArtifacts(
 		'pins = json.loads(sys.argv[3])',
 		'mode = sys.argv[4]',
 		'manifest_arg = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None',
+		'expected_target = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else None',
 		'target = digests = None',
 		'if manifest_arg:',
-		'    target, digests = mod.load_wasm_manifest(root, pins, manifest_arg)',
+		'    target, digests = mod.load_wasm_manifest(root, pins, manifest_arg, expected_target)',
 		'res = mod.verify_artifacts(root, pins, mode=mode, wasm_manifest_digests=digests, wasm_manifest_target=target, wasm_manifest_arg=manifest_arg)',
 		'print(json.dumps(res))'
 	].join('\n');
@@ -263,7 +265,8 @@ function runVerifyArtifacts(
 			catmosDir,
 			JSON.stringify(pins),
 			mode,
-			wasmManifestArg ?? ''
+			wasmManifestArg ?? '',
+			expectedTarget ?? ''
 		],
 		{
 			encoding: 'utf8',
@@ -320,9 +323,44 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 				catmosDir,
 				pins,
 				'strict',
-				'scripts/ubuntu-24.04-wasm-manifest.json'
+				'scripts/ubuntu-24.04-wasm-manifest.json',
+				'ubuntu-24.04-x86_64'
 			);
 			assert.deepEqual(JSON.parse(out), {});
+
+			// Regression: identical digests and sibling pins labeled for the wrong producer
+			// platform (e.g. macos-15-arm64 when ubuntu-24.04-x86_64 produced the package)
+			// must be rejected.
+			const wrongPlatformManifestPath = path.join(
+				catmosDir,
+				'scripts/macos-15-arm64-wasm-manifest.json'
+			);
+			fs.writeFileSync(
+				wrongPlatformManifestPath,
+				JSON.stringify({
+					target: 'macos-15-arm64',
+					sources: pins.sources,
+					sha256: rebuiltDigests
+				})
+			);
+			assert.throws(
+				() =>
+					runVerifyArtifacts(
+						catmosDir,
+						pins,
+						'strict',
+						'scripts/macos-15-arm64-wasm-manifest.json',
+						'ubuntu-24.04-x86_64'
+					),
+				/target 'macos-15-arm64' does not match expected WebAssembly producer platform 'ubuntu-24\.04-x86_64'/
+			);
+
+			// Omitting expected_target must fail closed even when the manifest is otherwise valid.
+			assert.throws(
+				() =>
+					runVerifyArtifacts(catmosDir, pins, 'strict', 'scripts/ubuntu-24.04-wasm-manifest.json'),
+				/Expected WebAssembly producer platform target must be a non-empty string/
+			);
 
 			// Mutating the generated JS must fail strict verification against the target manifest.
 			fs.writeFileSync(
@@ -331,7 +369,13 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 			);
 			assert.throws(
 				() =>
-					runVerifyArtifacts(catmosDir, pins, 'strict', 'scripts/ubuntu-24.04-wasm-manifest.json'),
+					runVerifyArtifacts(
+						catmosDir,
+						pins,
+						'strict',
+						'scripts/ubuntu-24.04-wasm-manifest.json',
+						'ubuntu-24.04-x86_64'
+					),
 				/differs from the qualified ubuntu-24\.04-x86_64 manifest/
 			);
 
@@ -355,7 +399,13 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 			);
 			assert.throws(
 				() =>
-					runVerifyArtifacts(catmosDir, pins, 'strict', 'scripts/ubuntu-24.04-wasm-manifest.json'),
+					runVerifyArtifacts(
+						catmosDir,
+						pins,
+						'strict',
+						'scripts/ubuntu-24.04-wasm-manifest.json',
+						'ubuntu-24.04-x86_64'
+					),
 				/declared TypeScript interface differs from qualified/
 			);
 		} finally {
@@ -537,6 +587,55 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 			assert.equal(content.includes('--allow-rebuilt-wasm'), false, `${relPath} must stay strict`);
 			assert.equal(content.includes('--no-wasm-hashes'), false, `${relPath} must stay strict`);
 		}
+
+		assert.throws(
+			() =>
+				execFileSync(
+					'python3',
+					['-B', VERIFY_SCRIPT, '--wasm-manifest', 'scripts/ubuntu-24.04-wasm-manifest.json'],
+					{
+						cwd: CATMOS_ROOT,
+						encoding: 'utf8',
+						stdio: ['ignore', 'pipe', 'pipe']
+					}
+				),
+			/--wasm-manifest requires --wasm-manifest-target/
+		);
+
+		assert.throws(
+			() =>
+				execFileSync(
+					'python3',
+					['-B', VERIFY_SCRIPT, '--wasm-manifest-target', 'ubuntu-24.04-x86_64'],
+					{
+						cwd: CATMOS_ROOT,
+						encoding: 'utf8',
+						stdio: ['ignore', 'pipe', 'pipe']
+					}
+				),
+			/--wasm-manifest-target can only be used with --wasm-manifest/
+		);
+
+		assert.throws(
+			() =>
+				execFileSync(
+					'python3',
+					[
+						'-B',
+						VERIFY_SCRIPT,
+						'--wasm-manifest',
+						'scripts/ubuntu-24.04-wasm-manifest.json',
+						'--wasm-manifest-target',
+						'   '
+					],
+					{
+						cwd: CATMOS_ROOT,
+						encoding: 'utf8',
+						stdio: ['ignore', 'pipe', 'pipe']
+					}
+				),
+			/--wasm-manifest-target must be a non-empty platform identifier/
+		);
 
 		const webCd = fs.readFileSync(path.join(CATMOS_ROOT, '.github/workflows/web-cd.yml'), 'utf8');
 		assert.ok(
