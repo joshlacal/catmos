@@ -2,7 +2,7 @@ import { get, writable } from 'svelte/store';
 import * as api from '#lib/wasm.ts';
 import { listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
-import { stripDidFragment } from '#lib/did.ts';
+import { isSameAccountDid, stripDidFragment, tryNormalizeAccountDid } from '#lib/did.ts';
 import type { AuthState } from '#lib/tauri.ts';
 import { profiles } from './profiles.ts';
 import { conversations } from './conversations.ts';
@@ -94,53 +94,92 @@ const initialState: AuthStore = {
 	restoreFailed: false
 };
 
-function syncUserScope(user: AuthState | null) {
-	const accountDid = stripDidFragment(user?.did) || null;
-	drafts.setActiveDid(accountDid);
-	setPreferencesActiveDid(accountDid);
+export interface StartLoginOptions {
+	/**
+	 * When set, runs an in-place re-authentication for the active account DID:
+	 * preserves the active `user` on failure/cancellation, rejects mismatched
+	 * desktop OAuth payloads, and triggers `connection.retryNow()` on success.
+	 */
+	inPlaceReauthDid?: string;
 }
 
-/** Starts Catbird Chat enrollment in the background; sign-in never waits on it or fails because of it. */
-function startChatEnrollment(user: AuthState) {
-	void api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+export interface AuthStoreDependencies {
+	isTauri?: boolean;
+	listenForEvent?: typeof listenForEvent;
+	startLogin?: typeof api.startLogin;
+	cancelLogin?: typeof api.cancelLogin;
+	parseDesktopSignIn?: typeof api.parseDesktopSignIn;
+	getProfiles?: typeof api.getProfiles;
+	ensureChatEnrolled?: typeof api.ensureChatEnrolled;
+	logout?: typeof api.logout;
+	deleteAccountData?: typeof api.deleteAccountData;
+	tryRestoreSession?: typeof api.tryRestoreSession;
+	completeOAuthRedirect?: typeof api.completeOAuthRedirect;
+	unsubscribeAllEvents?: typeof api.unsubscribeAllEvents;
+	drafts?: typeof drafts;
+	connection?: typeof connection;
 }
 
-function resetClientStores(purgedDid?: string | null) {
-	resetChatEnrollment();
-	drafts.purgeAccount(purgedDid);
-	conversations.reset();
-	messages.setAccount(undefined);
-	profiles.reset();
-	quarantine.reset();
-	connection.reset();
-	inviteLinksUi.reset();
-	securityAlerts.reset();
-	setPreferencesActiveDid(null);
-	void api.unsubscribeAllEvents().catch(() => {});
-}
-
-/** Fetch the user's own Bluesky profile and populate displayName/avatar */
-async function fetchOwnProfile(user: AuthState) {
-	try {
-		const results = await api.getProfiles([user.did]);
-		if (results.length > 0) {
-			const p = results[0];
-			if (p.handle && p.handle !== p.did) user.handle = p.handle;
-			user.displayName = p.displayName;
-			user.avatar = p.avatar;
-			profiles.setProfile(p);
-		}
-	} catch {
-		// Non-fatal: profile fetch can fail silently
-	}
-}
-
-function createAuthStore() {
+export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	const { subscribe, set, update } = writable<AuthStore>(initialState);
+	const runtimeIsTauri = deps.isTauri ?? isTauri;
+	const runtimeListenForEvent = deps.listenForEvent ?? listenForEvent;
+	const runtimeStartLogin = deps.startLogin ?? api.startLogin;
+	const runtimeCancelLogin = deps.cancelLogin ?? api.cancelLogin;
+	const runtimeParseDesktopSignIn = deps.parseDesktopSignIn ?? api.parseDesktopSignIn;
+	const runtimeGetProfiles = deps.getProfiles ?? api.getProfiles;
+	const runtimeEnsureChatEnrolled = deps.ensureChatEnrolled ?? api.ensureChatEnrolled;
+	const runtimeLogout = deps.logout ?? api.logout;
+	const runtimeDeleteAccountData = deps.deleteAccountData ?? api.deleteAccountData;
+	const runtimeTryRestoreSession = deps.tryRestoreSession ?? api.tryRestoreSession;
+	const runtimeCompleteOAuthRedirect = deps.completeOAuthRedirect ?? api.completeOAuthRedirect;
+	const runtimeUnsubscribeAllEvents = deps.unsubscribeAllEvents ?? api.unsubscribeAllEvents;
+	const runtimeDrafts = deps.drafts ?? drafts;
+	const runtimeConnection = deps.connection ?? connection;
 
 	let unlistenOAuth: (() => void) | null = null;
 	let unlistenOAuthError: (() => void) | null = null;
 	let inFlightRestore: Promise<void> | null = null;
+	let inPlaceReauthActive = false;
+
+	function syncScope(user: AuthState | null) {
+		const accountDid = stripDidFragment(user?.did) || null;
+		runtimeDrafts.setActiveDid(accountDid);
+		setPreferencesActiveDid(accountDid);
+	}
+
+	function enrollChat(user: AuthState) {
+		void runtimeEnsureChatEnrolled(user.did, user.grantedScopes ?? []);
+	}
+
+	async function loadOwnProfile(user: AuthState) {
+		try {
+			const results = await runtimeGetProfiles([user.did]);
+			if (results.length > 0) {
+				const p = results[0];
+				if (p.handle && p.handle !== p.did) user.handle = p.handle;
+				user.displayName = p.displayName;
+				user.avatar = p.avatar;
+				profiles.setProfile(p);
+			}
+		} catch {
+			// Non-fatal: profile fetch can fail silently
+		}
+	}
+
+	function resetStores(purgedDid?: string | null) {
+		resetChatEnrollment();
+		runtimeDrafts.purgeAccount(purgedDid);
+		conversations.reset();
+		messages.setAccount(undefined);
+		profiles.reset();
+		quarantine.reset();
+		runtimeConnection.reset();
+		inviteLinksUi.reset();
+		securityAlerts.reset();
+		setPreferencesActiveDid(null);
+		void runtimeUnsubscribeAllEvents().catch(() => {});
+	}
 
 	function cleanupOAuthListeners() {
 		if (unlistenOAuth) {
@@ -151,6 +190,7 @@ function createAuthStore() {
 			unlistenOAuthError();
 			unlistenOAuthError = null;
 		}
+		inPlaceReauthActive = false;
 	}
 
 	return {
@@ -158,7 +198,7 @@ function createAuthStore() {
 		clearError() {
 			update((s) => ({ ...s, error: null, restoreFailed: false }));
 		},
-		async startLogin(identifier: string) {
+		async startLogin(identifier: string, options?: StartLoginOptions) {
 			const validated = validateLoginIdentifier(identifier);
 			if (!validated.ok) {
 				update((s) => ({
@@ -171,7 +211,13 @@ function createAuthStore() {
 				return;
 			}
 
+			const expectedDid = options?.inPlaceReauthDid
+				? tryNormalizeAccountDid(options.inPlaceReauthDid) || null
+				: null;
+			const preserveUser = Boolean(expectedDid);
+
 			cleanupOAuthListeners();
+			inPlaceReauthActive = preserveUser;
 			update((s) => ({
 				...s,
 				loading: true,
@@ -180,35 +226,47 @@ function createAuthStore() {
 				restoreFailed: false
 			}));
 			try {
-				if (isTauri) {
+				if (runtimeIsTauri) {
 					// Tauri: the desktop backend finishes the OAuth flow itself and
 					// reports the signed-in account. Validate the IPC payload first.
-					unlistenOAuth = await listenForEvent<unknown>('oauth-signed-in', async (rawPayload) => {
-						try {
-							const user = api.parseDesktopSignIn(rawPayload);
-							await fetchOwnProfile(user);
-							syncUserScope(user);
-							set({
-								user,
-								loading: false,
-								error: null,
-								waitingForOAuth: false,
-								restoreFailed: false
-							});
-							startChatEnrollment(user);
-						} catch (e) {
-							set({
-								user: null,
-								loading: false,
-								error: e instanceof Error ? e.message : String(e),
-								waitingForOAuth: false,
-								restoreFailed: false
-							});
-						} finally {
-							cleanupOAuthListeners();
+					unlistenOAuth = await runtimeListenForEvent<unknown>(
+						'oauth-signed-in',
+						async (rawPayload) => {
+							try {
+								const user = runtimeParseDesktopSignIn(rawPayload);
+								if (expectedDid && !isSameAccountDid(user.did, expectedDid)) {
+									throw new Error(
+										'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.'
+									);
+								}
+								await loadOwnProfile(user);
+								syncScope(user);
+								set({
+									user,
+									loading: false,
+									error: null,
+									waitingForOAuth: false,
+									restoreFailed: false
+								});
+								enrollChat(user);
+								if (preserveUser) {
+									runtimeConnection.retryNow();
+								}
+							} catch (e) {
+								const message = e instanceof Error ? e.message : String(e);
+								update((s) => ({
+									user: preserveUser ? s.user : null,
+									loading: false,
+									error: message,
+									waitingForOAuth: false,
+									restoreFailed: false
+								}));
+							} finally {
+								cleanupOAuthListeners();
+							}
 						}
-					});
-					unlistenOAuthError = await listenForEvent<string>('oauth-error', (rawErr) => {
+					);
+					unlistenOAuthError = await runtimeListenForEvent<string>('oauth-error', (rawErr) => {
 						const safeMessage =
 							typeof rawErr === 'string'
 								? rawErr
@@ -217,43 +275,54 @@ function createAuthStore() {
 										.trim()
 										.slice(0, 256)
 								: 'OAuth authentication failed';
-						set({
-							user: null,
+						update((s) => ({
+							user: preserveUser ? s.user : null,
 							loading: false,
 							error: safeMessage || 'OAuth authentication failed',
 							waitingForOAuth: false,
 							restoreFailed: false
-						});
+						}));
 						cleanupOAuthListeners();
 					});
 				}
 				// Desktop: opens the account's sign-in page in the system browser.
 				// Browser: startLogin redirects to nest OAuth and navigates away.
-				await api.startLogin(validated.identifier);
+				await runtimeStartLogin(validated.identifier);
 			} catch (e) {
 				cleanupOAuthListeners();
-				set({
-					user: null,
+				const message = e instanceof Error ? e.message : String(e);
+				update((s) => ({
+					user: preserveUser ? s.user : null,
 					loading: false,
-					error: e instanceof Error ? e.message : String(e),
+					error: message,
 					waitingForOAuth: false,
 					restoreFailed: false
-				});
+				}));
 			}
 		},
 		async cancelLogin() {
+			const preserveUser = inPlaceReauthActive;
 			cleanupOAuthListeners();
-			set(initialState);
-			await api.cancelLogin().catch(() => undefined);
+			if (preserveUser) {
+				update((s) => ({
+					...s,
+					loading: false,
+					waitingForOAuth: false,
+					restoreFailed: false
+				}));
+			} else {
+				set(initialState);
+			}
+			await runtimeCancelLogin().catch(() => undefined);
 		},
 		async logout() {
 			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
-			drafts.purgeAccount(prevDid);
+			runtimeDrafts.purgeAccount(prevDid);
 			try {
-				await api.logout();
+				await runtimeLogout();
 			} finally {
-				resetClientStores(prevDid);
+				resetStores(prevDid);
 				set(initialState);
 				authRestoreSettled.set(true);
 			}
@@ -262,8 +331,8 @@ function createAuthStore() {
 			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
 			cleanupOAuthListeners();
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
-			await api.deleteAccountData(did);
-			resetClientStores(prevDid);
+			await runtimeDeleteAccountData(did);
+			resetStores(prevDid);
 			set(initialState);
 			authRestoreSettled.set(true);
 		},
@@ -274,10 +343,10 @@ function createAuthStore() {
 			const run = (async () => {
 				update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
 				try {
-					const user = await api.tryRestoreSession();
+					const user = await runtimeTryRestoreSession();
 					if (user) {
-						await fetchOwnProfile(user);
-						syncUserScope(user);
+						await loadOwnProfile(user);
+						syncScope(user);
 						set({
 							user,
 							loading: false,
@@ -285,9 +354,9 @@ function createAuthStore() {
 							waitingForOAuth: false,
 							restoreFailed: false
 						});
-						startChatEnrollment(user);
+						enrollChat(user);
 					} else {
-						syncUserScope(null);
+						syncScope(null);
 						set({ ...initialState, loading: false });
 					}
 				} catch (e) {
@@ -312,6 +381,29 @@ function createAuthStore() {
 			inFlightRestore = run;
 			return run;
 		},
+		/** Re-authenticate the active account in place without retiring the device or wiping local data. */
+		async reauthenticate(returnTo = '/') {
+			const current = get({ subscribe });
+			if (!current.user?.did) {
+				throw new Error('Cannot re-authenticate without an authenticated session.');
+			}
+			await runtimeDrafts.flushPending();
+			if (
+				!runtimeIsTauri &&
+				typeof sessionStorage !== 'undefined' &&
+				returnTo.startsWith('/') &&
+				!returnTo.startsWith('//')
+			) {
+				try {
+					sessionStorage.setItem('catmos_oauth_return_to', returnTo);
+				} catch {
+					// Ignore storage errors
+				}
+			}
+			// The DID always names this account; the stored handle can be stale or
+			// `handle.invalid` (AppView could not verify it), which cannot be resolved.
+			await this.startLogin(current.user.did, { inPlaceReauthDid: current.user.did });
+		},
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */
 		async upgradeScopes(
 			_scopes: readonly string[] = REQUIRED_LABYRINTH_OAUTH_SCOPES,
@@ -322,7 +414,7 @@ function createAuthStore() {
 				throw new Error('Cannot upgrade OAuth scopes without an authenticated session.');
 			}
 			if (
-				!isTauri &&
+				!runtimeIsTauri &&
 				typeof sessionStorage !== 'undefined' &&
 				returnTo.startsWith('/') &&
 				!returnTo.startsWith('//')
@@ -341,11 +433,11 @@ function createAuthStore() {
 		async completeOAuthCallbackUrl(callbackUrl: string) {
 			update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
 			try {
-				const user = await api.completeOAuthRedirect(callbackUrl);
-				await fetchOwnProfile(user);
-				syncUserScope(user);
+				const user = await runtimeCompleteOAuthRedirect(callbackUrl);
+				await loadOwnProfile(user);
+				syncScope(user);
 				set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
-				startChatEnrollment(user);
+				enrollChat(user);
 				return user;
 			} catch (e) {
 				const message = e instanceof Error ? e.message : String(e);
@@ -362,7 +454,7 @@ function createAuthStore() {
 			}
 		},
 		setUser(user: AuthState) {
-			syncUserScope(user);
+			syncScope(user);
 			set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
 			authRestoreSettled.set(true);
 		},

@@ -248,7 +248,7 @@ function createDraftsStore() {
 				notify();
 			}
 		},
-		async flushPendingForTests(): Promise<void> {
+		async flushPending(): Promise<void> {
 			if (debounceTimers.size > 0 && activeBareDid) {
 				clearTimers();
 				enqueuePersist(activeBareDid, activeKey, map);
@@ -256,6 +256,9 @@ function createDraftsStore() {
 			while (inFlightLoads.size > 0 || inFlightWrites.size > 0) {
 				await Promise.all([...Array.from(inFlightLoads), ...Array.from(inFlightWrites)]);
 			}
+		},
+		async flushPendingForTests(): Promise<void> {
+			await this.flushPending();
 		},
 		reset(): void {
 			clearTimers();
