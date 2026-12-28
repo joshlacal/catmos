@@ -1,0 +1,56 @@
+name: Checkout sibling repositories
+description: Resolve sibling commits from scripts/qualified-inputs.json (or main heads) and check out the Rust sibling repositories alongside catmos.
+
+inputs:
+  mode:
+    description: "Resolution mode passed to catmos/scripts/sibling-refs.sh ('pinned' or 'heads')"
+    required: false
+    default: pinned
+  github-token:
+    description: GitHub token used for best-effort compare API calls in sibling-refs.sh
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve sibling commits
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash catmos/scripts/sibling-refs.sh '${{ inputs.mode }}' >> "$GITHUB_ENV"
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: joshlacal/Petrel
+        ref: ${{ env.PETREL_REF }}
+        path: Petrel
+        persist-credentials: false
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: joshlacal/PetrelCatbird
+        ref: ${{ env.PETREL_CATBIRD_REF }}
+        path: PetrelCatbird
+        persist-credentials: false
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: joshlacal/catbird-mls
+        ref: ${{ env.CATBIRD_MLS_REF }}
+        path: catbird-mls
+        persist-credentials: false
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: joshlacal/catbird-atproto
+        ref: ${{ env.CATBIRD_ATPROTO_REF }}
+        path: catbird-atproto
+        persist-credentials: false
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: joshlacal/labyrinth
+        ref: ${{ env.LABYRINTH_REF }}
+        path: labyrinth
+        persist-credentials: false

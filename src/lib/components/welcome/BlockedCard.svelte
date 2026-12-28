@@ -31,13 +31,14 @@
 				Your Bluesky server can't store encrypted backups yet
 			</h1>
 			<p class="wl-lede">
-				Catbird Chat keeps your history in ATProto Spaces on your own server. Yours{hostNote}
-				doesn't support Spaces yet. Once it does, sign in again and you're good to go.
+				Catbird Chat stores your encrypted backup on your Bluesky account's server. Yours{hostNote}
+				doesn't support encrypted backups yet. Once it does, sign in again and you're good to go.
 			</p>
 		</div>
 		<div class="wl-actions">
 			<button type="button" class="catmos-btn-primary" disabled={busy} onclick={onRetry}>
-				<Icon name="refresh" size={16} /> {busy ? 'Checking…' : 'Check again'}
+				<Icon name="refresh" size={16} />
+				{busy ? 'Checking…' : 'Check again'}
 			</button>
 			<button type="button" class="catmos-btn-secondary" onclick={onSignOut}>
 				<Icon name="log-out" size={16} /> Sign out
@@ -67,7 +68,8 @@
 		</div>
 		<div class="wl-actions">
 			<button type="button" class="catmos-btn-primary" disabled={busy} onclick={onRetry}>
-				<Icon name="refresh" size={16} /> {busy ? 'Trying again…' : 'Retry'}
+				<Icon name="refresh" size={16} />
+				{busy ? 'Trying again…' : 'Retry'}
 			</button>
 			<button type="button" class="catmos-btn-ghost" onclick={onSignOut}>Sign out</button>
 		</div>

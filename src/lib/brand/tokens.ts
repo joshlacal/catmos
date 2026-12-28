@@ -12,9 +12,12 @@ export type { Tokens, Palette };
  * The mode-adaptive accent value. Use this in runtime theming code;
  * the gradient itself (see `brandGradient`) does not adapt.
  */
-export function accentFor(mode: 'light' | 'dark', palette: keyof typeof brand.color.all = 'catbird'): string {
-  const p = brand.color.all[palette] as Palette;
-  return mode === 'light' ? p.accentLight : p.accentDark;
+export function accentFor(
+	mode: 'light' | 'dark',
+	palette: keyof typeof brand.color.all = 'catbird'
+): string {
+	const p = brand.color.all[palette] as Palette;
+	return mode === 'light' ? p.accentLight : p.accentDark;
 }
 
 /**

@@ -74,7 +74,11 @@ function isMessageEquivalent(
 }
 
 /** Reload the full range already visible, including rows beyond the most recent page. */
-export async function readMessageWindow(previous: Message[], first: Message[], readOlder: ReadPage) {
+export async function readMessageWindow(
+	previous: Message[],
+	first: Message[],
+	readOlder: ReadPage
+) {
 	let floor = Infinity;
 	for (let i = 0; i < previous.length; i += 1) {
 		const seq = previous[i].sequenceNumber;
@@ -178,7 +182,9 @@ export function reconcileMessages(current: Message[], storedRows: Message[]): Me
 		if (aHasSeq !== bHasSeq) {
 			return aHasSeq ? -1 : 1;
 		}
-		return parseTimestampMs(a.timestamp) - parseTimestampMs(b.timestamp) || a.id.localeCompare(b.id);
+		return (
+			parseTimestampMs(a.timestamp) - parseTimestampMs(b.timestamp) || a.id.localeCompare(b.id)
+		);
 	});
 	return result;
 }

@@ -13,18 +13,11 @@
     "paths": {
       "catbird-mls-web": [
         "../catbird-mls-web/pkg/catbird_mls_web.d.ts",
-        "./src/lib/wasm-pkg/catbird_mls_web.d.ts"
+        "./src/lib/wasm-pkg/catbird_mls_web.d.ts",
+        "./src/lib/types/catbird-mls-web.d.ts"
       ]
     }
   },
-  "include": [
-    "src",
-    "tests",
-    "*.ts",
-    "*.js"
-  ],
-  "exclude": [
-    "src/service-worker/**",
-    "src/lib/wasm-pkg/**"
-  ]
+  "include": ["src", "tests", "*.ts", "*.js"],
+  "exclude": ["src/service-worker/**", "src/lib/wasm-pkg/**", "tests/browser/**"]
 }

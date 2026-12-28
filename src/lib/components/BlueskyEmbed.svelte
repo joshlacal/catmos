@@ -46,9 +46,7 @@
 			return { handle: bskyMatch[1], rkey: bskyMatch[2] };
 		}
 
-		const atMatch = input.match(
-			/at:\/\/(did:[^/\s?#]+)\/app\.bsky\.feed\.post\/([a-zA-Z0-9]+)/
-		);
+		const atMatch = input.match(/at:\/\/(did:[^/\s?#]+)\/app\.bsky\.feed\.post\/([a-zA-Z0-9]+)/);
 		if (atMatch) {
 			return { handle: atMatch[1], rkey: atMatch[2] };
 		}

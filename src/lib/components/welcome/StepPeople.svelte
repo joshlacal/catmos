@@ -6,9 +6,7 @@
 
 <div class="wl-step wl-rise">
 	<div class="wl-head">
-		<h1 class="wl-title" tabindex="-1" data-step-heading>
-			Your Bluesky follows are your contacts
-		</h1>
+		<h1 class="wl-title" tabindex="-1" data-step-heading>Your Bluesky follows are your contacts</h1>
 		<p class="wl-lede">
 			No phone number, no new address book. Anyone you follow on Bluesky can be a chat away.
 		</p>

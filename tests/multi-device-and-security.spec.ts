@@ -17,13 +17,9 @@ import {
 import {
 	parseTauriOAuthCallbackPayload,
 	validateCatmosDeepLinkCallback,
-	validateWebOAuthCallbackUrl,
-	validateWebPermissionCallbackUrl
+	validateWebOAuthCallbackUrl
 } from '../src/lib/oauth-callback.ts';
-import {
-	CATMOS_SVELTEKIT_CSP_DIRECTIVES,
-	CATMOS_WEB_CONNECT_ORIGINS
-} from '../src/lib/csp.ts';
+import { CATMOS_SVELTEKIT_CSP_DIRECTIVES, CATMOS_WEB_CONNECT_ORIGINS } from '../src/lib/csp.ts';
 import {
 	accountDidHashHex,
 	inspectWrappingCryptoKey,
@@ -207,10 +203,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		const bobDev1 = 'did:plc:bob0002#33333333-3333-4333-8333-333333333333';
 
 		assert.equal(stripDidFragment(aliceDevA), aliceBare);
-		assert.equal(
-			extractDidDeviceFragment(aliceDevA),
-			'11111111-1111-4111-8111-111111111111'
-		);
+		assert.equal(extractDidDeviceFragment(aliceDevA), '11111111-1111-4111-8111-111111111111');
 		assert.equal(isSameAccountDid(aliceDevA, aliceBare), true);
 		assert.equal(isSameAccountDid(aliceDevA, aliceDevB), true);
 		assert.equal(isSameAccountDid(aliceDevA, bobDev1), false);
@@ -260,7 +253,10 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		fakeLocalStorage.setItem(`catmos_mls_device_id_${aliceHash}`, legacyDeviceId);
 		const resolvedDeviceId = getOrCreateBrowserDeviceId(aliceHash);
 		assert.equal(resolvedDeviceId, legacyDeviceId);
-		assert.equal(fakeLocalStorage.getItem(`${BROWSER_DEVICE_ID_PREFIX}${aliceHash}`), legacyDeviceId);
+		assert.equal(
+			fakeLocalStorage.getItem(`${BROWSER_DEVICE_ID_PREFIX}${aliceHash}`),
+			legacyDeviceId
+		);
 		assert.equal(fakeLocalStorage.getItem(`catmos_mls_device_id_${aliceHash}`), null);
 
 		const bobDeviceId = getOrCreateBrowserDeviceId(bobHash);
@@ -497,10 +493,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 	});
 
 	it('enforces strict CSP across SvelteKit, static/_headers, tauri.conf.json, and removes third-party font CDNs', () => {
-		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['script-src'], [
-			'self',
-			'wasm-unsafe-eval'
-		]);
+		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['script-src'], ['self', 'wasm-unsafe-eval']);
 		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['object-src'], ['none']);
 		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['frame-ancestors'], ['none']);
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('https:'));
@@ -538,7 +531,13 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 			normalizeAccountDid('DID:WEB:Alice.Example.COM%3A8443#dev-3'),
 			'did:web:alice.example.com%3a8443'
 		);
-		for (const invalidDid of ['', 'alice.bsky.social', 'did:plc:', 'did::abc', 'https://catbird.blue']) {
+		for (const invalidDid of [
+			'',
+			'alice.bsky.social',
+			'did:plc:',
+			'did::abc',
+			'https://catbird.blue'
+		]) {
 			assert.throws(() => normalizeAccountDid(invalidDid));
 		}
 
@@ -661,11 +660,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		);
 		assert.deepEqual(scopedUser.grantedScopes, [...REQUIRED_LABYRINTH_OAUTH_SCOPES]);
 
-		const enrolledStatus = await enableMlsAndEnroll(
-			aliceDid,
-			true,
-			scopedUser.grantedScopes ?? []
-		);
+		const enrolledStatus = await enableMlsAndEnroll(aliceDid, true, scopedUser.grantedScopes ?? []);
 		assert.equal(unifiedClientOpened, true);
 		assert.equal(capturedPdsEndpoint, 'https://pds.example.test');
 		assert.equal(enrolledStatus.epoch_seq, 1);
@@ -676,10 +671,7 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 	});
 
 	it('keeps HTML navigations network-first and bypasses OAuth routes in the service worker', () => {
-		const swSource = fs.readFileSync(
-			path.join(CATMOS_ROOT, 'src/service-worker/index.ts'),
-			'utf8'
-		);
+		const swSource = fs.readFileSync(path.join(CATMOS_ROOT, 'src/service-worker/index.ts'), 'utf8');
 		assert.ok(swSource.includes("url.pathname.startsWith('/auth/')"));
 		assert.ok(swSource.includes("url.pathname.startsWith('/oauth/')"));
 		assert.ok(swSource.includes("request.mode === 'navigate'"));

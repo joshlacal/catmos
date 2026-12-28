@@ -2,12 +2,7 @@
 	let { size = 44, tile = false }: { size?: number; tile?: boolean } = $props();
 </script>
 
-<span
-	class="brand-mark"
-	class:tile
-	style:--brand-mark-size="{size}px"
-	aria-hidden="true"
->
+<span class="brand-mark" class:tile style:--brand-mark-size="{size}px" aria-hidden="true">
 	<img
 		src="/brand/bird-256.webp"
 		srcset="/brand/bird-256.webp 1x, /brand/bird-512.webp 2x"

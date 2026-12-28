@@ -23,7 +23,10 @@ export function pathExtension(pathname: string): string {
  * True when an HTML body came back for a URL that names a non-HTML file,
  * i.e. the host's document fallback rather than the file that was asked for.
  */
-export function isDocumentFallback(pathname: string, contentType: string | null | undefined): boolean {
+export function isDocumentFallback(
+	pathname: string,
+	contentType: string | null | undefined
+): boolean {
 	if (!isHtml(contentType)) return false;
 	const extension = pathExtension(pathname);
 	return extension !== '' && !DOCUMENT_EXTENSIONS.has(extension);
@@ -32,7 +35,7 @@ export function isDocumentFallback(pathname: string, contentType: string | null 
 /** Whether a response for a file request may be stored in, or served from, the cache. */
 export function isUsableAsset(
 	pathname: string,
-	response: { ok: boolean; headers: { get(name: string): string | null } },
+	response: { ok: boolean; headers: { get(name: string): string | null } }
 ): boolean {
 	return response.ok && !isDocumentFallback(pathname, response.headers.get('content-type'));
 }

@@ -12,16 +12,30 @@ import type { WorkerApi } from '#lib/mls-worker.ts';
 import type {
 	AuthState,
 	Conversation,
+	CreateInviteLinkInput,
 	GroupMember,
 	GroupMetadataView,
+	InviteLinkInfo,
+	InviteLinkPreviewInfo,
+	JoinRequestInfo,
 	LabyrinthBackupStatusView,
 	Message,
 	OptInStatus,
+	OwnJoinRequestInfo,
+	ParsedInviteLink,
 	ProfileView,
 	QuarantineState,
+	RedeemInviteLinkResult,
+	ResolveJoinRequestResult,
 	SearchResult
 } from '#lib/wasm.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+import {
+	CANONICAL_INVITE_URL_PREFIX,
+	canonicalUuidToBytes,
+	decodeInviteLinkInput,
+	encodeCanonicalDagCbor
+} from '#lib/invite-links.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
 
 // ---------------------------------------------------------------------------
@@ -532,8 +546,8 @@ export function createDemoDataset(options?: {
 		size: voiceBytes.byteLength,
 		durationMs: 2400,
 		waveform: [
-			0.18, 0.34, 0.58, 0.82, 0.66, 0.44, 0.72, 0.91, 0.78, 0.55,
-			0.39, 0.68, 0.85, 0.73, 0.49, 0.31, 0.54, 0.62, 0.41, 0.22
+			0.18, 0.34, 0.58, 0.82, 0.66, 0.44, 0.72, 0.91, 0.78, 0.55, 0.39, 0.68, 0.85, 0.73, 0.49,
+			0.31, 0.54, 0.62, 0.41, 0.22
 		],
 		transcript:
 			'Quick update on the MLS group reset check. The new key schedule merged cleanly on iOS and desktop.'
@@ -585,7 +599,8 @@ export function createDemoDataset(options?: {
 			conversationId: DEMO_CONVO_IDS.eng,
 			senderDid: 'did:plc:alice0001',
 			senderHandle: 'alice.bsky.social',
-			content: 'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.',
+			content:
+				'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.',
 			timestamp: y1430,
 			sequenceNumber: 13,
 			status: 'read',
@@ -629,7 +644,8 @@ export function createDemoDataset(options?: {
 				reply: {
 					messageId: 'msg-eng-104',
 					senderDid: 'did:plc:alice0001',
-					preview: 'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.'
+					preview:
+						'Huge win. I also cleaned up the service worker so OAuth callbacks bypass Cache Storage.'
 				}
 			}),
 			timestamp: t0908,
@@ -973,6 +989,37 @@ export function createDemoWorkerFactory(
 		}
 	});
 
+	const inviteLinksByConvo = new Map<string, InviteLinkInfo[]>();
+	const joinRequestsByConvo = new Map<string, JoinRequestInfo[]>();
+	const ownJoinRequests: OwnJoinRequestInfo[] = [];
+	let nextInviteSeq = 1;
+
+	function buildDemoInviteUuid(seq: number): string {
+		const tail = seq.toString(16).padStart(12, '0');
+		return `6b84df18-d3cc-4e62-9e95-${tail}`;
+	}
+
+	function encodeBase64Url(bytes: Uint8Array): string {
+		let binary = '';
+		for (let i = 0; i < bytes.length; i += 1) {
+			binary += String.fromCharCode(bytes[i]);
+		}
+		const b64 = typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
+		return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+	}
+
+	function buildDemoInviteUrl(inviteLinkId: string, sequencerDid: string): string {
+		const cbor = encodeCanonicalDagCbor(
+			new Map<string, string | number | Uint8Array>([
+				['i', canonicalUuidToBytes(inviteLinkId)],
+				['k', new Uint8Array(32).fill(0x42)],
+				['s', sequencerDid],
+				['v', 1]
+			])
+		);
+		return CANONICAL_INVITE_URL_PREFIX + encodeBase64Url(cbor);
+	}
+
 	const demoWorker = {
 		oauthStartLogin: async (identifier: string) =>
 			`https://bsky.social/oauth/authorize?login_hint=${encodeURIComponent(identifier)}`,
@@ -1012,20 +1059,6 @@ export function createDemoWorkerFactory(
 		init: async () => {},
 		setAuth: () => {},
 		clearAuth: () => {},
-		setSignerBridge: async () => {},
-		hasSignerBridge: () => true,
-		prepareUnsignedRequest: (operation: string) => ({
-			operation,
-			method: 'POST',
-			path: `/xrpc/blue.catbird.chat.${operation}`,
-			body: '{}'
-		}),
-		prepareSignedRequest: async (operation: string, requestJson: string) => ({
-			operation,
-			method: 'POST',
-			path: `/xrpc/blue.catbird.chat.${operation}`,
-			body: requestJson
-		}),
 		setContentRootKey: async () => {},
 		clearContentRootKey: async () => {},
 		setup: async () => {},
@@ -1199,15 +1232,11 @@ export function createDemoWorkerFactory(
 			_onEvent: (data: unknown) => void,
 			onStatus: (status: unknown) => void
 		) => {
-			if (options.connectionMode === 'reconnecting') {
-				throw new Error('Reconnecting to encrypted sync...');
-			}
-			if (options.connectionMode === 'reauth') {
-				throw new Error(
-					'catmos-recovery:reauthenticate:Your Bluesky session expired. Sign in again to resume encrypted sync.'
-				);
-			}
-			if (options.connectionMode === 'offline') {
+			if (
+				options.connectionMode === 'reconnecting' ||
+				options.connectionMode === 'reauth' ||
+				options.connectionMode === 'offline'
+			) {
 				return;
 			}
 			onStatus?.({ type: 'connected' });
@@ -1344,9 +1373,6 @@ export function createDemoWorkerFactory(
 			return bytes;
 		},
 
-		prepareVoice: async () => ({}),
-		decodeOpus: async (opusData: Uint8Array) => opusData,
-
 		sendReaction: async (
 			conversationId: string,
 			messageId: string,
@@ -1357,7 +1383,12 @@ export function createDemoWorkerFactory(
 			const normalizedAction: 'add' | 'remove' = action === 'remove' ? 'remove' : 'add';
 			for (const msg of list) {
 				if (msg.id !== messageId) continue;
-				msg.reactions = applyReactionToMap(msg.reactions, dataset.user.did, emoji, normalizedAction);
+				msg.reactions = applyReactionToMap(
+					msg.reactions,
+					dataset.user.did,
+					emoji,
+					normalizedAction
+				);
 			}
 		},
 
@@ -1482,7 +1513,185 @@ export function createDemoWorkerFactory(
 		},
 
 		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null
+		republishMetadataAfterReset: async () => null,
+
+		// Group invite links & join requests
+		parseInviteLinkUrl: async (rawUrlOrFragment: string): Promise<ParsedInviteLink> => {
+			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
+			return {
+				inviteLinkId: parsed.inviteLinkId,
+				sequencerDid: parsed.sequencerDid,
+				canonicalUrl: parsed.canonicalUrl
+			};
+		},
+
+		createInviteLink: async (input: CreateInviteLinkInput): Promise<InviteLinkInfo> => {
+			const list = inviteLinksByConvo.get(input.conversationId) ?? [];
+			const now = new Date().toISOString();
+			const seq = nextInviteSeq++;
+			const inviteLinkId = buildDemoInviteUuid(seq);
+			const sequencerDid = 'did:web:chat.catbird.blue';
+			if (input.replaceInviteLinkId) {
+				for (const existing of list) {
+					if (existing.inviteLinkId === input.replaceInviteLinkId && existing.status === 'active') {
+						existing.status = 'revoked';
+						existing.revokedAt = now;
+						existing.revokedByDid = dataset.user.did;
+						existing.replacedByInviteLinkId = inviteLinkId;
+					}
+				}
+			}
+			const created: InviteLinkInfo = {
+				inviteLinkId,
+				conversationId: input.conversationId,
+				sequencerDid,
+				generation: seq,
+				createdSeq: seq,
+				createdByDid: dataset.user.did,
+				createdByDeviceId: DEMO_DEVICE_ID,
+				inviteKeyId: `demo-key-${seq}`,
+				mode: input.mode,
+				allowedDids: input.allowedDids ?? null,
+				maxUses: input.maxUses ?? null,
+				useCount: 0,
+				expiresAt: input.expiresAt ?? null,
+				status: 'active',
+				createdAt: now,
+				inviteUrl: buildDemoInviteUrl(inviteLinkId, sequencerDid)
+			};
+			list.push(created);
+			inviteLinksByConvo.set(input.conversationId, list);
+			return { ...created };
+		},
+
+		revokeInviteLink: async (conversationId: string, inviteLinkId: string): Promise<void> => {
+			const list = inviteLinksByConvo.get(conversationId) ?? [];
+			const now = new Date().toISOString();
+			for (const link of list) {
+				if (link.inviteLinkId === inviteLinkId) {
+					link.status = 'revoked';
+					link.revokedAt = now;
+					link.revokedByDid = dataset.user.did;
+				}
+			}
+		},
+
+		previewInviteLink: async (rawUrlOrFragment: string): Promise<InviteLinkPreviewInfo> => {
+			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
+			for (const [convoId, list] of inviteLinksByConvo.entries()) {
+				const found = list.find((l) => l.inviteLinkId === parsed.inviteLinkId);
+				if (found) {
+					const convo = dataset.conversations.find((c) => c.id === convoId);
+					return {
+						inviteLinkId: found.inviteLinkId,
+						sequencerDid: found.sequencerDid,
+						active: found.status === 'active',
+						inactiveReason: found.status === 'active' ? null : found.status,
+						mode: found.mode,
+						conversationId: convoId,
+						title: convo?.displayName ?? 'Encrypted Group',
+						description: convo?.description ?? null,
+						inviterHandle: dataset.user.handle,
+						memberCount: (dataset.membersByConvo.get(convoId) ?? []).length,
+						expiresAt: found.expiresAt ?? null,
+						restrictedByAllowlist: Boolean(found.allowedDids && found.allowedDids.length > 0)
+					};
+				}
+			}
+			return {
+				inviteLinkId: parsed.inviteLinkId,
+				sequencerDid: parsed.sequencerDid,
+				active: false,
+				inactiveReason: 'InviteLinkNotFound',
+				restrictedByAllowlist: false
+			};
+		},
+
+		listInviteLinks: async (
+			conversationId: string,
+			includeRevoked = false
+		): Promise<InviteLinkInfo[]> => {
+			const list = inviteLinksByConvo.get(conversationId) ?? [];
+			return list
+				.filter((link) => includeRevoked || link.status === 'active')
+				.map((link) => ({ ...link }));
+		},
+
+		redeemInviteLink: async (rawUrlOrFragment: string): Promise<RedeemInviteLinkResult> => {
+			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
+			for (const [convoId, list] of inviteLinksByConvo.entries()) {
+				const found = list.find((l) => l.inviteLinkId === parsed.inviteLinkId);
+				if (found) {
+					found.useCount += 1;
+					return {
+						outcome: 'alreadyParticipant',
+						conversationId: convoId,
+						sequencerDid: found.sequencerDid,
+						inviteLinkId: found.inviteLinkId
+					};
+				}
+			}
+			return {
+				outcome: 'joinedAwaitingLeaf',
+				conversationId: dataset.conversations.find((c) => c.isGroup)?.id ?? 'demo-group',
+				sequencerDid: parsed.sequencerDid,
+				inviteLinkId: parsed.inviteLinkId
+			};
+		},
+
+		resolveJoinRequest: async (
+			conversationId: string,
+			joinRequestId: string,
+			approve: boolean
+		): Promise<ResolveJoinRequestResult> => {
+			const list = joinRequestsByConvo.get(conversationId) ?? [];
+			const req = list.find((r) => r.joinRequestId === joinRequestId);
+			if (!req) {
+				throw new Error('JoinRequestNotFound');
+			}
+			req.status = approve ? 'approved' : 'rejected';
+			req.resolvedAt = new Date().toISOString();
+			req.resolvedByDid = dataset.user.did;
+			if (approve) {
+				await demoWorker.addGroupMembers(conversationId, [req.requesterDid]);
+			}
+			return {
+				joinRequest: { ...req },
+				approved: approve,
+				fulfilledWelcome: approve
+			};
+		},
+
+		withdrawJoinRequest: async (
+			conversationId: string,
+			sequencerDid: string,
+			joinRequestId: string
+		): Promise<OwnJoinRequestInfo> => {
+			const now = new Date().toISOString();
+			const existing = ownJoinRequests.find((r) => r.joinRequestId === joinRequestId);
+			if (existing) {
+				existing.status = 'withdrawn';
+				existing.resolvedAt = now;
+				return { ...existing };
+			}
+			return {
+				joinRequestId,
+				conversationId,
+				sequencerDid,
+				inviteLinkId: '',
+				status: 'withdrawn',
+				requestedAt: now,
+				resolvedAt: now
+			};
+		},
+
+		listJoinRequests: async (conversationId: string): Promise<JoinRequestInfo[]> =>
+			(joinRequestsByConvo.get(conversationId) ?? []).map((r) => ({ ...r })),
+
+		listOwnJoinRequests: async (includeResolved = false): Promise<OwnJoinRequestInfo[]> =>
+			ownJoinRequests
+				.filter((r) => includeResolved || r.status === 'pending')
+				.map((r) => ({ ...r }))
 	};
 
 	return () => ({

@@ -1,0 +1,885 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import Icon from '#lib/components/Icon.svelte';
+	import { auth } from '#lib/stores/auth.ts';
+	import { conversations } from '#lib/stores/conversations.ts';
+	import { chatEnrollment } from '#lib/stores/enrollment.ts';
+	import { securityAlerts } from '#lib/stores/security-alerts.ts';
+	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
+	import {
+		checkMatchingPasskeyBundlesForRestore,
+		plainBackupMessage
+	} from '#lib/backup-actions.ts';
+	import {
+		DEVICE_AWAITING_APPROVAL_COPY,
+		PROTECTION_UNAVAILABLE_COPY,
+		RESTORED_BUT_AWAITING_APPROVAL_COPY
+	} from '#lib/backup-copy.ts';
+	import { readStoragePersistence, type StoragePersistence } from '#lib/storage-persistence.ts';
+	import {
+		crossCheckWitness,
+		DEVICE_RECORD_PENDING_MESSAGE,
+		ensureChatEnrolled,
+		getConfiguredWitnessEndpoint,
+		getCurrentLabyrinthDeviceId,
+		getLabyrinthStatus,
+		isLabyrinthDevicePendingApproval,
+		isLabyrinthDeviceRecordPending,
+		isTauri,
+		listRegisteredLabyrinthDevices,
+		onDeviceRecordSaved,
+		probePdsSpacesSupport,
+		refreshChatEnrollment,
+		registerLabyrinthPasskeyPrf,
+		restoreArchivedLabyrinthConversations,
+		restoreLabyrinthConversationHistory,
+		restoreWithLabyrinthPasskeyPrf,
+		restoreWithLabyrinthRecoveryCode,
+		setWitnessEndpoint,
+		setupLabyrinthRecoveryCode,
+		syncLabyrinthBackfill,
+		verifyAndReindexLabyrinthHistory,
+		type LabyrinthBackupStatusView,
+		type WitnessCrossCheckReportView
+	} from '#lib/wasm.ts';
+	import {
+		createLabyrinthPasskeyUserId,
+		deriveLabyrinthPrfSalt,
+		deriveSiblingBackfillSummary,
+		detectPasskeyPrfCapability,
+		evaluateSpacesGateForUi,
+		isMlsOptedInForDid,
+		mapWebAuthnErrorToMessage,
+		normalizeLabyrinthDeviceList,
+		performPasskeyPrfAssertion,
+		REQUIRED_LABYRINTH_OAUTH_SCOPES,
+		requireBackupEligiblePasskey,
+		resolveLabyrinthPasskeyRpId,
+		setMlsOptedInForDid
+	} from '#lib/labyrinth-ui.ts';
+	import BackupStatusSection from './BackupStatusSection.svelte';
+	import BackupProtectionSection from './BackupProtectionSection.svelte';
+	import { deriveBackupEnrollmentFlags } from './backup-settings-helpers.ts';
+
+	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
+	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
+	const userHandle = $derived(
+		$auth.user?.handle && !$auth.user.handle.startsWith('did:')
+			? $auth.user.handle
+			: (activeDid ?? 'account')
+	);
+
+	let pdsSupportsSpaces = $state(false);
+	let probingPds = $state(false);
+	let optedIn = $state(false);
+	let status = $state<LabyrinthBackupStatusView | null>(null);
+	let currentDeviceId = $state<string | null>(null);
+	let displayedCode = $state<{ did: string; code: string } | null>(null);
+	const generatedRecoveryCode = $derived(
+		displayedCode?.did === activeDid ? displayedCode.code : null
+	);
+	let restoreCodeInput = $state('');
+	let hasMatchingRpPasskey = $state(true);
+	let witnessEndpointInput = $state(getConfiguredWitnessEndpoint() ?? '');
+	let witnessReport = $state<WitnessCrossCheckReportView | null>(null);
+	let reindexConversationId = $state('');
+	let devicePendingApproval = $state(false);
+	let canRegisterPasskeyPrf = $state(false);
+	let passkeyReason = $state<string | null>(null);
+	let storagePersistence = $state<StoragePersistence | null>(null);
+	let statusBanner = $state<string | null>(null);
+	let errorBanner = $state<string | null>(null);
+	let busy = $state(false);
+	let busyLabel = $state<string | null>(null);
+	let initializedForDid = $state<string | null>(null);
+	let accountSession = 0;
+
+	const spacesGate = $derived(
+		evaluateSpacesGateForUi(pdsSupportsSpaces, grantedScopes, activeDid ?? '')
+	);
+	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
+	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
+	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const backfillSummary = $derived(deriveSiblingBackfillSummary(status));
+	const preferPasskey = $derived(
+		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
+	);
+	const flags = $derived(
+		deriveBackupEnrollmentFlags($chatEnrollment, status, devicePendingApproval, currentDeviceEntry)
+	);
+
+	function requireAuthenticatedDid(): string {
+		if (!activeDid) {
+			throw new Error('Sign in to manage your encrypted backup.');
+		}
+		return normalizeAccountDid(activeDid);
+	}
+
+	async function applyAccountStatus(
+		did: string,
+		session: number,
+		next: LabyrinthBackupStatusView | null
+	) {
+		if (activeDid !== did || session !== accountSession) return false;
+		const device = await getCurrentLabyrinthDeviceId(did);
+		if (activeDid !== did || session !== accountSession) return false;
+		status = next;
+		currentDeviceId = device;
+		return true;
+	}
+
+	async function refreshDeviceIdentityAndStatus(did: string) {
+		const session = accountSession;
+		const nextDeviceId = await getCurrentLabyrinthDeviceId(did);
+		const nextStatus = await getLabyrinthStatus(did);
+		let pendingApproval = false;
+		try {
+			pendingApproval = await isLabyrinthDevicePendingApproval(did);
+		} catch {
+			pendingApproval = false;
+		}
+		if (nextStatus) {
+			try {
+				const liveDevices = await listRegisteredLabyrinthDevices(did);
+				if (Array.isArray(liveDevices) && liveDevices.length > 0) {
+					nextStatus.devices = liveDevices;
+				}
+			} catch {
+				// Keep local status snapshot when offline
+			}
+		}
+		const [passkeyMatch, witness] = await Promise.all([
+			!isTauri
+				? checkMatchingPasskeyBundlesForRestore(did).catch(() => ({
+						hasMatchingPasskey: false,
+						rpId: 'passkey.catbird.blue',
+						allowCredentialIds: []
+					}))
+				: Promise.resolve({
+						hasMatchingPasskey: false,
+						rpId: 'passkey.catbird.blue',
+						allowCredentialIds: []
+					}),
+			crossCheckWitness(did).catch(() => null)
+		]);
+		if (activeDid !== did || session !== accountSession) return;
+		currentDeviceId = nextDeviceId;
+		devicePendingApproval = pendingApproval;
+		hasMatchingRpPasskey = passkeyMatch.hasMatchingPasskey;
+		witnessReport = witness;
+		status = nextStatus;
+		void securityAlerts.refreshDevicesAndWitness(did);
+	}
+
+	async function loadAccountLabyrinthState(did: string) {
+		probingPds = true;
+		const session = accountSession;
+		try {
+			const supported = await probePdsSpacesSupport();
+			if (activeDid !== did || session !== accountSession) return;
+			pdsSupportsSpaces = supported;
+		} catch (err) {
+			if (activeDid === did && session === accountSession) {
+				errorBanner = plainBackupMessage(err);
+			}
+			return;
+		} finally {
+			if (activeDid === did && session === accountSession) probingPds = false;
+		}
+		if (isTauri) {
+			try {
+				const existingStatus = await getLabyrinthStatus(did);
+				if (activeDid !== did || session !== accountSession) return;
+				optedIn = existingStatus !== null;
+				setMlsOptedInForDid(did, optedIn);
+			} catch {
+				optedIn = isMlsOptedInForDid(did);
+			}
+		} else {
+			optedIn = isMlsOptedInForDid(did);
+		}
+		if (optedIn) {
+			try {
+				await refreshDeviceIdentityAndStatus(did);
+				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
+					if (activeDid === did && session === accountSession) {
+						errorBanner = plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE);
+					}
+				}
+			} catch (err) {
+				if (activeDid === did && session === accountSession) {
+					errorBanner = plainBackupMessage(err);
+				}
+			}
+		} else {
+			status = null;
+			currentDeviceId = null;
+		}
+	}
+
+	onMount(() =>
+		onDeviceRecordSaved((did) => {
+			if (!activeDid || normalizeAccountDid(activeDid) !== did) return;
+			if (errorBanner === plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE)) errorBanner = null;
+			statusBanner = 'Encrypted backup is on for this device.';
+			void refreshDeviceIdentityAndStatus(activeDid).catch(() => {});
+			void conversations.load();
+		})
+	);
+
+	onMount(async () => {
+		if (isTauri) {
+			canRegisterPasskeyPrf = false;
+			passkeyReason =
+				'Passkeys work in the Catbird Chat web app. On this device, use a recovery code or approve it from another device.';
+		} else {
+			const prfCap = await detectPasskeyPrfCapability();
+			canRegisterPasskeyPrf = prfCap.canRegisterPasskeyPrf;
+			passkeyReason = prfCap.reason;
+			storagePersistence = await readStoragePersistence();
+		}
+	});
+
+	$effect(() => {
+		const did = activeDid;
+		if (initializedForDid !== did) {
+			accountSession += 1;
+			displayedCode = null;
+			restoreCodeInput = '';
+			reindexConversationId = '';
+			currentDeviceId = null;
+			devicePendingApproval = false;
+			pdsSupportsSpaces = false;
+			optedIn = false;
+			status = null;
+			errorBanner = null;
+			statusBanner = null;
+		}
+		if (!did) {
+			initializedForDid = null;
+			return;
+		}
+		if (initializedForDid !== did) {
+			initializedForDid = did;
+			void loadAccountLabyrinthState(did);
+		}
+	});
+
+	async function handleUpgradeScopes() {
+		busy = true;
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			requireAuthenticatedDid();
+			const targetScopes =
+				spacesGate.missingScopes.length > 0
+					? spacesGate.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES;
+			await auth.upgradeScopes(targetScopes, '/settings/backup');
+		} catch (err) {
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRetryEnroll() {
+		const session = accountSession;
+		busy = true;
+		busyLabel = 'Setting up encryption…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			await ensureChatEnrolled(did, grantedScopes);
+			if (session !== accountSession) return;
+			optedIn = true;
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleSyncBackfillNow() {
+		const session = accountSession;
+		busy = true;
+		busyLabel = 'Syncing your history. The first sync can take a minute or two…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			if (isTauri) {
+				const summary = await restoreArchivedLabyrinthConversations(did);
+				const nextStatus = await getLabyrinthStatus(did);
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				await refreshDeviceIdentityAndStatus(did);
+				await conversations.load();
+				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
+				if (summary.errors.length > 0) {
+					errorBanner = plainBackupMessage(summary.errors.join(' | '));
+				}
+			} else {
+				const nextStatus = await syncLabyrinthBackfill(did);
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				await conversations.load();
+				statusBanner = 'History synced.';
+			}
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleGenerateRecoveryCode() {
+		if (flags.protectionBlocked) {
+			errorBanner = PROTECTION_UNAVAILABLE_COPY;
+			return;
+		}
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const session = accountSession;
+			displayedCode = null;
+			const code = await setupLabyrinthRecoveryCode(did);
+			if (activeDid !== did || session !== accountSession) return;
+			displayedCode = { did, code };
+			await refreshDeviceIdentityAndStatus(did);
+			void refreshChatEnrollment(did).catch(() => {});
+			statusBanner = 'Recovery code created. Save it somewhere safe before closing.';
+		} catch (err) {
+			errorBanner = plainBackupMessage(
+				err,
+				'We could not create a recovery code. Check your connection and try again.'
+			);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestoreRecoveryCode(event: SubmitEvent) {
+		event.preventDefault();
+		if (!restoreCodeInput.trim()) return;
+		const session = accountSession;
+		busy = true;
+		busyLabel = 'Restoring your history from your recovery code. This can take a few seconds…';
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, restoreCodeInput.trim());
+			if (!(await applyAccountStatus(did, session, nextStatus))) return;
+			await refreshDeviceIdentityAndStatus(did);
+			await refreshChatEnrollment(did);
+			await conversations.load();
+			restoreCodeInput = '';
+			statusBanner = 'Backup restored. Your history is syncing.';
+			if (devicePendingApproval) {
+				errorBanner = RESTORED_BUT_AWAITING_APPROVAL_COPY;
+			}
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(
+				err,
+				'We could not restore with that code. Check it and try again.'
+			);
+		} finally {
+			busy = false;
+			busyLabel = null;
+		}
+	}
+
+	async function handleRegisterPasskeyPrf() {
+		if (flags.protectionBlocked) {
+			errorBanner = PROTECTION_UNAVAILABLE_COPY;
+			return;
+		}
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		try {
+			const canonicalDid = requireAuthenticatedDid();
+			const challenge = crypto.getRandomValues(new Uint8Array(32));
+			const prfSalt = await deriveLabyrinthPrfSalt(canonicalDid);
+			const userId = createLabyrinthPasskeyUserId();
+			const rpId = resolveLabyrinthPasskeyRpId(
+				typeof window !== 'undefined' ? window.location.hostname : undefined
+			);
+
+			const cred = (await navigator.credentials.create({
+				publicKey: {
+					challenge: challenge as BufferSource,
+					rp: { name: 'Catbird Chat', id: rpId },
+					user: {
+						id: userId as BufferSource,
+						name: canonicalDid,
+						displayName: $auth.user?.displayName ?? $auth.user?.handle ?? canonicalDid
+					},
+					pubKeyCredParams: [
+						{ alg: -7, type: 'public-key' },
+						{ alg: -8, type: 'public-key' },
+						{ alg: -257, type: 'public-key' }
+					],
+					authenticatorSelection: {
+						authenticatorAttachment: 'platform',
+						residentKey: 'required',
+						userVerification: 'required'
+					},
+					extensions: {
+						prf: {
+							eval: {
+								first: prfSalt as BufferSource
+							}
+						}
+					} as AuthenticationExtensionsClientInputs
+				}
+			})) as PublicKeyCredential | null;
+
+			if (!cred) {
+				throw new Error("The passkey didn't finish saving. Try again.");
+			}
+
+			await requireBackupEligiblePasskey(
+				(cred.response as AuthenticatorAttestationResponse).getAuthenticatorData?.(),
+				rpId,
+				'registration'
+			);
+			const ext = cred.getClientExtensionResults() as {
+				prf?: { results?: { first?: ArrayBuffer } };
+			};
+			const prfBytes = ext.prf?.results?.first ? new Uint8Array(ext.prf.results.first) : null;
+			if (!prfBytes || prfBytes.byteLength !== 32) {
+				throw new Error("This passkey can't unlock your backup. Use a recovery code instead.");
+			}
+
+			if (activeDid !== canonicalDid || session !== accountSession) return;
+			const nextStatus = await registerLabyrinthPasskeyPrf(
+				canonicalDid,
+				new Uint8Array(cred.rawId),
+				prfBytes,
+				rpId
+			);
+			if (!(await applyAccountStatus(canonicalDid, session, nextStatus))) return;
+			void refreshChatEnrollment(canonicalDid).catch(() => {});
+			statusBanner = 'Passkey added. It can now unlock your backup.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestorePasskeyPrf() {
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		try {
+			const canonicalDid = requireAuthenticatedDid();
+			const { rpId, allowCredentialIds } =
+				await checkMatchingPasskeyBundlesForRestore(canonicalDid);
+			const { credentialId, prfOutput32 } = await performPasskeyPrfAssertion({
+				did: canonicalDid,
+				rpId,
+				allowCredentialIds: allowCredentialIds.length > 0 ? allowCredentialIds : undefined
+			});
+			if (activeDid !== canonicalDid || session !== accountSession) return;
+			const nextStatus = await restoreWithLabyrinthPasskeyPrf(
+				canonicalDid,
+				credentialId,
+				prfOutput32
+			);
+			if (!(await applyAccountStatus(canonicalDid, session, nextStatus))) return;
+			await refreshDeviceIdentityAndStatus(canonicalDid);
+			await refreshChatEnrollment(canonicalDid);
+			await conversations.load();
+			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleSaveWitnessEndpoint(event: SubmitEvent) {
+		event.preventDefault();
+		if (!activeDid) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const clean = witnessEndpointInput.trim() || null;
+			await setWitnessEndpoint(activeDid, clean);
+			witnessReport = await crossCheckWitness(activeDid);
+			void securityAlerts.refreshDevicesAndWitness(activeDid);
+			statusBanner = clean ? 'Witness endpoint saved and checked.' : 'Witness endpoint cleared.';
+		} catch (err) {
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRestoreConversationFromArchive() {
+		if (!reindexConversationId.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const targetConvo = reindexConversationId.trim();
+			const restored = await restoreLabyrinthConversationHistory(did, targetConvo);
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			reindexConversationId = '';
+			statusBanner = `Restored ${restored} message(s) from your backup.`;
+		} catch (err) {
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleVerifyAndReindexHistory(event: SubmitEvent) {
+		event.preventDefault();
+		if (!reindexConversationId.trim()) return;
+		busy = true;
+		errorBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const targetConvo = reindexConversationId.trim();
+			const reindexed = await verifyAndReindexLabyrinthHistory(did, targetConvo);
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			reindexConversationId = '';
+			statusBanner = `Verified and re-indexed ${reindexed} message(s).`;
+		} catch (err) {
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<div class="panel-stack">
+	{#if (busy && busyLabel) || $chatEnrollment.state === 'enrolling' || devicePendingApproval || currentDeviceEntry?.status === 'pending_approval' || statusBanner || errorBanner}
+		<div class="banner-stack">
+			{#if busy && busyLabel}
+				<p class="banner info" role="status">{busyLabel}</p>
+			{/if}
+			{#if $chatEnrollment.state === 'enrolling'}
+				<p class="banner info" role="status">Setting up encryption…</p>
+			{/if}
+			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
+				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
+			{/if}
+			{#if statusBanner}
+				<p class="banner ok" role="status">{statusBanner}</p>
+			{/if}
+			{#if errorBanner}
+				<p class="banner err" role="alert">{errorBanner}</p>
+			{/if}
+		</div>
+	{/if}
+
+	<BackupStatusSection
+		{probingPds}
+		needsAttention={flags.needsAttention}
+		{spacesGate}
+		enrollState={$chatEnrollment.state}
+		enrollMessage={$chatEnrollment.message}
+		{optedIn}
+		{status}
+		isProtected={flags.isProtected}
+		protectedBy={flags.protectedBy}
+		{storagePersistence}
+		{backfillSummary}
+		{busy}
+		onSyncNow={handleSyncBackfillNow}
+		onUpgradeScopes={handleUpgradeScopes}
+		onRetryEnroll={handleRetryEnroll}
+	/>
+
+	<BackupProtectionSection
+		{optedIn}
+		{busy}
+		protectionBlocked={flags.protectionBlocked}
+		isProtected={flags.isProtected}
+		{preferPasskey}
+		{canRegisterPasskeyPrf}
+		{hasMatchingRpPasskey}
+		hasPasskeyPrf={Boolean(status?.has_passkey_prf)}
+		{passkeyReason}
+		{generatedRecoveryCode}
+		{userHandle}
+		bind:restoreCodeInput
+		onRegisterPasskey={handleRegisterPasskeyPrf}
+		onGenerateRecoveryCode={handleGenerateRecoveryCode}
+		onDismissRecoveryCode={() => {
+			displayedCode = null;
+		}}
+		onRestorePasskey={handleRestorePasskeyPrf}
+		onRestoreRecoveryCode={handleRestoreRecoveryCode}
+	/>
+
+	<details class="settings-card technical-details">
+		<summary class="technical-summary">
+			<Icon name="chevron-right" size={16} class="details-chevron" />
+			<span>Technical details</span>
+		</summary>
+		<div class="technical-body">
+			{#if status}
+				<dl class="status-grid">
+					<div>
+						<dt>Backup space</dt>
+						<dd><code class="mono-inline">{status.mailbox_space_uri}</code></dd>
+					</div>
+					<div>
+						<dt>Version (epoch)</dt>
+						<dd class="tabular-nums">{status.epoch_seq}</dd>
+					</div>
+					<div>
+						<dt>Recovery code</dt>
+						<dd>{status.has_recovery_code ? 'Set' : 'Not set'}</dd>
+					</div>
+					<div>
+						<dt>Passkey</dt>
+						<dd>{status.has_passkey_prf ? 'Added' : 'Not added'}</dd>
+					</div>
+					<div>
+						<dt>Device ID</dt>
+						<dd><code class="mono-inline">{effectiveCurrentDeviceId ?? '—'}</code></dd>
+					</div>
+				</dl>
+			{/if}
+			<p class="hint">
+				Cipher suite: MLS_128_MLKEM768X25519_AES128GCM (0x0010), encrypted history archive, CPace +
+				ML-KEM-768 device linking.
+			</p>
+			<form class="inline-form form-divider" onsubmit={handleSaveWitnessEndpoint}>
+				<label for="witness-endpoint-input">
+					Witness endpoint (optional read-only cross-check)
+				</label>
+				<div class="input-row">
+					<input
+						id="witness-endpoint-input"
+						type="url"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="https://witness.example.com"
+						bind:value={witnessEndpointInput}
+						disabled={!optedIn || busy}
+					/>
+					<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+						Save &amp; check
+					</button>
+				</div>
+				{#if witnessReport?.witness_available}
+					<p class="hint">
+						{witnessReport.anomalies_detected
+							? `Witness anomaly detected: ${witnessReport.recorded_anomalies.join(', ') || 'device mismatch'}`
+							: 'Witness cross-check passed with zero anomalies.'}
+					</p>
+				{/if}
+			</form>
+			<form class="inline-form form-divider" onsubmit={handleVerifyAndReindexHistory}>
+				<label for="reindex-convo-input">Conversation ID</label>
+				<div class="input-row">
+					<input
+						id="reindex-convo-input"
+						type="text"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="00000000-0000-4000-8000-000000000000"
+						bind:value={reindexConversationId}
+						disabled={!optedIn || busy}
+					/>
+					<button
+						type="button"
+						class="catmos-btn-primary"
+						disabled={!optedIn || busy || !reindexConversationId.trim()}
+						onclick={handleRestoreConversationFromArchive}
+					>
+						Restore from archive
+					</button>
+					<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+						Verify and re-index
+					</button>
+				</div>
+			</form>
+		</div>
+	</details>
+</div>
+
+<style>
+	.panel-stack {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-4);
+	}
+
+	.banner-stack {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.banner {
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
+		font-size: var(--text-sm);
+		line-height: 1.45;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+
+	.banner.info {
+		background: var(--bg-selected);
+		border: 1px solid color-mix(in oklab, var(--accent-fill) 32%, transparent);
+		color: var(--text-primary);
+	}
+
+	.banner.ok {
+		background: color-mix(in oklab, var(--shield) 12%, var(--bg-surface));
+		border: 1px solid color-mix(in oklab, var(--shield) 35%, transparent);
+		color: var(--text-primary);
+	}
+
+	.banner.warn {
+		background: var(--warning-bg);
+		border: 1px solid color-mix(in oklab, var(--warning-border) 40%, transparent);
+		color: var(--text-primary);
+	}
+
+	.banner.err {
+		background: var(--danger-bg);
+		border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
+		color: var(--danger-text);
+	}
+
+	.settings-card {
+		padding: var(--space-4);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		min-inline-size: 0;
+	}
+
+	.technical-summary {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-block-size: max(2rem, var(--touch-min));
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-primary);
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.technical-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.technical-summary :global(.details-chevron) {
+		color: var(--text-muted);
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.technical-details[open] > .technical-summary :global(.details-chevron) {
+		transform: rotate(90deg);
+	}
+
+	.technical-body {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-4);
+		padding-block-start: var(--space-4);
+		margin-block-start: var(--space-3);
+		border-block-start: 1px solid var(--border);
+	}
+
+	.status-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+		gap: var(--space-3) var(--space-4);
+	}
+
+	.status-grid dt {
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+
+	.status-grid dd {
+		margin-block-start: 2px;
+		font-size: var(--text-sm);
+		font-weight: 500;
+		color: var(--text-primary);
+		word-break: break-word;
+	}
+
+	.mono-inline {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		word-break: break-all;
+	}
+
+	.hint {
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+		line-height: 1.48;
+		overflow-wrap: anywhere;
+	}
+
+	.inline-form {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.form-divider {
+		padding-block-start: var(--space-3);
+		border-block-start: 1px solid var(--border);
+	}
+
+	.inline-form label {
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.input-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.input-row input {
+		flex: 1 1 12rem;
+		min-inline-size: 0;
+		min-block-size: max(2.375rem, var(--touch-min));
+		padding-inline: var(--space-3);
+		padding-block: var(--space-2);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-input);
+		color: var(--text-primary);
+		font-family: var(--font-mono);
+		font-size: var(--text-sm);
+	}
+
+	.input-row input:focus {
+		border-color: var(--focus-ring);
+		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
+		outline: none;
+	}
+</style>

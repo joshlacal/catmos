@@ -55,10 +55,7 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 			'repo:blue.catbird.partridge.mailboxKeys',
 			'mailboxKeys must be unparameterized to match nest ALLOWLISTED_UPGRADE_SCOPES and support epoch updates'
 		);
-		assert.equal(
-			REQUIRED_LABYRINTH_OAUTH_SCOPES[3],
-			'repo:blue.catbird.chat.device?action=create'
-		);
+		assert.equal(REQUIRED_LABYRINTH_OAUTH_SCOPES[3], 'repo:blue.catbird.chat.device?action=create');
 		assert.equal(
 			REQUIRED_LABYRINTH_OAUTH_SCOPES[4],
 			'repo:blue.catbird.chat.deviceRevocation?action=create'
@@ -128,7 +125,11 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 			'create-only mailboxKeys must not satisfy full create/update/delete mailboxKeys requirement'
 		);
 		assert.equal(
-			scopeGranted(['repo:blue.catbird.chat.device'], 'repo:blue.catbird.chat.device?action=create', did),
+			scopeGranted(
+				['repo:blue.catbird.chat.device'],
+				'repo:blue.catbird.chat.device?action=create',
+				did
+			),
 			true
 		);
 		assert.equal(
@@ -175,11 +176,7 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 				false
 			);
 			assert.equal(
-				scopeGranted(
-					[`${requiredSpace}&authority=did:plc:other&authority=*`],
-					requiredSpace,
-					did
-				),
+				scopeGranted([`${requiredSpace}&authority=did:plc:other&authority=*`], requiredSpace, did),
 				false
 			);
 		}
@@ -204,7 +201,11 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 			'space:blue.catbird.partridge.conversation?authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek';
 		const serverNormalizedGate = evaluateSpacesGateForUi(
 			true,
-			[...REQUIRED_LABYRINTH_OAUTH_SCOPES.slice(0, 5), serverNormalizedMailbox, serverNormalizedConvo],
+			[
+				...REQUIRED_LABYRINTH_OAUTH_SCOPES.slice(0, 5),
+				serverNormalizedMailbox,
+				serverNormalizedConvo
+			],
 			did
 		);
 		assert.equal(serverNormalizedGate.eligible, true);
@@ -215,7 +216,12 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		);
 		assert.equal(
 			scopeGranted(
-				[serverNormalizedMailbox.replace(`authority=${did}`, `authority=${encodeURIComponent(did)}`)],
+				[
+					serverNormalizedMailbox.replace(
+						`authority=${did}`,
+						`authority=${encodeURIComponent(did)}`
+					)
+				],
 				mailboxReq,
 				did
 			),
@@ -267,14 +273,23 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		data.set(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rpId))));
 		for (const flags of [0, 1, 5, 8, 12]) {
 			data[32] = flags;
-			await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'assertion'), /syncs across your devices/);
+			await assert.rejects(
+				requireBackupEligiblePasskey(data.buffer, rpId, 'assertion'),
+				/syncs across your devices/
+			);
 		}
 		data[32] = 0x0d;
 		await requireBackupEligiblePasskey(data.buffer, rpId, 'assertion');
-		await assert.rejects(requireBackupEligiblePasskey(data.buffer, rpId, 'registration'), /syncs across your devices/);
+		await assert.rejects(
+			requireBackupEligiblePasskey(data.buffer, rpId, 'registration'),
+			/syncs across your devices/
+		);
 		data[32] = 0x4d;
 		await requireBackupEligiblePasskey(data.buffer, rpId, 'registration');
-		await assert.rejects(requireBackupEligiblePasskey(data.buffer, 'localhost', 'registration'), /wasn.t made for Catbird Chat/);
+		await assert.rejects(
+			requireBackupEligiblePasskey(data.buffer, 'localhost', 'registration'),
+			/wasn.t made for Catbird Chat/
+		);
 		await assert.rejects(requireBackupEligiblePasskey(data.slice(0, 32).buffer, rpId, 'assertion'));
 	});
 
@@ -285,9 +300,15 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		assert.throws(() => resolveLabyrinthPasskeyRpId('catbird.blue'), /web app/);
 		assert.throws(() => resolveLabyrinthPasskeyRpId('localhost', 'tauri:'), /web app/);
 		assert.throws(() => resolveLabyrinthPasskeyRpId('catmos.catbird.blue', 'http:'), /web app/);
-		assert.equal((await detectPasskeyPrfCapability(undefined, {
-			hostname: 'localhost', protocol: 'tauri:'
-		})).canRegisterPasskeyPrf, false);
+		assert.equal(
+			(
+				await detectPasskeyPrfCapability(undefined, {
+					hostname: 'localhost',
+					protocol: 'tauri:'
+				})
+			).canRegisterPasskeyPrf,
+			false
+		);
 		assert.equal(resolveLabyrinthPasskeyRpId('localhost'), 'localhost');
 
 		const mixedPlcDid = 'DID:PLC:AbCdEf123#dev-9';
@@ -331,13 +352,19 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 						capturedSalt = prfExt;
 					}
 					const authenticatorData = new Uint8Array(37);
-					authenticatorData.set(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(capturedRpId))));
+					authenticatorData.set(
+						new Uint8Array(
+							await crypto.subtle.digest('SHA-256', new TextEncoder().encode(capturedRpId))
+						)
+					);
 					authenticatorData[32] = 0x0d;
 					return {
 						id: 'AQIDBAUG',
 						type: 'public-key',
 						rawId: fakeCredId.buffer,
-						response: { authenticatorData: authenticatorData.buffer } as AuthenticatorAssertionResponse,
+						response: {
+							authenticatorData: authenticatorData.buffer
+						} as AuthenticatorAssertionResponse,
 						authenticatorAttachment: 'platform',
 						getClientExtensionResults: () => ({
 							prf: {
@@ -417,40 +444,54 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 		assert.match(backfill.label, /14 \/ 20 batches/);
 	});
 
-	it('uses semantic HTML (<figure><pre tabindex="0"><code> and native <dialog method="dialog">) in /settings/backup/+page.svelte', () => {
-		const sveltePath = path.join(
-			CATMOS_ROOT,
-			'src/routes/settings/backup/+page.svelte'
+	it('uses RecoveryCodePanel and native <dialog> across modular backup/device settings components', () => {
+		const settingsDir = path.join(CATMOS_ROOT, 'src/lib/components/settings');
+		const backupTab = fs.readFileSync(path.join(settingsDir, 'BackupSettingsTab.svelte'), 'utf8');
+		const backupStatus = fs.readFileSync(
+			path.join(settingsDir, 'BackupStatusSection.svelte'),
+			'utf8'
 		);
-		const markup = fs.readFileSync(sveltePath, 'utf8');
-		const h1Matches = markup.match(/<h1\b/g) ?? [];
-		assert.equal(h1Matches.length, 1, 'must have exactly one <h1> page heading');
-		assert.ok(markup.includes('<figure'), 'must wrap recovery code in <figure>');
-		assert.ok(markup.includes('<figcaption'), 'must include <figcaption> for recovery code');
-		assert.ok(
-			markup.includes('<pre tabindex="0"><code>'),
-			'must present 40-char recovery code inside <pre tabindex="0"><code>'
+		const backupProtection = fs.readFileSync(
+			path.join(settingsDir, 'BackupProtectionSection.svelte'),
+			'utf8'
 		);
-		assert.ok(markup.includes('<dialog'), 'must use native <dialog> for device revocation');
-		assert.ok(markup.includes('method="dialog"'), 'must use <form method="dialog"> inside <dialog>');
-		assert.ok(markup.includes('.showModal()'), 'must open confirmation modal via .showModal()');
-		assert.ok(markup.includes('Restore with a passkey'), 'must render passkey restore button');
-		assert.ok(markup.includes('This Device'), 'must render This Device pill');
-		assert.ok(markup.includes('Pending Approval'), 'must render Pending Approval badge');
+		const deviceList = fs.readFileSync(path.join(settingsDir, 'DeviceListSection.svelte'), 'utf8');
+		const combined = [backupTab, backupStatus, backupProtection, deviceList].join('\n');
+
 		assert.ok(
-			markup.includes('Approve backup permission'),
-			'must render progressive /auth/upgrade button when scopes are missing'
+			backupProtection.includes('RecoveryCodePanel'),
+			'must present generated recovery code inside RecoveryCodePanel'
 		);
 		assert.ok(
-			!markup.includes('FALLBACK_DEMO_DID') && !markup.includes('catmosdemoaccount'),
+			!backupProtection.includes('<pre tabindex="0"><code>'),
+			'must not render bare <pre><code> recovery code output'
+		);
+		assert.ok(deviceList.includes('<dialog'), 'must use native <dialog> for device revocation');
+		assert.ok(
+			deviceList.includes('method="dialog"'),
+			'must use <form method="dialog"> inside revoke <dialog>'
+		);
+		assert.ok(deviceList.includes('.showModal()'), 'must open confirmation modal via .showModal()');
+		assert.ok(
+			backupProtection.includes('Restore with a passkey'),
+			'must render passkey restore button'
+		);
+		assert.ok(deviceList.includes('This Device'), 'must render This Device pill');
+		assert.ok(deviceList.includes('Pending Approval'), 'must render Pending Approval badge');
+		assert.ok(
+			backupStatus.includes('Approve backup permission'),
+			'must render progressive scope upgrade button when scopes are missing'
+		);
+		assert.ok(
+			!combined.includes('FALLBACK_DEMO_DID') && !combined.includes('catmosdemoaccount'),
 			'must contain zero fake or demo fallback DIDs (FC-01..FC-10)'
 		);
 		assert.ok(
-			markup.includes('createLabyrinthPasskeyUserId'),
+			backupTab.includes('createLabyrinthPasskeyUserId'),
 			'must generate a random WebAuthn user.id per registration'
 		);
 		assert.ok(
-			!markup.includes('.slice(0, 64)'),
+			!combined.includes('.slice(0, 64)'),
 			'must not truncate raw DID UTF-8 bytes for WebAuthn user.id'
 		);
 	});
@@ -492,14 +533,28 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 
 	it('backup settings: shared plain copy and guarded recovery actions', () => {
 		const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-		const page = fs.readFileSync(path.join(root, 'src/routes/settings/backup/+page.svelte'), 'utf8');
+		const settingsDir = path.join(root, 'src/lib/components/settings');
+		const backupTab = fs.readFileSync(path.join(settingsDir, 'BackupSettingsTab.svelte'), 'utf8');
+		const backupStatus = fs.readFileSync(
+			path.join(settingsDir, 'BackupStatusSection.svelte'),
+			'utf8'
+		);
+		const backupProtection = fs.readFileSync(
+			path.join(settingsDir, 'BackupProtectionSection.svelte'),
+			'utf8'
+		);
+		const combined = [backupTab, backupStatus, backupProtection].join('\n');
 		const copy = fs.readFileSync(path.join(root, 'src/lib/backup-copy.ts'), 'utf8');
 		for (const stale of ['Sync History Now', 'Mailbox keys', 'chat.catbird.blue', ' -> ']) {
-			assert.ok(!page.includes(stale) && !copy.includes(stale), `stale copy: ${stale}`);
+			assert.ok(!combined.includes(stale) && !copy.includes(stale), `stale copy: ${stale}`);
 		}
-		assert.ok(page.includes('RESTORED_BUT_AWAITING_APPROVAL_COPY'));
-		assert.ok(page.includes('protectionBlocked'));
-		assert.ok(page.includes('window.confirm(REPLACE_RECOVERY_CODE_CONFIRM)'));
+		assert.ok(backupTab.includes('RESTORED_BUT_AWAITING_APPROVAL_COPY'));
+		assert.ok(backupProtection.includes('protectionBlocked'));
+		assert.ok(backupProtection.includes('REPLACE_RECOVERY_CODE_CONFIRM'));
+		assert.ok(
+			!backupProtection.includes('window.confirm'),
+			'must use in-app dialog instead of window.confirm'
+		);
 		const auth = fs.readFileSync(path.join(root, 'src/lib/components/AuthScreen.svelte'), 'utf8');
 		assert.ok(!/\.brand-wordmark\s*\{[^}]*accent-fill/.test(auth), 'wordmark must use text tokens');
 	});

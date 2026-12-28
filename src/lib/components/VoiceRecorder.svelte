@@ -1,7 +1,5 @@
-<script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
-	import { formatDuration } from '#lib/utils/time.ts';
-	import Icon from './Icon.svelte';
+<script module lang="ts">
+	export const MAX_VOICE_DURATION_MS = 120_000;
 
 	export interface RecordedVoicePayload {
 		data: Uint8Array;
@@ -9,14 +7,23 @@
 		durationMs: number;
 		waveform: number[];
 	}
+</script>
+
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { announce } from '#lib/utils/announcer.ts';
+	import { formatDuration } from '#lib/utils/time.ts';
+	import Icon from './Icon.svelte';
 
 	let {
 		autoStart = true,
+		maxDurationMs = MAX_VOICE_DURATION_MS,
 		onRecorded,
 		onCancel,
 		onError
 	}: {
 		autoStart?: boolean;
+		maxDurationMs?: number;
 		onRecorded?: (payload: RecordedVoicePayload) => void | Promise<void>;
 		onCancel?: () => void;
 		onError?: (message: string) => void;
@@ -26,6 +33,7 @@
 	let durationMs = $state(0);
 	let errorMessage = $state<string | null>(null);
 	let liveBars = $state<number[]>([0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]);
+	let nearLimit = $derived(maxDurationMs > 0 && maxDurationMs - durationMs <= 15_000);
 
 	let mediaRecorder: MediaRecorder | null = null;
 	let activeStream: MediaStream | null = null;
@@ -37,6 +45,7 @@
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let selectedMimeType = '';
 	let cancelled = false;
+	let stopping = false;
 
 	function pickSupportedMimeType(): string | undefined {
 		if (typeof MediaRecorder === 'undefined') return undefined;
@@ -130,6 +139,7 @@
 		if (isRecording) return;
 		errorMessage = null;
 		cancelled = false;
+		stopping = false;
 
 		if (
 			typeof navigator === 'undefined' ||
@@ -170,7 +180,9 @@
 
 			const mimeType = pickSupportedMimeType();
 			selectedMimeType = mimeType ?? 'audio/webm;codecs=opus';
-			mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+			mediaRecorder = mimeType
+				? new MediaRecorder(stream, { mimeType })
+				: new MediaRecorder(stream);
 			if (mediaRecorder.mimeType) {
 				selectedMimeType = mediaRecorder.mimeType;
 			}
@@ -184,8 +196,11 @@
 			};
 
 			mediaRecorder.onstop = async () => {
-				const finalDuration = Math.max(100, durationMs, Date.now() - startTime);
-				const resolvedType = selectedMimeType || mediaRecorder?.mimeType || 'audio/webm;codecs=opus';
+				const rawDuration = Math.max(100, durationMs, Date.now() - startTime);
+				const finalDuration =
+					maxDurationMs > 0 ? Math.min(maxDurationMs, rawDuration) : rawDuration;
+				const resolvedType =
+					selectedMimeType || mediaRecorder?.mimeType || 'audio/webm;codecs=opus';
 				const blob = new Blob(chunks, { type: resolvedType });
 				const waveform = buildWaveform(sampledLevels);
 				mediaRecorder = null;
@@ -208,7 +223,14 @@
 			isRecording = true;
 
 			timer = setInterval(() => {
-				durationMs = Date.now() - startTime;
+				const elapsed = Date.now() - startTime;
+				if (maxDurationMs > 0 && elapsed >= maxDurationMs) {
+					durationMs = maxDurationMs;
+					announce('Maximum voice message duration reached. Ready to review.');
+					stopRecording();
+					return;
+				}
+				durationMs = elapsed;
 				const level = sampleCurrentLevel();
 				sampledLevels.push(level);
 				liveBars = [...liveBars.slice(1), level];
@@ -224,6 +246,12 @@
 	}
 
 	export function stopRecording(): void {
+		if (stopping) return;
+		stopping = true;
+		if (timer !== null) {
+			clearInterval(timer);
+			timer = null;
+		}
 		if (mediaRecorder && mediaRecorder.state === 'recording') {
 			mediaRecorder.stop();
 		} else {
@@ -289,7 +317,12 @@
 		<div class="recording-status" role="status" aria-live="off">
 			<span class="recording-dot" aria-hidden="true"></span>
 			<span class="recording-label">Recording</span>
-			<span class="duration tabular-nums">{formatDuration(durationMs)}</span>
+			<span class="duration tabular-nums" class:near-limit={nearLimit}>
+				{formatDuration(durationMs)}
+				{#if maxDurationMs > 0}
+					<span class="duration-cap">/ {formatDuration(maxDurationMs)}</span>
+				{/if}
+			</span>
 			<div class="live-meter" aria-hidden="true">
 				{#each liveBars as level, i (i)}
 					<span class="meter-bar" style={`height: ${Math.round(level * 100)}%;`}></span>
@@ -299,13 +332,13 @@
 
 		<button
 			type="button"
-			class="recorder-btn send-btn"
+			class="recorder-btn stop-btn"
 			onclick={stopRecording}
 			disabled={!isRecording || durationMs < 250}
-			aria-label="Send voice message"
-			title="Send voice message"
+			aria-label="Stop recording to review"
+			title="Stop recording to review"
 		>
-			<Icon name="send" size={16} />
+			<Icon name="square" size={14} />
 		</button>
 	{/if}
 </div>
@@ -367,6 +400,19 @@
 		font-weight: 600;
 		color: var(--text-primary);
 		flex-shrink: 0;
+		display: inline-flex;
+		align-items: baseline;
+		gap: 0.25rem;
+	}
+
+	.duration.near-limit {
+		color: var(--danger-text);
+	}
+
+	.duration-cap {
+		font-size: var(--text-xs);
+		font-weight: 500;
+		color: var(--text-secondary);
 	}
 
 	.live-meter {
@@ -416,16 +462,16 @@
 		background: var(--bg-active);
 	}
 
-	.send-btn {
-		background: var(--accent-fill);
+	.stop-btn {
+		background: var(--danger);
 		color: var(--text-on-accent);
 	}
 
-	.send-btn:hover:not(:disabled) {
-		background: var(--accent-fill-hover);
+	.stop-btn:hover:not(:disabled) {
+		filter: brightness(0.92);
 	}
 
-	.send-btn:disabled {
+	.stop-btn:disabled {
 		opacity: 0.55;
 		cursor: not-allowed;
 	}

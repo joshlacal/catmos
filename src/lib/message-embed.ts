@@ -8,11 +8,7 @@
  * camelCase embed, so every field read falls back to that shape too.
  */
 
-import {
-	classifyPayload,
-	controlPayloadPreview,
-	type ReactionPayload
-} from './chat-payload.ts';
+import { classifyPayload, controlPayloadPreview, type ReactionPayload } from './chat-payload.ts';
 
 export interface ImagePayload {
 	blobId: string;
@@ -71,12 +67,7 @@ export const MAX_WAVEFORM_READ_SAMPLES = 128;
 export const MAX_WAVEFORM_SEND_SAMPLES = 256;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
-const ALLOWED_RASTER_IMAGE_MIMES = new Set([
-	'image/jpeg',
-	'image/png',
-	'image/webp',
-	'image/gif'
-]);
+const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 
 /**
  * Restrict rendered attachment blobs to safe non-scriptable raster image MIME types (`acf_3fc0c29d`).
@@ -148,7 +139,9 @@ export interface NormalizedLinkEmbed {
  * userinfo credentials, and ALWAYS derive the displayed hostname from `parsed.hostname`
  * rather than trusting a wire-supplied `domain` string (`acf_fdda08de`).
  */
-export function normalizeLinkEmbed(rawData: Record<string, unknown> | null | undefined): NormalizedLinkEmbed | null {
+export function normalizeLinkEmbed(
+	rawData: Record<string, unknown> | null | undefined
+): NormalizedLinkEmbed | null {
 	if (!rawData || typeof rawData.url !== 'string') return null;
 	const rawUrl = rawData.url.trim();
 	if (!rawUrl) return null;

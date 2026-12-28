@@ -29,8 +29,7 @@ export const OAUTH_RETURN_TO_KEY = 'catmos_oauth_return_to';
 export const PENDING_INVITE_AUTO_REDEEM_KEY = 'catmos_pending_invite_auto_redeem';
 
 const DEFAULT_HOME_DS_ENDPOINT = 'https://chat.catbird.blue';
-const UUID_V4_LOWER_RE =
-	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID_V4_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DID_PLC_RE = /^did:plc:[a-z2-7]{24}$/;
 const DID_WEB_RE =
 	/^did:web:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -80,7 +79,8 @@ function base64UrlDecodeStrict(encoded: string): Uint8Array {
 	if (!encoded || /[=+/]/.test(encoded) || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
 		throw new Error('Invite link fragment must be non-empty unpadded base64url.');
 	}
-	const padded = encoded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (encoded.length % 4)) % 4);
+	const padded =
+		encoded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (encoded.length % 4)) % 4);
 	let binary: string;
 	try {
 		binary = atob(padded);
@@ -502,6 +502,7 @@ export async function decryptInvitePreviewCiphertext(params: {
 			typeof rawHandle !== 'string' ||
 			rawHandle.length < 1 ||
 			rawHandle.length > 253 ||
+			// eslint-disable-next-line no-control-regex
 			!/^[\x00-\x7f]+$/.test(rawHandle)
 		) {
 			throw new Error('Invite preview inviterHandle must be 1..=253 ASCII characters.');
@@ -521,7 +522,12 @@ function decodeWireBytesField(raw: unknown, fieldName: string): Uint8Array {
 	if (typeof raw === 'string') {
 		return base64StandardDecode(raw);
 	}
-	if (raw && typeof raw === 'object' && '$bytes' in raw && typeof (raw as { $bytes?: unknown }).$bytes === 'string') {
+	if (
+		raw &&
+		typeof raw === 'object' &&
+		'$bytes' in raw &&
+		typeof (raw as { $bytes?: unknown }).$bytes === 'string'
+	) {
 		return base64StandardDecode((raw as { $bytes: string }).$bytes);
 	}
 	throw new Error(`Invite preview response missing valid ${fieldName} bytes.`);
@@ -561,7 +567,9 @@ export async function fetchAndDecryptPublicInvitePreview(
 	});
 	if (!resp.ok) {
 		const text = await resp.text().catch(() => '');
-		throw new Error(`GET blue.catbird.chat.getInviteLinkPreview returned HTTP ${resp.status}: ${text}`);
+		throw new Error(
+			`GET blue.catbird.chat.getInviteLinkPreview returned HTTP ${resp.status}: ${text}`
+		);
 	}
 	const val = (await resp.json()) as Record<string, unknown>;
 	if (typeof val.active !== 'boolean') {
@@ -695,12 +703,16 @@ export function consumePendingInviteAutoRedeem(
 export function resolveOAuthCallbackDestination(
 	storage: StorageLike | null = defaultSessionStorage()
 ): string {
-	let destination = '/';
+	const destination = '/';
 	if (!storage) return destination;
 	try {
 		const savedReturn = storage.getItem(OAUTH_RETURN_TO_KEY);
 		storage.removeItem(OAUTH_RETURN_TO_KEY);
-		if (savedReturn === '/join' || savedReturn === '/welcome' || savedReturn === '/settings/backup') {
+		if (
+			savedReturn === '/join' ||
+			savedReturn === '/welcome' ||
+			savedReturn === '/settings/backup'
+		) {
 			return savedReturn;
 		}
 		// Fallback: if a pending invite link is still staged across OAuth, resume `/join`.
@@ -725,4 +737,45 @@ export function inactiveInviteReasonCopy(reason: string | null | undefined): str
 		default:
 			return 'This invite link is no longer active.';
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Admin invite link options expiry helpers
+// ---------------------------------------------------------------------------
+
+export type ExpiryPreset = 'keep' | 'never' | '24h' | '7d' | '30d';
+
+export function syncExpiryPresetFromLink(expiresAt: string | null | undefined): ExpiryPreset {
+	return typeof expiresAt === 'string' && expiresAt.trim().length > 0 ? 'keep' : 'never';
+}
+
+export function isInviteLinkExpired(
+	expiresAt: string | null | undefined,
+	nowMs: number = Date.now()
+): boolean {
+	if (!expiresAt || !expiresAt.trim()) return false;
+	const ms = Date.parse(expiresAt);
+	return !Number.isFinite(ms) || ms <= nowMs;
+}
+
+export function computeInviteLinkExpiresAt(
+	preset: ExpiryPreset,
+	currentExpiresAt?: string | null,
+	nowMs: number = Date.now()
+): string | undefined {
+	if (preset === 'never') return undefined;
+	if (preset === '24h') return new Date(nowMs + 24 * 3_600_000).toISOString();
+	if (preset === '7d') return new Date(nowMs + 7 * 24 * 3_600_000).toISOString();
+	if (preset === '30d') return new Date(nowMs + 30 * 24 * 3_600_000).toISOString();
+
+	if (!currentExpiresAt || !currentExpiresAt.trim()) {
+		throw new Error('Choose a new expiry duration before updating this invite link.');
+	}
+	const parsedMs = Date.parse(currentExpiresAt);
+	if (!Number.isFinite(parsedMs) || parsedMs <= nowMs) {
+		throw new Error(
+			'The current link expiry has already passed. Choose a new expiry duration before updating.'
+		);
+	}
+	return currentExpiresAt;
 }

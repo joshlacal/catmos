@@ -20,17 +20,24 @@
 		type ThemeScheme,
 		type DensityMode
 	} from '#lib/stores/preferences.ts';
-	import { requestNotificationPermission } from '#lib/notifications.ts';
+	import {
+		getNotificationPermission,
+		requestNotificationPermission,
+		type NotificationPermissionState
+	} from '#lib/notifications.ts';
+	import { formatShortcut, isApplePlatform } from '#lib/utils/shortcuts.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import { showToast } from '#lib/utils/announcer.ts';
+	import { plainBackupMessage } from '#lib/backup-actions.ts';
+	import type { SettingsTab } from '#lib/stores/ui.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
-
-	type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
+	import BackupSettingsTab from './settings/BackupSettingsTab.svelte';
+	import DevicesSettingsTab from './settings/DevicesSettingsTab.svelte';
 
 	let {
 		open = false,
@@ -50,7 +57,8 @@
 	let resetConfirmDialogEl: HTMLDialogElement | null = $state(null);
 
 	let activeTab = $state<SettingsTab>('appearance');
-	let notificationPermission = $state<NotificationPermission | 'unsupported'>('default');
+	let notificationPermission = $state<NotificationPermissionState>('default');
+	let permissionCheckSeq = 0;
 	let requestingPermission = $state(false);
 	let copiedDid = $state(false);
 	let copiedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -112,29 +120,36 @@
 		}
 	});
 
-	const isMac =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '');
-	const shortcutMod = isMac ? '⌘' : 'Ctrl+';
+	const isMac = isApplePlatform();
 
 	const tabs: ReadonlyArray<{ id: SettingsTab; label: string; icon: IconName }> = [
 		{ id: 'appearance', label: 'Appearance', icon: 'contrast' },
 		{ id: 'notifications', label: 'Notifications', icon: 'bell' },
-		{ id: 'account', label: 'Account & security', icon: 'shield' },
+		{ id: 'backup', label: 'Backup', icon: 'lock' },
+		{ id: 'devices', label: 'Devices', icon: 'link' },
+		{ id: 'account', label: 'Account', icon: 'user' },
 		{ id: 'shortcuts', label: 'Shortcuts', icon: 'keyboard' }
 	];
 
-	function readNotificationPermission(): NotificationPermission | 'unsupported' {
-		if (isTauri || typeof window === 'undefined' || !('Notification' in window)) {
-			return 'unsupported';
+	async function refreshNotificationPermission(): Promise<void> {
+		const seq = ++permissionCheckSeq;
+		const status = await getNotificationPermission();
+		if (seq === permissionCheckSeq) {
+			notificationPermission = status;
 		}
-		return Notification.permission;
 	}
+
+	$effect(() => {
+		if (open && activeTab === 'notifications') {
+			void refreshNotificationPermission();
+		}
+	});
 
 	$effect(() => {
 		if (!dialogEl) return;
 		if (open) {
 			activeTab = initialTab;
-			notificationPermission = readNotificationPermission();
+			void refreshNotificationPermission();
 			if (!dialogEl.open) {
 				resetError = '';
 				showResetConfirm = false;
@@ -150,6 +165,12 @@
 				closeWithReset(dialogEl);
 			}
 		}
+	});
+
+	$effect(() => {
+		if (!open || !dialogEl) return;
+		const tabEl = dialogEl.querySelector<HTMLButtonElement>(`#settings-tab-${activeTab}`);
+		tabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 	});
 
 	$effect(() => {
@@ -204,11 +225,11 @@
 	];
 
 	const shortcutsList = $derived([
-		{ keys: `${shortcutMod}K`, label: 'Open quick switcher and search' },
-		{ keys: `${shortcutMod}N`, label: 'Start a new conversation' },
-		{ keys: `${shortcutMod}B`, label: 'Show or hide the sidebar' },
-		{ keys: `${shortcutMod},`, label: 'Open settings' },
-		{ keys: `${shortcutMod}I`, label: 'Toggle conversation details' },
+		{ keys: formatShortcut('K', isMac), label: 'Open quick switcher and search' },
+		{ keys: formatShortcut('N', isMac), label: 'Start a new conversation' },
+		{ keys: formatShortcut('B', isMac), label: 'Show or hide the sidebar' },
+		{ keys: formatShortcut(',', isMac), label: 'Open settings' },
+		{ keys: formatShortcut('I', isMac), label: 'Toggle conversation details' },
 		{
 			keys: isMac ? '⌥↑ / ⌥↓' : 'Alt+Up / Alt+Down',
 			label: 'Move to previous or next conversation'
@@ -270,6 +291,10 @@
 		}
 	}
 
+	const notificationsUnavailable = $derived(
+		notificationPermission === 'denied' || notificationPermission === 'unsupported'
+	);
+
 	async function handleEnableNotifications() {
 		if (requestingPermission) return;
 		requestingPermission = true;
@@ -278,10 +303,15 @@
 			notificationPermission = status;
 			if (status === 'granted') {
 				setNotificationsEnabled(true);
-				showToast({ message: 'Browser notifications enabled', tone: 'success' });
+				showToast({
+					message: isTauri ? 'Desktop notifications enabled' : 'Browser notifications enabled',
+					tone: 'success'
+				});
 			} else if (status === 'denied') {
 				showToast({
-					message: 'Notifications are blocked in your browser site settings',
+					message: isTauri
+						? 'Desktop notifications are blocked in your operating system settings'
+						: 'Notifications are blocked in your browser site settings',
 					tone: 'warning'
 				});
 			}
@@ -323,8 +353,7 @@
 			showToast({ message: 'Encrypted account data deleted', tone: 'info' });
 		} catch (err) {
 			resetting = false;
-			resetError =
-				err instanceof Error ? err.message : 'Could not delete encrypted account data.';
+			resetError = plainBackupMessage(err, 'Could not delete encrypted account data.');
 		}
 	}
 </script>
@@ -473,26 +502,36 @@
 							<span class="setting-title">Notification permission</span>
 							<span class="setting-desc">
 								{#if isTauri}
-									Desktop notifications are managed by your operating system settings.
+									{#if notificationPermission === 'granted'}
+										Desktop notifications are allowed for Catbird Chat.
+									{:else if notificationPermission === 'denied'}
+										Desktop notifications are blocked in your operating system settings.
+									{:else if notificationPermission === 'unsupported'}
+										Desktop notifications are unavailable on this system.
+									{:else}
+										Enable desktop notifications to get alerts when Catbird Chat is unfocused.
+									{/if}
 								{:else if notificationPermission === 'granted'}
-									Browser notifications are allowed for Catbird Chat.
+									Browser notifications are allowed. Web and PWA alerts work while Catbird Chat
+									stays open in the background.
 								{:else if notificationPermission === 'denied'}
 									Browser notifications are blocked in your browser site settings.
 								{:else if notificationPermission === 'unsupported'}
-									This browser does not support desktop notifications.
+									This browser does not support notifications.
 								{:else}
-									Enable browser notifications to get alerts when Catbird Chat is in the background.
+									Enable browser notifications to get alerts while Catbird Chat stays open in the
+									background.
 								{/if}
 							</span>
 						</div>
-						{#if !isTauri && notificationPermission === 'default'}
+						{#if notificationPermission === 'default'}
 							<button
 								type="button"
 								class="catmos-btn-secondary"
 								disabled={requestingPermission}
 								onclick={handleEnableNotifications}
 							>
-								Enable browser notifications
+								{isTauri ? 'Enable desktop notifications' : 'Enable browser notifications'}
 							</button>
 						{/if}
 					</div>
@@ -501,7 +540,13 @@
 						<label for="settings-notif-enabled" class="setting-row-text">
 							<span class="setting-title">Enable notifications</span>
 							<span class="setting-desc">
-								Alert you when new messages arrive in unmuted conversations.
+								{#if isTauri}
+									Alert you when new messages arrive in unmuted conversations while the app is
+									unfocused.
+								{:else}
+									Alert you when new messages arrive in unmuted conversations while Catbird Chat
+									remains open in the background.
+								{/if}
 							</span>
 						</label>
 						<input
@@ -510,6 +555,7 @@
 							role="switch"
 							class="catmos-switch"
 							checked={$preferences.notificationsEnabled}
+							disabled={notificationsUnavailable}
 							onchange={(e) => setNotificationsEnabled(e.currentTarget.checked)}
 						/>
 					</div>
@@ -528,11 +574,15 @@
 							role="switch"
 							class="catmos-switch"
 							checked={$preferences.notificationPreviews}
-							disabled={!$preferences.notificationsEnabled}
+							disabled={notificationsUnavailable || !$preferences.notificationsEnabled}
 							onchange={(e) => setNotificationPreviews(e.currentTarget.checked)}
 						/>
 					</div>
 				</div>
+			{:else if activeTab === 'backup'}
+				<BackupSettingsTab />
+			{:else if activeTab === 'devices'}
+				<DevicesSettingsTab />
 			{:else if activeTab === 'account'}
 				<div class="panel-stack">
 					<div class="account-summary">
@@ -549,65 +599,13 @@
 						</div>
 					</div>
 
-					<dl class="account-meta-list">
-						<div class="meta-row">
-							<dt>DID</dt>
-							<dd class="did-row">
-								<code class="mono did-value">{accountDid || 'Not signed in'}</code>
-								{#if accountDid}
-									<button
-										type="button"
-										class="catmos-btn-ghost copy-btn"
-										onclick={handleCopyDid}
-									>
-										<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
-										<span>{copiedDid ? 'Copied' : 'Copy'}</span>
-									</button>
-								{/if}
-							</dd>
-						</div>
-
-						<div class="meta-row">
-							<dt>Runtime</dt>
-							<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
-						</div>
-
-						<div class="meta-row">
-							<dt>Encryption</dt>
-							<dd class="encryption-row">
-								<span class="shield-wrap" aria-hidden="true">
-									<Icon name="shield-filled" size={15} />
-								</span>
-								<span>End-to-end encrypted with MLS</span>
-							</dd>
-						</div>
-					</dl>
-
-					<div class="labyrinth-section">
-						<div class="danger-text-block">
-							<span class="setting-title">Encrypted backup</span>
-							<span class="setting-desc">
-								Back up history, link devices, and manage passkeys or recovery codes.
-							</span>
-						</div>
-						<div class="account-actions">
-							<a
-								href="/settings/backup"
-								class="catmos-btn-secondary"
-								onclick={() => onClose()}
-							>
-								<Icon name="shield-filled" size={15} />
-								<span>Backup and devices</span>
-							</a>
-						</div>
-					</div>
-
 					<div class="labyrinth-section">
 						<div class="blocked-header">
 							<div class="danger-text-block">
 								<span class="setting-title">Blocked accounts</span>
 								<span class="setting-desc">
-									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record without rejoining left conversations.
+									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record
+									without rejoining left conversations.
 								</span>
 							</div>
 							<button
@@ -639,12 +637,7 @@
 											: shortDid(did)}
 									<li class="blocked-row">
 										<div class="blocked-identity">
-											<Avatar
-												src={profile?.avatar ?? null}
-												name={name}
-												id={did}
-												size={32}
-											/>
+											<Avatar src={profile?.avatar ?? null} {name} id={did} size={32} />
 											<div class="blocked-meta">
 												<span class="blocked-name">{name}</span>
 												<span class="blocked-handle">{handle}</span>
@@ -682,16 +675,48 @@
 							>
 								Delete all encrypted account data
 							</button>
-							<button
-								type="button"
-								class="catmos-btn-secondary"
-								onclick={onRequestSignOut}
-							>
+							<button type="button" class="catmos-btn-secondary" onclick={onRequestSignOut}>
 								<Icon name="log-out" size={16} />
 								<span>Sign out</span>
 							</button>
 						</div>
 					</div>
+
+					<details class="technical-details">
+						<summary class="technical-summary">
+							<Icon name="chevron-right" size={15} class="details-chevron" />
+							<span>Technical details</span>
+						</summary>
+						<dl class="account-meta-list technical-body">
+							<div class="meta-row">
+								<dt>DID</dt>
+								<dd class="did-row">
+									<code class="mono did-value">{accountDid || 'Not signed in'}</code>
+									{#if accountDid}
+										<button type="button" class="catmos-btn-ghost copy-btn" onclick={handleCopyDid}>
+											<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
+											<span>{copiedDid ? 'Copied' : 'Copy'}</span>
+										</button>
+									{/if}
+								</dd>
+							</div>
+
+							<div class="meta-row">
+								<dt>Runtime</dt>
+								<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
+							</div>
+
+							<div class="meta-row">
+								<dt>Encryption</dt>
+								<dd class="encryption-row">
+									<span class="shield-wrap" aria-hidden="true">
+										<Icon name="shield-filled" size={15} />
+									</span>
+									<span>End-to-end encrypted with MLS</span>
+								</dd>
+							</div>
+						</dl>
+					</details>
 				</div>
 			{:else if activeTab === 'shortcuts'}
 				<div class="panel-stack">
@@ -722,8 +747,8 @@
 	<div class="confirm-body">
 		<h1 id="settings-reset-confirm-title">Delete all encrypted account data?</h1>
 		<p class="confirm-copy">
-			This permanently removes your encrypted backup, its keys, and your chats on this
-			device, and signs you out. Your Bluesky account stays intact.
+			This permanently removes your encrypted backup, its keys, and your chats on this device, and
+			signs you out. Your Bluesky account stays intact.
 		</p>
 		{#if resetError}
 			<p class="confirm-error" role="alert">{resetError}</p>
@@ -748,7 +773,8 @@
 				onclick={handleConfirmResetStorage}
 			>
 				{#if resetting}
-					<progress class="catmos-progress btn-progress" aria-label="Deleting account data"></progress>
+					<progress class="catmos-progress btn-progress" aria-label="Deleting account data"
+					></progress>
 					<span>Deleting...</span>
 				{:else}
 					<span>Delete all encrypted account data</span>
@@ -1196,6 +1222,49 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
+	}
+
+	.technical-details {
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+	}
+
+	.technical-summary {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-block-size: max(2rem, var(--touch-min));
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-secondary);
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.technical-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.technical-summary :global(.details-chevron) {
+		color: var(--text-muted);
+		transition: transform var(--dur-fast) var(--ease-out);
+	}
+
+	.technical-details[open] > .technical-summary :global(.details-chevron) {
+		transform: rotate(90deg);
+	}
+
+	.technical-body {
+		padding-block-start: var(--space-3);
+		margin-block-start: var(--space-2);
+		border-block-start: 1px solid var(--border);
+	}
+
+	.technical-body .meta-row:last-child {
+		padding-block-end: 0;
+		border-block-end: none;
 	}
 
 	.shortcuts-list {

@@ -14,6 +14,10 @@ target/
 /artifacts/
 *.log
 
+# Playwright
+playwright-report/
+test-results/
+
 # Editor / local state
 .vscode/
 .idea/

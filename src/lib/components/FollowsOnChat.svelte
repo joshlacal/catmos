@@ -107,7 +107,9 @@
 			{#if loading && visible.length === 0}
 				Finding your people...
 			{:else if visible.length > 0}
-				{visible.length === 1 ? '1 person you follow is' : `${visible.length} people you follow are`}
+				{visible.length === 1
+					? '1 person you follow is'
+					: `${visible.length} people you follow are`}
 				already here
 			{:else if presenceMostlyUnknown}
 				Couldn't check who's here right now
@@ -141,7 +143,9 @@
 	{:else if loading && visible.length === 0}
 		<ul class="skeleton-row" aria-hidden="true">
 			{#each Array(variant === 'onboarding' ? 6 : 4) as _, i (i)}
-				<li class="skeleton-item"><span class="skeleton-dot"></span><span class="skeleton-line"></span></li>
+				<li class="skeleton-item">
+					<span class="skeleton-dot"></span><span class="skeleton-line"></span>
+				</li>
 			{/each}
 		</ul>
 	{:else if visible.length === 0 && presenceMostlyUnknown}

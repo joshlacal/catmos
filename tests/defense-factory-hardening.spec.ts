@@ -22,7 +22,6 @@ import {
 	OAUTH_DPOP_KEYS_STORE,
 	OAUTH_IDB_NAME,
 	OAUTH_SECRETS_STORE,
-	purgeBrowserOAuthIdb,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
 import {
@@ -34,6 +33,7 @@ import {
 	purgeAccountOpfsDatabase,
 	tryRestoreSession
 } from '../src/lib/wasm.ts';
+import { until } from './helpers/async.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
@@ -87,8 +87,7 @@ function createFakeIndexedDb() {
 						stores.set(storeName, map);
 						return {};
 					},
-					transaction(storeNames: string | string[], _mode?: string) {
-						const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+					transaction(_storeNames: string | string[], _mode?: string) {
 						const tx: Record<string, unknown> = {
 							error: null,
 							objectStore(storeName: string) {
@@ -242,7 +241,10 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		assert.equal(spoofed.url, 'https://evil-phish.example/login?next=catbird');
 
 		assert.equal(
-			normalizeLinkEmbed({ url: 'https://catbird.blue@evil-phish.example/', domain: 'catbird.blue' }),
+			normalizeLinkEmbed({
+				url: 'https://catbird.blue@evil-phish.example/',
+				domain: 'catbird.blue'
+			}),
 			null
 		);
 		assert.equal(normalizeLinkEmbed({ url: 'javascript:alert(1)', domain: 'catbird.blue' }), null);
@@ -260,7 +262,8 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 				embed: {
 					type: 'audio',
 					data: {
-						blob_id: 'at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1',
+						blob_id:
+							'at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1',
 						key: 'AQID',
 						iv: 'BAUG',
 						sha256: 'aa'.repeat(32),
@@ -307,7 +310,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		drafts.setActiveDid(null);
 		drafts.reset();
 		drafts.setActiveDid(did);
-		await new Promise((r) => setTimeout(r, 25));
+		await drafts.flushPendingForTests();
 		assert.equal(drafts.getDraft('convo-secret-id-99'), 'Top secret unsent message');
 
 		// Purge on logout/delete removes persistent entry and blocks post-logout writes
@@ -367,7 +370,12 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		const task7 = getImageAttachment(makeImg(7), abort7.signal);
 		const task8 = getImageAttachment(makeImg(8), abort8.signal);
 
-		await new Promise((r) => setTimeout(r, 15));
+		await until(
+			() =>
+				networkCalls === MAX_CONCURRENT_ATTACHMENT_FETCHES &&
+				resolvers.length === MAX_CONCURRENT_ATTACHMENT_FETCHES,
+			'initial attachment fetches to reach concurrency limit'
+		);
 		assert.equal(peakActive, MAX_CONCURRENT_ATTACHMENT_FETCHES);
 		assert.equal(networkCalls, 4);
 
@@ -376,9 +384,11 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		await assert.rejects(task7);
 		await assert.rejects(task8);
 
-		while (resolvers.length > 0) {
+		let released = 0;
+		while (released < tasks.length) {
+			await until(() => resolvers.length > 0, `attachment resolver #${released + 1}`);
 			resolvers.shift()!();
-			await new Promise((r) => setTimeout(r, 5));
+			released += 1;
 		}
 
 		const urls = await Promise.all(tasks);
@@ -399,7 +409,10 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		});
 
 		const oauthStores = ensureDb(OAUTH_IDB_NAME);
-		oauthStores.set(OAUTH_SECRETS_STORE, new Map([['catmos-web\0current_did', new Uint8Array([1, 2, 3])]]));
+		oauthStores.set(
+			OAUTH_SECRETS_STORE,
+			new Map([['catmos-web\0current_did', new Uint8Array([1, 2, 3])]])
+		);
 		oauthStores.set(OAUTH_DPOP_KEYS_STORE, new Map([['dpop-1', { x: 'a', y: 'b' }]]));
 		ensureDb('catbird-mls-credentials').set('creds', new Map([['legacy', 'secret']]));
 
@@ -435,7 +448,11 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		}));
 
 		await logout({ retireTimeoutMs: 40 });
-		assert.equal(oauthLogoutCalled, 1, 'oauthLogout must still be invoked when retireCurrentDevice times out');
+		assert.equal(
+			oauthLogoutCalled,
+			1,
+			'oauthLogout must still be invoked when retireCurrentDevice times out'
+		);
 		assert.equal(workerTerminated, true);
 		assert.ok(deletedDbs.includes(OAUTH_IDB_NAME));
 		assert.ok(deletedDbs.includes('catbird-mls-credentials'));
@@ -495,6 +512,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		let syncCalls = 0;
 		let authLogoutCalls = 0;
 		let hangRestore = false;
+		let restoreStarted = false;
 		const removeCalls: Array<{ isAdmin: boolean; convoId: string; targetDid: string }> = [];
 		let metadataJson = JSON.stringify({
 			roster: {
@@ -543,6 +561,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		const mockAuthClient = {
 			restoreSession: async () => {
 				if (hangRestore) {
+					restoreStarted = true;
 					await new Promise<void>(() => {});
 				}
 				return {
@@ -615,9 +634,14 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		]);
 
 		// 2. acf_2c1db7a4: overflowing 256 queued frames while ingest #1 is pending closes socket (1008) & triggers catch-up sync
-		await workerApi.subscribe('room-1', () => {}, () => {}, () => {});
+		await workerApi.subscribe(
+			'room-1',
+			() => {},
+			() => {},
+			() => {}
+		);
 		t.after(() => workerApi.unsubscribe('room-1'));
-		await new Promise((r) => setTimeout(r, 15));
+		await until(() => Boolean(sockets[0]?.onmessage), 'live WebSocket to connect');
 		const activeSocket = sockets[0];
 		assert.ok(activeSocket?.onmessage, 'live WebSocket should be connected');
 
@@ -626,7 +650,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		}
 		assert.equal(activeSocket.closedCode, 1008, 'socket must close with 1008 on queue overflow');
 		releaseFirstIngest();
-		await new Promise((r) => setTimeout(r, 15));
+		await until(() => syncCalls >= 1, 'overflow fallback sync catch-up');
 		assert.equal(ingestCalls, 1, 'overflowed frames must be dropped rather than retained');
 		assert.ok(syncCalls >= 1, 'overflow must trigger fallback sync catch-up');
 
@@ -634,7 +658,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 		hangRestore = true;
 		const hungRestorePromise = workerApi.oauthRestoreSession();
 		void hungRestorePromise;
-		await new Promise((r) => setTimeout(r, 10));
+		await until(() => restoreStarted, 'hung oauthRestoreSession to start');
 		await workerApi.oauthLogout('did:plc:caller');
 		assert.equal(authLogoutCalls, 1, 'oauthLogout must execute without waiting on hung restore');
 		assert.equal(oauthStores.get(OAUTH_SECRETS_STORE)?.size, 0);

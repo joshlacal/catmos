@@ -4,8 +4,9 @@
 	let {
 		name,
 		busy,
-		onNext
-	}: { name: string; busy: boolean; onNext: () => void } = $props();
+		onNext,
+		onSignOut
+	}: { name: string; busy: boolean; onNext: () => void; onSignOut?: () => void } = $props();
 </script>
 
 <div class="wl-step wl-rise">
@@ -28,5 +29,8 @@
 		<button type="button" class="catmos-btn-primary" disabled={busy} onclick={onNext}>
 			{busy ? 'Setting up…' : 'Get started'}
 		</button>
+		{#if onSignOut}
+			<button type="button" class="catmos-btn-ghost" onclick={onSignOut}>Sign out</button>
+		{/if}
 	</div>
 </div>

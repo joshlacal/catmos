@@ -3,13 +3,7 @@ import { get, writable, type Readable, type Writable } from 'svelte/store';
 export type ThemeScheme = 'system' | 'light' | 'dim' | 'black';
 export type EffectiveScheme = 'light' | 'dim' | 'black';
 export type AccentPalette =
-	| 'catbird'
-	| 'twilight'
-	| 'lavender'
-	| 'sunrise'
-	| 'aurora'
-	| 'dusk'
-	| 'midnight';
+	'catbird' | 'twilight' | 'lavender' | 'sunrise' | 'aurora' | 'dusk' | 'midnight';
 export type ContrastMode = 'system' | 'more';
 export type DensityMode = 'comfortable' | 'compact';
 
@@ -96,7 +90,11 @@ function sanitizeStringArrayMap(input: unknown): Record<string, string[]> {
 	}
 	for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
 		if (Array.isArray(value)) {
-			const clean = [...new Set(value.filter((item): item is string => typeof item === 'string' && item.length > 0))];
+			const clean = [
+				...new Set(
+					value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+				)
+			];
 			if (clean.length > 0) {
 				result[key] = clean;
 			}

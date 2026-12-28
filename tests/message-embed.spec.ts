@@ -180,11 +180,17 @@ test('historical double-wrapped reaction payloads classify as reaction and fold 
 	assert.equal(isHiddenRow(rmRow), true);
 
 	const foldedAdd = foldReactionRows([baseMsg(targetId, 1), addRow]);
-	assert.deepEqual(foldedAdd.map((m) => m.id), [targetId]);
+	assert.deepEqual(
+		foldedAdd.map((m) => m.id),
+		[targetId]
+	);
 	assert.deepEqual(foldedAdd[0].reactions, { '🎉': ['did:plc:bob'] });
 
 	const foldedRemove = foldReactionRows([baseMsg(targetId, 1), addRow, rmRow]);
-	assert.deepEqual(foldedRemove.map((m) => m.id), [targetId]);
+	assert.deepEqual(
+		foldedRemove.map((m) => m.id),
+		[targetId]
+	);
 	assert.deepEqual(foldedRemove[0].reactions, {});
 });
 

@@ -84,7 +84,8 @@
 				Approve {scanned.deviceLabel || 'new device'}?
 			</h3>
 			<p class="approval-sub">
-				Confirming below sends your encrypted Partridge backup handoff after the new device finishes standard Bluesky OAuth sign-in.
+				Confirming below sends your encrypted Partridge backup handoff after the new device finishes
+				standard Bluesky OAuth sign-in.
 			</p>
 		</div>
 	</div>
@@ -106,13 +107,16 @@
 				data-testid="qr-check-code-input"
 			/>
 			<p class="approval-hint">
-				Read this 2-digit code directly from the new device screen. Never enter a code someone sent you remotely.
+				Read this 2-digit code directly from the new device screen. Never enter a code someone sent
+				you remotely.
 			</p>
 		</div>
 
 		<label class="approval-checkbox">
 			<input type="checkbox" bind:checked={confirmedIdentity} disabled={busy} />
-			<span>I am physically approving <strong>{scanned.deviceLabel || 'this new device'}</strong></span>
+			<span>
+				I am physically approving <strong>{scanned.deviceLabel || 'this new device'}</strong>
+			</span>
 		</label>
 
 		{#if error}

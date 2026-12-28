@@ -194,10 +194,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 
 		await initWasm(did);
 
-		await assert.rejects(
-			() => auth.deleteAccountData(did),
-			/OwnerMailbox deleteSpace HTTP 503/
-		);
+		await assert.rejects(() => auth.deleteAccountData(did), /OwnerMailbox deleteSpace HTTP 503/);
 
 		// Local state MUST remain completely intact after remote failure (`D-3`)
 		assert.equal(get(auth).user?.did, did);
@@ -379,11 +376,21 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		await getOrCreateMlsDbKey(did);
 		const sender = 'did:plc:requestsender';
 		const row = {
-			request_id: 'request', conversation_id: 'direct', sender_did: sender,
-			recipient_did: did, consent: 'incomingPending', payload_json: '{"text":"Hello"}'
+			request_id: 'request',
+			conversation_id: 'direct',
+			sender_did: sender,
+			recipient_did: did,
+			consent: 'incomingPending',
+			payload_json: '{"text":"Hello"}'
 		};
-		const conversation = { id: 'direct', displayName: 'Sender', members: [did, sender], isGroup: false, unreadCount: 0 };
-		let items: typeof conversation[] = [];
+		const conversation = {
+			id: 'direct',
+			displayName: 'Sender',
+			members: [did, sender],
+			isGroup: false,
+			unreadCount: 0
+		};
+		let items: (typeof conversation)[] = [];
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: didHash }),
@@ -398,7 +405,7 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		await conversations.load();
 		conversations.select(conversation.id);
 		const selectedRooms: (string | null)[] = [];
-		const unsubscribe = selectedConversationId.subscribe(id => selectedRooms.push(id));
+		const unsubscribe = selectedConversationId.subscribe((id) => selectedRooms.push(id));
 		assert.equal(get(conversations).items[0].directRequest?.consent, 'incomingPending');
 		row.consent = 'accepted';
 		await conversations.refreshDirectRequests();
@@ -568,8 +575,11 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 				revokeRegisteredDevice: async (targetId: string) => {
 					callLog.push(`revoke:${targetId}`);
 					return {
-						target_device_id: targetId, ds_revoked: true, labyrinth_rotated: true,
-						new_epoch_seq: 3, rekeyed_recovery_code: 'fixture replacement code'
+						target_device_id: targetId,
+						ds_revoked: true,
+						labyrinth_rotated: true,
+						new_epoch_seq: 3,
+						rekeyed_recovery_code: 'fixture replacement code'
 					};
 				},
 				startLiveOtcPairing: async (code: string) => {

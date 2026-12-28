@@ -4,6 +4,7 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { useRovingMenu } from '#lib/utils/popover.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 
@@ -99,7 +100,7 @@
 				class="header-nav-btn desktop-expand-btn"
 				onclick={onExpandSidebar}
 				aria-label="Show conversations sidebar"
-				title="Show sidebar (Cmd+B)"
+				title={`Show sidebar (${formatShortcut('B')})`}
 			>
 				<Icon name="sidebar" size={18} />
 			</button>
@@ -147,7 +148,7 @@
 			class="toolbar-btn"
 			onclick={onOpenSearch}
 			aria-label="Search messages"
-			title="Search messages (Cmd+K)"
+			title={`Search messages (${formatShortcut('K')})`}
 		>
 			<Icon name="search" size={18} />
 		</button>
@@ -158,7 +159,7 @@
 			aria-pressed={showInspector}
 			onclick={onToggleInspector}
 			aria-label="Conversation details"
-			title="Conversation details (Cmd+I)"
+			title={`Conversation details (${formatShortcut('I')})`}
 		>
 			<Icon name="info" size={18} />
 		</button>

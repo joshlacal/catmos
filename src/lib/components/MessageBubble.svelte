@@ -65,8 +65,7 @@
 	import BlueskyEmbed from './BlueskyEmbed.svelte';
 
 	type TextSegment =
-		| { kind: 'text'; value: string }
-		| { kind: 'link'; href: string; label: string };
+		{ kind: 'text'; value: string } | { kind: 'link'; href: string; label: string };
 
 	let {
 		message,
@@ -110,9 +109,7 @@
 	let showSenderName = $derived(
 		!isOwn && isGroup && (clusterPosition === 'single' || clusterPosition === 'first')
 	);
-	let showAvatar = $derived(
-		!isOwn && (clusterPosition === 'single' || clusterPosition === 'last')
-	);
+	let showAvatar = $derived(!isOwn && (clusterPosition === 'single' || clusterPosition === 'last'));
 
 	let reactPlacement = $derived<PopoverPlacement>(isOwn ? 'top-end' : 'bottom-start');
 	let morePlacement = $derived<PopoverPlacement>(isOwn ? 'bottom-end' : 'bottom-start');
@@ -214,9 +211,7 @@
 			/https:\/\/bsky\.app\/profile\/[^\s/?#]+\/post\/[a-zA-Z0-9]+/
 		);
 		if (bskyMatch) return bskyMatch[0];
-		const atMatch = rawContent.match(
-			/at:\/\/did:[^\s/?#]+\/app\.bsky\.feed\.post\/[a-zA-Z0-9]+/
-		);
+		const atMatch = rawContent.match(/at:\/\/did:[^\s/?#]+\/app\.bsky\.feed\.post\/[a-zA-Z0-9]+/);
 		if (atMatch) return atMatch[0];
 		return null;
 	});
@@ -472,7 +467,7 @@
 		class="message-row"
 		class:own={isOwn}
 		class:failed={message.status === 'failed'}
-		class:highlighted={highlighted}
+		class:highlighted
 		class:popover-open={anyPopoverOpen}
 		data-message-id={message.id}
 		data-cluster={clusterPosition}
@@ -530,12 +525,7 @@
 						<div class="bubble-text">
 							{#each textSegments as seg, idx (idx)}
 								{#if seg.kind === 'link'}
-									<a
-										href={seg.href}
-										target="_blank"
-										rel="noopener noreferrer"
-										class="bubble-link"
-									>
+									<a href={seg.href} target="_blank" rel="noopener noreferrer" class="bubble-link">
 										{seg.label}
 									</a>
 								{:else}
@@ -550,12 +540,7 @@
 					{/if}
 
 					{#if linkEmbed}
-						<a
-							class="link-card"
-							href={linkEmbed.url}
-							target="_blank"
-							rel="noopener noreferrer"
-						>
+						<a class="link-card" href={linkEmbed.url} target="_blank" rel="noopener noreferrer">
 							{#if linkEmbed.title}
 								<span class="link-card-title">{linkEmbed.title}</span>
 							{/if}
@@ -729,11 +714,7 @@
 								<Icon name="refresh" size={15} />
 								<span>Retry send</span>
 							</button>
-							<button
-								type="button"
-								class="popover-menu-btn danger"
-								onclick={handleRemoveFailed}
-							>
+							<button type="button" class="popover-menu-btn danger" onclick={handleRemoveFailed}>
 								<Icon name="trash" size={15} />
 								<span>Remove message</span>
 							</button>
@@ -744,9 +725,9 @@
 
 			{#if message.status === 'failed'}
 				<div class="failed-bar" role="alert">
-					<span class="failed-label" title="Message could not be sent">
+					<span class="failed-label" title={message.errorReason || 'Message could not be sent'}>
 						<Icon name="alert-triangle" size={14} />
-						<span>Not sent</span>
+						<span>{message.errorReason || 'Not sent'}</span>
 					</span>
 					<button type="button" class="failed-action retry" onclick={handleRetry}>Retry</button>
 					<button type="button" class="failed-action remove" onclick={handleRemoveFailed}>
@@ -908,6 +889,12 @@
 
 	.bubble.failed {
 		opacity: 0.84;
+	}
+
+	:global(html[data-contrast='more']) .bubble.failed {
+		opacity: 1;
+		outline: 1.5px dashed var(--danger-text);
+		outline-offset: 1px;
 	}
 
 	@media (forced-colors: active) {
