@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { controlPayloadPreview, isSilentIncoming } from '../src/lib/chat-payload.ts';
 import { extractMessageDetails } from '../src/lib/message-embed.ts';
 import { foldReactionRows, reconcileMessages } from '../src/lib/message-window.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import type { Message } from '../src/lib/tauri.ts';
 
@@ -174,4 +176,318 @@ test('incoming reaction rows: added ones are announced in words, removed ones ar
 	// Web worker rows carry the same shape.
 	assert.equal(isSilentIncoming(reactionRow('r4', 4, 'did:plc:bob', 'remove')), true);
 	assert.equal(isSilentIncoming(reactionRow('r5', 5, 'did:plc:bob', 'add')), false);
+});
+
+const UUID_V4_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+test('worker sendReaction calls typed WasmMlsClient.sendReaction, never sendMessage, and propagates errors', async (t) => {
+	let api!: WorkerApi;
+	const sendReactionCalls: Array<[string, string, string, string, string]> = [];
+	const sendMessageCalls: Array<unknown[]> = [];
+	let flushCalls = 0;
+	let failNext = false;
+
+	const client = {
+		accountDid: () => 'did:plc:alice',
+		accountDidHash: () => 'alice-hash',
+		setAuthToken: () => {},
+		listMessages: () => [],
+		sendMessage: async (...args: unknown[]) => {
+			sendMessageCalls.push(args);
+		},
+		sendReaction: async (
+			conversationId: string,
+			messageId: string,
+			targetMessageId: string,
+			emoji: string,
+			action: string
+		) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error('unsupported reaction action: invalid');
+			}
+			sendReactionCalls.push([conversationId, messageId, targetMessageId, emoji, action]);
+			return {
+				message_id: messageId,
+				conversation_id: conversationId,
+				plaintext_json: JSON.stringify({
+					version: 1,
+					messageType: 'reaction',
+					reaction: { messageId: targetMessageId, emoji, action }
+				})
+			};
+		},
+		warmSendServiceAuth: async () => true,
+		flushLabyrinthQueue: async () => {
+			flushCalls += 1;
+		}
+	};
+
+	const capture = (worker: WorkerApi) => {
+		api = worker;
+	};
+	Object.assign(globalThis, { catmosReactionTestBindings: { capture, client } });
+	const modules: Record<string, string> = {
+		comlink: 'export const expose = globalThis.catmosReactionTestBindings.capture;',
+		'catbird-mls-web':
+			'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosReactionTestBindings.client };'
+	};
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const source = modules[specifier];
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+				: nextResolve(specifier, context);
+		}
+	});
+	t.after(() => {
+		hooks.deregister();
+		Reflect.deleteProperty(globalThis, 'catmosReactionTestBindings');
+	});
+
+	await import(`../src/lib/mls-worker.ts?reaction=${Date.now()}`);
+	await api.openUnifiedClient({
+		accountDid: client.accountDid(),
+		deviceId: 'device-1',
+		homeDsDid: '',
+		homeDsEndpoint: '',
+		pdsEndpoint: '',
+		dbKeyHex: '',
+		authToken: 'token'
+	});
+
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	await api.sendReaction(convoId, target, '❤️', 'add');
+	await api.sendReaction(convoId, target, '❤️', 'remove');
+
+	assert.equal(sendMessageCalls.length, 0, 'sendReaction must never route through sendMessage');
+	assert.equal(sendReactionCalls.length, 2);
+	assert.equal(sendReactionCalls[0][0], convoId);
+	assert.match(sendReactionCalls[0][1], UUID_V4_LOWER_RE);
+	assert.equal(sendReactionCalls[0][2], target);
+	assert.equal(sendReactionCalls[0][3], '❤️');
+	assert.equal(sendReactionCalls[0][4], 'add');
+
+	assert.equal(sendReactionCalls[1][0], convoId);
+	assert.match(sendReactionCalls[1][1], UUID_V4_LOWER_RE);
+	assert.notEqual(sendReactionCalls[0][1], sendReactionCalls[1][1]);
+	assert.equal(sendReactionCalls[1][2], target);
+	assert.equal(sendReactionCalls[1][3], '❤️');
+	assert.equal(sendReactionCalls[1][4], 'remove');
+	assert.equal(flushCalls, 2);
+
+	failNext = true;
+	await assert.rejects(
+		api.sendReaction(convoId, target, '❤️', 'add'),
+		/unsupported reaction action/
+	);
+});
+
+test('worker sendReaction falls back to sendMessage when pinned WasmMlsClient omits sendReaction', async (t) => {
+	let api!: WorkerApi;
+	const sendMessageCalls: Array<[string, string, string]> = [];
+	let flushCalls = 0;
+	let failNext = false;
+
+	// Matches pinned catbird-mls-web 7550e4f7 export surface (no WasmMlsClient.sendReaction).
+	const client = {
+		accountDid: () => 'did:plc:alice',
+		accountDidHash: () => 'alice-hash',
+		setAuthToken: () => {},
+		listMessages: () => [],
+		sendMessage: async (conversationId: string, messageId: string, text: string) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error('pinned sendMessage failed');
+			}
+			sendMessageCalls.push([conversationId, messageId, text]);
+			return {
+				message_id: messageId,
+				conversation_id: conversationId,
+				plaintext_json: text
+			};
+		},
+		warmSendServiceAuth: async () => true,
+		flushLabyrinthQueue: async () => {
+			flushCalls += 1;
+		}
+	};
+
+	const capture = (worker: WorkerApi) => {
+		api = worker;
+	};
+	Object.assign(globalThis, { catmosPinnedReactionTestBindings: { capture, client } });
+	const modules: Record<string, string> = {
+		comlink: 'export const expose = globalThis.catmosPinnedReactionTestBindings.capture;',
+		'catbird-mls-web':
+			'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosPinnedReactionTestBindings.client };'
+	};
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const source = modules[specifier];
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+				: nextResolve(specifier, context);
+		}
+	});
+	t.after(() => {
+		hooks.deregister();
+		Reflect.deleteProperty(globalThis, 'catmosPinnedReactionTestBindings');
+	});
+
+	await import(`../src/lib/mls-worker.ts?reaction-pinned=${Date.now()}`);
+	await api.openUnifiedClient({
+		accountDid: client.accountDid(),
+		deviceId: 'device-1',
+		homeDsDid: '',
+		homeDsEndpoint: '',
+		pdsEndpoint: '',
+		dbKeyHex: '',
+		authToken: 'token'
+	});
+
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	await api.sendReaction(convoId, target, '❤️', 'add');
+	await api.sendReaction(convoId, target, '❤️', 'remove');
+
+	assert.equal(sendMessageCalls.length, 2);
+	assert.equal(sendMessageCalls[0][0], convoId);
+	assert.match(sendMessageCalls[0][1], UUID_V4_LOWER_RE);
+	assert.deepEqual(JSON.parse(sendMessageCalls[0][2]), {
+		version: 1,
+		messageType: 'reaction',
+		text: '',
+		reaction: { messageId: target, emoji: '❤️', action: 'add' }
+	});
+
+	assert.equal(sendMessageCalls[1][0], convoId);
+	assert.match(sendMessageCalls[1][1], UUID_V4_LOWER_RE);
+	assert.notEqual(sendMessageCalls[0][1], sendMessageCalls[1][1]);
+	assert.deepEqual(JSON.parse(sendMessageCalls[1][2]), {
+		version: 1,
+		messageType: 'reaction',
+		text: '',
+		reaction: { messageId: target, emoji: '❤️', action: 'remove' }
+	});
+	assert.equal(flushCalls, 2);
+
+	failNext = true;
+	await assert.rejects(api.sendReaction(convoId, target, '❤️', 'add'), /pinned sendMessage failed/);
+});
+
+test('typed WasmMlsClient reaction payload (no text wrapper) folds and persists across reload', () => {
+	// Exact wire shape serialized by MLSMessagePayload::reaction in catbird-mls-web.
+	const wasmReactionFrame = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			reaction: { messageId: target, emoji: '🔥', action }
+		});
+
+	const addDetails = extractMessageDetails(wasmReactionFrame('add'));
+	assert.equal(addDetails.messageType, 'reaction');
+	assert.deepEqual(addDetails.reaction, { messageId: target, emoji: '🔥', action: 'add' });
+	assert.ok(!addDetails.content.includes('{'));
+
+	const removeDetails = extractMessageDetails(wasmReactionFrame('remove'));
+	assert.equal(removeDetails.messageType, 'reaction');
+	assert.deepEqual(removeDetails.reaction, { messageId: target, emoji: '🔥', action: 'remove' });
+	assert.equal(removeDetails.content, '');
+
+	// Simulate full reload from stored rows: added reaction folds onto target and hides its row.
+	const afterAdd = reconcileMessages(
+		[],
+		[
+			msg(target, 1),
+			msg('r-add', 2, { senderDid: 'did:plc:alice', ...addDetails } as Partial<Message>)
+		]
+	);
+	assert.deepEqual(
+		afterAdd.map((m) => m.id),
+		[target]
+	);
+	assert.deepEqual(afterAdd[0].reactions, { '🔥': ['did:plc:alice'] });
+
+	// Simulate reload after toggling reaction off: badge is removed and no raw JSON bubble appears.
+	const afterRemove = reconcileMessages(
+		[],
+		[
+			msg(target, 1),
+			msg('r-add', 2, { senderDid: 'did:plc:alice', ...addDetails } as Partial<Message>),
+			msg('r-rem', 3, { senderDid: 'did:plc:alice', ...removeDetails } as Partial<Message>)
+		]
+	);
+	assert.deepEqual(
+		afterRemove.map((m) => m.id),
+		[target]
+	);
+	assert.deepEqual(afterRemove[0].reactions, {});
+});
+
+test('legacy fallback reaction rows (with text: "") fold and clear after reload on both sender and receiver', () => {
+	// Realistic stored rows produced by pinned catbird-mls-web 7550e4f7 + catbird-mls 061810ff:
+	// sender stores display_json with `text: ""`, receiver stores the stamped wire frame with
+	// `text: ""` and `backupPolicy: 1`.
+	const senderFallbackJson = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			text: '',
+			reaction: { messageId: target, emoji: '❤️', action }
+		});
+	const receiverFallbackJson = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			text: '',
+			reaction: { messageId: target, emoji: '❤️', action },
+			backupPolicy: 1
+		});
+
+	for (const [role, buildJson, isOwn] of [
+		['sender', senderFallbackJson, true],
+		['receiver', receiverFallbackJson, false]
+	] as const) {
+		const addDetails = extractMessageDetails(buildJson('add'));
+		assert.equal(addDetails.messageType, 'reaction', `${role} add must classify as reaction`);
+		assert.deepEqual(addDetails.reaction, { messageId: target, emoji: '❤️', action: 'add' });
+		assert.equal(addDetails.content, 'Reacted ❤️ to a message');
+		assert.equal(isSilentIncoming(addDetails), false);
+
+		const removeDetails = extractMessageDetails(buildJson('remove'));
+		assert.equal(removeDetails.messageType, 'reaction', `${role} remove must classify as reaction`);
+		assert.deepEqual(removeDetails.reaction, { messageId: target, emoji: '❤️', action: 'remove' });
+		assert.equal(removeDetails.content, '');
+		assert.equal(isSilentIncoming(removeDetails), true);
+
+		const addRow = msg(`r-add-${role}`, 2, {
+			senderDid: 'did:plc:alice',
+			isOwn,
+			...addDetails
+		} as Partial<Message>);
+		const removeRow = msg(`r-rem-${role}`, 3, {
+			senderDid: 'did:plc:alice',
+			isOwn,
+			...removeDetails
+		} as Partial<Message>);
+
+		// Reload after add: target shows one badge, no extra/raw JSON bubbles.
+		const afterAdd = reconcileMessages([], [msg(target, 1, { isOwn: !isOwn }), addRow]);
+		assert.deepEqual(
+			afterAdd.map((m) => m.id),
+			[target]
+		);
+		assert.deepEqual(afterAdd[0].reactions, { '❤️': ['did:plc:alice'] });
+
+		// Reload after remove: badge is removed, no extra/raw JSON bubbles.
+		const afterRemove = reconcileMessages(
+			[],
+			[msg(target, 1, { isOwn: !isOwn }), addRow, removeRow]
+		);
+		assert.deepEqual(
+			afterRemove.map((m) => m.id),
+			[target]
+		);
+		assert.deepEqual(afterRemove[0].reactions, {});
+	}
 });
