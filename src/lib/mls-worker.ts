@@ -1118,12 +1118,17 @@ const api = {
 						const evCid =
 							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
 						if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+							const expiresAt =
+								typeof outcome.expiresAt === 'string' && outcome.expiresAt.trim()
+									? outcome.expiresAt
+									: undefined;
 							onEvent({
 								type: 'typing',
 								data: {
 									conversationId: evCid,
 									senderDid: String(outcome.typingSenderDid ?? ''),
-									isTyping: Boolean(outcome.isTyping)
+									isTyping: Boolean(outcome.isTyping),
+									...(expiresAt ? { expiresAt } : {})
 								}
 							});
 							continue;
@@ -1423,8 +1428,15 @@ const api = {
 	demoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role demotion is not supported in Clean-Slate v1');
 	},
-	sendTyping: async (_convoId: string, _isTyping: boolean) => {
-		// Signed ephemeral typing transport is not yet wired in Clean-Slate v1.
+	sendTyping: async (convoId: string, isTyping: boolean) => {
+		await wasmReady;
+		const client = unifiedClient;
+		if (!client || typeof client.sendTyping !== 'function') return;
+		try {
+			await client.sendTyping(convoId, isTyping);
+		} catch (err) {
+			console.debug('[mls-worker] Best-effort sendTyping failed:', err);
+		}
 	},
 	promoteMember: async (_convoId: string, _did: string) => {
 		throw new Error('Member role promotion is not supported in Clean-Slate v1');

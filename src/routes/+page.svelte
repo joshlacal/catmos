@@ -281,6 +281,7 @@
 					);
 					// Removed reactions, edits, receipts and unknown payloads have no words to show.
 					if (!isSilentIncoming(incoming)) {
+						messages.clearTyping(convoId, incoming.senderDid);
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
@@ -556,6 +557,7 @@
 			// Same rule as web: removed reactions and control payloads are never announced;
 			// an added reaction is announced as "Reacted X to a message".
 			if (isSilentIncoming(payload)) return;
+			messages.clearTyping(payload.conversationId, payload.senderDid);
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,

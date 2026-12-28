@@ -218,6 +218,7 @@ export class WasmMlsClient {
     revokeLabyrinthDevice(target_device_id: string): Promise<any>;
     sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null): Promise<any>;
     sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
+    sendTyping(conversation_id: string, is_typing: boolean): Promise<void>;
     /**
      * Inject or refresh the legacy bearer session token for live XRPC dispatches.
      */

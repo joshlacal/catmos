@@ -8,6 +8,7 @@ import { get } from 'svelte/store';
 import { validateLoginIdentifier } from '../src/lib/stores/auth.ts';
 import { conversations, extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import { drafts } from '../src/lib/stores/drafts.ts';
+import { messages, resolveTypingTtlMs, TYPING_TTL_MS } from '../src/lib/stores/messages.ts';
 import { resolveProfileName, shortDid } from '../src/lib/stores/profiles.ts';
 import { quarantineReasonCopy } from '../src/lib/stores/quarantine.ts';
 import {
@@ -87,6 +88,7 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 		});
 		drafts.reset();
 		conversations.reset();
+		messages.reset();
 	});
 
 	it('validates Bluesky handles and DIDs while rejecting blanks, spaces, and email addresses', () => {
@@ -244,5 +246,80 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 		assert.ok(fs.statSync(path.join(CATMOS_ROOT, 'static/favicon.png')).size > 0);
 		assert.ok(fs.statSync(path.join(CATMOS_ROOT, 'static/icon-192.png')).size > 0);
 		assert.ok(fs.statSync(path.join(CATMOS_ROOT, 'static/icon-512.png')).size > 0);
+	});
+
+	it('clamps typing TTL to the 8-second ceiling and falls back on missing, malformed, or past expiresAt', () => {
+		const now = Date.parse('2026-12-28T12:00:00.000Z');
+		assert.equal(TYPING_TTL_MS, 8_000);
+		assert.equal(resolveTypingTtlMs(undefined, now), 8_000);
+		assert.equal(resolveTypingTtlMs('not-a-timestamp', now), 8_000);
+		assert.equal(resolveTypingTtlMs('2026-12-28T11:59:55.000Z', now), 8_000);
+		assert.equal(resolveTypingTtlMs('2026-12-28T12:00:03.500Z', now), 3_500);
+		assert.equal(resolveTypingTtlMs('2026-12-28T12:01:00.000Z', now), 8_000);
+	});
+
+	it('expires typing indicators after TTL, refreshes on repeat events, clears on message arrival, and cleans up timers on reset/setAccount', (t) => {
+		t.mock.timers.enable({
+			apis: ['setTimeout', 'Date'],
+			now: Date.parse('2026-12-28T12:00:00.000Z')
+		});
+
+		// Initial typing event with 3s expiresAt expires automatically.
+		messages.applyTyping({
+			conversationId: 'room-1',
+			senderDid: 'did:plc:alice#dev-1',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:03.000Z'
+		});
+		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:alice']);
+
+		// Refresh at t+2s extends expiry to t+7s (5s from t+2s).
+		t.mock.timers.tick(2_000);
+		messages.applyTyping({
+			conversationId: 'room-1',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:07.000Z'
+		});
+		t.mock.timers.tick(2_000); // t+4s: would have expired at t+3s without refresh
+		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:alice']);
+
+		t.mock.timers.tick(3_000); // t+7s: refreshed timer fires
+		assert.equal(get(messages).typingByConversation.get('room-1'), undefined);
+
+		// Missing expiresAt defaults to 8s; message arrival clears sender immediately.
+		messages.applyTyping({
+			conversationId: 'room-1',
+			senderDid: 'did:plc:bob#dev-2',
+			isTyping: true
+		});
+		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:bob']);
+		messages.clearTyping('room-1', 'did:plc:bob#dev-9');
+		assert.equal(get(messages).typingByConversation.get('room-1'), undefined);
+
+		// reset() clears typing state and cancels pending timers.
+		messages.applyTyping({
+			conversationId: 'room-2',
+			senderDid: 'did:plc:carol',
+			isTyping: true
+		});
+		assert.deepEqual(get(messages).typingByConversation.get('room-2'), ['did:plc:carol']);
+		messages.reset();
+		assert.equal(get(messages).typingByConversation.size, 0);
+		t.mock.timers.tick(TYPING_TTL_MS + 1_000);
+		assert.equal(get(messages).typingByConversation.size, 0);
+
+		// setAccount() switches account, clears typing state, and cancels pending timers.
+		messages.setAccount('did:plc:acct1');
+		messages.applyTyping({
+			conversationId: 'room-3',
+			senderDid: 'did:plc:dave',
+			isTyping: true
+		});
+		assert.deepEqual(get(messages).typingByConversation.get('room-3'), ['did:plc:dave']);
+		messages.setAccount('did:plc:acct2');
+		assert.equal(get(messages).typingByConversation.size, 0);
+		t.mock.timers.tick(TYPING_TTL_MS + 1_000);
+		assert.equal(get(messages).typingByConversation.size, 0);
 	});
 });

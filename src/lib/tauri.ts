@@ -105,6 +105,7 @@ export interface TypingEvent {
 	conversationId: string;
 	senderDid: string;
 	isTyping: boolean;
+	expiresAt?: string;
 }
 
 export interface GroupResetEvent {

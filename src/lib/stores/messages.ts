@@ -22,6 +22,16 @@ export interface MessagesStore {
 }
 
 const DEFAULT_PAGE_SIZE = 50;
+export const TYPING_TTL_MS = 8_000;
+
+export function resolveTypingTtlMs(expiresAt?: string, nowMs = Date.now()): number {
+	if (!expiresAt) return TYPING_TTL_MS;
+	const parsed = Date.parse(expiresAt);
+	if (!Number.isFinite(parsed)) return TYPING_TTL_MS;
+	const remaining = parsed - nowMs;
+	if (remaining <= 0) return TYPING_TTL_MS;
+	return Math.min(remaining, TYPING_TTL_MS);
+}
 
 interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
@@ -56,8 +66,51 @@ function createMessagesStore() {
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
+	const typingTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
 	let accountDid: string | undefined;
 	let session = Symbol();
+
+	function clearTypingTimer(conversationId: string, senderDid: string) {
+		const roomTimers = typingTimers.get(conversationId);
+		if (!roomTimers) return;
+		const existing = roomTimers.get(senderDid);
+		if (existing !== undefined) {
+			clearTimeout(existing);
+			roomTimers.delete(senderDid);
+		}
+		if (roomTimers.size === 0) {
+			typingTimers.delete(conversationId);
+		}
+	}
+
+	function clearAllTypingTimers() {
+		for (const roomTimers of typingTimers.values()) {
+			for (const timer of roomTimers.values()) {
+				clearTimeout(timer);
+			}
+		}
+		typingTimers.clear();
+	}
+
+	function removeTypingSender(conversationId: string, senderDid: string) {
+		clearTypingTimer(conversationId, senderDid);
+		update((s) => {
+			const existing = s.typingByConversation.get(conversationId);
+			if (!existing || existing.length === 0) return s;
+			const next = existing
+				.map((did) => stripDidFragment(did))
+				.filter((did) => did && did !== senderDid);
+			if (next.length === existing.length) return s;
+
+			const typingByConversation = new Map(s.typingByConversation);
+			if (next.length > 0) {
+				typingByConversation.set(conversationId, next);
+			} else {
+				typingByConversation.delete(conversationId);
+			}
+			return { ...s, typingByConversation };
+		});
+	}
 
 	function rowsReferenceEqual(a: Message[], b: Message[]): boolean {
 		if (a === b) return true;
@@ -282,6 +335,7 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			clearAllTypingTimers();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -491,30 +545,43 @@ function createMessagesStore() {
 		},
 		applyTyping(event: TypingEvent) {
 			const accountDidStr = stripDidFragment(event.senderDid);
-			if (!accountDidStr) return;
+			if (!accountDidStr || !event.conversationId) return;
+
+			if (!event.isTyping) {
+				removeTypingSender(event.conversationId, accountDidStr);
+				return;
+			}
+
+			clearTypingTimer(event.conversationId, accountDidStr);
+			const owner = session;
+			const ttlMs = resolveTypingTtlMs(event.expiresAt);
+			const timer = setTimeout(() => {
+				if (owner !== session) return;
+				removeTypingSender(event.conversationId, accountDidStr);
+			}, ttlMs);
+			let roomTimers = typingTimers.get(event.conversationId);
+			if (!roomTimers) {
+				roomTimers = new Map();
+				typingTimers.set(event.conversationId, roomTimers);
+			}
+			roomTimers.set(accountDidStr, timer);
+
 			update((s) => {
-				const typingByConversation = new Map(s.typingByConversation);
-				const existing = typingByConversation.get(event.conversationId) ?? [];
+				const existing = s.typingByConversation.get(event.conversationId) ?? [];
 				const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
-
-				if (event.isTyping) {
-					if (!next.includes(accountDidStr)) {
-						next.push(accountDidStr);
-					}
-				} else {
-					for (let i = next.length - 1; i >= 0; i -= 1) {
-						if (next[i] === accountDidStr) next.splice(i, 1);
-					}
+				if (next.includes(accountDidStr)) {
+					return s;
 				}
-
-				if (next.length > 0) {
-					typingByConversation.set(event.conversationId, next);
-				} else {
-					typingByConversation.delete(event.conversationId);
-				}
-
+				next.push(accountDidStr);
+				const typingByConversation = new Map(s.typingByConversation);
+				typingByConversation.set(event.conversationId, next);
 				return { ...s, typingByConversation };
 			});
+		},
+		clearTyping(conversationId: string, senderDid: string) {
+			const accountDidStr = stripDidFragment(senderDid);
+			if (!accountDidStr || !conversationId) return;
+			removeTypingSender(conversationId, accountDidStr);
 		},
 		reset() {
 			session = Symbol();
@@ -523,6 +590,7 @@ function createMessagesStore() {
 			inFlightLocalSameTick.clear();
 			pendingLocalRerun.clear();
 			retryPayloads.clear();
+			clearAllTypingTimers();
 			store.set(createInitialState());
 		}
 	};
