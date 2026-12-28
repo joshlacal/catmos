@@ -1,6 +1,6 @@
-import type { DisplayEmbed } from './message-embed.ts';
+import type { DisplayEmbed, ReplyReference } from './message-embed.ts';
 
-export type { DisplayEmbed };
+export type { DisplayEmbed, ReplyReference };
 
 export interface DirectRequest {
 	id: string;
@@ -48,6 +48,8 @@ export interface Message {
 	messageType?: 'text' | 'image' | 'voice' | 'event' | 'reaction' | 'control';
 	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: { messageId: string; emoji: string; action: 'add' | 'remove' };
+	/** Optional reply target attached to image/media or structured messages. */
+	reply?: ReplyReference;
 	image?: ImageAttachment;
 	audio?: AudioAttachment;
 	audioAttachment?: AudioAttachment;
