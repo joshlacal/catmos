@@ -192,19 +192,43 @@ export function useRovingMenu(
 		}
 	}
 
-	syncTabIndex();
+	function isClosedPopover(): boolean {
+		if (!node.hasAttribute('popover')) return false;
+		try {
+			return !node.matches(':popover-open');
+		} catch {
+			return false;
+		}
+	}
+
+	function onToggle(event: Event) {
+		const toggleEvent = event as ToggleEvent;
+		if (toggleEvent.newState === 'open') {
+			syncTabIndex();
+		}
+	}
+
+	if (!isClosedPopover()) {
+		syncTabIndex();
+	}
 	node.addEventListener('keydown', onKeyDown);
 	node.addEventListener('focusin', onFocusIn);
+	if (node.hasAttribute('popover')) {
+		node.addEventListener('toggle', onToggle);
+	}
 
 	return {
 		update(next: RovingMenuOptions = {}) {
 			orientation = next.orientation ?? 'vertical';
 			loop = next.loop ?? true;
-			syncTabIndex();
+			if (!isClosedPopover()) {
+				syncTabIndex();
+			}
 		},
 		destroy() {
 			node.removeEventListener('keydown', onKeyDown);
 			node.removeEventListener('focusin', onFocusIn);
+			node.removeEventListener('toggle', onToggle);
 		}
 	};
 }

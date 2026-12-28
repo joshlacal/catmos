@@ -1,18 +1,42 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import type { Conversation, Message } from '#lib/wasm.ts';
-	import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import * as api from '#lib/wasm.ts';
+	import {
+		dedupeAccountDids,
+		foldReactionsByAccount,
+		hasAccountReacted,
+		isSameAccountDid,
+		stripDidFragment
+	} from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { messages } from '#lib/stores/messages.ts';
+	import { messages, typingFor } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
+	import { computeVariableWindow, VariableHeightTracker } from '#lib/virtual-window.ts';
+	import {
+		positionPopoverAtPoint,
+		positionPopoverFallback,
+		supportsAnchorPositioning,
+		useRovingMenu
+	} from '#lib/utils/popover.ts';
+	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
-	import MessageBubble from './MessageBubble.svelte';
+	import MessageBubble, { type MessagePopoverRequest } from './MessageBubble.svelte';
+	import { QUICK_REACTION_EMOJIS } from './Reactions.svelte';
 
 	const NEAR_BOTTOM_THRESHOLD_PX = 96;
 	const ABOVE_THE_FOLD_COUNT = 25;
+	const OVERSCAN_PX = 400;
+	const CLUSTER_GAP_PX = 4;
+	const ACTIVE_POPOVER_ANCHOR = '--catmos-active-msg-popover';
 	const EMPTY_MESSAGES: Message[] = [];
+
+	interface ActiveMessagePopover {
+		kind: 'react' | 'more';
+		request: MessagePopoverRequest;
+	}
 
 	let {
 		conversation,
@@ -25,13 +49,29 @@
 	} = $props();
 
 	let scrollContainer: HTMLDivElement | undefined = $state();
+	let loadOlderEl: HTMLDivElement | undefined = $state();
 	let bottomSentinelEl: HTMLDivElement | undefined = $state();
 	let jumpBtnEl: HTMLButtonElement | undefined = $state();
+	let activePopoverEl: HTMLDivElement | undefined = $state();
 
 	let isNearBottom = $state(true);
 	let pendingNewCount = $state(0);
 	let unreadDividerMessageId = $state<string | null>(null);
 	let activeHighlightId = $state<string | null>(null);
+
+	// Virtual window state
+	const heightTracker = new VariableHeightTracker(72);
+	let layoutVersion = $state(0);
+	let viewportHeight = $state(600);
+	let windowScrollTop = $state(0);
+	let scrollRafId: number | null = null;
+	let resizeRafId: number | null = null;
+	let pendingScrollAdjust = 0;
+
+	// Shared lazy singleton popover state (zero closed popovers when idle)
+	let activePopover = $state<ActiveMessagePopover | null>(null);
+	let activeAnchorTrigger: HTMLElement | null = null;
+	let suppressFocusRestore = false;
 
 	let prevConvoId: string | null = null;
 	let prevTailId: string | null = null;
@@ -39,16 +79,18 @@
 	let didInitialScroll = false;
 	let pendingUnreadSnapshot = 0;
 	let isPrepending = false;
+	let pinnedToBottom = true;
+	let lastScrollTop = 0;
 	let wasJumpFocused = false;
 	let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
+	const rowNodeToId = new WeakMap<Element, string>();
+	let sharedRowObserver: ResizeObserver | null = null;
+
 	let list = $derived($messages.byConversation.get(conversation.id) ?? EMPTY_MESSAGES);
+	let roomTypingStore = $derived(typingFor(conversation.id));
 	let typingUsers = $derived(
-		dedupeAccountDids(
-			($messages.typingByConversation.get(conversation.id) ?? []).filter(
-				(did) => !isSameAccountDid(did, $auth.user?.did)
-			)
-		)
+		dedupeAccountDids($roomTypingStore.filter((did) => !isSameAccountDid(did, $auth.user?.did)))
 	);
 	let hasMore = $derived($messages.hasMoreByConversation.get(conversation.id) ?? false);
 	let loadingOlder = $derived($messages.loadingOlderByConversation.get(conversation.id) ?? false);
@@ -121,6 +163,117 @@
 		computeRenderedRows(list, unreadDividerMessageId, ABOVE_THE_FOLD_COUNT)
 	);
 
+	function estimateRowHeight(row: RenderedMessageRow): number {
+		let h = row.message.messageType === 'event' ? 40 : 68;
+		if (row.showDayDivider) h += 40;
+		if (row.showUnreadDivider) h += 36;
+		if (row.message.image) h += 220;
+		if (row.message.reactions && Object.keys(row.message.reactions).length > 0) h += 34;
+		return h;
+	}
+
+	let layout = $derived.by(() => {
+		void layoutVersion;
+		return heightTracker.buildLayout(
+			renderedRows,
+			(row) => row.message.id,
+			estimateRowHeight,
+			CLUSTER_GAP_PX
+		);
+	});
+
+	let windowRange = $derived(
+		computeVariableWindow(layout, windowScrollTop, viewportHeight, OVERSCAN_PX)
+	);
+
+	let visibleRows = $derived(renderedRows.slice(windowRange.startIndex, windowRange.endIndex));
+
+	function getRowObserver(): ResizeObserver | null {
+		if (typeof ResizeObserver === 'undefined') return null;
+		if (sharedRowObserver) return sharedRowObserver;
+		sharedRowObserver = new ResizeObserver((entries) => {
+			let changed = false;
+			let aboveViewportDelta = 0;
+			const currentLayout = layout;
+			const currentRows = renderedRows;
+			const rowIndexById = !pinnedToBottom && !isPrepending ? new Map<string, number>() : null;
+			if (rowIndexById) {
+				for (let i = windowRange.startIndex; i < windowRange.endIndex; i += 1) {
+					const row = currentRows[i];
+					if (row) rowIndexById.set(row.message.id, i);
+				}
+			}
+
+			for (const entry of entries) {
+				const id = rowNodeToId.get(entry.target);
+				if (!id) continue;
+				const nextHeight =
+					entry.borderBoxSize && entry.borderBoxSize.length > 0
+						? entry.borderBoxSize[0].blockSize
+						: entry.contentRect.height;
+				const delta = heightTracker.setSize(id, nextHeight);
+				if (delta !== 0) {
+					changed = true;
+					if (rowIndexById) {
+						const idx = rowIndexById.get(id);
+						if (idx !== undefined && currentLayout.offsets[idx] < windowScrollTop) {
+							aboveViewportDelta += delta;
+						}
+					}
+				}
+			}
+
+			if (changed) {
+				pendingScrollAdjust += aboveViewportDelta;
+				if (resizeRafId === null && typeof requestAnimationFrame === 'function') {
+					resizeRafId = requestAnimationFrame(() => {
+						resizeRafId = null;
+						layoutVersion += 1;
+						if (pinnedToBottom && !isPrepending && scrollContainer) {
+							pendingScrollAdjust = 0;
+							void tick().then(() => {
+								if (!scrollContainer || !pinnedToBottom || isPrepending) return;
+								scrollContainer.scrollTop = scrollContainer.scrollHeight;
+								lastScrollTop = scrollContainer.scrollTop;
+								windowScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+								isNearBottom = true;
+							});
+							return;
+						}
+						if (pendingScrollAdjust !== 0 && scrollContainer && !isPrepending) {
+							const nextTop = Math.max(0, scrollContainer.scrollTop + pendingScrollAdjust);
+							scrollContainer.scrollTop = nextTop;
+							lastScrollTop = nextTop;
+							windowScrollTop = nextTop;
+						}
+						pendingScrollAdjust = 0;
+					});
+				} else if (typeof requestAnimationFrame !== 'function') {
+					layoutVersion += 1;
+					pendingScrollAdjust = 0;
+				}
+			}
+		});
+		return sharedRowObserver;
+	}
+
+	function measureRow(node: HTMLElement, id: string) {
+		let currentId = id;
+		rowNodeToId.set(node, currentId);
+		const observer = getRowObserver();
+		observer?.observe(node);
+		return {
+			update(nextId: string) {
+				currentId = nextId;
+				rowNodeToId.set(node, currentId);
+			},
+			destroy() {
+				observer?.unobserve(node);
+				rowNodeToId.delete(node);
+			}
+		};
+	}
+
 	function prefersReducedMotion(): boolean {
 		return (
 			typeof window !== 'undefined' &&
@@ -129,48 +282,90 @@
 		);
 	}
 
-	function measureNearBottom(): boolean {
-		if (!scrollContainer) return true;
-		const distance =
-			scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
-		return distance < NEAR_BOTTOM_THRESHOLD_PX;
-	}
-
 	function handleScroll() {
-		const near = measureNearBottom();
-		isNearBottom = near;
-		if (near && pendingNewCount > 0) {
-			pendingNewCount = 0;
+		if (scrollRafId !== null) return;
+		if (typeof requestAnimationFrame !== 'function') {
+			if (scrollContainer) {
+				const nextTop = scrollContainer.scrollTop;
+				if (nextTop < lastScrollTop - 2) {
+					pinnedToBottom = false;
+				}
+				lastScrollTop = nextTop;
+				windowScrollTop = nextTop;
+			}
+			return;
 		}
+		scrollRafId = requestAnimationFrame(() => {
+			scrollRafId = null;
+			if (!scrollContainer) return;
+			const nextTop = scrollContainer.scrollTop;
+			if (nextTop < lastScrollTop - 2) {
+				pinnedToBottom = false;
+			}
+			lastScrollTop = nextTop;
+			windowScrollTop = nextTop;
+		});
 	}
 
 	async function scrollToBottom(instant = false) {
+		pinnedToBottom = true;
+		await tick();
+		if (!scrollContainer) return;
+		const targetTop = Math.max(0, layout.totalHeight - viewportHeight);
+		windowScrollTop = targetTop;
 		await tick();
 		if (!scrollContainer) return;
 		const behavior: ScrollBehavior = instant || prefersReducedMotion() ? 'auto' : 'smooth';
+		const scrollTarget = scrollContainer.scrollHeight;
 		if (typeof scrollContainer.scrollTo === 'function') {
-			scrollContainer.scrollTo({ top: scrollContainer.scrollHeight, behavior });
+			scrollContainer.scrollTo({ top: scrollTarget, behavior });
 		} else {
-			scrollContainer.scrollTop = scrollContainer.scrollHeight;
+			scrollContainer.scrollTop = scrollTarget;
 		}
+		lastScrollTop = scrollContainer.scrollTop;
+		windowScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
 		isNearBottom = true;
 		pendingNewCount = 0;
 	}
 
 	async function scrollToMessageById(targetId: string) {
 		if (!targetId) return;
+		pinnedToBottom = false;
 		await tick();
 		if (!scrollContainer) return;
+		const targetIndex = renderedRows.findIndex((row) => row.message.id === targetId);
+		if (targetIndex < 0) return;
+
 		const escaped =
 			typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
 				? CSS.escape(targetId)
 				: targetId.replace(/"/g, '\\"');
-		const el = scrollContainer.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+		let el = scrollContainer.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+		let jumpedOffscreen = false;
+
+		if (!el) {
+			jumpedOffscreen = true;
+			const headerOffset = loadOlderEl?.offsetHeight ?? 0;
+			const itemOffset = headerOffset + layout.offsets[targetIndex];
+			const itemSize = layout.sizes[targetIndex];
+			const targetTop = Math.max(0, itemOffset - Math.max(0, viewportHeight - itemSize) / 2);
+			scrollContainer.scrollTop = targetTop;
+			lastScrollTop = targetTop;
+			windowScrollTop = targetTop;
+			await tick();
+			if (!scrollContainer) return;
+			el = scrollContainer.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+		}
+
 		if (!el) return;
 		el.scrollIntoView({
-			behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+			behavior: jumpedOffscreen || prefersReducedMotion() ? 'auto' : 'smooth',
 			block: 'center'
 		});
+		if (scrollContainer) {
+			lastScrollTop = scrollContainer.scrollTop;
+			windowScrollTop = scrollContainer.scrollTop;
+		}
 		activeHighlightId = targetId;
 		if (highlightTimer !== null) {
 			clearTimeout(highlightTimer);
@@ -183,7 +378,28 @@
 		}, 2000);
 	}
 
-	// Bottom sentinel IntersectionObserver keeps near-bottom accurate alongside onscroll
+	// Track scroll container viewport height without layout reads during scroll
+	$effect(() => {
+		const container = scrollContainer;
+		if (!container || typeof ResizeObserver === 'undefined') return;
+		const observer = new ResizeObserver((entries) => {
+			const entry = entries[0];
+			if (!entry) return;
+			const next = Math.round(entry.contentRect.height);
+			if (next > 0 && next !== viewportHeight) {
+				viewportHeight = next;
+				if (pinnedToBottom && !isPrepending && scrollContainer) {
+					scrollContainer.scrollTop = scrollContainer.scrollHeight;
+					lastScrollTop = scrollContainer.scrollTop;
+					windowScrollTop = Math.max(0, scrollContainer.scrollHeight - next);
+				}
+			}
+		});
+		observer.observe(container);
+		return () => observer.disconnect();
+	});
+
+	// Bottom sentinel IntersectionObserver keeps near-bottom accurate without layout reads in onscroll
 	$effect(() => {
 		const container = scrollContainer;
 		const sentinel = bottomSentinelEl;
@@ -193,10 +409,13 @@
 			(entries) => {
 				const entry = entries[0];
 				if (!entry) return;
-				const near = entry.isIntersecting || measureNearBottom();
+				const near = entry.isIntersecting;
 				isNearBottom = near;
-				if (near && pendingNewCount > 0) {
-					pendingNewCount = 0;
+				if (near) {
+					pinnedToBottom = true;
+					if (pendingNewCount > 0) {
+						pendingNewCount = 0;
+					}
 				}
 			},
 			{
@@ -209,6 +428,193 @@
 		return () => observer.disconnect();
 	});
 
+	// Shared lazy popover helpers
+	function clearAnchorTrigger() {
+		if (activeAnchorTrigger) {
+			activeAnchorTrigger.style.removeProperty('anchor-name');
+			activeAnchorTrigger = null;
+		}
+	}
+
+	function clearManualPopoverPosition(el: HTMLElement | undefined) {
+		if (!el) return;
+		el.style.removeProperty('position');
+		el.style.removeProperty('inset');
+		el.style.removeProperty('margin');
+		el.style.removeProperty('left');
+		el.style.removeProperty('top');
+	}
+
+	function closeActivePopover(restoreFocus = false) {
+		suppressFocusRestore = !restoreFocus;
+		try {
+			if (
+				activePopoverEl &&
+				typeof activePopoverEl.hidePopover === 'function' &&
+				activePopoverEl.matches(':popover-open')
+			) {
+				activePopoverEl.hidePopover();
+				return;
+			}
+		} catch {
+			// Ignore if Popover API is unavailable in test DOM
+		}
+		clearAnchorTrigger();
+		activePopover = null;
+		suppressFocusRestore = false;
+	}
+
+	async function openMessagePopover(kind: 'react' | 'more', request: MessagePopoverRequest) {
+		const isSameTrigger =
+			activePopover !== null &&
+			activePopover.kind === kind &&
+			activePopover.request.message.id === request.message.id &&
+			!request.point &&
+			!activePopover.request.point;
+
+		if (isSameTrigger) {
+			closeActivePopover(true);
+			return;
+		}
+
+		clearAnchorTrigger();
+		activePopover = { kind, request };
+		suppressFocusRestore = false;
+		await tick();
+
+		const el = activePopoverEl;
+		if (!el || typeof el.showPopover !== 'function') return;
+
+		clearManualPopoverPosition(el);
+		if (!request.point && request.triggerEl && supportsAnchorPositioning()) {
+			request.triggerEl.style.setProperty('anchor-name', ACTIVE_POPOVER_ANCHOR);
+			activeAnchorTrigger = request.triggerEl;
+		}
+
+		try {
+			if (!el.matches(':popover-open')) {
+				el.showPopover();
+			}
+		} catch {
+			clearAnchorTrigger();
+			activePopover = null;
+			return;
+		}
+
+		if (request.point) {
+			positionPopoverAtPoint(el, request.point.x, request.point.y);
+		} else if (request.triggerEl) {
+			positionPopoverFallback(el, request.triggerEl, request.placement, 6);
+		}
+
+		requestAnimationFrame(() => {
+			activePopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
+		});
+	}
+
+	function handleActivePopoverToggle(event: Event) {
+		const toggleEvent = event as ToggleEvent;
+		if (toggleEvent.newState !== 'closed') return;
+		const triggerToRestore = activePopover?.request.triggerEl ?? null;
+		const shouldRestore = !suppressFocusRestore;
+		clearAnchorTrigger();
+		clearManualPopoverPosition(activePopoverEl);
+		activePopover = null;
+		suppressFocusRestore = false;
+		if (
+			shouldRestore &&
+			triggerToRestore &&
+			triggerToRestore.isConnected &&
+			typeof document !== 'undefined' &&
+			(document.activeElement === document.body || document.activeElement === null)
+		) {
+			triggerToRestore.focus({ preventScroll: true });
+		}
+	}
+
+	let activePopoverReactions = $derived(
+		activePopover ? foldReactionsByAccount(activePopover.request.message.reactions) : {}
+	);
+
+	function hasActivePopoverReacted(emoji: string): boolean {
+		return hasAccountReacted(activePopoverReactions, emoji, $auth.user?.did);
+	}
+
+	async function handlePopoverQuickReaction(emoji: string) {
+		const target = activePopover?.request.message;
+		if (!target) return;
+		const myDid = stripDidFragment($auth.user?.did);
+		if (!myDid) return;
+		const action: 'add' | 'remove' = hasActivePopoverReacted(emoji) ? 'remove' : 'add';
+
+		messages.applyReaction({
+			conversationId: target.conversationId,
+			messageId: target.id,
+			senderDid: myDid,
+			emoji,
+			action
+		});
+		closeActivePopover(true);
+		announce(action === 'add' ? `Added ${emoji} reaction` : `Removed ${emoji} reaction`);
+
+		try {
+			await api.sendReaction(target.conversationId, target.id, emoji, action);
+		} catch (err) {
+			console.error('[catmos] Failed to send reaction:', err);
+			messages.applyReaction({
+				conversationId: target.conversationId,
+				messageId: target.id,
+				senderDid: myDid,
+				emoji,
+				action: action === 'add' ? 'remove' : 'add'
+			});
+			showToast({ message: 'Could not update reaction.', tone: 'error' });
+		}
+	}
+
+	function handlePopoverReply() {
+		const target = activePopover?.request.message;
+		closeActivePopover(false);
+		if (target) onReply(target);
+	}
+
+	async function handlePopoverCopyText() {
+		const text = activePopover?.request.copyableText ?? '';
+		closeActivePopover(true);
+		if (!text) return;
+		try {
+			await navigator.clipboard.writeText(text);
+			showToast({ message: 'Copied message text', tone: 'success' });
+		} catch {
+			showToast({ message: 'Could not copy to clipboard.', tone: 'error' });
+		}
+	}
+
+	function handlePopoverJumpQuoted() {
+		const targetId = activePopover?.request.replyRef?.messageId;
+		closeActivePopover(false);
+		if (targetId) {
+			void scrollToMessageById(targetId);
+		}
+	}
+
+	async function handlePopoverRetry() {
+		const target = activePopover?.request.message;
+		closeActivePopover(true);
+		if (target) {
+			await messages.retryMessage(target.conversationId, target.id);
+		}
+	}
+
+	function handlePopoverRemoveFailed() {
+		const target = activePopover?.request.message;
+		closeActivePopover(true);
+		if (target) {
+			messages.deleteFailedMessage(target.conversationId, target.id);
+			announce('Removed unsent message');
+		}
+	}
+
 	// Reset scroll & unread snapshot on conversation switch
 	$effect(() => {
 		const convoId = conversation.id;
@@ -220,8 +626,15 @@
 			didInitialScroll = false;
 			pendingNewCount = 0;
 			isNearBottom = true;
+			pinnedToBottom = true;
+			lastScrollTop = 0;
 			unreadDividerMessageId = null;
 			pendingUnreadSnapshot = initialUnread > 0 ? initialUnread : 0;
+			heightTracker.clear();
+			windowScrollTop = 0;
+			pendingScrollAdjust = 0;
+			closeActivePopover(false);
+			layoutVersion += 1;
 		}
 	});
 
@@ -323,16 +736,22 @@
 
 	async function handleLoadOlder() {
 		if (!scrollContainer || loadingOlder) return;
-		const prevScrollHeight = scrollContainer.scrollHeight;
 		const prevScrollTop = scrollContainer.scrollTop;
+		const anchorIdx = Math.min(windowRange.startIndex, Math.max(0, renderedRows.length - 1));
+		const anchorId = renderedRows[anchorIdx]?.message.id ?? null;
+		const prevAnchorOffset = anchorId !== null ? layout.offsets[anchorIdx] : 0;
 		isPrepending = true;
 		try {
 			const added = await messages.loadOlder(conversation.id);
 			if (added > 0) {
 				await tick();
-				if (scrollContainer) {
-					const heightDelta = scrollContainer.scrollHeight - prevScrollHeight;
-					scrollContainer.scrollTop = prevScrollTop + heightDelta;
+				if (scrollContainer && anchorId) {
+					const nextIdx = renderedRows.findIndex((r) => r.message.id === anchorId);
+					const nextAnchorOffset = nextIdx >= 0 ? layout.offsets[nextIdx] : prevAnchorOffset;
+					const heightDelta = nextAnchorOffset - prevAnchorOffset;
+					const nextScrollTop = Math.max(0, prevScrollTop + heightDelta);
+					scrollContainer.scrollTop = nextScrollTop;
+					windowScrollTop = nextScrollTop;
 				}
 			}
 		} finally {
@@ -349,6 +768,17 @@
 			clearTimeout(highlightTimer);
 			highlightTimer = null;
 		}
+		if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(scrollRafId);
+			scrollRafId = null;
+		}
+		if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(resizeRafId);
+			resizeRafId = null;
+		}
+		sharedRowObserver?.disconnect();
+		sharedRowObserver = null;
+		clearAnchorTrigger();
 	});
 </script>
 
@@ -395,7 +825,7 @@
 		{:else if list.length > 0}
 			<div class="messages-inner">
 				{#if hasMore}
-					<div class="load-older-row">
+					<div bind:this={loadOlderEl} class="load-older-row">
 						<button
 							type="button"
 							class="load-older-btn"
@@ -415,38 +845,54 @@
 					</div>
 				{/if}
 
-				{#each renderedRows as row (row.message.id)}
-					{#if row.showDayDivider && row.dayLabel}
-						<div class="day-divider" role="separator" aria-label={row.dayLabel}>
-							<span class="divider-line" aria-hidden="true"></span>
-							<span class="divider-label tabular-nums">{row.dayLabel}</span>
-							<span class="divider-line" aria-hidden="true"></span>
-						</div>
-					{/if}
+				<div
+					class="messages-window"
+					style:padding-block-start={windowRange.topSpacerPx > 0
+						? `${windowRange.topSpacerPx}px`
+						: undefined}
+					style:padding-block-end={windowRange.bottomSpacerPx > 0
+						? `${windowRange.bottomSpacerPx}px`
+						: undefined}
+				>
+					{#each visibleRows as row (row.message.id)}
+						<div class="virtual-row" use:measureRow={row.message.id}>
+							{#if row.showDayDivider && row.dayLabel}
+								<div class="day-divider" role="separator" aria-label={row.dayLabel}>
+									<span class="divider-line" aria-hidden="true"></span>
+									<span class="divider-label tabular-nums">{row.dayLabel}</span>
+									<span class="divider-line" aria-hidden="true"></span>
+								</div>
+							{/if}
 
-					{#if row.showUnreadDivider}
-						<div class="unread-divider" role="separator" aria-label="New messages">
-							<span class="unread-line" aria-hidden="true"></span>
-							<span class="unread-label">New messages</span>
-							<span class="unread-line" aria-hidden="true"></span>
-						</div>
-					{/if}
+							{#if row.showUnreadDivider}
+								<div class="unread-divider" role="separator" aria-label="New messages">
+									<span class="unread-line" aria-hidden="true"></span>
+									<span class="unread-label">New messages</span>
+									<span class="unread-line" aria-hidden="true"></span>
+								</div>
+							{/if}
 
-					<div
-						class="message-slot"
-						class:group-gap={row.startsNewGroup && !row.showDayDivider && !row.showUnreadDivider}
-						class:older-row={row.deferRendering}
-					>
-						<MessageBubble
-							message={row.message}
-							clusterPosition={row.clusterPosition}
-							isGroup={conversation.isGroup}
-							highlighted={activeHighlightId === row.message.id}
-							{onReply}
-							onJumpToMessage={(id) => void scrollToMessageById(id)}
-						/>
-					</div>
-				{/each}
+							<div
+								class="message-slot"
+								class:group-gap={row.startsNewGroup &&
+									!row.showDayDivider &&
+									!row.showUnreadDivider}
+							>
+								<MessageBubble
+									message={row.message}
+									clusterPosition={row.clusterPosition}
+									isGroup={conversation.isGroup}
+									highlighted={activeHighlightId === row.message.id}
+									popoverOpen={activePopover?.request.message.id === row.message.id}
+									{onReply}
+									onJumpToMessage={(id) => void scrollToMessageById(id)}
+									onOpenReactMenu={(req) => void openMessagePopover('react', req)}
+									onOpenMoreMenu={(req) => void openMessagePopover('more', req)}
+								/>
+							</div>
+						</div>
+					{/each}
+				</div>
 			</div>
 		{/if}
 
@@ -478,6 +924,92 @@
 			<Icon name="arrow-down" size={16} />
 			<span class="tabular-nums">{jumpLabel}</span>
 		</button>
+	{/if}
+
+	{#if activePopover}
+		{#if activePopover.kind === 'react'}
+			<div
+				bind:this={activePopoverEl}
+				popover="auto"
+				class="catmos-popover quick-react-popover"
+				data-anchored="true"
+				data-placement={activePopover.request.placement}
+				style={`position-anchor: ${ACTIVE_POPOVER_ANCHOR};`}
+				ontoggle={handleActivePopoverToggle}
+				use:useRovingMenu={{ orientation: 'horizontal' }}
+			>
+				{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
+					{@const reacted = hasActivePopoverReacted(emoji)}
+					<button
+						type="button"
+						class="quick-emoji-btn"
+						aria-pressed={reacted}
+						onclick={() => handlePopoverQuickReaction(emoji)}
+						aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+					>
+						{emoji}
+					</button>
+				{/each}
+			</div>
+		{:else}
+			<div
+				bind:this={activePopoverEl}
+				popover="auto"
+				class="catmos-popover more-menu-popover"
+				data-anchored={activePopover.request.point ? undefined : 'true'}
+				data-placement={activePopover.request.placement}
+				style={activePopover.request.point
+					? undefined
+					: `position-anchor: ${ACTIVE_POPOVER_ANCHOR};`}
+				ontoggle={handleActivePopoverToggle}
+				use:useRovingMenu={{ orientation: 'vertical' }}
+			>
+				<div class="more-quick-react" role="group" aria-label="Quick reactions">
+					{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
+						{@const reacted = hasActivePopoverReacted(emoji)}
+						<button
+							type="button"
+							class="more-emoji-btn"
+							aria-pressed={reacted}
+							onclick={() => handlePopoverQuickReaction(emoji)}
+							aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+						>
+							{emoji}
+						</button>
+					{/each}
+				</div>
+
+				<button type="button" class="popover-menu-btn" onclick={handlePopoverReply}>
+					<Icon name="reply" size={15} />
+					<span>Reply</span>
+				</button>
+
+				{#if activePopover.request.copyableText}
+					<button type="button" class="popover-menu-btn" onclick={handlePopoverCopyText}>
+						<Icon name="copy" size={15} />
+						<span>Copy text</span>
+					</button>
+				{/if}
+
+				{#if activePopover.request.replyRef}
+					<button type="button" class="popover-menu-btn" onclick={handlePopoverJumpQuoted}>
+						<Icon name="arrow-down" size={15} />
+						<span>Jump to quoted message</span>
+					</button>
+				{/if}
+
+				{#if activePopover.request.message.status === 'failed'}
+					<button type="button" class="popover-menu-btn" onclick={handlePopoverRetry}>
+						<Icon name="refresh" size={15} />
+						<span>Retry send</span>
+					</button>
+					<button type="button" class="popover-menu-btn danger" onclick={handlePopoverRemoveFailed}>
+						<Icon name="trash" size={15} />
+						<span>Remove message</span>
+					</button>
+				{/if}
+			</div>
+		{/if}
 	{/if}
 </div>
 
@@ -597,12 +1129,22 @@
 	.messages-inner {
 		display: flex;
 		flex-direction: column;
-		gap: var(--density-cluster-gap);
 		inline-size: 100%;
 		max-inline-size: var(--thread-max-width);
 		margin-inline: auto;
 		margin-block-start: auto;
 		padding-block-end: 2rem;
+	}
+
+	.messages-window {
+		display: flex;
+		flex-direction: column;
+		gap: var(--density-cluster-gap);
+	}
+
+	.virtual-row {
+		display: flex;
+		flex-direction: column;
 	}
 
 	.load-older-row {
@@ -691,10 +1233,109 @@
 		margin-block-start: calc(var(--density-group-gap) - var(--density-cluster-gap));
 	}
 
-	/* Off-screen rendering deferral ONLY on older messages (index < list.length - 25) */
-	.message-slot.older-row {
-		content-visibility: auto;
-		contain-intrinsic-size: auto none auto 72px;
+	/* Shared lazy message popovers */
+	.quick-react-popover {
+		min-inline-size: auto;
+		padding: var(--space-1);
+		border-radius: var(--radius-full);
+	}
+
+	.quick-react-popover:popover-open {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+	}
+
+	.quick-emoji-btn {
+		min-inline-size: max(2.25rem, var(--touch-min));
+		min-block-size: max(2.25rem, var(--touch-min));
+		border-radius: var(--radius-full);
+		font-size: 1.125rem;
+		line-height: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	@media (prefers-reduced-motion: no-preference) {
+		.quick-emoji-btn {
+			transition:
+				background-color var(--dur-fast) var(--ease-out),
+				transform var(--dur-fast) var(--ease-out);
+		}
+
+		.quick-emoji-btn:hover {
+			transform: scale(1.12);
+		}
+	}
+
+	.quick-emoji-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.quick-emoji-btn[aria-pressed='true'] {
+		background: var(--bg-selected);
+	}
+
+	.more-menu-popover:popover-open {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.more-quick-react {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 2px;
+		padding-block-end: var(--space-1);
+		margin-block-end: var(--space-1);
+		border-block-end: 1px solid var(--border);
+	}
+
+	.more-emoji-btn {
+		min-inline-size: max(2rem, var(--touch-min));
+		min-block-size: max(2rem, var(--touch-min));
+		border-radius: var(--radius-full);
+		font-size: 1.0625rem;
+		line-height: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.more-emoji-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.more-emoji-btn[aria-pressed='true'] {
+		background: var(--bg-selected);
+	}
+
+	.popover-menu-btn {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		inline-size: 100%;
+		min-block-size: max(2.25rem, var(--touch-min));
+		padding-block: var(--space-1);
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-xs);
+		font-size: var(--text-sm);
+		font-weight: 500;
+		color: var(--text-primary);
+		text-align: start;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.popover-menu-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.popover-menu-btn.danger {
+		color: var(--danger-text);
 	}
 
 	/* Typing indicator */

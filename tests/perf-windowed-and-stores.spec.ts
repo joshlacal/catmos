@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { get } from 'svelte/store';
+import {
+	computeFixedWindow,
+	computeVariableWindow,
+	VariableHeightTracker
+} from '../src/lib/virtual-window.ts';
+import { messages, typingByConversation, typingFor } from '../src/lib/stores/messages.ts';
+import { drafts } from '../src/lib/stores/drafts.ts';
+import { conversations, parseConversationTimeMs } from '../src/lib/stores/conversations.ts';
+import { useRovingMenu } from '../src/lib/utils/popover.ts';
+import type { Conversation, Message } from '../src/lib/tauri.ts';
+
+function makeMessage(id: string, seq: number, conversationId = 'room-1'): Message {
+	return {
+		id,
+		conversationId,
+		senderDid: 'did:plc:alice0001',
+		senderHandle: 'alice.bsky.social',
+		content: `Message ${seq}`,
+		timestamp: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+		sequenceNumber: seq,
+		status: 'delivered',
+		isOwn: false,
+		messageType: 'text'
+	};
+}
+
+function makeConversation(id: string, lastMessageAt: string): Conversation {
+	return {
+		id,
+		displayName: `Room ${id}`,
+		members: ['did:plc:alice0001', 'did:plc:bob0002'],
+		unreadCount: 0,
+		isGroup: false,
+		lastMessageAt
+	};
+}
+
+describe('Windowed list helpers (virtual-window.ts)', () => {
+	it('bounds mounted items in VariableHeightTracker and preserves measured heights across prepend', () => {
+		const tracker = new VariableHeightTracker(72);
+		const initial = Array.from({ length: 500 }, (_, i) => ({ id: `m-${i + 50}`, height: 64 }));
+		tracker.setSize('m-50', 120);
+		tracker.setSize('m-250', 180);
+
+		const layout1 = tracker.buildLayout(
+			initial,
+			(item) => item.id,
+			() => 72,
+			4
+		);
+		const win1 = computeVariableWindow(layout1, 15_000, 600, 300);
+
+		assert.ok(win1.endIndex - win1.startIndex < 40, 'mounted window must stay bounded');
+		assert.ok(win1.topSpacerPx > 0, 'top spacer must offset scrolled-past rows');
+		assert.ok(win1.bottomSpacerPx > 0, 'bottom spacer must reserve off-screen tail');
+		assert.equal(layout1.sizes[0], 120, 'measured height must override estimate');
+
+		// Prepend 50 older messages and verify existing measured heights and anchor delta
+		const anchorId = 'm-50';
+		const anchorOffsetBefore = layout1.offsets[0];
+		const older = Array.from({ length: 50 }, (_, i) => ({ id: `m-${i}`, height: 64 }));
+		const combined = [...older, ...initial];
+		const layout2 = tracker.buildLayout(
+			combined,
+			(item) => item.id,
+			() => 72,
+			4
+		);
+
+		assert.equal(layout2.sizes[50], 120, 'measured height of m-50 must survive prepend');
+		assert.equal(layout2.sizes[250], 180, 'measured height of m-250 must survive prepend');
+		const anchorOffsetAfter = layout2.offsets[combined.findIndex((item) => item.id === anchorId)];
+		assert.equal(
+			anchorOffsetAfter - anchorOffsetBefore,
+			50 * (72 + 4),
+			'prepend offset delta must equal prepended height + gaps'
+		);
+	});
+
+	it('computes fixed-height windows for large conversation lists in O(1)', () => {
+		const winTop = computeFixedWindow(200, 64, 0, 640, 4);
+		assert.equal(winTop.startIndex, 0);
+		assert.equal(winTop.endIndex, 14);
+		assert.equal(winTop.topSpacerPx, 0);
+		assert.equal(winTop.bottomSpacerPx, (200 - 14) * 64);
+
+		const winMid = computeFixedWindow(200, 64, 6400, 640, 4);
+		assert.equal(winMid.startIndex, 96);
+		assert.equal(winMid.endIndex, 114);
+		assert.equal(winMid.topSpacerPx, 96 * 64);
+		assert.equal(winMid.bottomSpacerPx, (200 - 114) * 64);
+	});
+});
+
+describe('Decoupled typing and drafts stores + pre-sorted conversations', () => {
+	it('decouples typingByConversation/typingFor from message list mutations', () => {
+		messages.reset();
+		let messageNotifications = 0;
+		let typingMapNotifications = 0;
+		let room1TypingNotifications = 0;
+		let room2TypingNotifications = 0;
+
+		const unsubMsg = messages.subscribe(() => {
+			messageNotifications += 1;
+		});
+		const unsubTyping = typingByConversation.subscribe(() => {
+			typingMapNotifications += 1;
+		});
+		const unsubRoom1 = typingFor('room-1').subscribe(() => {
+			room1TypingNotifications += 1;
+		});
+		const unsubRoom2 = typingFor('room-2').subscribe(() => {
+			room2TypingNotifications += 1;
+		});
+
+		// Reset counts after initial subscribe emissions
+		messageNotifications = 0;
+		typingMapNotifications = 0;
+		room1TypingNotifications = 0;
+		room2TypingNotifications = 0;
+
+		// Incoming message must NOT notify typing subscribers
+		messages.setConversationMessages('room-1', [makeMessage('m-1', 1, 'room-1')], false);
+		assert.equal(messageNotifications, 1);
+		assert.equal(typingMapNotifications, 0);
+		assert.equal(room1TypingNotifications, 0);
+		assert.equal(room2TypingNotifications, 0);
+
+		// Typing event in room-1 must NOT notify messages store or room-2
+		messageNotifications = 0;
+		messages.applyTyping({
+			conversationId: 'room-1',
+			senderDid: 'did:plc:bob0002#dev1',
+			isTyping: true
+		});
+		assert.equal(messageNotifications, 0, 'typing event must not notify messages store');
+		assert.equal(typingMapNotifications, 1);
+		assert.equal(room1TypingNotifications, 1);
+		assert.equal(room2TypingNotifications, 0, 'unrelated room must not be notified');
+		assert.deepEqual(get(typingFor('room-1')), ['did:plc:bob0002']);
+
+		unsubMsg();
+		unsubTyping();
+		unsubRoom1();
+		unsubRoom2();
+	});
+
+	it('notifies only the active conversation row on drafts.setDraft without unrelated fan-out', () => {
+		drafts.reset();
+		drafts.setActiveDid('did:plc:alice0001');
+
+		let room1Updates = 0;
+		let room2Updates = 0;
+		const unsub1 = drafts.draftFor('room-1').subscribe(() => {
+			room1Updates += 1;
+		});
+		const unsub2 = drafts.draftFor('room-2').subscribe(() => {
+			room2Updates += 1;
+		});
+		room1Updates = 0;
+		room2Updates = 0;
+
+		drafts.setDraft('room-1', 'h');
+		drafts.setDraft('room-1', 'he');
+		drafts.setDraft('room-1', 'hel');
+
+		assert.equal(room1Updates, 3);
+		assert.equal(room2Updates, 0, 'unrelated conversation must not receive draft updates');
+		assert.equal(drafts.getDraft('room-1'), 'hel');
+		assert.equal(get(drafts).get('room-1'), 'hel');
+
+		unsub1();
+		unsub2();
+		drafts.reset();
+	});
+
+	it('keeps conversations pre-sorted by recency with cached timestamp parsing', () => {
+		conversations.reset();
+		conversations.setItems([
+			makeConversation('c-old', '2026-12-01T10:00:00Z'),
+			makeConversation('c-new', '2026-12-03T10:00:00Z'),
+			makeConversation('c-mid', '2026-12-02T10:00:00Z')
+		]);
+
+		assert.deepEqual(
+			get(conversations).items.map((c) => c.id),
+			['c-new', 'c-mid', 'c-old']
+		);
+
+		conversations.applyMessageActivity('c-old', {
+			text: 'Latest ping',
+			timestamp: '2026-12-04T10:00:00Z',
+			isOwn: false
+		});
+
+		assert.deepEqual(
+			get(conversations).items.map((c) => c.id),
+			['c-old', 'c-new', 'c-mid']
+		);
+		assert.equal(
+			parseConversationTimeMs('2026-12-04T10:00:00Z'),
+			Date.parse('2026-12-04T10:00:00Z')
+		);
+		conversations.reset();
+	});
+});
+
+describe('Lazy useRovingMenu on closed popovers', () => {
+	it('defers querySelectorAll until a popover opens via toggle event', () => {
+		let queryCount = 0;
+		const listeners = new Map<string, Array<(event: Event) => void>>();
+		const fakeItems = [
+			{ tabIndex: 0, hidden: false, getAttribute: () => null },
+			{ tabIndex: 0, hidden: false, getAttribute: () => null }
+		];
+
+		const fakePopoverNode = {
+			hasAttribute: (name: string) => name === 'popover',
+			matches: (sel: string) => sel === ':popover-open' && isOpen,
+			querySelectorAll: () => {
+				queryCount += 1;
+				return fakeItems;
+			},
+			addEventListener: (type: string, fn: (event: Event) => void) => {
+				const list = listeners.get(type) ?? [];
+				list.push(fn);
+				listeners.set(type, list);
+			},
+			removeEventListener: (type: string, fn: (event: Event) => void) => {
+				const list = listeners.get(type);
+				if (!list) return;
+				const idx = list.indexOf(fn);
+				if (idx >= 0) list.splice(idx, 1);
+			}
+		};
+
+		let isOpen = false;
+		const action = useRovingMenu(fakePopoverNode as unknown as HTMLElement, {
+			orientation: 'vertical'
+		});
+
+		assert.equal(queryCount, 0, 'closed popover must not run querySelectorAll on mount');
+		action.update({ orientation: 'horizontal' });
+		assert.equal(queryCount, 0, 'closed popover must not run querySelectorAll on update');
+
+		// Simulate popover opening
+		isOpen = true;
+		for (const fn of listeners.get('toggle') ?? []) {
+			fn({ newState: 'open' } as unknown as Event);
+		}
+		assert.equal(queryCount, 1, 'opening popover must run syncTabIndex once');
+		assert.equal(fakeItems[0].tabIndex, 0);
+		assert.equal(fakeItems[1].tabIndex, -1);
+
+		action.destroy();
+	});
+});
