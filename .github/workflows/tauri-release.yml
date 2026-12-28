@@ -1,19 +1,28 @@
 name: Tauri Release
 
-# Tag-triggered (v*) staged release pipeline for macOS, Linux, Windows, and Android.
-# Stage 1 builds and verifies the pinned WASM + SvelteKit production bundle.
-# Stage 2 compiles and signs platform bundles inside the protected `release` environment.
-# Stage 3 generates SHA-256 checksums, attaches GitHub build provenance attestations,
-# and uploads all signed artifacts to a draft GitHub Release.
+# Manual-only staged release pipeline for macOS, Linux, Windows, and Android
+# targeting a specific revision.
+# Stage 1 validates the manual dispatch inputs, resolves the requested commit
+# SHA or tag, and builds/verifies the pinned WASM + SvelteKit production bundle.
+# Stage 2 compiles and signs platform bundles inside the protected `release`
+# environment (enforcing explicit approval via GitHub Environment protection).
+# Stage 3 generates SHA-256 checksums, attaches GitHub build provenance
+# attestations, and uploads all signed artifacts to a draft GitHub Release
+# targeting the verified revision.
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
+      ref:
+        description: 'Specific git commit SHA or tag to build and release (e.g. 40-char SHA or v0.2.0)'
+        required: true
+        type: string
       release_tag:
         description: 'Release tag name (e.g. v0.2.0)'
+        required: true
+        type: string
+      confirm_release:
+        description: 'Type "publish-release" to confirm draft GitHub Release publishing'
         required: true
         type: string
 
@@ -21,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tauri-release-${{ github.event.inputs.release_tag || github.ref_name }}
+  group: tauri-release-${{ inputs.release_tag }}
   cancel-in-progress: false
 
 env:
@@ -38,68 +47,92 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
-      release_tag: ${{ steps.tag.outputs.release_tag }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+      resolved_sha: ${{ steps.resolve.outputs.resolved_sha }}
     steps:
-      - id: tag
-        name: Resolve release tag
+      - id: validate
+        name: Validate manual dispatch inputs
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          CONFIRM_RELEASE: ${{ inputs.confirm_release }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
-          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "$CONFIRM_RELEASE" != "publish-release" ]]; then
+            echo "::error::Confirmation input must be exactly 'publish-release'."
+            exit 1
+          fi
+          if [[ -z "$INPUT_REF" || "$INPUT_REF" == "main" || "$INPUT_REF" == "HEAD" || "$INPUT_REF" == refs/heads/* ]]; then
+            echo "::error::ref must specify an explicit commit SHA or tag (floating branch refs like 'main' or 'HEAD' are not allowed)."
+            exit 1
+          fi
+          if [[ ! "$INPUT_RELEASE_TAG" =~ ^v[0-9] ]]; then
+            echo "::error::release_tag must start with 'v' followed by a version number (e.g. v0.2.0)."
+            exit 1
+          fi
+          echo "release_tag=${INPUT_RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           path: catmos
           persist-credentials: false
+
+      - id: resolve
+        name: Resolve immutable revision SHA
+        run: |
+          set -euo pipefail
+          RESOLVED_SHA="$(git -C catmos rev-parse HEAD)"
+          echo "resolved_sha=${RESOLVED_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Load pinned sibling commits
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls-web
           ref: ${{ env.CATBIRD_MLS_WEB_REF }}
           path: catbird-mls-web
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
           ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-atproto
           ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
           ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/Petrel
           ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/PetrelCatbird
           ref: ${{ env.PETREL_CATBIRD_REF }}
           path: PetrelCatbird
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
@@ -124,7 +157,7 @@ jobs:
           rustup toolchain install
           rustup component add llvm-tools
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls-web
           shared-key: catmos-release-wasm
@@ -151,7 +184,7 @@ jobs:
           npm run build
 
       - name: Upload verified frontend build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stage-frontend-build
           path: catmos/build
@@ -159,7 +192,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload verified WASM package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stage-wasm-pkg
           path: catbird-mls-web/pkg
@@ -179,8 +212,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
           path: catmos
           persist-credentials: false
 
@@ -189,42 +223,42 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls-web
           ref: ${{ env.CATBIRD_MLS_WEB_REF }}
           path: catbird-mls-web
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
           ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-atproto
           ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
           ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/Petrel
           ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/PetrelCatbird
           ref: ${{ env.PETREL_CATBIRD_REF }}
@@ -241,7 +275,7 @@ jobs:
           name: stage-wasm-pkg
           path: catbird-mls-web/pkg
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
@@ -254,7 +288,7 @@ jobs:
           rustup toolchain install
           rustup target add "${{ matrix.target }}"
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catmos/src-tauri
           shared-key: catmos-release-macos-${{ matrix.target }}
@@ -290,7 +324,7 @@ jobs:
             -exec cp {} "$RUNNER_TEMP/macos-assets/" \;
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-${{ matrix.target }}
           path: ${{ runner.temp }}/macos-assets
@@ -314,8 +348,9 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev \
             libglib2.0-dev patchelf rpm
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
           path: catmos
           persist-credentials: false
 
@@ -324,42 +359,42 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls-web
           ref: ${{ env.CATBIRD_MLS_WEB_REF }}
           path: catbird-mls-web
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
           ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-atproto
           ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
           ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/Petrel
           ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/PetrelCatbird
           ref: ${{ env.PETREL_CATBIRD_REF }}
@@ -376,7 +411,7 @@ jobs:
           name: stage-wasm-pkg
           path: catbird-mls-web/pkg
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
@@ -386,7 +421,7 @@ jobs:
         working-directory: catmos
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catmos/src-tauri
           shared-key: catmos-release-linux
@@ -411,7 +446,7 @@ jobs:
             -exec cp {} "$RUNNER_TEMP/linux-assets/" \;
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-x86_64
           path: ${{ runner.temp }}/linux-assets
@@ -425,8 +460,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
           path: catmos
           persist-credentials: false
 
@@ -436,42 +472,42 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls-web
           ref: ${{ env.CATBIRD_MLS_WEB_REF }}
           path: catbird-mls-web
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
           ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-atproto
           ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
           ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/Petrel
           ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/PetrelCatbird
           ref: ${{ env.PETREL_CATBIRD_REF }}
@@ -488,7 +524,7 @@ jobs:
           name: stage-wasm-pkg
           path: catbird-mls-web/pkg
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
@@ -499,7 +535,7 @@ jobs:
         working-directory: catmos
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catmos/src-tauri
           shared-key: catmos-release-windows
@@ -550,7 +586,7 @@ jobs:
             Copy-Item -Destination $outDir
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-x86_64
           path: ${{ runner.temp }}/windows-assets
@@ -564,8 +600,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
           path: catmos
           persist-credentials: false
 
@@ -574,42 +611,42 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls-web
           ref: ${{ env.CATBIRD_MLS_WEB_REF }}
           path: catbird-mls-web
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
           ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-atproto
           ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
           ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/Petrel
           ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/PetrelCatbird
           ref: ${{ env.PETREL_CATBIRD_REF }}
@@ -631,7 +668,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
@@ -644,7 +681,7 @@ jobs:
           rustup toolchain install
           rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catmos/src-tauri
           shared-key: catmos-release-android
@@ -715,7 +752,7 @@ jobs:
           done
 
       - name: Upload Android release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-android
           path: ${{ runner.temp }}/android-assets
@@ -761,6 +798,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.build-frontend-and-wasm.outputs.release_tag }}
+          RESOLVED_SHA: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
@@ -768,6 +806,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" release-assets/* \
               --repo "${{ github.repository }}" \
+              --target "$RESOLVED_SHA" \
               --title "Catbird Chat ${RELEASE_TAG}" \
               --draft \
               --generate-notes
