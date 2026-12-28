@@ -2,27 +2,87 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 WASM_PKG_PREFIX = "../catbird-mls-web/pkg/"
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument(
+wasm_mode = parser.add_mutually_exclusive_group()
+wasm_mode.add_argument(
+    "--wasm-manifest",
+    metavar="PATH",
+    help=(
+        "Path to a separately qualified target WASM manifest JSON file (for cross-host "
+        "rebuilds such as ubuntu-24.04). The manifest must match the pinned sibling "
+        "revisions in scripts/qualified-inputs.json and cover the exact ../catbird-mls-web/pkg/* "
+        "file set; every rebuilt WASM artifact is strictly SHA-256 verified against it."
+    ),
+)
+wasm_mode.add_argument(
     "--allow-rebuilt-wasm",
     action="store_true",
     help=(
-        "Verify that rebuilt ../catbird-mls-web/pkg/* artifacts exist and are non-empty "
-        "instead of requiring byte-for-byte SHA-256 identity with the recorded digests in "
-        "scripts/qualified-inputs.json. Sibling source revisions, Cargo path-dependency "
-        "manifests, and lockfile SHA-256 digests are still strictly verified."
+        "Non-production CI/preview only: verify that rebuilt ../catbird-mls-web/pkg/* "
+        "artifacts exist and are non-empty instead of requiring byte-for-byte SHA-256 "
+        "identity with scripts/qualified-inputs.json. Refused when CATMOS_PRODUCTION_BUILD=1."
     ),
 )
 args = parser.parse_args()
 
+if args.allow_rebuilt_wasm and os.environ.get("CATMOS_PRODUCTION_BUILD") == "1":
+    sys.exit(
+        "--allow-rebuilt-wasm is forbidden when CATMOS_PRODUCTION_BUILD=1; "
+        "use strict verification or --wasm-manifest with a separately qualified target manifest."
+    )
+
 root = Path(__file__).resolve().parents[1]
 pins = json.loads((root / "scripts/qualified-inputs.json").read_text())
+
+
+def load_wasm_manifest(manifest_arg):
+    manifest_path = Path(manifest_arg)
+    if not manifest_path.is_absolute():
+        manifest_path = (root / manifest_path).resolve()
+    if not manifest_path.is_file():
+        sys.exit(f"Missing qualified target WASM manifest: {manifest_arg}")
+    manifest = json.loads(manifest_path.read_text())
+    if not isinstance(manifest, dict):
+        sys.exit(f"Invalid qualified target WASM manifest (expected JSON object): {manifest_arg}")
+    target = manifest.get("target")
+    if not isinstance(target, str) or not target.strip():
+        sys.exit(f"Qualified target WASM manifest is missing a non-empty 'target': {manifest_arg}")
+    if manifest.get("sources") != pins["sources"]:
+        sys.exit(
+            f"Qualified target WASM manifest ({manifest_arg}) sources diverge from "
+            "scripts/qualified-inputs.json"
+        )
+    manifest_sha256 = manifest.get("sha256")
+    if not isinstance(manifest_sha256, dict):
+        sys.exit(f"Qualified target WASM manifest is missing 'sha256' digests: {manifest_arg}")
+    expected_keys = {k for k in pins["sha256"] if k.startswith(WASM_PKG_PREFIX)}
+    if set(manifest_sha256.keys()) != expected_keys:
+        sys.exit(
+            f"Qualified target WASM manifest ({manifest_arg}) file set ({sorted(manifest_sha256)}) "
+            f"diverges from scripts/qualified-inputs.json ({sorted(expected_keys)})"
+        )
+    for rel, expected_digest in sorted(manifest_sha256.items()):
+        if not isinstance(expected_digest, str) or not SHA256_RE.match(expected_digest):
+            sys.exit(
+                f"Qualified target WASM manifest ({manifest_arg}) has invalid SHA-256 digest "
+                f"for {rel}"
+            )
+    return target.strip(), manifest_sha256
+
+
+wasm_manifest_target = None
+wasm_manifest_digests = None
+if args.wasm_manifest:
+    wasm_manifest_target, wasm_manifest_digests = load_wasm_manifest(args.wasm_manifest)
 
 
 def run(repo, *args):
@@ -126,10 +186,27 @@ for package, relative in {
 
 for relative, digest in pins["sha256"].items():
     path = root / relative
-    if args.allow_rebuilt_wasm and relative.startswith(WASM_PKG_PREFIX):
-        if not path.is_file() or path.stat().st_size == 0:
-            sys.exit(f"{relative} is missing or empty")
+    if relative.startswith(WASM_PKG_PREFIX):
+        if args.allow_rebuilt_wasm:
+            if not path.is_file() or path.stat().st_size == 0:
+                sys.exit(f"{relative} is missing or empty")
+            continue
+        if not path.is_file():
+            sys.exit(f"{relative} is missing")
+        expected_digest = (
+            wasm_manifest_digests[relative] if wasm_manifest_digests is not None else digest
+        )
+        value = hashlib.sha256(path.read_bytes()).hexdigest()
+        if value != expected_digest:
+            if wasm_manifest_target is not None:
+                sys.exit(
+                    f"{relative} differs from the qualified {wasm_manifest_target} manifest "
+                    f"({args.wasm_manifest})"
+                )
+            sys.exit(f"{relative} differs from the qualified artifact")
         continue
+    if not path.is_file():
+        sys.exit(f"{relative} is missing")
     value = hashlib.sha256(path.read_bytes()).hexdigest()
     if value != digest:
         sys.exit(f"{relative} differs from the qualified artifact")
@@ -144,7 +221,12 @@ if fallback_dts_value != pins["sha256"][fallback_dts_source]:
         f"{fallback_dts_relative} differs from the qualified {fallback_dts_source} artifact; "
         "run `npm run sync:wasm-types`"
     )
-if args.allow_rebuilt_wasm:
+if wasm_manifest_target is not None:
+    print(
+        f"Verified the desktop Rust sources, {wasm_manifest_target} WASM manifest "
+        f"({args.wasm_manifest}), and package-manager locks."
+    )
+elif args.allow_rebuilt_wasm:
     print("Verified the desktop Rust sources, rebuilt WASM package artifacts, and package-manager locks.")
 else:
     print("Verified the desktop Rust sources, WASM package and package-manager locks.")

@@ -13,6 +13,11 @@ on:
         description: 'Specific git commit SHA or tag to deploy to production (e.g. 40-char SHA or v0.2.0)'
         required: true
         type: string
+      wasm_manifest:
+        description: 'Optional repo-relative path under scripts/ to a separately qualified target WASM manifest (leave empty to enforce scripts/qualified-inputs.json)'
+        required: false
+        default: ''
+        type: string
       confirm_production:
         description: 'Type "deploy-production" to confirm production deployment'
         required: true
@@ -44,6 +49,7 @@ jobs:
       - name: Validate manual dispatch inputs
         env:
           INPUT_REF: ${{ inputs.ref }}
+          WASM_MANIFEST: ${{ inputs.wasm_manifest }}
           CONFIRM_PRODUCTION: ${{ inputs.confirm_production }}
         run: |
           set -euo pipefail
@@ -54,6 +60,12 @@ jobs:
           if [[ -z "$INPUT_REF" || "$INPUT_REF" == "main" || "$INPUT_REF" == "HEAD" || "$INPUT_REF" == refs/heads/* ]]; then
             echo "::error::ref must specify an explicit commit SHA or tag (floating branch refs like 'main' or 'HEAD' are not allowed)."
             exit 1
+          fi
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            if [[ "$WASM_MANIFEST" == *".."* || ! "$WASM_MANIFEST" =~ ^scripts/[A-Za-z0-9._/-]+\.json$ ]]; then
+              echo "::error::wasm_manifest must be a repo-relative JSON path under scripts/ without '..' traversal."
+              exit 1
+            fi
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,7 +168,16 @@ jobs:
 
       - name: Verify qualified inputs and WASM artifacts
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ inputs.wasm_manifest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
 
       - name: Install npm dependencies
         working-directory: catmos

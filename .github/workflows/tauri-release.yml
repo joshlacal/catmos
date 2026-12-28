@@ -21,6 +21,16 @@ on:
         description: 'Release tag name (e.g. v0.2.0)'
         required: true
         type: string
+      draft_release_id:
+        description: 'Optional existing draft GitHub Release ID to update (required if a draft release for release_tag already exists; leave empty to create a new draft)'
+        required: false
+        default: ''
+        type: string
+      wasm_manifest:
+        description: 'Optional repo-relative path under scripts/ to a separately qualified target WASM manifest (leave empty to enforce scripts/qualified-inputs.json)'
+        required: false
+        default: ''
+        type: string
       confirm_release:
         description: 'Type "publish-release" to confirm draft GitHub Release publishing'
         required: true
@@ -48,6 +58,8 @@ jobs:
     timeout-minutes: 45
     outputs:
       release_tag: ${{ steps.validate.outputs.release_tag }}
+      draft_release_id: ${{ steps.validate.outputs.draft_release_id }}
+      wasm_manifest: ${{ steps.validate.outputs.wasm_manifest }}
       resolved_sha: ${{ steps.resolve.outputs.resolved_sha }}
     steps:
       - id: validate
@@ -55,6 +67,8 @@ jobs:
         env:
           INPUT_REF: ${{ inputs.ref }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+          WASM_MANIFEST: ${{ inputs.wasm_manifest }}
           CONFIRM_RELEASE: ${{ inputs.confirm_release }}
         run: |
           set -euo pipefail
@@ -70,7 +84,19 @@ jobs:
             echo "::error::release_tag must start with 'v' followed by a version number (e.g. v0.2.0)."
             exit 1
           fi
+          if [[ -n "${DRAFT_RELEASE_ID:-}" && ! "$DRAFT_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::draft_release_id must be a positive numeric GitHub Release ID."
+            exit 1
+          fi
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            if [[ "$WASM_MANIFEST" == *".."* || ! "$WASM_MANIFEST" =~ ^scripts/[A-Za-z0-9._/-]+\.json$ ]]; then
+              echo "::error::wasm_manifest must be a repo-relative JSON path under scripts/ without '..' traversal."
+              exit 1
+            fi
+          fi
           echo "release_tag=${INPUT_RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "draft_release_id=${DRAFT_RELEASE_ID:-}" >> "$GITHUB_OUTPUT"
+          echo "wasm_manifest=${WASM_MANIFEST:-}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,7 +197,16 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ steps.validate.outputs.wasm_manifest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
 
       - name: Install npm dependencies and build frontend
         working-directory: catmos
@@ -295,7 +330,16 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
 
       - name: Install npm dependencies
         working-directory: catmos
@@ -428,7 +472,16 @@ jobs:
 
       - name: Verify qualified inputs
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
 
       - name: Install npm dependencies
         working-directory: catmos
@@ -543,7 +596,16 @@ jobs:
       - name: Verify qualified inputs
         shell: bash
         working-directory: catmos
-        run: python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
 
       - name: Install npm dependencies
         shell: bash
@@ -688,9 +750,16 @@ jobs:
 
       - name: Verify qualified inputs and Android Rust check
         working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
         run: |
           set -euo pipefail
-          python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py --wasm-manifest "$WASM_MANIFEST"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
           bash scripts/check-android.sh
 
       - name: Install npm dependencies
@@ -797,15 +866,67 @@ jobs:
       - name: Publish draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build-frontend-and-wasm.outputs.release_tag }}
+          APPROVED_DRAFT_ID: ${{ needs.build-frontend-and-wasm.outputs.draft_release_id }}
           RESOLVED_SHA: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+
+          # If the git tag already exists, require it to resolve to the approved revision.
+          if TAG_REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>/dev/null)"; then
+            TAG_OBJ_TYPE="$(jq -r '.object.type' <<< "$TAG_REF_JSON")"
+            TAG_OBJ_SHA="$(jq -r '.object.sha' <<< "$TAG_REF_JSON")"
+            if [[ "$TAG_OBJ_TYPE" == "tag" ]]; then
+              TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" --jq '.object.sha')"
+            else
+              TAG_COMMIT_SHA="$TAG_OBJ_SHA"
+            fi
+            if [[ "$TAG_COMMIT_SHA" != "$RESOLVED_SHA" ]]; then
+              echo "::error::Existing git tag ${RELEASE_TAG} points to ${TAG_COMMIT_SHA}, which does not match approved revision ${RESOLVED_SHA}."
+              exit 1
+            fi
+          fi
+
+          # Inspect all releases (including drafts) matching RELEASE_TAG.
+          RELEASES_JSON="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -s --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]')"
+
+          PUBLISHED_COUNT="$(jq '[.[] | select(.draft == false)] | length' <<< "$RELEASES_JSON")"
+          if [[ "$PUBLISHED_COUNT" -gt 0 ]]; then
+            echo "::error::Refusing to replace assets on already-published release ${RELEASE_TAG}."
+            exit 1
+          fi
+
+          DRAFT_COUNT="$(jq '[.[] | select(.draft == true)] | length' <<< "$RELEASES_JSON")"
+          if [[ "$DRAFT_COUNT" -gt 1 ]]; then
+            echo "::error::Found ${DRAFT_COUNT} draft releases for ${RELEASE_TAG}; refusing ambiguous upload."
+            exit 1
+          fi
+
+          if [[ "$DRAFT_COUNT" -eq 1 ]]; then
+            EXISTING_DRAFT_ID="$(jq -r '.[0].id' <<< "$RELEASES_JSON")"
+            EXISTING_TARGET="$(jq -r '.[0].target_commitish' <<< "$RELEASES_JSON")"
+            if [[ -z "${APPROVED_DRAFT_ID:-}" ]]; then
+              echo "::error::Draft release ${EXISTING_DRAFT_ID} already exists for ${RELEASE_TAG}. Re-run with draft_release_id=${EXISTING_DRAFT_ID} to explicitly approve updating this draft."
+              exit 1
+            fi
+            if [[ "$APPROVED_DRAFT_ID" != "$EXISTING_DRAFT_ID" ]]; then
+              echo "::error::Existing draft release ID (${EXISTING_DRAFT_ID}) does not match approved draft_release_id (${APPROVED_DRAFT_ID})."
+              exit 1
+            fi
+            if [[ "$EXISTING_TARGET" != "$RESOLVED_SHA" ]]; then
+              echo "::error::Existing draft release ${EXISTING_DRAFT_ID} targets '${EXISTING_TARGET}', which does not match approved revision '${RESOLVED_SHA}'."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           else
+            if [[ -n "${APPROVED_DRAFT_ID:-}" ]]; then
+              echo "::error::Approved draft_release_id=${APPROVED_DRAFT_ID} was specified, but no draft release exists for ${RELEASE_TAG}."
+              exit 1
+            fi
             gh release create "$RELEASE_TAG" release-assets/* \
-              --repo "${{ github.repository }}" \
+              --repo "${GITHUB_REPOSITORY}" \
               --target "$RESOLVED_SHA" \
               --title "Catbird Chat ${RELEASE_TAG}" \
               --draft \
