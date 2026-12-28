@@ -20,7 +20,8 @@
 		// authorization codes do not linger in the address bar or Referer header.
 		// Router-aware shallow replace (raw history.replaceState trips history_api_conflict).
 		await goto('/auth/callback', { shallow: true, replace: true, state: {} }).catch(() => {
-			if (typeof window !== 'undefined') window.history.replaceState(history.state, '', '/auth/callback');
+			if (typeof window !== 'undefined')
+				window.history.replaceState(history.state, '', '/auth/callback');
 		});
 
 		try {
@@ -74,7 +75,8 @@
 	<section class="callback-card" aria-live="polite">
 		{#if phase === 'loading'}
 			<div class="callback-state" role="status">
-				<progress class="catmos-progress callback-progress" aria-label="Completing sign in"></progress>
+				<progress class="catmos-progress callback-progress" aria-label="Completing sign in"
+				></progress>
 				<h1 class="callback-heading">Completing sign in</h1>
 				<p class="callback-body">Verifying your Bluesky session on this device.</p>
 			</div>

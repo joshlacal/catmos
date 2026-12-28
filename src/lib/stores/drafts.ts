@@ -1,9 +1,6 @@
 import { writable } from 'svelte/store';
 import { stripDidFragment } from '#lib/did.ts';
-import {
-	decryptAccountDraftsJson,
-	encryptAccountDraftsJson
-} from '#lib/webcrypto-keystore.ts';
+import { decryptAccountDraftsJson, encryptAccountDraftsJson } from '#lib/webcrypto-keystore.ts';
 
 const STORAGE_PREFIX = 'catmos-drafts';
 const DEBOUNCE_MS = 500;
@@ -116,6 +113,7 @@ function createDraftsStore() {
 	const sessionCacheByDid = new Map<string, Map<string, string>>();
 	const { subscribe, set } = writable<Map<string, string>>(new Map());
 	const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const inFlightLoads = new Set<Promise<void>>();
 	const inFlightWrites = new Set<Promise<void>>();
 
 	function clearTimers() {
@@ -127,7 +125,11 @@ function createDraftsStore() {
 		set(cloneMap(map));
 	}
 
-	function enqueuePersist(bareDid: string | null, storageKey: string, currentMap: Map<string, string>) {
+	function enqueuePersist(
+		bareDid: string | null,
+		storageKey: string,
+		currentMap: Map<string, string>
+	) {
 		if (!bareDid) return;
 		const snapshot = Array.from(currentMap.entries());
 		const task = persistDraftsEncrypted(bareDid, storageKey, snapshot).finally(() => {
@@ -156,21 +158,26 @@ function createDraftsStore() {
 			map = cached ? cloneMap(cached) : new Map();
 			notify();
 
-			void loadDraftsEncrypted(bare, nextKey).then(({ entries, wasLegacyPlaintext }) => {
-				if (scopeGeneration !== gen || activeBareDid !== bare) return;
-				let changed = false;
-				for (const [convoId, draftText] of entries) {
-					if (!map.has(convoId) && draftText.trim()) {
-						map.set(convoId, draftText);
-						changed = true;
+			const loadTask = loadDraftsEncrypted(bare, nextKey)
+				.then(({ entries, wasLegacyPlaintext }) => {
+					if (scopeGeneration !== gen || activeBareDid !== bare) return;
+					let changed = false;
+					for (const [convoId, draftText] of entries) {
+						if (!map.has(convoId) && draftText.trim()) {
+							map.set(convoId, draftText);
+							changed = true;
+						}
 					}
-				}
-				sessionCacheByDid.set(bare, cloneMap(map));
-				if (wasLegacyPlaintext) {
-					enqueuePersist(bare, nextKey, map);
-				}
-				if (changed) notify();
-			});
+					sessionCacheByDid.set(bare, cloneMap(map));
+					if (wasLegacyPlaintext) {
+						enqueuePersist(bare, nextKey, map);
+					}
+					if (changed) notify();
+				})
+				.finally(() => {
+					inFlightLoads.delete(loadTask);
+				});
+			inFlightLoads.add(loadTask);
 		},
 		setDraft(convoId: string, text: string): void {
 			if (text.trim()) {
@@ -246,7 +253,9 @@ function createDraftsStore() {
 				clearTimers();
 				enqueuePersist(activeBareDid, activeKey, map);
 			}
-			await Promise.all(Array.from(inFlightWrites));
+			while (inFlightLoads.size > 0 || inFlightWrites.size > 0) {
+				await Promise.all([...Array.from(inFlightLoads), ...Array.from(inFlightWrites)]);
+			}
 		},
 		reset(): void {
 			clearTimers();

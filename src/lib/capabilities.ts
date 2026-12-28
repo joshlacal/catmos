@@ -1,0 +1,83 @@
+/**
+ * Typed runtime capability manifest for Catbird Chat (`catmos`).
+ *
+ * Components should query semantic capability flags instead of checking raw
+ * `isTauri` platform flags so desktop-only controls stay hidden on web until
+ * the browser WASM runtime implements them.
+ */
+
+export interface RuntimeCapabilities {
+	/** Promote or demote group member roles (`promoteMember` / `demoteMember`). */
+	roleManagement: boolean;
+	/** Initiate a manual MLS group encryption session reset (`resetGroup`). */
+	encryptionReset: boolean;
+	/** Confirm a manual reset on a quarantined conversation (`confirmManualReset`). */
+	manualQuarantineReset: boolean;
+	/** Manage group invite links and join requests. */
+	inviteLinks: boolean;
+	/** Legacy browser `wasm_bootstrap_group_metadata` export availability. */
+	metadataBootstrap: boolean;
+}
+
+export interface RuntimeCapabilityContext {
+	/** True when running inside the Tauri native desktop shell. */
+	isTauri: boolean;
+	/**
+	 * Active worker object (Comlink proxy or mock/demo worker), if instantiated.
+	 * When `null` or `undefined` in browser mode, standard worker exports
+	 * (`inviteLinks`) are assumed available once the worker spawns.
+	 */
+	worker?: unknown;
+	/**
+	 * Explicit indicator for whether the browser WASM module exports legacy
+	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
+	 */
+	hasMetadataBootstrapExport?: boolean;
+}
+
+const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
+
+/**
+ * Safely check whether a worker object exposes a callable method by name.
+ * Works for both plain/mock worker objects and Comlink `Remote` proxies.
+ */
+export function hasWorkerMethod(worker: unknown, method: string): boolean {
+	if (!worker || (typeof worker !== 'object' && typeof worker !== 'function')) {
+		return false;
+	}
+	try {
+		return typeof (worker as Record<string, unknown>)[method] === 'function';
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolve semantic runtime capabilities from environment and active worker exports.
+ */
+export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): RuntimeCapabilities {
+	if (ctx.isTauri) {
+		return {
+			roleManagement: true,
+			encryptionReset: true,
+			manualQuarantineReset: true,
+			inviteLinks: true,
+			// Tauri desktop bootstraps group metadata natively in Rust.
+			metadataBootstrap: false
+		};
+	}
+
+	const inviteLinks = ctx.worker
+		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+		: true;
+
+	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
+
+	return {
+		roleManagement: false,
+		encryptionReset: false,
+		manualQuarantineReset: false,
+		inviteLinks,
+		metadataBootstrap
+	};
+}

@@ -91,17 +91,33 @@ describe('Modal dialog and form input accessible names (WCAG 2.2 SC 4.1.2 / 1.3.
 	});
 
 	it('uses $props.id() in MessageImage and wires programmatic labels on backup code and UserSearch inputs', () => {
-		const messageImage = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/MessageImage.svelte'), 'utf8');
-		assert.match(messageImage, /\$props\.id\(\)/, 'MessageImage must use $props.id() for unique lightbox heading IDs');
+		const messageImage = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/MessageImage.svelte'),
+			'utf8'
+		);
+		assert.match(
+			messageImage,
+			/\$props\.id\(\)/,
+			'MessageImage must use $props.id() for unique lightbox heading IDs'
+		);
 		assert.match(messageImage, /aria-labelledby=\{lightboxTitleId\}/);
 
-		const backupPage = fs.readFileSync(path.join(SRC_ROOT, 'routes/settings/backup/+page.svelte'), 'utf8');
-		assert.match(backupPage, /<label\b[^>]*for="otc-responder-code-input"/);
+		const deviceLinkingPanel = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/settings/DeviceLinkingPanel.svelte'),
+			'utf8'
+		);
+		assert.match(deviceLinkingPanel, /<label\b[^>]*for="otc-responder-code-input"/);
 
-		const inspector = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/ConversationInspector.svelte'), 'utf8');
+		const inspector = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/ConversationInspector.svelte'),
+			'utf8'
+		);
 		assert.match(inspector, /<label\b[^>]*for="inspector-add-members-search"/);
 
-		const userSearch = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/UserSearch.svelte'), 'utf8');
+		const userSearch = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/UserSearch.svelte'),
+			'utf8'
+		);
 		assert.match(userSearch, /ariaLabel\??\s*:\s*string/);
 		assert.match(userSearch, /aria-label=\{ariaLabel\}/);
 	});

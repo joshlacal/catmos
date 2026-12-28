@@ -11,11 +11,8 @@
 	} from '#lib/backup-actions.ts';
 	import { formatPairingCode } from './welcome-flow.ts';
 
-	let {
-		did,
-		onDone,
-		onCancel
-	}: { did: string; onDone: () => void; onCancel: () => void } = $props();
+	let { did, onDone, onCancel }: { did: string; onDone: () => void; onCancel: () => void } =
+		$props();
 
 	let offer = $state<DevicePairingOffer | null>(null);
 	let error = $state('');
@@ -110,7 +107,11 @@
 	{#if offer}
 		{#if offer.pairingUri}
 			<div class="pair-qr">
-				<QrCodeSvg value={offer.pairingUri} size={196} label="Scan with your existing Catbird device to link" />
+				<QrCodeSvg
+					value={offer.pairingUri}
+					size={196}
+					label="Scan with your existing Catbird device to link"
+				/>
 			</div>
 		{/if}
 		<p class="pair-code" aria-label="Your pairing code: {offer.code.split('').join(' ')}">
@@ -134,12 +135,12 @@
 				{#if copied}<p class="wl-note">{copied}</p>{/if}
 			</div>
 			<p class="wl-lede">
-				Scan this QR code from Settings → Encrypted backup → Link a device on a device you already
+				Scan this QR code from Settings → Devices → Approve another device on a device you already
 				use, or enter the 6-digit code above. This screen finishes automatically once approved.
 			</p>
 		{:else}
 			<p class="wl-lede">
-				On your other device open Settings → Encrypted backup → Link a device and enter this code.
+				On your other device open Settings → Devices → Approve another device and enter this code.
 			</p>
 		{/if}
 		<div class="wl-actions">

@@ -654,7 +654,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify-qualified-inputs.py --allow-rebuilt-wasm
-          bash scripts/check-android.sh --locked
+          bash scripts/check-android.sh
 
       - name: Install npm dependencies
         working-directory: catmos

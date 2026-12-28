@@ -10,7 +10,7 @@ const CHUNK_LOAD_PATTERNS = [
 	/Importing a module script failed/i, // Safari
 	/Failed to fetch dynamically imported module/i, // Chrome
 	/error loading dynamically imported module/i, // Firefox
-	/disallowed MIME type|is not a valid JavaScript MIME type/i,
+	/disallowed MIME type|is not a valid JavaScript MIME type/i
 ];
 
 export function isChunkLoadError(message: string | undefined | null): boolean {
@@ -26,7 +26,7 @@ export function isChunkLoadError(message: string | undefined | null): boolean {
 export function claimChunkReload(
 	message: string | undefined | null,
 	storage: Pick<Storage, 'getItem' | 'setItem'> | undefined,
-	now: number = Date.now(),
+	now: number = Date.now()
 ): boolean {
 	if (!isChunkLoadError(message) || !storage) return false;
 	try {

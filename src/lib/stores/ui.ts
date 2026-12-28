@@ -1,7 +1,8 @@
 import { writable, type Writable } from 'svelte/store';
 import type { SearchResult } from '#lib/tauri.ts';
 
-export type SettingsTab = 'appearance' | 'notifications' | 'account' | 'shortcuts';
+export type SettingsTab =
+	'appearance' | 'notifications' | 'backup' | 'devices' | 'account' | 'shortcuts';
 
 export interface NewConversationInitialConfig {
 	mode: 'direct' | 'group';

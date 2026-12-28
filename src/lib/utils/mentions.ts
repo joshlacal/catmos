@@ -87,10 +87,7 @@ export function normalizeMentionHandle(raw: string | null | undefined): string |
  *   punctuation (never mid-word or in emails like `a@b.com`).
  * - No whitespace or second `@` may appear between `@` and `cursor`.
  */
-export function extractActiveMentionQuery(
-	text: string,
-	cursor: number
-): ActiveMentionQuery | null {
+export function extractActiveMentionQuery(text: string, cursor: number): ActiveMentionQuery | null {
 	if (!text || !Number.isFinite(cursor)) return null;
 	const end = Math.max(0, Math.min(Math.trunc(cursor), text.length));
 	if (end === 0) return null;

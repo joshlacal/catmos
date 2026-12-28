@@ -2,9 +2,9 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 
-	// The backup settings moved to /settings/backup.
+	// Backup settings live inside the Settings modal; /settings/backup opens it on the Backup tab.
 	onMount(() => {
-		void goto('/settings/backup', { replace: true });
+		void goto('/settings/backup', { replaceState: true });
 	});
 </script>
 

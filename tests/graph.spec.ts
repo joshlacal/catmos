@@ -171,7 +171,10 @@ test('invite does not treat a null window handle as a blocked pop-up', async () 
 });
 
 test('loadFollowsOnChat reports unknown presence and keeps page 1 when page 2 fails', async () => {
-	const page1 = Array.from({ length: 100 }, (_, i) => ({ did: `did:plc:g${i}`, handle: `g${i}.t` }));
+	const page1 = Array.from({ length: 100 }, (_, i) => ({
+		did: `did:plc:g${i}`,
+		handle: `g${i}.t`
+	}));
 	let calls = 0;
 	__setGraphDepsForTest({
 		fetch: (u) => {
@@ -204,7 +207,9 @@ test('presence retries 429 honoring Retry-After, then succeeds', async () => {
 });
 
 test('malformed dids are dropped before chunking', () => {
-	assert.deepEqual(normalizePresenceDids(['did:plc:a', 'not a did', 'did:web:EX ample']), ['did:plc:a']);
+	assert.deepEqual(normalizePresenceDids(['did:plc:a', 'not a did', 'did:web:EX ample']), [
+		'did:plc:a'
+	]);
 });
 
 test('loadFollowsOnChat caches complete results per DID', async () => {
