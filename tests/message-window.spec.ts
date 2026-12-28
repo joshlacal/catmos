@@ -50,6 +50,25 @@ test('open and background rooms, search, late reads and sends follow the committ
 				marks.push(mark);
 				return read(cid);
 			},
+			searchMessages: async (query: string) => {
+				const lower = query.toLowerCase();
+				const hits = [];
+				for (const [conversationId, rows] of source) {
+					for (const msg of rows) {
+						if (msg.content.toLowerCase().includes(lower)) {
+							hits.push({
+								messageId: msg.id,
+								conversationId,
+								conversationName: conversationId,
+								senderDid: msg.senderDid,
+								content: msg.content,
+								timestamp: msg.timestamp
+							});
+						}
+					}
+				}
+				return hits;
+			},
 			sendMessage: () => sent.promise
 		} as never
 	}));

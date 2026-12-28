@@ -2001,33 +2001,10 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	if (isTauri) {
 		return tauriInvoke('search_messages', { query });
 	}
-	// Web fallback: client-side search through loaded messages
-	const { get } = await import('svelte/store');
-	const { messages } = await import('#lib/stores/messages.ts');
-	const { conversations } = await import('#lib/stores/conversations.ts');
-	const state = get(messages);
-	const convoState = get(conversations);
-	const lowerQuery = query.toLowerCase();
-	const hits: SearchHit[] = [];
-
-	for (const [conversationId, msgs] of state.byConversation) {
-		const convo = convoState.items.find((c) => c.id === conversationId);
-		const conversationName = convo?.displayName ?? conversationId;
-		for (const msg of msgs) {
-			if (msg.content.toLowerCase().includes(lowerQuery)) {
-				hits.push({
-					messageId: msg.id,
-					conversationId,
-					conversationName,
-					senderDid: msg.senderDid,
-					content: msg.content,
-					timestamp: msg.timestamp
-				});
-			}
-		}
+	if (!query.trim()) {
+		return [];
 	}
-
-	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+	return callWorker((w) => w.searchMessages(query)) as Promise<SearchHit[]>;
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
