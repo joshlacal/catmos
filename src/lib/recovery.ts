@@ -1,3 +1,6 @@
+import { presentConnectionError } from './error-presenter.ts';
+import { extractWasmErrorPayload, type WasmRecoveryAction } from './wasm-error.ts';
+
 export type RecoveryCategory = 'retry' | 'reauthenticate' | 'rebind' | 'rejoin' | 'access-ended';
 
 export interface RecoveryNotice {
@@ -5,44 +8,35 @@ export interface RecoveryNotice {
 	message: string;
 }
 
-const PREFIX = 'catmos-recovery:';
+function toRecoveryCategory(action: WasmRecoveryAction): RecoveryCategory {
+	switch (action) {
+		case 'reauthenticate':
+		case 'rebind':
+		case 'rejoin':
+		case 'access-ended':
+		case 'retry':
+			return action;
+		case 'close-duplicate-tabs':
+		case 'check-storage':
+		case 'none':
+		default:
+			return 'retry';
+	}
+}
 
-/** Decode the backend's stable action marker without exposing credentials. */
+/**
+ * Classify a connection failure into a stable recovery action and plain-language status copy.
+ * Reads `recoveryAction` directly from `WasmErrorPayload` when present, and falls back to the
+ * centralized presenter's safe Tauri/legacy adapter without ever returning raw diagnostics.
+ */
 export function recoveryNotice(error: unknown): RecoveryNotice {
-	const raw = error instanceof Error ? error.message : String(error);
-	if (raw.startsWith(PREFIX)) {
-		const [, category, ...rest] = raw.split(':');
-		if (
-			category === 'reauthenticate' ||
-			category === 'rebind' ||
-			category === 'rejoin' ||
-			category === 'access-ended' ||
-			category === 'retry'
-		) {
-			return { category, message: rest.join(':') || 'Chat connection failed' };
-		}
-	}
-	const lower = raw.toLowerCase();
-	if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('expired')) {
-		return { category: 'reauthenticate', message: raw };
-	}
-	if (
-		lower.includes('access ended') ||
-		lower.includes('not a member') ||
-		lower.includes('not_member')
-	) {
-		return { category: 'access-ended', message: raw };
-	}
-	if (lower.includes('403') || lower.includes('forbidden')) {
-		return { category: 'rebind', message: raw };
-	}
-	if (lower.includes('binding') || lower.includes('dpop') || lower.includes('signer')) {
-		return { category: 'rebind', message: raw };
-	}
-	if (lower.includes('rejoin') || lower.includes('not joined') || lower.includes('epoch')) {
-		return { category: 'rejoin', message: raw };
-	}
-	return { category: 'retry', message: raw };
+	const presented = presentConnectionError(error);
+	const payload = extractWasmErrorPayload(error);
+	const action = payload ? payload.recoveryAction : presented.recoveryAction;
+	return {
+		category: toRecoveryCategory(action),
+		message: presented.message
+	};
 }
 
 export function recoveryLabel(category: RecoveryCategory): string {

@@ -1,0 +1,487 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { MessageChannel } from 'node:worker_threads';
+import { expose, wrap, type Endpoint } from 'comlink';
+import { get } from 'svelte/store';
+
+import { plainBackupMessage } from '../src/lib/backup-actions.ts';
+import {
+	chatErrorCode,
+	describeChatError,
+	describeCreateConversationError,
+	describeInviteLinkError
+} from '../src/lib/chat-errors.ts';
+import {
+	containsRawTechnicalDetails,
+	presentBackupError,
+	presentConnectionError,
+	presentError,
+	presentOnboardingError
+} from '../src/lib/error-presenter.ts';
+import { recoveryNotice } from '../src/lib/recovery.ts';
+import {
+	containsScopeString,
+	isScopeRefusal,
+	SCOPE_REFUSAL_MESSAGE
+} from '../src/lib/scope-refusal.ts';
+import { connection } from '../src/lib/stores/connection.ts';
+import {
+	extractWasmErrorPayload,
+	isWasmErrorPayload,
+	registerWasmErrorTransferHandler,
+	WasmStructuredError,
+	type WasmErrorPayload
+} from '../src/lib/wasm-error.ts';
+import { isWasmTrap, WASM_TRAP_MESSAGE } from '../src/lib/wasm-recovery.ts';
+import { enrollmentFailure } from '../src/lib/wasm.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SRC_ROOT = path.resolve(__dirname, '../src');
+
+function nodePortToComlinkEndpoint(port: import('node:worker_threads').MessagePort): Endpoint {
+	const listeners = new WeakMap<EventListenerOrEventListenerObject, (data: unknown) => void>();
+	return {
+		postMessage(message: unknown, transfer?: Transferable[]) {
+			port.postMessage(
+				message,
+				transfer as unknown as readonly import('node:worker_threads').TransferListItem[] | undefined
+			);
+		},
+		addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+			if (type !== 'message') return;
+			const wrapped = (data: unknown) => {
+				const event = { data } as MessageEvent;
+				if (typeof listener === 'function') {
+					listener(event);
+				} else {
+					listener.handleEvent(event);
+				}
+			};
+			listeners.set(listener, wrapped);
+			port.on('message', wrapped);
+		},
+		removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+			if (type !== 'message') return;
+			const wrapped = listeners.get(listener);
+			if (wrapped) {
+				port.off('message', wrapped);
+				listeners.delete(listener);
+			}
+		},
+		start() {
+			port.start();
+		}
+	};
+}
+
+function assertNoTechnicalLeak(message: string): void {
+	assert.ok(message.trim().length > 0, 'message must not be empty');
+	assert.equal(containsScopeString(message), false, `leaked OAuth scope string in: ${message}`);
+	assert.doesNotMatch(
+		message,
+		/SQLITE_|sqlite3|opfs-sahpool|multipleciphers|sahpool|returned HTTP|\/xrpc\/|\{"error"|MLSError|WasmSqliteError|blue\.catbird\./i,
+		`leaked raw diagnostic text in: ${message}`
+	);
+}
+
+describe('Structured WASM error contract across Comlink', () => {
+	it('preserves all WasmErrorPayload fields across a Comlink MessageChannel boundary', async () => {
+		registerWasmErrorTransferHandler();
+
+		const opfsPayload: WasmErrorPayload = {
+			code: 'DuplicateWorkerOwnership',
+			category: 'storage',
+			recoveryAction: 'close-duplicate-tabs',
+			retryable: true,
+			httpStatus: null,
+			diagnostic: 'SQLite error (5): Protected OPFS storage lock is held by another Worker'
+		};
+		const protocolPayload: WasmErrorPayload = {
+			code: 'RelationshipPolicyUnavailable',
+			category: 'network',
+			recoveryAction: 'retry',
+			retryable: true,
+			httpStatus: 503,
+			diagnostic:
+				'Internal error: POST blue.catbird.chat.createConversation returned HTTP 503: {"error":"RelationshipPolicyUnavailable"}'
+		};
+
+		const workerApi = {
+			async throwPlainPayload() {
+				throw opfsPayload;
+			},
+			async throwStructuredError() {
+				throw new WasmStructuredError(protocolPayload);
+			},
+			async throwWasmTrap() {
+				throw new WebAssembly.RuntimeError('unreachable');
+			}
+		};
+
+		const channel = new MessageChannel();
+		try {
+			const workerEp = nodePortToComlinkEndpoint(channel.port1);
+			const clientEp = nodePortToComlinkEndpoint(channel.port2);
+			expose(workerApi, workerEp);
+			const remote = wrap<typeof workerApi>(clientEp);
+
+			await assert.rejects(
+				() => remote.throwPlainPayload(),
+				(err: unknown) => {
+					assert.ok(err instanceof WasmStructuredError);
+					const extracted = extractWasmErrorPayload(err);
+					assert.deepEqual(extracted, opfsPayload);
+					assert.equal(err.code, 'DuplicateWorkerOwnership');
+					assert.equal(err.category, 'storage');
+					assert.equal(err.recoveryAction, 'close-duplicate-tabs');
+					assert.equal(err.retryable, true);
+					assert.equal(err.httpStatus, null);
+					assert.equal(err.diagnostic, opfsPayload.diagnostic);
+					assert.equal(err.message, 'DuplicateWorkerOwnership');
+					return true;
+				}
+			);
+
+			await assert.rejects(
+				() => remote.throwStructuredError(),
+				(err: unknown) => {
+					assert.ok(err instanceof WasmStructuredError);
+					const extracted = extractWasmErrorPayload(err);
+					assert.deepEqual(extracted, protocolPayload);
+					assert.equal(err.httpStatus, 503);
+					return true;
+				}
+			);
+
+			// WebAssembly.RuntimeError must remain recognizable by isWasmTrap.
+			await assert.rejects(
+				() => remote.throwWasmTrap(),
+				(err: unknown) => {
+					assert.equal(isWasmTrap(err), true);
+					assert.equal(extractWasmErrorPayload(err), null);
+					return true;
+				}
+			);
+		} finally {
+			channel.port1.close();
+			channel.port2.close();
+		}
+	});
+
+	it('rejects malformed objects in isWasmErrorPayload', () => {
+		assert.equal(isWasmErrorPayload(null), false);
+		assert.equal(isWasmErrorPayload('error'), false);
+		assert.equal(isWasmErrorPayload({ code: '', category: 'storage' }), false);
+		assert.equal(
+			isWasmErrorPayload({
+				code: 'Foo',
+				category: 'unknown-cat',
+				recoveryAction: 'retry',
+				retryable: true,
+				httpStatus: null,
+				diagnostic: 'diag'
+			}),
+			false
+		);
+	});
+});
+
+describe('Centralized error presenter safety and fallbacks', () => {
+	it('maps all 4 distinct OPFS/Web Locks codes and SQLite errors to plain-language guidance', () => {
+		const cases: Array<{
+			code: string;
+			recoveryAction: WasmErrorPayload['recoveryAction'];
+			match: RegExp;
+		}> = [
+			{
+				code: 'WebLocksUnavailable',
+				recoveryAction: 'check-storage',
+				match: /browser storage|privacy settings/i
+			},
+			{
+				code: 'DuplicateWorkerOwnership',
+				recoveryAction: 'close-duplicate-tabs',
+				match: /duplicate.*tabs/i
+			},
+			{
+				code: 'OpfsLockContention',
+				recoveryAction: 'close-duplicate-tabs',
+				match: /other.*tabs/i
+			},
+			{
+				code: 'OpfsPoolInitFailed',
+				recoveryAction: 'check-storage',
+				match: /browser storage/i
+			},
+			{
+				code: 'SqliteError',
+				recoveryAction: 'check-storage',
+				match: /duplicate tabs|browser storage/i
+			}
+		];
+
+		for (const c of cases) {
+			const err = new WasmStructuredError({
+				code: c.code,
+				category: 'storage',
+				recoveryAction: c.recoveryAction,
+				retryable: c.code !== 'WebLocksUnavailable',
+				httpStatus: null,
+				diagnostic: `SQLite error (5): multipleciphers-opfs-sahpool-mc failed for ${c.code}`
+			});
+			const presented = presentOnboardingError(err);
+			assert.equal(presented.code, c.code);
+			assert.match(presented.message, c.match);
+			assertNoTechnicalLeak(presented.message);
+		}
+	});
+
+	it('never leaks raw diagnostic text for unknown or malformed errors', () => {
+		const malformedInputs: unknown[] = [
+			undefined,
+			null,
+			42,
+			{},
+			{ weird: 'object' },
+			new Error('SQLite error (14): unable to open multipleciphers-opfs-sahpool-mc'),
+			new Error(
+				'POST /xrpc/blue.catbird.chat.sendMessage returned HTTP 400: {"error":"BrandNewServerCode","detail":"secret stack"}'
+			),
+			new Error('unrecognized low-level rust panic detail 0xdeadbeef'),
+			new WasmStructuredError({
+				code: 'UnmappedFutureCode',
+				category: 'internal',
+				recoveryAction: 'none',
+				retryable: false,
+				httpStatus: null,
+				diagnostic: 'SQLITE_CORRUPT: btree page 0x1234 in multipleciphers-opfs-sahpool-mc'
+			})
+		];
+
+		const origErr = console.error;
+		const origWarn = console.warn;
+		console.error = () => {};
+		console.warn = () => {};
+		try {
+			for (const input of malformedInputs) {
+				const general = presentError(input, { context: 'general' });
+				assertNoTechnicalLeak(general.message);
+				assert.doesNotMatch(general.message, /0xdeadbeef|0x1234|BrandNewServerCode|secret stack/i);
+
+				const backup = presentBackupError(input);
+				assertNoTechnicalLeak(backup.message);
+				assert.doesNotMatch(backup.message, /0xdeadbeef|0x1234|BrandNewServerCode|secret stack/i);
+
+				const onboarding = presentOnboardingError(input);
+				assertNoTechnicalLeak(onboarding.message);
+				assert.doesNotMatch(
+					onboarding.message,
+					/0xdeadbeef|0x1234|BrandNewServerCode|secret stack/i
+				);
+
+				const conn = presentConnectionError(input);
+				assertNoTechnicalLeak(conn.message);
+				assert.doesNotMatch(conn.message, /0xdeadbeef|0x1234|BrandNewServerCode|secret stack/i);
+			}
+		} finally {
+			console.error = origErr;
+			console.warn = origWarn;
+		}
+	});
+
+	it('detects WASM traps and returns WASM_TRAP_MESSAGE', () => {
+		const trap = new WebAssembly.RuntimeError('unreachable');
+		const presented = presentOnboardingError(trap);
+		assert.equal(presented.code, 'WasmTrap');
+		assert.equal(presented.retryable, true);
+		assert.equal(presented.message, WASM_TRAP_MESSAGE);
+	});
+});
+
+describe('Typed recoveryAction, chat-errors, enrollment, and UI surfaces', () => {
+	it('reads recoveryAction directly from WasmErrorPayload and ignores retired catmos-recovery prefix', () => {
+		const reauth = recoveryNotice(
+			new WasmStructuredError({
+				code: 'Unauthorized',
+				category: 'auth',
+				recoveryAction: 'reauthenticate',
+				retryable: false,
+				httpStatus: 401,
+				diagnostic: 'HTTP 401 {"error":"ExpiredToken"}'
+			})
+		);
+		assert.equal(reauth.category, 'reauthenticate');
+		assertNoTechnicalLeak(reauth.message);
+
+		const rebind = recoveryNotice(
+			new WasmStructuredError({
+				code: 'DeviceBindingError',
+				category: 'auth',
+				recoveryAction: 'rebind',
+				retryable: false,
+				httpStatus: 403,
+				diagnostic: 'DPoP thumbprint mismatch for signer'
+			})
+		);
+		assert.equal(rebind.category, 'rebind');
+		assertNoTechnicalLeak(rebind.message);
+
+		const accessEnded = recoveryNotice(
+			new WasmStructuredError({
+				code: 'RemovedFromConversation',
+				category: 'protocol',
+				recoveryAction: 'access-ended',
+				retryable: false,
+				httpStatus: 403,
+				diagnostic:
+					'POST /xrpc/blue.catbird.chat.sendMessage returned HTTP 403: {"error":"RemovedFromConversation"}'
+			})
+		);
+		assert.equal(accessEnded.category, 'access-ended');
+		assertNoTechnicalLeak(accessEnded.message);
+
+		// Retired prefix is no longer parsed; falls back safely.
+		const origErr = console.error;
+		console.error = () => {};
+		try {
+			const legacyPrefix = recoveryNotice('catmos-recovery:reauthenticate:raw internal token');
+			assert.equal(legacyPrefix.category, 'retry');
+			assert.doesNotMatch(legacyPrefix.message, /catmos-recovery|raw internal token/);
+		} finally {
+			console.error = origErr;
+		}
+	});
+
+	it('updates connection store with typed recoveryAction and safe message', () => {
+		connection.reset();
+		connection.setDisconnected(
+			new WasmStructuredError({
+				code: 'EpochMismatch',
+				category: 'protocol',
+				recoveryAction: 'rejoin',
+				retryable: true,
+				httpStatus: 409,
+				diagnostic: 'Epoch mismatch: local=4, remote=9'
+			})
+		);
+		const snap = get(connection);
+		assert.equal(snap.state, 'error');
+		assert.equal(snap.category, 'rejoin');
+		assert.ok(snap.lastError);
+		assertNoTechnicalLeak(snap.lastError);
+		assert.doesNotMatch(snap.lastError, /local=4|remote=9/);
+		connection.reset();
+	});
+
+	it('reads protocol codes directly from WasmErrorPayload.code in chat-errors.ts', () => {
+		const inviteErr = new WasmStructuredError({
+			code: 'InviteLinkRevoked',
+			category: 'protocol',
+			recoveryAction: 'none',
+			retryable: false,
+			httpStatus: 410,
+			diagnostic: 'opaque internal text without code name'
+		});
+		assert.equal(chatErrorCode(inviteErr), 'InviteLinkRevoked');
+		const inviteDesc = describeInviteLinkError(inviteErr);
+		assert.equal(inviteDesc.code, 'InviteLinkRevoked');
+		assert.match(inviteDesc.message, /revoked by a group admin/i);
+		assertNoTechnicalLeak(inviteDesc.message);
+
+		const createErr = new WasmStructuredError({
+			code: 'NotFollowedByRecipient',
+			category: 'protocol',
+			recoveryAction: 'none',
+			retryable: false,
+			httpStatus: 403,
+			diagnostic: 'opaque internal text'
+		});
+		const createDesc = describeCreateConversationError(createErr, 'direct');
+		assert.equal(createDesc.code, 'NotFollowedByRecipient');
+		assert.match(createDesc.message, /^This person only accepts/);
+		assertNoTechnicalLeak(createDesc.message);
+
+		const chatDesc = describeChatError(
+			new WasmStructuredError({
+				code: 'OpfsPoolInitFailed',
+				category: 'storage',
+				recoveryAction: 'check-storage',
+				retryable: true,
+				httpStatus: null,
+				diagnostic: 'sahpool::install failed'
+			})
+		);
+		assert.equal(chatDesc.code, 'OpfsPoolInitFailed');
+		assertNoTechnicalLeak(chatDesc.message);
+	});
+
+	it('classifies typed InsufficientPermissions as blocked_scopes in enrollmentFailure and isScopeRefusal', () => {
+		const scopeErr = new WasmStructuredError({
+			code: 'InsufficientPermissions',
+			category: 'auth',
+			recoveryAction: 'reauthenticate',
+			retryable: false,
+			httpStatus: 403,
+			diagnostic: 'Insufficient permissions: space:blue.catbird.partridge.mailbox?action=create'
+		});
+		assert.equal(isScopeRefusal(scopeErr), true);
+		const result = enrollmentFailure('did:plc:abcdefghijklmnopqrstuvwx', scopeErr);
+		assert.equal(result.state, 'blocked_scopes');
+		assert.equal(result.message, SCOPE_REFUSAL_MESSAGE);
+		assertNoTechnicalLeak(result.message ?? '');
+	});
+
+	it('routes OPFS errors through enrollmentFailure and plainBackupMessage with safe copy', () => {
+		const opfsErr = new WasmStructuredError({
+			code: 'OpfsLockContention',
+			category: 'storage',
+			recoveryAction: 'close-duplicate-tabs',
+			retryable: true,
+			httpStatus: null,
+			diagnostic: 'SQLite error (5): Protected OPFS storage lock was released during acquisition'
+		});
+		const enrolled = enrollmentFailure('did:plc:abcdefghijklmnopqrstuvwx', opfsErr);
+		assert.equal(enrolled.state, 'error');
+		assert.ok(enrolled.message);
+		assert.match(enrolled.message, /tabs/i);
+		assertNoTechnicalLeak(enrolled.message);
+
+		const backupMsg = plainBackupMessage(opfsErr);
+		assert.match(backupMsg, /tabs/i);
+		assertNoTechnicalLeak(backupMsg);
+	});
+
+	it('audits UI components for centralized error presentation and zero raw errorBanner assignments', () => {
+		const backupTab = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/settings/BackupSettingsTab.svelte'),
+			'utf8'
+		);
+		const backupRoute = fs.readFileSync(
+			path.join(SRC_ROOT, 'routes/settings/backup/+page.svelte'),
+			'utf8'
+		);
+		const blockedCard = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/welcome/BlockedCard.svelte'),
+			'utf8'
+		);
+		const connectionStatus = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/ConnectionStatus.svelte'),
+			'utf8'
+		);
+		const recoverySrc = fs.readFileSync(path.join(SRC_ROOT, 'lib/recovery.ts'), 'utf8');
+
+		for (const src of [backupTab, backupRoute]) {
+			assert.doesNotMatch(src, /errorBanner\s*=\s*String\(/);
+			assert.doesNotMatch(src, /errorBanner\s*=\s*\w+\.message/);
+			assert.doesNotMatch(src, /errorBanner\s*=\s*err\s+instanceof\s+Error/);
+		}
+		assert.ok(blockedCard.includes('presentOnboardingError'));
+		assert.ok(connectionStatus.includes('presentConnectionError'));
+		assert.ok(!recoverySrc.includes('catmos-recovery:'));
+		assert.equal(containsRawTechnicalDetails('SQLite error (5): database is locked'), true);
+		assert.equal(containsRawTechnicalDetails('Close duplicate tabs and try again.'), false);
+	});
+});

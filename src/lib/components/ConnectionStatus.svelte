@@ -5,7 +5,8 @@
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { openSettings, resetUi } from '#lib/stores/ui.ts';
 	import { recoveryLabel, type RecoveryCategory } from '#lib/recovery.ts';
-	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
+	import { containsRawTechnicalDetails, presentConnectionError } from '#lib/error-presenter.ts';
+	import { isWasmTrap, WASM_TRAP_MESSAGE } from '#lib/wasm-recovery.ts';
 
 	const visible = $derived($connection.state !== 'connected' && $connection.state !== 'connecting');
 
@@ -36,7 +37,9 @@
 		if (!raw) return null;
 		if (raw === label) return null;
 		if ($connection.category === 'retry' && isReconnecting) return null;
-		return humanizeWasmError(raw);
+		if (isWasmTrap(raw)) return WASM_TRAP_MESSAGE;
+		if (containsRawTechnicalDetails(raw)) return presentConnectionError(raw).message;
+		return raw;
 	});
 
 	function actionLabelFor(category: RecoveryCategory | null): string | null {
