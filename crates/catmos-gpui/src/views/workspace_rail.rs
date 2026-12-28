@@ -31,8 +31,9 @@ impl WorkspaceRailView {
         let convos_sub = cx.observe(&stores.conversations, |_, _, cx| cx.notify());
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
+        let auth_sub = cx.observe(&stores.auth, |_, _, cx| cx.notify());
         Self {
-            _subscriptions: vec![ws_sub, convos_sub, prefs_sub, ui_sub],
+            _subscriptions: vec![ws_sub, convos_sub, prefs_sub, ui_sub, auth_sub],
         }
     }
 
@@ -58,10 +59,19 @@ impl Render for WorkspaceRailView {
         };
 
         let stores = AppStores::global(cx).clone();
-        let (selection, workspaces, unreachable_ids, dm_unread, ws_badges) = {
+        let (
+            selection,
+            workspaces,
+            active_group_session,
+            active_group_label,
+            unreachable_ids,
+            dm_unread,
+            ws_badges,
+        ) = {
             let ws_store = stores.workspaces.read(cx);
             let convos = stores.conversations.read(cx);
             let prefs = stores.prefs.read(cx);
+            let auth = stores.auth.read(cx);
             let is_muted = |cid: &str| prefs.is_muted(cid);
             let dm_unread = ws_store.dm_unread_count(&convos.items, is_muted);
             let badges: Vec<(String, u32, u32)> = ws_store
@@ -78,9 +88,25 @@ impl Render for WorkspaceRailView {
                 .collect();
             let unreachable: std::collections::HashSet<String> =
                 ws_store.unreachable_hosts.keys().cloned().collect();
+            let active_group_label = ws_store.active_group_session.as_ref().map(|(g_did, _)| {
+                ws_store
+                    .group_without_channels(g_did)
+                    .map(|g| g.display_name.clone())
+                    .or_else(|| {
+                        auth.user.as_ref().filter(|u| &u.did == g_did).map(|u| {
+                            u.display_name
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| u.handle.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| "Group".to_string())
+            });
             (
                 ws_store.selection.clone(),
                 ws_store.workspaces.clone(),
+                ws_store.active_group_session.clone(),
+                active_group_label,
                 unreachable,
                 dm_unread,
                 badges,
@@ -248,6 +274,70 @@ impl Render for WorkspaceRailView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll();
+
+        // Spec §4.2: Acting as `@group via @member` always surfaces `@group` in the Workspace
+        // Rail even before channels are initialized or while `@member` sign-in is pending.
+        if let Some((ref session_group_did, _)) = active_group_session
+            && !workspaces.iter().any(|w| &w.group_did == session_group_did)
+        {
+            let group_did = session_group_did.clone();
+            let is_active = selection.group_did() == Some(group_did.as_str());
+            let (avatar_bg, avatar_fg) = theme.avatar_colors(&group_did);
+            let initials = workspace_initials(active_group_label.as_deref().unwrap_or("Group"));
+            ws_list = ws_list.child(
+                div()
+                    .id("workspace-rail-active-group-session")
+                    .debug_selector(|| "workspace-rail-active-group-session".into())
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(WORKSPACE_RAIL_WIDTH))
+                    .h(px(46.0))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                        let stores = AppStores::global(cx).clone();
+                        stores.workspaces.update(cx, |ws_store, cx| {
+                            ws_store.select_workspace(group_did.clone(), cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(3.5))
+                            .rounded_r(px(3.0))
+                            .bg(if is_active {
+                                c.accent
+                            } else {
+                                with_alpha(c.text_primary, 0.0)
+                            })
+                            .h(if is_active { px(24.0) } else { px(0.0) }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(if is_active { px(14.0) } else { px(20.0) })
+                            .bg(if is_active { c.accent } else { avatar_bg })
+                            .border_1()
+                            .border_color(if is_active {
+                                with_alpha(c.accent, 0.9)
+                            } else {
+                                hairline
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_active { c.on_accent } else { avatar_fg })
+                            .child(initials),
+                    ),
+            );
+        }
 
         for (idx, ws) in workspaces.iter().enumerate() {
             let group_did = ws.group_did.clone();

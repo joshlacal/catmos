@@ -23,13 +23,14 @@ use gpui_kit::component::input::{Input, InputState};
 use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::audio::AudioPlayerController;
 use crate::runtime;
+use crate::state::auth::begin_group_member_signin_flow;
 use crate::state::conversations::{extract_message_preview, refresh_conversations};
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::ui::WorkspaceModalTab;
 use crate::state::workspaces::{
-    is_byo_workspace_host, is_role_gated_channel, join_workspace_channel, refresh_workspaces,
-    select_channel_and_load, workspace_host_label,
+    GroupSessionChatState, is_byo_workspace_host, is_role_gated_channel, join_workspace_channel,
+    refresh_workspaces, select_channel_and_load, workspace_host_label,
 };
 use crate::state::{ActiveModal, AppStores, SettingsTab, ToastKind};
 use crate::theme::CatbirdTheme;
@@ -1487,18 +1488,166 @@ impl SidebarView {
             .iter()
             .map(|cv| (cv.id.clone(), cv.unread_count))
             .collect();
-        let (ws_opt, unenabled_group, host_issue, active_group_session, joining_id) = {
+        let (
+            ws_opt,
+            unenabled_group,
+            host_issue,
+            active_group_session,
+            group_session_chat_state,
+            joining_id,
+        ) = {
             let ws_store = stores.workspaces.read(cx);
             (
                 ws_store.workspace_by_did(group_did).cloned(),
                 ws_store.group_without_channels(group_did).cloned(),
                 ws_store.host_issue_for(group_did).cloned(),
                 ws_store.active_group_session.clone(),
+                ws_store.group_session_chat_state,
                 ws_store.joining_channel_id.clone(),
             )
         };
+        let auth_group_handle = stores
+            .auth
+            .read(cx)
+            .user
+            .as_ref()
+            .filter(|u| u.did == group_did)
+            .map(|u| u.handle.clone());
 
         let Some(ws) = ws_opt else {
+            // Group selected via "Acting as @group via @member" while `@member` is not yet signed
+            // in on this device (or still verifying): keep Chat closed and prompt `@member`.
+            if let Some((ref g_did, ref m_did)) = active_group_session
+                && g_did == group_did
+                && group_session_chat_state != GroupSessionChatState::Ready
+            {
+                let title = unenabled_group
+                    .as_ref()
+                    .map(|g| g.display_name.clone())
+                    .or_else(|| auth_group_handle.clone().map(|h| format!("@{h}")))
+                    .unwrap_or_else(|| "Atmosphere Group".to_string());
+                let member_did_for_cta = m_did.clone();
+                let checking =
+                    group_session_chat_state == GroupSessionChatState::CheckingMemberSession;
+                return div()
+                    .id("sidebar-group-member-signin-prompt")
+                    .debug_selector(|| "sidebar-group-member-signin-prompt".into())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    .bg(theme.sidebar_glass_bg())
+                    .border_r_1()
+                    .border_color(hairline)
+                    .text_color(c.text_primary)
+                    .font_family(theme.primary_font_family())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(theme.chat_bar_height())
+                            .pl(top_left_padding)
+                            .pr(theme.space_3())
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(theme.space_4())
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_3())
+                            .child(
+                                div()
+                                    .p(theme.space_3())
+                                    .rounded(theme.radius_md())
+                                    .bg(theme.floating_pill_bg())
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_2())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(catmos_icon(
+                                                CatmosIcon::Lock,
+                                                14.0,
+                                                c.accent_text,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(if checking {
+                                                        "Checking member session…"
+                                                    } else {
+                                                        "Sign in to open encrypted chat"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(if checking {
+                                                format!(
+                                                    "Verifying personal encrypted chat session for {m_did}…"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Encrypted chat uses your personal account ({m_did}), never the group account. Sign in as {m_did} on this device to view #channels."
+                                                )
+                                            }),
+                                    )
+                                    .when(!checking, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sidebar-group-member-signin-cta")
+                                                .debug_selector(|| {
+                                                    "sidebar-group-member-signin-cta".into()
+                                                })
+                                                .mt(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .min_h(px(36.0))
+                                                .px(theme.space_3())
+                                                .rounded(theme.radius_sm())
+                                                .bg(c.accent)
+                                                .text_size(theme.font_size_caption())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c.on_accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |_this, _ev, _w, cx| {
+                                                        begin_group_member_signin_flow(
+                                                            member_did_for_cta.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Sign in as member"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.render_connection_footer(cx))
+                    .into_any_element();
+            }
+
             // Group selected (e.g. via "Acting as @group via @member") before channels are enabled.
             let title = unenabled_group
                 .as_ref()

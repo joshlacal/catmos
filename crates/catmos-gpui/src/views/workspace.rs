@@ -21,13 +21,16 @@ use crate::audio::AudioPlayerController;
 use crate::demo::{DemoConfig, DemoMode};
 use crate::platform::{DesktopOs, NotificationRouter, TrayController};
 use crate::runtime;
+use crate::state::auth::begin_group_member_signin_flow;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::ui::{
     MAX_INSPECTOR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SIDEBAR_WIDTH,
     WORKSPACE_RAIL_WIDTH,
 };
-use crate::state::{ActiveModal, AppStores, ChatEnrollmentState, ToastItem, ToastKind};
+use crate::state::{
+    ActiveModal, AppStores, ChatEnrollmentState, GroupSessionChatState, ToastItem, ToastKind,
+};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::with_alpha;
 use crate::views::chat::{ChatHeaderView, ComposerView, MessageListView, SidebarView};
@@ -563,6 +566,140 @@ impl WorkspaceView {
         let stores = AppStores::global(cx);
         let sidebar_open = stores.ui.read(cx).sidebar_open;
         let enrollment = stores.enrollment.read(cx).current.clone();
+        let (active_group_session, group_session_chat_state) = {
+            let ws = stores.workspaces.read(cx);
+            (ws.active_group_session.clone(), ws.group_session_chat_state)
+        };
+        let group_handle = stores
+            .auth
+            .read(cx)
+            .user
+            .as_ref()
+            .map(|u| u.handle.clone())
+            .unwrap_or_else(|| "group".to_string());
+
+        if let Some((_, member_did)) = active_group_session
+            && group_session_chat_state != GroupSessionChatState::Ready
+        {
+            let checking = group_session_chat_state == GroupSessionChatState::CheckingMemberSession;
+            let member_for_cta = member_did.clone();
+            let top_drag_strip = cfg!(target_os = "macos").then(|| {
+                div()
+                    .id("empty-workspace-mac-drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(theme.chat_bar_height())
+            });
+            let mut prompt = div()
+                .id("group-session-member-signin-prompt")
+                .debug_selector(|| "group-session-member-signin-prompt".into())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(theme.space_4())
+                .w_full()
+                .max_w(px(460.0))
+                .p(theme.space_6())
+                .child(catbird_brand_mark(56.0, true).shadow(theme.brand_glow_shadow()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(theme.space_3())
+                        .py(px(5.0))
+                        .rounded(theme.radius_pill())
+                        .bg(theme.floating_pill_bg())
+                        .border_1()
+                        .border_color(hairline)
+                        .child(catmos_icon(CatmosIcon::Lock, 13.0, c.accent_text))
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_secondary)
+                                .child(if checking {
+                                    "Checking personal account…"
+                                } else {
+                                    "Encrypted chat is paused"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme.font_size_headline())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(c.text_primary)
+                        .text_center()
+                        .child(if checking {
+                            "Verifying member session".to_string()
+                        } else {
+                            format!("Sign in as {member_did}")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(theme.font_size_body())
+                        .text_color(c.text_secondary)
+                        .text_center()
+                        .child(if checking {
+                            format!(
+                                "Acting as @{group_handle} via {member_did}. Checking whether {member_did} is signed in on this device…"
+                            )
+                        } else {
+                            format!(
+                                "You’re acting as @{group_handle} via {member_did}. Group accounts never enroll in encrypted chat — sign in as {member_did} on this device to open workspace #channels."
+                            )
+                        }),
+                );
+
+            if !checking {
+                prompt = prompt.child(
+                    div()
+                        .id("group-session-member-signin-cta")
+                        .debug_selector(|| "group-session-member-signin-cta".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.0))
+                        .min_h(min_h)
+                        .px(theme.space_4())
+                        .rounded(theme.radius_md())
+                        .bg(theme.bubble_outgoing_gradient())
+                        .shadow(theme.floating_shadow())
+                        .text_color(c.on_accent)
+                        .text_size(theme.font_size_body())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(c.accent_hover))
+                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            begin_group_member_signin_flow(member_for_cta.clone(), cx);
+                        }))
+                        .child(catmos_icon(CatmosIcon::Key, 15.0, c.on_accent))
+                        .child(format!("Sign in as {member_did}")),
+                );
+            }
+
+            return div()
+                .id("empty-workspace")
+                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .flex_1()
+                .size_full()
+                .bg(theme.chat_canvas_bg())
+                .when_some(top_drag_strip, |el, strip| el.child(strip))
+                .child(prompt)
+                .into_any_element();
+        }
+
         let show_protect = enrollment.is_usable() && !enrollment.protected;
         let shortcut_label = if cx.platform_info().os == DesktopOs::Mac {
             "⌘K"

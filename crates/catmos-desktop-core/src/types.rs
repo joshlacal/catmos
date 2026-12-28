@@ -273,6 +273,20 @@ pub struct QrRendezvousConfirmView {
 pub const DEFAULT_WORKSPACE_HOST_ORIGIN: &str = "https://groups.catbird.blue";
 /// Default Catbird-hosted Atmosphere Group server DID.
 pub const DEFAULT_WORKSPACE_HOST_DID: &str = "did:web:groups.catbird.blue";
+/// Default Catbird Nest gateway origin hosting `blue.catbird.chat.requestWorkspaceAdmission` (Option 5A).
+pub const DEFAULT_WORKSPACE_ADMISSION_ENDPOINT: &str = "https://api.catbird.blue";
+/// Default Catbird Nest gateway DID used as the `ServiceJWT` audience base (`<did>#atproto_gateway`).
+pub const DEFAULT_WORKSPACE_ADMISSION_DID: &str = "did:web:api.catbird.blue";
+/// ATProto service fragment verified by Nest for `blue.catbird.chat.requestWorkspaceAdmission`.
+pub const WORKSPACE_ADMISSION_SERVICE_ID: &str = "atproto_gateway";
+
+/// Resolved Nest admission gateway target (`endpoint`, `service_did`, and full `ServiceJWT` `aud`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceAdmissionTarget {
+    pub endpoint: String,
+    pub service_did: String,
+    pub audience: String,
+}
 
 /// Result of `blue.catbird.chat.requestWorkspaceAdmission` (Option 5A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

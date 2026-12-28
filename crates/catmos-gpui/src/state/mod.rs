@@ -29,7 +29,9 @@ pub use ui::{
     ActiveModal, AppRoute, SettingsTab, ToastItem, ToastKind, UiState, WORKSPACE_RAIL_WIDTH,
     WorkspaceModalTab,
 };
-pub use workspaces::{WorkspaceSelection, WorkspaceStore};
+pub use workspaces::{
+    ChannelDriftCheckTarget, GroupSessionChatState, WorkspaceSelection, WorkspaceStore,
+};
 
 use crate::audio::AudioPlayerController;
 use crate::gif::GifPlayerManager;

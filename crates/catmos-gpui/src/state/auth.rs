@@ -6,7 +6,8 @@ use url::Url;
 
 use super::AppStores;
 use super::enrollment::ensure_chat_enrolled;
-use super::ui::AppRoute;
+use super::ui::{AppRoute, ToastKind};
+use super::workspaces::GroupSessionChatState;
 use crate::runtime;
 
 /// Validates a user-entered Bluesky handle, `did:plc`, `did:web`, or `https://` PDS URL.
@@ -280,32 +281,103 @@ pub fn handle_authenticated_user(user: AuthResponse, cx: &mut App) {
 
     // Group-session non-enrollment guard (`Spec §9.2`, Addendum §4.2):
     // When `Session.member != nil` ("Acting as @group via @member"), NEVER enroll the
-    // group DID; select the group in the Workspace Rail and route MLS to `@member`.
+    // group DID or run `ensure_chat_enrolled` under the group OAuth token.
+    // 1. Preserve `@group` selection in the Workspace Rail and keep Chat closed while checking.
+    // 2. Await `prepare_group_member_session` (which records `session_member_did` first and
+    //    verifies whether `@member` has a stored personal OAuth session on this device).
+    // 3. Only if `@member` IS signed in on this device: enroll/open encrypted chat under `@member`.
+    //    Otherwise: keep Chat closed and surface a clear sign-in prompt naming `@member`.
     if let Some(member_did) = approving_member_did {
         stores.workspaces.update(cx, |ws, cx| {
             ws.set_active_group_session(Some((did.clone(), member_did.clone())), cx);
+            ws.set_group_session_chat_state(GroupSessionChatState::CheckingMemberSession, cx);
         });
+        stores.enrollment.update(cx, |e, cx| e.reset(cx));
+        stores.ui.update(cx, |ui, cx| {
+            ui.set_route(AppRoute::Workspace, cx);
+        });
+
         let engine = stores.engine.clone();
         let group_did_for_task = did.clone();
         let member_did_for_task = member_did.clone();
-        runtime::spawn(cx, async move {
-            let _ = engine
-                .set_session_member_did(group_did_for_task, Some(member_did_for_task))
-                .await;
+        let task = runtime::spawn(cx, async move {
+            engine
+                .prepare_group_member_session(group_did_for_task, member_did_for_task)
+                .await
+        });
+
+        let auth_entity = stores.auth.clone();
+        let workspaces_entity = stores.workspaces.clone();
+        let prefs_entity = stores.prefs.clone();
+        let ui_entity = stores.ui.clone();
+        let group_did_check = did;
+        cx.spawn(async move |cx| {
+            let outcome = task.await;
+            cx.update(|cx| {
+                if auth_entity.read(cx).current_did() != Some(group_did_check.as_str()) {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(Some(member_auth))) => {
+                        workspaces_entity.update(cx, |ws, cx| {
+                            ws.set_group_session_chat_state(GroupSessionChatState::Ready, cx);
+                        });
+                        let welcome_done =
+                            prefs_entity.read(cx).is_welcome_completed(&member_auth.did);
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.set_route(
+                                if welcome_done {
+                                    AppRoute::Workspace
+                                } else {
+                                    AppRoute::Welcome
+                                },
+                                cx,
+                            );
+                        });
+                        ensure_chat_enrolled(member_auth.did, member_auth.granted_scopes, cx);
+                    }
+                    Ok(Ok(None)) => {
+                        workspaces_entity.update(cx, |ws, cx| {
+                            ws.set_active_group_session(
+                                Some((group_did_check.clone(), member_did.clone())),
+                                cx,
+                            );
+                            ws.set_group_session_chat_state(
+                                GroupSessionChatState::MemberSignInRequired,
+                                cx,
+                            );
+                        });
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.set_route(AppRoute::Workspace, cx);
+                            ui.push_toast(
+                                format!(
+                                    "Sign in as {member_did} to open encrypted chat for this group."
+                                ),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        workspaces_entity.update(cx, |ws, cx| {
+                            ws.set_group_session_chat_state(
+                                GroupSessionChatState::MemberSignInRequired,
+                                cx,
+                            );
+                        });
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.push_toast(
+                                format!("Encrypted chat paused until {member_did} signs in: {err}"),
+                                ToastKind::Warning,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(_) => {}
+                }
+            });
         })
         .detach();
-        let welcome_done = stores.prefs.read(cx).is_welcome_completed(&member_did);
-        stores.ui.update(cx, |ui, cx| {
-            ui.set_route(
-                if welcome_done {
-                    AppRoute::Workspace
-                } else {
-                    AppRoute::Welcome
-                },
-                cx,
-            );
-        });
-        ensure_chat_enrolled(member_did, scopes, cx);
         return;
     }
 
@@ -406,6 +478,16 @@ pub fn try_restore_session_flow(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Switches to the sign-in screen and begins OAuth sign-in for `@member` from an
+/// `"Acting as @group via @member"` prompt without enrolling the group account.
+pub fn begin_group_member_signin_flow(member_did: String, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    stores
+        .ui
+        .update(cx, |ui, cx| ui.set_route(AppRoute::Auth, cx));
+    start_login_flow(member_did, cx);
 }
 
 /// Starts browser-based Petrel OAuth/CAB sign-in for a validated handle, DID, or PDS URL.

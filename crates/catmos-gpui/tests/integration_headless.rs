@@ -1744,3 +1744,357 @@ async fn workspaces_modal_banners_drift_block_collapse_and_group_session_guard(
         );
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn live_mode_drift_check_triggers_only_for_opted_in_admin_or_mod_on_joined_channel(
+    cx: &mut TestAppContext,
+) {
+    use catmos_desktop_core::{
+        ChannelHistoryPolicy, ChannelPostPolicy, ChannelRecordDto, WorkspaceConfigDto,
+        WorkspaceDriftReport, WorkspaceSummary,
+    };
+    use catmos_gpui::state::workspaces::{select_channel_and_load, walk_channel_selection};
+
+    cx.executor().allow_parking();
+    let (_tmp, _app, cx) = boot_headless_app(cx);
+
+    let personal_did = "did:plc:self00000000000000000001".to_string();
+    let group_did = "did:plc:livews000000000000000001".to_string();
+    let space_uri =
+        format!("at://{group_did}/com.atproto.space.space/blue.catbird.chat.channels/default");
+
+    let created_at = "2026-12-28T12:00:00Z".to_string();
+    let mk_channel = |id: &str, name: &str, order: i64| ChannelRecordDto {
+        rkey: id.to_string(),
+        space_uri: space_uri.clone(),
+        channel_mode: "mls".to_string(),
+        conversation_id: id.to_string(),
+        sequencer_did: "did:web:chat.catbird.blue".to_string(),
+        name: name.to_string(),
+        topic: None,
+        category_rkey: None,
+        order,
+        post_policy: ChannelPostPolicy::AllMembers,
+        history_policy: ChannelHistoryPolicy::FromJoin,
+        rolling_days: None,
+        archived: false,
+        invite_link_id: None,
+        invite_secret: None,
+        invite_mode: None,
+        created_at: created_at.clone(),
+        binding_status: WorkspaceBindingStatus::Verified,
+    };
+
+    let ws = WorkspaceSummary {
+        group_did: group_did.clone(),
+        handle: "live.groups.catbird.blue".to_string(),
+        display_name: "Live Core".to_string(),
+        description: None,
+        host_origin: "https://groups.catbird.blue".to_string(),
+        host_did: "did:web:groups.catbird.blue".to_string(),
+        member_count: 8,
+        config: WorkspaceConfigDto {
+            default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+            archive_indexer_did: None,
+            default_channel_space: space_uri.clone(),
+            default_channel_id: Some("ws-live-ch1".to_string()),
+            default_history_visibility: Some("fromJoin".to_string()),
+            created_at: created_at.clone(),
+        },
+        categories: Vec::new(),
+        channels: vec![
+            mk_channel("ws-live-ch1", "general", 0),
+            mk_channel("ws-live-ch2", "ops", 1),
+            mk_channel("ws-live-unjoined", "unjoined", 2),
+        ],
+        viewer_roles: vec!["admin".to_string()],
+        viewer_mls_role: MemberRole::Admin,
+    };
+
+    let mk_convo = |id: &str, name: &str| Conversation {
+        id: id.to_string(),
+        group_id: format!("grp-{id}"),
+        display_name: name.to_string(),
+        description: None,
+        members: vec![personal_did.clone()],
+        last_message: None,
+        last_message_at: None,
+        unread_count: 0,
+        is_group: true,
+        avatar_data_url: None,
+        conversation_kind: Some("channel".to_string()),
+        workspace_binding: None,
+        post_policy: Some(ChannelPostPolicy::AllMembers),
+    };
+
+    // Stay strictly in live mode (DemoMode OFF) and route to Workspace.
+    cx.update(|_, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores
+            .auth
+            .update(cx, |a, cx| a.set_user(sample_user(), cx));
+        stores
+            .ui
+            .update(cx, |ui, cx| ui.set_route(AppRoute::Workspace, cx));
+        stores.conversations.update(cx, |convos, cx| {
+            convos.set_conversations(
+                vec![
+                    mk_convo("ws-live-ch1", "general"),
+                    mk_convo("ws-live-ch2", "ops"),
+                ],
+                cx,
+            );
+        });
+        stores.workspaces.update(cx, |store, cx| {
+            store.upsert_workspace(ws.clone(), cx);
+        });
+    });
+    cx.refresh().unwrap();
+
+    // 1. Before MLS opt-in (`ctl #2`): selecting a channel triggers 0 drift checks.
+    cx.update(|_, cx| {
+        select_channel_and_load(group_did.clone(), "ws-live-ch1".to_string(), cx);
+    });
+    cx.read(|cx| {
+        assert_eq!(
+            AppStores::global(cx).workspaces.read(cx).drift_check_count,
+            0
+        );
+    });
+
+    // 2. Opt in to MLS; as regular Member, selecting a joined channel still triggers 0 drift checks.
+    cx.update(|_, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores
+            .engine
+            .mls_manager()
+            .set_opted_in(&personal_did, true)
+            .expect("opt in");
+        stores.workspaces.update(cx, |store, cx| {
+            store.workspaces[0].viewer_mls_role = MemberRole::Member;
+            cx.notify();
+        });
+        select_channel_and_load(group_did.clone(), "ws-live-ch1".to_string(), cx);
+    });
+    cx.read(|cx| {
+        assert_eq!(
+            AppStores::global(cx).workspaces.read(cx).drift_check_count,
+            0
+        );
+    });
+
+    // 3. As Admin on an UNJOINED channel: still 0 drift checks.
+    cx.update(|_, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores.workspaces.update(cx, |store, cx| {
+            store.workspaces[0].viewer_mls_role = MemberRole::Admin;
+            cx.notify();
+        });
+        select_channel_and_load(group_did.clone(), "ws-live-unjoined".to_string(), cx);
+    });
+    cx.read(|cx| {
+        assert_eq!(
+            AppStores::global(cx).workspaces.read(cx).drift_check_count,
+            0
+        );
+    });
+
+    // 4. As Admin on a JOINED channel via `select_channel_and_load`: triggers live drift check!
+    cx.update(|_, cx| {
+        select_channel_and_load(group_did.clone(), "ws-live-ch1".to_string(), cx);
+    });
+    cx.read(|cx| {
+        let ws = AppStores::global(cx).workspaces.read(cx);
+        assert_eq!(ws.drift_check_count, 1);
+        assert_eq!(
+            ws.last_drift_check_target
+                .as_ref()
+                .map(|t| t.conversation_id.as_str()),
+            Some("ws-live-ch1")
+        );
+    });
+
+    // 5. As Moderator walking to the next joined channel (`Alt+Down`): triggers live drift check!
+    cx.update(|_, cx| {
+        let stores = AppStores::global(cx).clone();
+        stores.workspaces.update(cx, |store, cx| {
+            store.workspaces[0].viewer_mls_role = MemberRole::Moderator;
+            cx.notify();
+        });
+        walk_channel_selection(1, cx);
+    });
+    cx.read(|cx| {
+        let ws = AppStores::global(cx).workspaces.read(cx);
+        assert_eq!(ws.drift_check_count, 2);
+        assert_eq!(
+            ws.last_drift_check_target
+                .as_ref()
+                .map(|t| t.conversation_id.as_str()),
+            Some("ws-live-ch2")
+        );
+    });
+
+    // 6. Applying a live drift report renders the admin/mod drift banner; a clean report clears it.
+    cx.update(|_, cx| {
+        let ws_entity = AppStores::global(cx).workspaces.clone();
+        ws_entity.update(cx, |store, cx| {
+            store.apply_drift_check_report(
+                "ws-live-ch2".to_string(),
+                WorkspaceDriftReport {
+                    group_did: group_did.clone(),
+                    conversation_id: "ws-live-ch2".to_string(),
+                    channel_space_uri: space_uri.clone(),
+                    channel_rkey: "ws-live-ch2".to_string(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                    members_to_remove: vec!["did:plc:ejected000000000000001".to_string()],
+                    role_updates: Vec::new(),
+                    invite_link_rotation_needed: true,
+                    affected_unjoined_channels: Vec::new(),
+                },
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("workspace-banner-roster-drift").is_some());
+
+    cx.update(|_, cx| {
+        let ws_entity = AppStores::global(cx).workspaces.clone();
+        ws_entity.update(cx, |store, cx| {
+            store.apply_drift_check_report(
+                "ws-live-ch2".to_string(),
+                WorkspaceDriftReport {
+                    group_did: group_did.clone(),
+                    conversation_id: "ws-live-ch2".to_string(),
+                    channel_space_uri: space_uri.clone(),
+                    channel_rkey: "ws-live-ch2".to_string(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                    members_to_remove: Vec::new(),
+                    role_updates: Vec::new(),
+                    invite_link_rotation_needed: false,
+                    affected_unjoined_channels: Vec::new(),
+                },
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("workspace-banner-roster-drift").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn group_session_with_unauthenticated_member_keeps_chat_closed_and_prompts_member_signin(
+    cx: &mut TestAppContext,
+) {
+    use catmos_desktop_core::MlsSessionRouting;
+    use catmos_gpui::state::GroupSessionChatState;
+    use catmos_gpui::state::auth::handle_authenticated_user;
+
+    cx.executor().allow_parking();
+    let (tmp, _app, cx) = boot_headless_app(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(700.)));
+
+    let group_did = "did:plc:atgrpgroup00000000000009".to_string();
+    let member_did = "did:plc:approvingmem000000000009".to_string();
+    let group_user = AuthResponse {
+        did: group_did.clone(),
+        handle: "catbird-core.groups.catbird.blue".to_string(),
+        display_name: Some("Catbird Core".to_string()),
+        avatar: None,
+        granted_scopes: Vec::new(),
+        approving_member_did: Some(member_did.clone()),
+    };
+
+    cx.update(|_, cx| {
+        handle_authenticated_user(group_user, cx);
+    });
+
+    // Wait for `prepare_group_member_session` (which awaits `set_session_member_did` first)
+    // to finish on the Tokio background runtime and publish the GPUI store update.
+    for _ in 0..40 {
+        cx.run_until_parked();
+        let ready = cx.read(|cx| {
+            AppStores::global(cx)
+                .workspaces
+                .read(cx)
+                .group_session_chat_state
+                == GroupSessionChatState::MemberSignInRequired
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    cx.refresh().unwrap();
+
+    // 1. `set_session_member_did` completed, Chat stayed closed (`Idle`), and `@group` stayed selected.
+    cx.read(|cx| {
+        let stores = AppStores::global(cx);
+        let ws = stores.workspaces.read(cx);
+        assert_eq!(
+            ws.group_session_chat_state,
+            GroupSessionChatState::MemberSignInRequired
+        );
+        assert_eq!(
+            ws.selection,
+            WorkspaceSelection::Workspace(group_did.clone())
+        );
+        assert_eq!(
+            ws.active_group_session,
+            Some((group_did.clone(), member_did.clone()))
+        );
+        assert_eq!(
+            stores.enrollment.read(cx).current.state,
+            ChatEnrollmentState::Idle,
+            "ensure_chat_enrolled must NEVER run under a group OAuth session"
+        );
+        assert_eq!(
+            stores
+                .engine
+                .mls_manager()
+                .session_mls_routing(&group_did)
+                .expect("session routing recorded"),
+            MlsSessionRouting::RouteToApprovingMember {
+                group_did: group_did.clone(),
+                member_did: member_did.clone(),
+            }
+        );
+        assert!(
+            stores
+                .ui
+                .read(cx)
+                .toasts
+                .iter()
+                .any(|t| t.message.contains(&member_did)),
+            "sign-in toast must name @member"
+        );
+    });
+
+    // 2. Workspace Rail surfaces `@group`, Sidebar & main workspace render `@member` sign-in prompts.
+    assert!(
+        cx.debug_bounds("workspace-rail-active-group-session")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-group-member-signin-prompt")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("sidebar-group-member-signin-cta").is_some());
+    assert!(
+        cx.debug_bounds("group-session-member-signin-prompt")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("group-session-member-signin-cta").is_some());
+
+    // 3. Zero MLS DB files were created for `@group`.
+    let mls_dir = tmp.path().join("mls");
+    assert!(
+        !mls_dir.exists()
+            || std::fs::read_dir(&mls_dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true),
+        "zero MLS DB files may be created for @group when @member is unauthenticated"
+    );
+}

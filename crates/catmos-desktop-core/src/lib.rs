@@ -62,5 +62,6 @@ pub use realtime::{
 };
 pub use service::{
     BrowserOpener, DesktopEngine, DesktopResult, SystemBrowserOpener, resolve_data_dir,
+    resolve_workspace_admission_target_from, workspace_admission_target,
 };
 pub use types::*;

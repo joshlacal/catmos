@@ -25,12 +25,14 @@ use crate::prefs::PrefsStore;
 use crate::realtime::{RealtimeStreamController, TypingThrottle};
 use crate::recovery::actionable_error;
 use crate::types::{
-    AudioAttachment, AuthResponse, Conversation, DEFAULT_WORKSPACE_HOST_DID,
+    AudioAttachment, AuthResponse, Conversation, DEFAULT_WORKSPACE_ADMISSION_DID,
+    DEFAULT_WORKSPACE_ADMISSION_ENDPOINT, DEFAULT_WORKSPACE_HOST_DID,
     DEFAULT_WORKSPACE_HOST_ORIGIN, GroupMember, GroupResetEvent, ImageAttachment,
     JoinWorkspaceInput, JoinWorkspaceResult, Message, OptInStatusResult, ProfileView,
     QrRendezvousConfirmView, QrRendezvousPollView, QrRendezvousScannedView, QrRendezvousStartView,
     QuarantineClearedEvent, QuarantineStateView, SearchHit, SearchResult,
-    WorkspaceAdmissionResponse, WorkspaceDiscoverySnapshot,
+    WORKSPACE_ADMISSION_SERVICE_ID, WorkspaceAdmissionResponse, WorkspaceAdmissionTarget,
+    WorkspaceDiscoverySnapshot,
 };
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -2913,6 +2915,69 @@ impl DesktopEngine {
         .map_err(actionable_error)
     }
 
+    /// Prepares MLS session routing when signed in as an Atmosphere Group (`Session.member != nil`,
+    /// `"Acting as @group via @member"`, Spec §4.2 / §9.2):
+    ///
+    /// 1. Records `session_member_did` on `DesktopMlsManager` first so any MLS call targeting
+    ///    `group_did` is hard-rejected / routed to `member_did`.
+    /// 2. Checks whether `member_did` actually has a stored authenticated personal OAuth session
+    ///    on this device.
+    ///    - If found: binds `session_did` and `mls_manager` transport auth strictly to `@member`'s
+    ///      personal session (never the group OAuth token) and returns `Ok(Some(member_auth))`.
+    ///    - If not found: clears any group-bound MLS transport auth and returns `Ok(None)` so
+    ///      encrypted chat stays closed and prompts the user to sign in as `@member`.
+    pub async fn prepare_group_member_session(
+        &self,
+        group_did: String,
+        member_did: String,
+    ) -> DesktopResult<Option<AuthResponse>> {
+        self.set_session_member_did(group_did, Some(member_did.clone()))
+            .await?;
+
+        let normalized_member =
+            catbird_mls::client::normalize_account_did(&member_did).map_err(|e| e.to_string())?;
+
+        // Only inspect an already-open auth store or an existing `oauth` directory so fresh
+        // headless runs with no saved sessions never touch the OS keyring.
+        let opened_auth = self.auth.lock().ok().and_then(|g| g.clone());
+        let auth_opt = match opened_auth {
+            Some(auth) => Some(auth),
+            None if self.data_dir.join("oauth").exists() => self.auth().ok(),
+            None => None,
+        };
+
+        let member_session = if let Some(auth) = auth_opt {
+            match auth.stored_session_for(&normalized_member).await {
+                Ok(Some(signed_in)) => Some((auth, signed_in)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((auth, signed_in)) = member_session {
+            self.set_session_did(signed_in.did.clone());
+            self.mls_manager
+                .set_account_did(Some(signed_in.did.clone()));
+            self.mls_manager.set_account_auth(Some((
+                signed_in.pds.clone(),
+                Arc::new(SessionSigner::new(Arc::clone(&auth), signed_in.did.clone())),
+            )));
+            Ok(Some(AuthResponse {
+                did: signed_in.did,
+                handle: signed_in.handle,
+                display_name: None,
+                avatar: None,
+                granted_scopes: signed_in.granted_scopes,
+                approving_member_did: None,
+            }))
+        } else {
+            self.mls_manager.set_account_did(None);
+            self.mls_manager.set_account_auth(None);
+            Ok(None)
+        }
+    }
+
     pub async fn session_mls_routing(&self) -> DesktopResult<catbird_mls::MlsSessionRouting> {
         let did = self.require_authenticated_did()?;
         let mgr = self.mls_manager.clone();
@@ -2980,8 +3045,10 @@ impl DesktopEngine {
             .map_err(actionable_error)
     }
 
-    /// Mint an Option 5A founder admission JWT via `blue.catbird.chat.requestWorkspaceAdmission`
-    /// using PDS `ServiceJWT` directly against the home delivery service (no `nest` coupling).
+    /// Mint an Option 5A founder admission JWT via `POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission`
+    /// against Catbird's Nest admission endpoint (`https://api.catbird.blue`, overridable via
+    /// `CATMOS_ADMISSION_ENDPOINT` / `CATMOS_ADMISSION_DID`) using a standard PDS `ServiceJWT`
+    /// (`aud = <admission_did>#atproto_gateway`, `lxm = blue.catbird.chat.requestWorkspaceAdmission`).
     pub async fn request_workspace_admission(
         &self,
         group_host_did: Option<String>,
@@ -2989,35 +3056,9 @@ impl DesktopEngine {
         use petrel_catbird::generated::blue::catbird::chat::request_workspace_admission;
 
         let (auth, did) = self.require_session()?;
-        let mut input = request_workspace_admission::Input::new();
-        if let Some(raw_host_did) = group_host_did
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            input.group_host_did = Some(crate::auth::parse_did(raw_host_did)?);
-        }
-        let body = petrel_core::to_json(&input).map_err(|e| e.to_string())?;
-        let (ds, options) =
-            delivery_service_call(&auth, &did, request_workspace_admission::NSID).await?;
-        let response = ds
-            .procedure(
-                request_workspace_admission::NSID,
-                std::iter::empty::<(&str, &str)>(),
-                Some(XrpcBody::json(body)),
-                &options,
-            )
-            .await
-            .map_err(|e| actionable_error(format!("requestWorkspaceAdmission failed: {e}")))?;
-        let output: request_workspace_admission::Output =
-            petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
-        Ok(WorkspaceAdmissionResponse {
-            token: output.token,
-            expires_at: output.expires_at.to_string(),
-            group_host_did: output.group_host_did.to_string(),
-            issuer_did: output.issuer_did.to_string(),
-            remaining_quota: output.remaining_quota,
-        })
+        let (gateway, options) =
+            workspace_admission_call(&auth, &did, request_workspace_admission::NSID).await?;
+        post_workspace_admission(&gateway, &options, group_host_did.as_deref()).await
     }
 
     /// 1-tap Workspace Creation (`Spec §4.2`, `§9.4`).
@@ -3168,7 +3209,10 @@ impl DesktopEngine {
         channel_space_uri: String,
         conversation_id: String,
     ) -> DesktopResult<catbird_mls::WorkspaceDriftReport> {
-        let did = self.require_authenticated_did()?;
+        let did = self
+            .current_did()
+            .filter(|d| !d.trim().is_empty())
+            .ok_or_else(|| "Not authenticated".to_string())?;
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
             mgr.check_workspace_channel_drift(
@@ -3799,6 +3843,133 @@ async fn delivery_service_call(
     options.headers.insert(http::header::AUTHORIZATION, bearer);
     let client = auth.public_client(&DesktopMlsManager::home_ds_endpoint())?;
     Ok((client, options))
+}
+
+/// Resolves the Nest gateway endpoint and `ServiceJWT` audience for
+/// `POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission` (Option 5A, Spec §5.1).
+///
+/// Defaults to `https://api.catbird.blue` and `did:web:api.catbird.blue#atproto_gateway`,
+/// with optional `CATMOS_ADMISSION_ENDPOINT` and `CATMOS_ADMISSION_DID` overrides for local E2E.
+pub fn resolve_workspace_admission_target_from(
+    endpoint_override: Option<&str>,
+    did_override: Option<&str>,
+) -> Result<WorkspaceAdmissionTarget, String> {
+    let raw_endpoint = endpoint_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_WORKSPACE_ADMISSION_ENDPOINT);
+    let parsed = url::Url::parse(raw_endpoint)
+        .map_err(|e| format!("invalid workspace admission endpoint `{raw_endpoint}`: {e}"))?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+        return Err(format!(
+            "workspace admission endpoint `{raw_endpoint}` must be an http(s) URL with a host"
+        ));
+    }
+    let endpoint = raw_endpoint.trim_end_matches('/').to_string();
+
+    let raw_did = did_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_WORKSPACE_ADMISSION_DID);
+    let (service_did, audience) = if let Some((bare, fragment)) = raw_did.split_once('#') {
+        let bare = bare.trim();
+        let fragment = fragment.trim();
+        if !bare.starts_with("did:") || fragment.is_empty() {
+            return Err(format!("invalid workspace admission DID `{raw_did}`"));
+        }
+        (bare.to_string(), format!("{bare}#{fragment}"))
+    } else {
+        if !raw_did.starts_with("did:") {
+            return Err(format!("invalid workspace admission DID `{raw_did}`"));
+        }
+        (
+            raw_did.to_string(),
+            format!("{raw_did}#{WORKSPACE_ADMISSION_SERVICE_ID}"),
+        )
+    };
+
+    petrel::service_auth::ServiceRef::parse(&audience).map_err(|e| {
+        format!("invalid workspace admission ServiceJWT audience `{audience}`: {e}")
+    })?;
+
+    Ok(WorkspaceAdmissionTarget {
+        endpoint,
+        service_did,
+        audience,
+    })
+}
+
+/// Resolves the Nest admission gateway target from `CATMOS_ADMISSION_ENDPOINT` /
+/// `CATMOS_ADMISSION_DID`, falling back to `https://api.catbird.blue` and
+/// `did:web:api.catbird.blue#atproto_gateway`.
+pub fn workspace_admission_target() -> Result<WorkspaceAdmissionTarget, String> {
+    resolve_workspace_admission_target_from(
+        std::env::var("CATMOS_ADMISSION_ENDPOINT").ok().as_deref(),
+        std::env::var("CATMOS_ADMISSION_DID").ok().as_deref(),
+    )
+}
+
+fn is_loopback_http_endpoint(url_str: &str) -> bool {
+    url::Url::parse(url_str)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "::1"))
+        })
+        .unwrap_or(false)
+}
+
+async fn workspace_admission_call(
+    auth: &DesktopAuth,
+    did: &str,
+    method: &str,
+) -> Result<(XrpcClient, CallOptions), String> {
+    let target = workspace_admission_target()?;
+    let token = auth.service_token(did, &target.audience, method).await?;
+    let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| "service token is not a valid header value".to_string())?;
+    bearer.set_sensitive(true);
+    let mut options = CallOptions::default();
+    options.headers.insert(http::header::AUTHORIZATION, bearer);
+    if std::env::var("CATMOS_ADMISSION_ENDPOINT").is_ok()
+        && is_loopback_http_endpoint(&target.endpoint)
+    {
+        options.transport.allow_loopback = true;
+    }
+    let client = auth.public_client(&target.endpoint)?;
+    Ok((client, options))
+}
+
+async fn post_workspace_admission(
+    client: &XrpcClient,
+    options: &CallOptions,
+    group_host_did: Option<&str>,
+) -> DesktopResult<WorkspaceAdmissionResponse> {
+    use petrel_catbird::generated::blue::catbird::chat::request_workspace_admission;
+
+    let mut input = request_workspace_admission::Input::new();
+    if let Some(raw_host_did) = group_host_did.map(str::trim).filter(|s| !s.is_empty()) {
+        input.group_host_did = Some(crate::auth::parse_did(raw_host_did)?);
+    }
+    let body = petrel_core::to_json(&input).map_err(|e| e.to_string())?;
+    let response = client
+        .procedure(
+            request_workspace_admission::NSID,
+            std::iter::empty::<(&str, &str)>(),
+            Some(XrpcBody::json(body)),
+            options,
+        )
+        .await
+        .map_err(|e| actionable_error(format!("requestWorkspaceAdmission failed: {e}")))?;
+    let output: request_workspace_admission::Output =
+        petrel_core::from_json(&response.body).map_err(|e| e.to_string())?;
+    Ok(WorkspaceAdmissionResponse {
+        token: output.token,
+        expires_at: output.expires_at.to_string(),
+        group_host_did: output.group_host_did.to_string(),
+        issuer_did: output.issuer_did.to_string(),
+        remaining_quota: output.remaining_quota,
+    })
 }
 
 async fn run_unified_sync_subscription(
@@ -4962,6 +5133,176 @@ mod tests {
             msgs[0].reactions.get("❤️"),
             Some(&vec![peer.to_string()]),
             "Remove followed by Add in (seq, message_id) order must retain the Add"
+        );
+    }
+
+    #[test]
+    fn workspace_admission_target_defaults_to_nest_and_supports_env_overrides() {
+        let default_target = super::resolve_workspace_admission_target_from(None, None)
+            .expect("default admission target");
+        assert_eq!(default_target.endpoint, "https://api.catbird.blue");
+        assert_eq!(default_target.service_did, "did:web:api.catbird.blue");
+        assert_eq!(
+            default_target.audience,
+            "did:web:api.catbird.blue#atproto_gateway"
+        );
+        assert!(
+            !default_target.endpoint.contains("chat.catbird.blue")
+                && !default_target.audience.ends_with("#atproto_mls"),
+            "requestWorkspaceAdmission must target Nest (#atproto_gateway), never mls-ds (#atproto_mls)"
+        );
+
+        let local = super::resolve_workspace_admission_target_from(
+            Some("  http://127.0.0.1:3005/  "),
+            Some("did:web:local.nest.test"),
+        )
+        .expect("local override");
+        assert_eq!(local.endpoint, "http://127.0.0.1:3005");
+        assert_eq!(local.service_did, "did:web:local.nest.test");
+        assert_eq!(local.audience, "did:web:local.nest.test#atproto_gateway");
+
+        let explicit_fragment = super::resolve_workspace_admission_target_from(
+            Some("https://staging.catbird.blue"),
+            Some("did:web:staging.catbird.blue#atproto_push"),
+        )
+        .expect("explicit fragment override");
+        assert_eq!(
+            explicit_fragment.service_did,
+            "did:web:staging.catbird.blue"
+        );
+        assert_eq!(
+            explicit_fragment.audience,
+            "did:web:staging.catbird.blue#atproto_push"
+        );
+
+        assert!(super::resolve_workspace_admission_target_from(Some("ftp://bad"), None).is_err());
+        assert!(super::resolve_workspace_admission_target_from(None, Some("not-a-did")).is_err());
+        assert!(
+            super::resolve_workspace_admission_target_from(None, Some("did:web:bad#")).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_workspace_admission_targets_nest_xrpc_route_with_bearer_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let target = super::resolve_workspace_admission_target_from(
+            Some(&endpoint),
+            Some("did:web:local.nest.test"),
+        )
+        .expect("resolved local admission target");
+        assert_eq!(target.audience, "did:web:local.nest.test#atproto_gateway");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read request");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp_body = serde_json::json!({
+                "token": "eyJhbGciOiJFUzI1NiJ9.payload.sig",
+                "expiresAt": "2026-12-28T13:00:00.000Z",
+                "groupHostDid": "did:web:groups.catbird.blue",
+                "issuerDid": "did:web:api.catbird.blue",
+                "remainingQuota": 4
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            socket.write_all(http_resp.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            req
+        });
+
+        let transport: petrel::net::SharedTransport =
+            Arc::new(petrel::net::ReqwestTransport::new().expect("transport"));
+        let client = petrel::xrpc::XrpcClient::new(target.endpoint.parse().unwrap(), transport)
+            .expect("xrpc client");
+        let mut options = petrel::xrpc::CallOptions::default();
+        options.transport.allow_loopback = true;
+        options.headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer test-service-jwt-token"),
+        );
+
+        let output =
+            super::post_workspace_admission(&client, &options, Some("did:web:groups.catbird.blue"))
+                .await
+                .expect("workspace admission response");
+        let captured = server.await.expect("server join");
+
+        assert!(
+            captured.starts_with("POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission "),
+            "expected Nest XRPC POST path, got: {captured}"
+        );
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-service-jwt-token"),
+            "expected Authorization Bearer ServiceJWT header, got: {captured}"
+        );
+        assert!(
+            captured.contains("\"groupHostDid\":\"did:web:groups.catbird.blue\""),
+            "expected groupHostDid JSON body, got: {captured}"
+        );
+        assert_eq!(output.token, "eyJhbGciOiJFUzI1NiJ9.payload.sig");
+        assert_eq!(output.group_host_did, "did:web:groups.catbird.blue");
+        assert_eq!(output.issuer_did, "did:web:api.catbird.blue");
+        assert_eq!(output.remaining_quota, Some(4));
+    }
+
+    #[tokio::test]
+    async fn prepare_group_member_session_records_routing_and_keeps_chat_closed_when_member_unauthenticated()
+     {
+        struct NoopBrowser;
+        impl super::super::BrowserOpener for NoopBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine =
+            super::super::DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let group_did = "did:plc:atgrpgroup00000000000001";
+        let member_did = "did:plc:personalmem0000000000001";
+
+        let prepared = engine
+            .prepare_group_member_session(group_did.to_string(), member_did.to_string())
+            .await
+            .expect("prepare_group_member_session");
+        assert!(
+            prepared.is_none(),
+            "unauthenticated @member must keep encrypted chat closed"
+        );
+        assert_eq!(
+            engine
+                .mls_manager()
+                .session_mls_routing(group_did)
+                .expect("session_mls_routing"),
+            catbird_mls::MlsSessionRouting::RouteToApprovingMember {
+                group_did: group_did.to_string(),
+                member_did: member_did.to_string(),
+            }
+        );
+        assert!(
+            !engine.mls_manager().is_opted_in(group_did),
+            "group DID must never be opted into MLS"
+        );
+        let db_dir = tmp.path().join("mls");
+        assert!(
+            !db_dir.exists()
+                || std::fs::read_dir(&db_dir)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(true),
+            "zero MLS DB files may be created for an unauthenticated group session"
         );
     }
 }

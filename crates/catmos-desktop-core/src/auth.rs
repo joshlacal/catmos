@@ -319,6 +319,24 @@ impl DesktopAuth {
         }
     }
 
+    /// Checks whether a specific `did` has a stored authenticated session on this
+    /// device (local storage only, no network calls). Used by `"Acting as @group via @member"`
+    /// to verify that `@member` is signed in before routing MLS operations to `@member`.
+    pub(crate) async fn stored_session_for(
+        &self,
+        did: &str,
+    ) -> Result<Option<SignedIn>, AuthFailure> {
+        let Ok(parsed) = parse_did(did) else {
+            return Ok(None);
+        };
+        match self.client.session(&parsed).await {
+            Ok(Some(session)) => self.signed_in(&parsed, session.scope()).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(OAuthError::Store(error)) => Err(store_failure(error)),
+            Err(error) => Err(AuthFailure::SignedOut(error.to_string())),
+        }
+    }
+
     async fn signed_in(&self, did: &Did, scope: &str) -> Result<SignedIn, AuthFailure> {
         let account = self
             .store

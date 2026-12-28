@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use catmos_desktop_core::{
     CategoryRecordDto, ChannelRecordDto, Conversation, DEFAULT_WORKSPACE_HOST_ORIGIN,
-    JoinChannelInput, JoinedGroupWithoutChannels, WorkspaceBindingStatus,
+    JoinChannelInput, JoinedGroupWithoutChannels, MemberRole, WorkspaceBindingStatus,
     WorkspaceDiscoverySnapshot, WorkspaceDriftReport, WorkspaceHostIssue, WorkspaceSummary,
 };
 use gpui::{App, Context};
@@ -103,6 +103,64 @@ pub fn is_role_gated_channel(channel: &ChannelRecordDto) -> bool {
         .ends_with("/blue.catbird.chat.channels/default")
 }
 
+/// Chat readiness state when signed in via `"Acting as @group via @member"` (`Session.member != nil`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupSessionChatState {
+    /// Normal personal session, or `@member` is authenticated on this device.
+    #[default]
+    Ready,
+    /// Checking local session storage for `@member` after recording `session_member_did`.
+    CheckingMemberSession,
+    /// `@member` is not signed in on this device; encrypted chat stays closed with a sign-in prompt.
+    MemberSignInRequired,
+}
+
+/// Parameters required to run a live `GroupRosterReconciler` drift check on a workspace channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelDriftCheckTarget {
+    pub group_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    pub channel_space_uri: String,
+    pub conversation_id: String,
+}
+
+/// Returns `true` when `report` has actionable roster drift requiring admin/moderator reconciliation.
+pub fn drift_report_has_actionable_drift(report: &WorkspaceDriftReport) -> bool {
+    !report.members_to_remove.is_empty()
+        || !report.role_updates.is_empty()
+        || report.invite_link_rotation_needed
+}
+
+/// Resolves whether a live `GroupRosterReconciler` drift check should execute for `conversation_id`.
+///
+/// Returns `Some` only when `conversation_id` belongs to a known workspace `#channel`, the viewer
+/// has joined the channel locally (`is_joined == true`), and the viewer holds `Admin` or
+/// `Moderator` privileges in that workspace.
+pub fn channel_drift_check_target(
+    ws: &WorkspaceStore,
+    conversation_id: &str,
+    is_joined: bool,
+) -> Option<ChannelDriftCheckTarget> {
+    if !is_joined {
+        return None;
+    }
+    let (workspace, channel) = ws.workspace_for_conversation(conversation_id)?;
+    if !matches!(
+        workspace.viewer_mls_role,
+        MemberRole::Admin | MemberRole::Moderator
+    ) {
+        return None;
+    }
+    Some(ChannelDriftCheckTarget {
+        group_did: workspace.group_did.clone(),
+        host_origin: workspace.host_origin.clone(),
+        host_did: workspace.host_did.clone(),
+        channel_space_uri: channel.space_uri.clone(),
+        conversation_id: channel.conversation_id.clone(),
+    })
+}
+
 /// Reactive GPUI store for Atmosphere Group Workspaces & `#channels`.
 #[derive(Debug)]
 pub struct WorkspaceStore {
@@ -118,12 +176,21 @@ pub struct WorkspaceStore {
     /// When signed in with `Session.member != nil` (`"Acting as @group via @member"`),
     /// stores `(group_did, approving_member_did)`.
     pub active_group_session: Option<(String, String)>,
+    /// Readiness of encrypted chat for `active_group_session` (keeps Chat closed until `@member`
+    /// is verified signed in on this device).
+    pub group_session_chat_state: GroupSessionChatState,
     pub loading: bool,
     pub error: Option<String>,
     /// Reconciling conversation ID currently in flight.
     pub reconciling_conversation_id: Option<String>,
     /// Channel conversation ID currently joining.
     pub joining_channel_id: Option<String>,
+    /// Channel conversation IDs with a live drift check currently in flight.
+    pub checking_drift_conversations: HashSet<String>,
+    /// Total live drift checks dispatched (used for telemetry & deterministic headless assertions).
+    pub drift_check_count: usize,
+    /// Most recent live drift check target dispatched.
+    pub last_drift_check_target: Option<ChannelDriftCheckTarget>,
 }
 
 impl Default for WorkspaceStore {
@@ -145,10 +212,14 @@ impl WorkspaceStore {
             channel_mentions: HashMap::new(),
             local_blocked_dids: HashSet::new(),
             active_group_session: None,
+            group_session_chat_state: GroupSessionChatState::Ready,
             loading: false,
             error: None,
             reconciling_conversation_id: None,
             joining_channel_id: None,
+            checking_drift_conversations: HashSet::new(),
+            drift_check_count: 0,
+            last_drift_check_target: None,
         }
     }
 
@@ -188,9 +259,27 @@ impl WorkspaceStore {
     ) {
         if let Some((ref group_did, _)) = group_session {
             self.selection = WorkspaceSelection::Workspace(group_did.clone());
+        } else {
+            self.group_session_chat_state = GroupSessionChatState::Ready;
         }
         self.active_group_session = group_session;
         cx.notify();
+    }
+
+    pub fn set_group_session_chat_state(
+        &mut self,
+        state: GroupSessionChatState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.group_session_chat_state != state {
+            self.group_session_chat_state = state;
+            cx.notify();
+        }
+    }
+
+    pub fn is_group_session_member_signin_required(&self) -> bool {
+        self.active_group_session.is_some()
+            && self.group_session_chat_state == GroupSessionChatState::MemberSignInRequired
     }
 
     pub fn apply_discovery(
@@ -469,6 +558,42 @@ impl WorkspaceStore {
         }
     }
 
+    /// Stores `report` when it has actionable drift (`members_to_remove`, `role_updates`, or
+    /// `invite_link_rotation_needed`), or clears any stale report for `conversation_id` otherwise.
+    pub fn apply_drift_check_report(
+        &mut self,
+        conversation_id: String,
+        report: WorkspaceDriftReport,
+        cx: &mut Context<Self>,
+    ) {
+        if drift_report_has_actionable_drift(&report) {
+            self.set_drift_report(conversation_id, report, cx);
+        } else {
+            self.clear_drift_report(&conversation_id, cx);
+        }
+    }
+
+    pub fn begin_drift_check(
+        &mut self,
+        target: ChannelDriftCheckTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .checking_drift_conversations
+            .insert(target.conversation_id.clone())
+        {
+            return false;
+        }
+        self.drift_check_count = self.drift_check_count.saturating_add(1);
+        self.last_drift_check_target = Some(target);
+        cx.notify();
+        true
+    }
+
+    pub fn finish_drift_check(&mut self, conversation_id: &str) {
+        self.checking_drift_conversations.remove(conversation_id);
+    }
+
     pub fn drift_report_for(&self, conversation_id: &str) -> Option<&WorkspaceDriftReport> {
         self.drift_reports.get(conversation_id)
     }
@@ -553,12 +678,33 @@ impl WorkspaceStore {
         self.channel_mentions.clear();
         self.local_blocked_dids.clear();
         self.active_group_session = None;
+        self.group_session_chat_state = GroupSessionChatState::Ready;
         self.loading = false;
         self.error = None;
         self.reconciling_conversation_id = None;
         self.joining_channel_id = None;
+        self.checking_drift_conversations.clear();
+        self.drift_check_count = 0;
+        self.last_drift_check_target = None;
         cx.notify();
     }
+}
+
+/// Returns the personal account DID that owns MLS operations (`approving_member_did` when acting
+/// as `@group via @member`, otherwise `auth.current_did()`).
+///
+/// Returns `None` while a group session's `@member` is unauthenticated or still being verified so
+/// zero MLS/workspace network calls run under a group OAuth session.
+pub fn effective_mls_did(cx: &App) -> Option<String> {
+    let stores = AppStores::global(cx);
+    let ws = stores.workspaces.read(cx);
+    if let Some((_, ref member_did)) = ws.active_group_session {
+        if ws.group_session_chat_state != GroupSessionChatState::Ready {
+            return None;
+        }
+        return Some(member_did.clone());
+    }
+    stores.auth.read(cx).current_did().map(ToOwned::to_owned)
 }
 
 /// Discovers chat-enabled Atmosphere Group workspaces & joined groups without channels.
@@ -570,7 +716,7 @@ pub fn refresh_workspaces(cx: &mut App) {
         return;
     }
     let stores = AppStores::global(cx).clone();
-    let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+    let Some(did) = effective_mls_did(cx) else {
         return;
     };
     if !stores.engine.mls_manager().is_opted_in(&did) {
@@ -583,12 +729,16 @@ pub fn refresh_workspaces(cx: &mut App) {
 
     let engine = stores.engine.clone();
     let workspaces_entity = stores.workspaces.clone();
+    let conversations_entity = stores.conversations.clone();
     let task = runtime::spawn(cx, async move { engine.discover_workspaces().await });
 
     cx.spawn(async move |cx| match task.await {
         Ok(Ok(snapshot)) => {
             cx.update(|cx| {
                 workspaces_entity.update(cx, |store, cx| store.apply_discovery(snapshot, cx));
+                if let Some(selected_id) = conversations_entity.read(cx).selected_id.clone() {
+                    check_selected_channel_drift(selected_id, cx);
+                }
             });
         }
         Ok(Err(err)) => {
@@ -607,13 +757,15 @@ pub fn refresh_workspaces(cx: &mut App) {
     .detach();
 }
 
-/// Loads the user's locally cached Bluesky block list into `WorkspaceStore` (zero pairwise network calls).
+/// Syncs the user's own `app.bsky.graph.block` records from their PDS into the local SQLCipher
+/// cache (`sync_local_blocked_dids`) and loads them into `WorkspaceStore`, falling back to cached
+/// `list_local_blocked_dids` when offline (zero pairwise `getRelationships` calls).
 pub fn refresh_local_blocked_dids(cx: &mut App) {
     if DemoMode::is_active(cx) {
         return;
     }
     let stores = AppStores::global(cx).clone();
-    let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+    let Some(did) = effective_mls_did(cx) else {
         return;
     };
     if !stores.engine.mls_manager().is_opted_in(&did) {
@@ -621,7 +773,12 @@ pub fn refresh_local_blocked_dids(cx: &mut App) {
     }
     let engine = stores.engine.clone();
     let workspaces_entity = stores.workspaces.clone();
-    let task = runtime::spawn(cx, async move { engine.list_local_blocked_dids().await });
+    let task = runtime::spawn(cx, async move {
+        match engine.sync_local_blocked_dids().await {
+            Ok(blocked) => Ok(blocked),
+            Err(_) => engine.list_local_blocked_dids().await,
+        }
+    });
     cx.spawn(async move |cx| {
         if let Ok(Ok(blocked)) = task.await {
             cx.update(|cx| {
@@ -634,7 +791,72 @@ pub fn refresh_local_blocked_dids(cx: &mut App) {
     .detach();
 }
 
-/// Switches to `(group_did, conversation_id)` and loads its decrypted timeline if needed.
+/// Triggers a live background `GroupRosterReconciler` drift check for `conversation_id` when:
+/// - `!DemoMode::is_active(cx)`
+/// - the active personal MLS account is opted in (`ctl #2`)
+/// - `conversation_id` is a locally joined workspace `#channel`
+/// - the viewer is an `Admin` or `Moderator` of that workspace.
+pub fn check_selected_channel_drift(conversation_id: String, cx: &mut App) {
+    if DemoMode::is_active(cx) {
+        return;
+    }
+    let stores = AppStores::global(cx).clone();
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    let is_joined = stores
+        .conversations
+        .read(cx)
+        .items
+        .iter()
+        .any(|c| c.id == conversation_id);
+    let Some(target) =
+        channel_drift_check_target(stores.workspaces.read(cx), &conversation_id, is_joined)
+    else {
+        return;
+    };
+
+    let started = stores
+        .workspaces
+        .update(cx, |ws, cx| ws.begin_drift_check(target.clone(), cx));
+    if !started {
+        return;
+    }
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let convo_id_for_finish = target.conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .check_workspace_channel_drift(
+                target.group_did,
+                target.host_origin,
+                target.host_did,
+                target.channel_space_uri,
+                target.conversation_id,
+            )
+            .await
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.finish_drift_check(&convo_id_for_finish);
+                if let Ok(Ok(report)) = outcome {
+                    ws.apply_drift_check_report(convo_id_for_finish, report, cx);
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+/// Switches to `(group_did, conversation_id)`, loads its decrypted timeline if needed, and
+/// triggers a background admin/mod `GroupRosterReconciler` drift check in live mode.
 pub fn select_channel_and_load(group_did: String, conversation_id: String, cx: &mut App) {
     let stores = AppStores::global(cx).clone();
     stores.workspaces.update(cx, |ws, cx| {
@@ -644,14 +866,16 @@ pub fn select_channel_and_load(group_did: String, conversation_id: String, cx: &
     stores.conversations.update(cx, |convos, cx| {
         convos.select(Some(conversation_id.clone()), cx);
     });
-    if !DemoMode::is_active(cx)
-        && stores
+    if !DemoMode::is_active(cx) {
+        if stores
             .messages
             .read(cx)
             .messages_for(&conversation_id)
             .is_empty()
-    {
-        load_conversation_messages(conversation_id, cx);
+        {
+            load_conversation_messages(conversation_id.clone(), cx);
+        }
+        check_selected_channel_drift(conversation_id, cx);
     }
 }
 
@@ -705,8 +929,11 @@ pub fn walk_channel_selection(delta: isize, cx: &mut App) {
     stores.conversations.update(cx, |convos, cx| {
         convos.select(Some(target_id.clone()), cx);
     });
-    if !DemoMode::is_active(cx) && stores.messages.read(cx).messages_for(&target_id).is_empty() {
-        load_conversation_messages(target_id, cx);
+    if !DemoMode::is_active(cx) {
+        if stores.messages.read(cx).messages_for(&target_id).is_empty() {
+            load_conversation_messages(target_id.clone(), cx);
+        }
+        check_selected_channel_drift(target_id, cx);
     }
 }
 
@@ -902,4 +1129,127 @@ pub fn reconcile_channel_drift(
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_desktop_core::{
+        ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceConfigDto, WorkspaceRoleUpdate,
+    };
+
+    fn sample_workspace(role: MemberRole) -> WorkspaceSummary {
+        let space_uri =
+            "at://did:plc:workspacegroup00000000001/com.atproto.space.space/blue.catbird.chat.channels/default"
+                .to_string();
+        let created_at = "2026-12-28T12:00:00Z".to_string();
+        WorkspaceSummary {
+            group_did: "did:plc:workspacegroup00000000001".to_string(),
+            handle: "core.groups.catbird.blue".to_string(),
+            display_name: "Core".to_string(),
+            description: None,
+            host_origin: "https://groups.catbird.blue".to_string(),
+            host_did: "did:web:groups.catbird.blue".to_string(),
+            member_count: 12,
+            config: WorkspaceConfigDto {
+                default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                archive_indexer_did: None,
+                default_channel_space: space_uri.clone(),
+                default_channel_id: Some("ch-general".to_string()),
+                default_history_visibility: Some("fromJoin".to_string()),
+                created_at: created_at.clone(),
+            },
+            categories: Vec::new(),
+            channels: vec![ChannelRecordDto {
+                rkey: "ch-general".to_string(),
+                space_uri,
+                channel_mode: "mls".to_string(),
+                conversation_id: "ch-general".to_string(),
+                sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                name: "general".to_string(),
+                topic: None,
+                category_rkey: None,
+                order: 0,
+                post_policy: ChannelPostPolicy::AllMembers,
+                history_policy: ChannelHistoryPolicy::FromJoin,
+                rolling_days: None,
+                archived: false,
+                invite_link_id: None,
+                invite_secret: None,
+                invite_mode: None,
+                created_at,
+                binding_status: WorkspaceBindingStatus::Verified,
+            }],
+            viewer_roles: vec!["admin".to_string()],
+            viewer_mls_role: role,
+        }
+    }
+
+    #[test]
+    fn channel_drift_check_target_enforces_role_and_membership_gates() {
+        let mut store = WorkspaceStore::new();
+        store.workspaces = vec![sample_workspace(MemberRole::Admin)];
+
+        let admin_joined = channel_drift_check_target(&store, "ch-general", true)
+            .expect("admin on joined workspace channel triggers drift check");
+        assert_eq!(admin_joined.group_did, "did:plc:workspacegroup00000000001");
+        assert_eq!(admin_joined.conversation_id, "ch-general");
+        assert_eq!(admin_joined.host_origin, "https://groups.catbird.blue");
+        assert_eq!(admin_joined.host_did, "did:web:groups.catbird.blue");
+
+        assert!(
+            channel_drift_check_target(&store, "ch-general", false).is_none(),
+            "unjoined channel must not trigger drift check"
+        );
+        assert!(
+            channel_drift_check_target(&store, "dm-convo-1", true).is_none(),
+            "DM conversation must not trigger drift check"
+        );
+
+        store.workspaces[0].viewer_mls_role = MemberRole::Moderator;
+        assert!(
+            channel_drift_check_target(&store, "ch-general", true).is_some(),
+            "moderator on joined workspace channel triggers drift check"
+        );
+
+        store.workspaces[0].viewer_mls_role = MemberRole::Member;
+        assert!(
+            channel_drift_check_target(&store, "ch-general", true).is_none(),
+            "regular member must not trigger drift check"
+        );
+    }
+
+    #[test]
+    fn drift_report_actionable_predicate_detects_removals_roles_and_rotation() {
+        let clean = WorkspaceDriftReport {
+            group_did: "did:plc:g".to_string(),
+            conversation_id: "c1".to_string(),
+            channel_space_uri: "at://did:plc:g/s".to_string(),
+            channel_rkey: "c1".to_string(),
+            binding_status: WorkspaceBindingStatus::Verified,
+            members_to_remove: Vec::new(),
+            role_updates: Vec::new(),
+            invite_link_rotation_needed: false,
+            affected_unjoined_channels: Vec::new(),
+        };
+        assert!(!drift_report_has_actionable_drift(&clean));
+
+        let mut with_remove = clean.clone();
+        with_remove
+            .members_to_remove
+            .push("did:plc:ejected".to_string());
+        assert!(drift_report_has_actionable_drift(&with_remove));
+
+        let mut with_role = clean.clone();
+        with_role.role_updates.push(WorkspaceRoleUpdate {
+            user_did: "did:plc:bob".to_string(),
+            current_mls_role: MemberRole::Member,
+            desired_mls_role: MemberRole::Moderator,
+        });
+        assert!(drift_report_has_actionable_drift(&with_role));
+
+        let mut with_rotate = clean;
+        with_rotate.invite_link_rotation_needed = true;
+        assert!(drift_report_has_actionable_drift(&with_rotate));
+    }
 }
