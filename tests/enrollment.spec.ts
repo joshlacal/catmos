@@ -5,7 +5,6 @@
  */
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import type { Remote } from 'comlink';
 
 import {
 	isMlsOptedInForDid,
@@ -27,28 +26,8 @@ import {
 	accountDidHashHex,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
+import { installMockWorker } from './helpers/mock-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const DID = 'did:plc:enrollmentmatrix01';
 const FULL = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
@@ -76,61 +55,48 @@ function installWorker(opts: {
 	pending?: boolean;
 }) {
 	const c: Counters = { probes: 0, opens: 0, enrolls: 0, pending: opts.pending ?? false };
-	__setWorkerFactoryForTests(() => {
-		const api: Partial<WorkerApi> = {
-			oauthPdsExchange: async () => {
-				c.probes += 1;
-				if (opts.probeThrows?.()) throw new Error('network down');
-				return {
-					status: opts.probeStatus ?? (opts.spaces ? 400 : 501),
-					contentType: 'application/json',
-					headers: [['content-type', 'application/json']],
-					body: new TextEncoder().encode(
-						JSON.stringify({ error: opts.spaces ? 'InvalidRequest' : 'XRPCNotSupported' })
-					)
-				};
-			},
-			openUnifiedClient: async (params) => {
-				c.opens += 1;
-				return {
-					accountDid: params.accountDid,
-					accountDidHash: await accountDidHashHex(params.accountDid)
-				};
-			},
-			setup: (async () => {}) as unknown as WorkerApi['setup'],
-			enrollUnifiedDevice: (async () => {
-				c.enrolls += 1;
-				return opts.enroll ? opts.enroll() : STATUS;
-			}) as unknown as WorkerApi['enrollUnifiedDevice'],
-			isDeviceRecordPending: async () => c.pending,
-			startBackgroundTasks: async () => {},
-			stopBackgroundTasks: async () => {},
-			retireCurrentDevice: async () => true,
-			clearContentRootKey: async () => {},
-			clearAuth: async () => {},
-			closeUnifiedClient: async () => {},
-			oauthLogout: async () => {},
-			labyrinthStatus: async () => STATUS,
-			...opts.extra
-		};
-		const worker = new Proxy(api, {
-			get: (target, name) =>
-				name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-		});
-		return { worker: worker as unknown as Remote<WorkerApi> };
-	});
+	installMockWorker(() => ({
+		oauthPdsExchange: async () => {
+			c.probes += 1;
+			if (opts.probeThrows?.()) throw new Error('network down');
+			return {
+				status: opts.probeStatus ?? (opts.spaces ? 400 : 501),
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(
+					JSON.stringify({ error: opts.spaces ? 'InvalidRequest' : 'XRPCNotSupported' })
+				)
+			};
+		},
+		openUnifiedClient: async (params) => {
+			c.opens += 1;
+			return {
+				accountDid: params.accountDid,
+				accountDidHash: await accountDidHashHex(params.accountDid)
+			};
+		},
+		setup: (async () => {}) as unknown as WorkerApi['setup'],
+		enrollUnifiedDevice: (async () => {
+			c.enrolls += 1;
+			return opts.enroll ? opts.enroll() : STATUS;
+		}) as unknown as WorkerApi['enrollUnifiedDevice'],
+		isDeviceRecordPending: async () => c.pending,
+		startBackgroundTasks: async () => {},
+		stopBackgroundTasks: async () => {},
+		retireCurrentDevice: async () => true,
+		clearContentRootKey: async () => {},
+		clearAuth: async () => {},
+		closeUnifiedClient: async () => {},
+		oauthLogout: async () => {},
+		labyrinthStatus: async () => STATUS,
+		...opts.extra
+	}));
 	return c;
 }
 
 describe('ensureChatEnrolled state matrix', () => {
 	beforeEach(() => {
-		for (const name of ['localStorage', 'sessionStorage']) {
-			Object.defineProperty(globalThis, name, {
-				value: new MemoryStorage(),
-				configurable: true,
-				writable: true
-			});
-		}
+		installMemoryStorage();
 		resetKeyStoreMemoryFallbackForTests();
 		__setDeviceRecordRetryDelaysForTests([1000]);
 		persistBrowserAuth(DID, 'petrel-oauth', {
