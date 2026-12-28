@@ -184,6 +184,7 @@ pub fn run() {
             commands::messaging::get_messages,
             commands::messaging::fetch_new_messages,
             commands::messaging::send_reaction,
+            commands::messaging::send_typing,
             commands::messaging::update_cursor,
             commands::messaging::search_messages,
             commands::groups::create_group,

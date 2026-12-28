@@ -3,10 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import vm from 'node:vm';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_CSS_PATH = path.resolve(__dirname, '../src/app.css');
 const BOOT_CSS_PATH = path.resolve(__dirname, '../static/boot.css');
+const THEME_INIT_PATH = path.resolve(__dirname, '../static/theme-init.js');
+const BLUESKY_EMBED_PATH = path.resolve(__dirname, '../src/lib/components/BlueskyEmbed.svelte');
+const VOICE_PLAYER_PATH = path.resolve(__dirname, '../src/lib/components/VoicePlayer.svelte');
 
 interface Rgba {
 	r: number;
@@ -16,6 +20,7 @@ interface Rgba {
 }
 
 const THEMES = ['light', 'dim', 'black'] as const;
+const ALL_THEMES = ['light', 'dim', 'dark', 'black'] as const;
 const ACCENTS = [
 	'catbird',
 	'twilight',
@@ -47,14 +52,17 @@ function parseHex(hex: string): Rgba {
 	throw new Error(`Unsupported hex color: ${hex}`);
 }
 
-function parseColor(raw: string, vars: Record<string, string>): Rgba {
+function resolveVarString(raw: string, vars: Record<string, string>, depth = 0): string {
 	const trimmed = raw.trim();
-	if (trimmed.startsWith('var(')) {
-		const inner = trimmed.slice(4, -1).split(',')[0].trim();
-		const target = vars[inner];
-		if (!target) throw new Error(`Unresolved CSS variable: ${inner}`);
-		return parseColor(target, vars);
-	}
+	if (depth > 8 || !trimmed.startsWith('var(')) return trimmed;
+	const inner = trimmed.slice(4, -1).split(',')[0].trim();
+	const target = vars[inner];
+	if (!target) throw new Error(`Unresolved CSS variable: ${inner}`);
+	return resolveVarString(target, vars, depth + 1);
+}
+
+function parseColor(raw: string, vars: Record<string, string>): Rgba {
+	const trimmed = resolveVarString(raw, vars);
 	if (trimmed.startsWith('#')) return parseHex(trimmed);
 	const rgbaMatch = trimmed.match(
 		/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i
@@ -79,9 +87,7 @@ function parseColor(raw: string, vars: Record<string, string>): Rgba {
 }
 
 function extractGradientStops(raw: string, vars: Record<string, string>): Rgba[] {
-	const resolved = raw.trim().startsWith('var(')
-		? (vars[raw.trim().slice(4, -1).split(',')[0].trim()] ?? raw)
-		: raw;
+	const resolved = resolveVarString(raw, vars);
 	const hexes = resolved.match(/#[0-9a-fA-F]{6}\b/g);
 	if (!hexes || hexes.length === 0) {
 		throw new Error(`No hex stops found in gradient: ${resolved}`);
@@ -119,10 +125,19 @@ function contrastRatio(fg: Rgba, bg: Rgba): number {
 interface CssBlock {
 	selectors: string[];
 	decls: Record<string, string>;
+	media: string | null;
+	order: number;
 }
 
-/** Parse top-level CSS rule blocks (ignoring @media blocks) from src/app.css. */
-function parseTopLevelBlocks(css: string): CssBlock[] {
+interface ResolveContext {
+	theme?: string;
+	accent?: string;
+	contrast?: 'more';
+	prefersContrastMore?: boolean;
+}
+
+/** Parse top-level and @media CSS rule blocks containing custom properties from src/app.css. */
+function parseCssBlocks(css: string, media: string | null = null, orderRef = { n: 0 }): CssBlock[] {
 	const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 	const blocks: CssBlock[] = [];
 	let i = 0;
@@ -142,6 +157,11 @@ function parseTopLevelBlocks(css: string): CssBlock[] {
 		}
 		const body = withoutComments.slice(openIdx + 1, j - 1);
 		i = j;
+		if (header.startsWith('@media')) {
+			const cond = header.replace(/^@media\s*/, '').trim();
+			blocks.push(...parseCssBlocks(body, cond, orderRef));
+			continue;
+		}
 		if (header.startsWith('@')) continue;
 		const decls: Record<string, string> = {};
 		for (const line of body.split(';')) {
@@ -156,39 +176,83 @@ function parseTopLevelBlocks(css: string): CssBlock[] {
 		if (Object.keys(decls).length > 0) {
 			blocks.push({
 				selectors: header.split(',').map((s) => s.trim()),
-				decls
+				decls,
+				media,
+				order: orderRef.n++
 			});
 		}
 	}
 	return blocks;
 }
 
-function selectorMatches(selector: string, theme: string, accent: string): boolean {
-	if (selector.includes('data-contrast') || selector.includes('data-density')) return false;
+function mediaMatches(media: string | null, ctx: ResolveContext): boolean {
+	if (media === null) return true;
+	const normalized = media.replace(/\s+/g, ' ').trim();
+	if (normalized === '(prefers-contrast: more)') {
+		return Boolean(ctx.prefersContrastMore);
+	}
+	return false;
+}
+
+function selectorSpecificity(selector: string): number {
+	const rootCount = selector.includes(':root') ? 1 : 0;
+	const attrCount = [...selector.matchAll(/\[[^\]]+\]/g)].length;
+	return rootCount + attrCount;
+}
+
+function selectorMatches(selector: string, ctx: ResolveContext): boolean {
+	if (selector.includes('data-density') || selector.includes(':not(')) return false;
 	if (selector === ':root') return true;
-	const attrs = [...selector.matchAll(/\[data-(theme|accent)=['"]([^'"]+)['"]\]/g)];
+	const stripped = selector.replace(/^:root/, '');
+	const attrs = [...stripped.matchAll(/\[data-(theme|accent|contrast)=['"]([^'"]+)['"]\]/g)];
 	if (attrs.length === 0) return false;
+	// Ensure selector consists solely of optional :root plus supported data-* attribute selectors
+	const remainder = stripped.replace(/\[data-(theme|accent|contrast)=['"]([^'"]+)['"]\]/g, '');
+	if (remainder.trim().length > 0) return false;
 	for (const [, kind, val] of attrs) {
-		if (kind === 'theme' && val !== theme) return false;
-		if (kind === 'accent' && val !== accent) return false;
+		if (kind === 'theme' && val !== ctx.theme) return false;
+		if (kind === 'accent' && val !== ctx.accent) return false;
+		if (kind === 'contrast' && val !== ctx.contrast) return false;
 	}
 	return true;
 }
 
-function resolveVarsFor(blocks: CssBlock[], theme: string, accent: string): Record<string, string> {
-	const vars: Record<string, string> = {};
+function resolveVarsFor(blocks: CssBlock[], ctx: ResolveContext): Record<string, string> {
+	const matched: { specificity: number; order: number; decls: Record<string, string> }[] = [];
 	for (const block of blocks) {
-		if (block.selectors.some((sel) => selectorMatches(sel, theme, accent))) {
-			Object.assign(vars, block.decls);
+		if (!mediaMatches(block.media, ctx)) continue;
+		let bestSpec = -1;
+		for (const sel of block.selectors) {
+			if (selectorMatches(sel, ctx)) {
+				bestSpec = Math.max(bestSpec, selectorSpecificity(sel));
+			}
+		}
+		if (bestSpec >= 0) {
+			matched.push({ specificity: bestSpec, order: block.order, decls: block.decls });
 		}
 	}
+	matched.sort((a, b) => a.specificity - b.specificity || a.order - b.order);
+	const vars: Record<string, string> = {};
+	for (const entry of matched) {
+		Object.assign(vars, entry.decls);
+	}
 	return vars;
+}
+
+function extractStyleRuleBody(svelteSource: string, selector: string): string {
+	const styleMatch = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/);
+	assert.ok(styleMatch, 'Expected <style> block in Svelte component');
+	const css = styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '');
+	const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const ruleMatch = css.match(new RegExp(`(?:^|[}\\s])${escaped}\\s*\\{([^}]*)\\}`));
+	assert.ok(ruleMatch, `Expected CSS rule for selector "${selector}"`);
+	return ruleMatch[1];
 }
 
 describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tokens', () => {
 	it('verifies >= 4.5:1 contrast across all 21 theme x accent combinations in src/app.css', () => {
 		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
-		const blocks = parseTopLevelBlocks(css);
+		const blocks = parseCssBlocks(css);
 		const failures: string[] = [];
 
 		const checkPair = (label: string, fg: Rgba, bg: Rgba, min = 4.5) => {
@@ -200,7 +264,7 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 
 		for (const theme of THEMES) {
 			for (const accent of ACCENTS) {
-				const vars = resolveVarsFor(blocks, theme, accent);
+				const vars = resolveVarsFor(blocks, { theme, accent });
 				const tag = `${theme}/${accent}`;
 
 				const surfaces = [
@@ -287,6 +351,190 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 		}
 
 		assert.deepEqual(failures, [], `Contrast failures:\n${failures.join('\n')}`);
+	});
+
+	it('verifies >= 4.5:1 button rest/hover and own-bubble contrast under [data-contrast="more"] and @media (prefers-contrast: more)', () => {
+		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+		const blocks = parseCssBlocks(css);
+		const failures: string[] = [];
+
+		const checkPair = (label: string, fg: Rgba, bg: Rgba, min = 4.5) => {
+			const ratio = contrastRatio(fg, bg);
+			if (ratio < min) {
+				failures.push(`${label}: ${ratio.toFixed(2)}:1 < ${min}:1`);
+			}
+		};
+
+		const modes: { name: string; ctx: Partial<ResolveContext> }[] = [
+			{ name: 'data-contrast=more', ctx: { contrast: 'more' } },
+			{ name: 'prefers-contrast:more', ctx: { prefersContrastMore: true } }
+		];
+
+		for (const mode of modes) {
+			for (const theme of ALL_THEMES) {
+				for (const accent of ACCENTS) {
+					const vars = resolveVarsFor(blocks, { theme, accent, ...mode.ctx });
+					const tag = `${mode.name}/${theme}/${accent}`;
+
+					const onAccent = parseColor(vars['--text-on-accent'], vars);
+					const fill = parseColor(vars['--accent-fill'], vars);
+					const fillHover = parseColor(vars['--accent-fill-hover'], vars);
+					const accentHover = parseColor(vars['--accent-hover'], vars);
+
+					checkPair(`${tag} --text-on-accent on --accent-fill`, onAccent, fill);
+					checkPair(`${tag} --text-on-accent on --accent-fill-hover`, onAccent, fillHover);
+					checkPair(`${tag} --text-on-accent on --accent-hover`, onAccent, accentHover);
+
+					// Verify hover deepens fill rather than leaving it identical
+					if (fill.r === fillHover.r && fill.g === fillHover.g && fill.b === fillHover.b) {
+						failures.push(`${tag} --accent-fill-hover equals --accent-fill`);
+					}
+
+					// Own-bubble and own-embed overlays under high contrast
+					const ownStops = extractGradientStops(vars['--bubble-own-bg'], vars);
+					const ownFg = parseColor(vars['--text-on-bubble-own'], vars);
+					const ownMuted = parseColor(vars['--text-on-bubble-own-muted'], vars);
+					const embedBg = parseColor(vars['--own-embed-bg'], vars);
+					const embedHover = parseColor(vars['--own-embed-bg-hover'], vars);
+					for (const [idx, stop] of ownStops.entries()) {
+						checkPair(`${tag} --text-on-bubble-own on stop[${idx}]`, ownFg, stop);
+						checkPair(`${tag} --text-on-bubble-own-muted on stop[${idx}]`, ownMuted, stop);
+						const cardBg = compositeOver(embedBg, stop);
+						const cardHoverBg = compositeOver(embedHover, stop);
+						checkPair(`${tag} own-embed fg on stop[${idx}]`, ownFg, cardBg);
+						checkPair(`${tag} own-embed:hover fg on stop[${idx}]`, ownFg, cardHoverBg);
+						checkPair(`${tag} own-embed icon on stop[${idx}]`, ownFg, cardBg, 3.0);
+						checkPair(`${tag} own-embed:hover icon on stop[${idx}]`, ownFg, cardHoverBg, 3.0);
+					}
+				}
+			}
+		}
+
+		assert.deepEqual(failures, [], `High-contrast failures:\n${failures.join('\n')}`);
+	});
+
+	it('verifies unattributed :root defaults meet >= 4.5:1 contrast at rest and on hover', () => {
+		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+		const blocks = parseCssBlocks(css);
+		const vars = resolveVarsFor(blocks, {});
+
+		const onAccent = parseColor(vars['--text-on-accent'], vars);
+		const fill = parseColor(vars['--accent-fill'], vars);
+		const fillHover = parseColor(vars['--accent-fill-hover'], vars);
+		const accentHover = parseColor(vars['--accent-hover'], vars);
+
+		assert.ok(
+			contrastRatio(onAccent, fill) >= 4.5,
+			`:root --accent-fill contrast ${contrastRatio(onAccent, fill).toFixed(2)}:1 < 4.5:1`
+		);
+		assert.ok(
+			contrastRatio(onAccent, fillHover) >= 4.5,
+			`:root --accent-fill-hover contrast ${contrastRatio(onAccent, fillHover).toFixed(2)}:1 < 4.5:1`
+		);
+		assert.ok(
+			contrastRatio(onAccent, accentHover) >= 4.5,
+			`:root --accent-hover contrast ${contrastRatio(onAccent, accentHover).toFixed(2)}:1 < 4.5:1`
+		);
+
+		const ownStops = extractGradientStops(vars['--bubble-own-bg'], vars);
+		const ownFg = parseColor(vars['--text-on-bubble-own'], vars);
+		const ownMuted = parseColor(vars['--text-on-bubble-own-muted'], vars);
+		const embedBg = parseColor(vars['--own-embed-bg'], vars);
+		const embedHover = parseColor(vars['--own-embed-bg-hover'], vars);
+		for (const stop of ownStops) {
+			assert.ok(contrastRatio(ownFg, stop) >= 4.5);
+			assert.ok(contrastRatio(ownMuted, stop) >= 4.5);
+			assert.ok(contrastRatio(ownFg, compositeOver(embedBg, stop)) >= 4.5);
+			assert.ok(contrastRatio(ownFg, compositeOver(embedHover, stop)) >= 4.5);
+		}
+	});
+
+	it('sets both data-theme="dim" and data-accent="catbird" when static/theme-init.js hits its catch fallback', () => {
+		const scriptSource = fs.readFileSync(THEME_INIT_PATH, 'utf8');
+		const attrs: Record<string, string> = {};
+		const sandbox = {
+			localStorage: {
+				getItem() {
+					throw new Error('SecurityError: storage unavailable');
+				}
+			},
+			window: {},
+			document: {
+				documentElement: {
+					setAttribute(name: string, value: string) {
+						attrs[name] = value;
+					}
+				},
+				querySelector() {
+					return null;
+				}
+			}
+		};
+		vm.runInNewContext(scriptSource, sandbox);
+		assert.equal(attrs['data-theme'], 'dim');
+		assert.equal(attrs['data-accent'], 'catbird');
+	});
+
+	it('uses --own-embed-bg and --own-embed-bg-hover in BlueskyEmbed.svelte and VoicePlayer.svelte with AA text and icon contrast', () => {
+		const bskySource = fs.readFileSync(BLUESKY_EMBED_PATH, 'utf8');
+		const voiceSource = fs.readFileSync(VOICE_PLAYER_PATH, 'utf8');
+
+		const bskyOwn = extractStyleRuleBody(bskySource, '.bsky-embed.own');
+		const bskyOwnHover = extractStyleRuleBody(bskySource, '.bsky-embed.own:hover');
+		const bskyLinkOwn = extractStyleRuleBody(bskySource, '.bsky-embed-link.own');
+		const bskyLinkOwnHover = extractStyleRuleBody(bskySource, '.bsky-embed-link.own:hover');
+		const voicePlayOwn = extractStyleRuleBody(voiceSource, '.own .play-btn');
+		const voicePlayOwnHover = extractStyleRuleBody(
+			voiceSource,
+			'.own .play-btn:hover:not(:disabled)'
+		);
+
+		assert.match(bskyOwn, /background:\s*var\(--own-embed-bg\)/);
+		assert.match(bskyOwnHover, /background:\s*var\(--own-embed-bg-hover\)/);
+		assert.match(bskyLinkOwn, /background:\s*var\(--own-embed-bg\)/);
+		assert.match(bskyLinkOwnHover, /background:\s*var\(--own-embed-bg-hover\)/);
+		assert.match(voicePlayOwn, /background:\s*var\(--own-embed-bg\)/);
+		assert.match(voicePlayOwnHover, /background:\s*var\(--own-embed-bg-hover\)/);
+
+		for (const [label, body] of [
+			['.bsky-embed.own', bskyOwn],
+			['.bsky-embed.own:hover', bskyOwnHover],
+			['.bsky-embed-link.own', bskyLinkOwn],
+			['.bsky-embed-link.own:hover', bskyLinkOwnHover],
+			['.own .play-btn', voicePlayOwn],
+			['.own .play-btn:hover:not(:disabled)', voicePlayOwnHover]
+		]) {
+			assert.doesNotMatch(
+				body,
+				/background:\s*rgba\(\s*255\s*,\s*255\s*,\s*255/,
+				`${label} must not use a white translucent overlay background`
+			);
+		}
+
+		// Verify >= 4.5:1 text contrast (BlueskyEmbed) and >= 3.0:1 icon contrast (VoicePlayer) across all 7 accents
+		const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+		const blocks = parseCssBlocks(css);
+		for (const accent of ACCENTS) {
+			const vars = resolveVarsFor(blocks, { theme: 'dim', accent });
+			const ownStops = extractGradientStops(vars['--bubble-own-bg'], vars);
+			const ownFg = parseColor(vars['--text-on-bubble-own'], vars);
+			const ownMuted = parseColor(vars['--text-on-bubble-own-muted'], vars);
+			const embedBg = parseColor(vars['--own-embed-bg'], vars);
+			const embedHover = parseColor(vars['--own-embed-bg-hover'], vars);
+			for (const stop of ownStops) {
+				const restBg = compositeOver(embedBg, stop);
+				const hoverBg = compositeOver(embedHover, stop);
+				assert.ok(contrastRatio(ownFg, restBg) >= 4.5, `${accent} own embed rest fg < 4.5:1`);
+				assert.ok(contrastRatio(ownMuted, restBg) >= 4.5, `${accent} own embed rest muted < 4.5:1`);
+				assert.ok(contrastRatio(ownFg, hoverBg) >= 4.5, `${accent} own embed hover fg < 4.5:1`);
+				assert.ok(
+					contrastRatio(ownMuted, hoverBg) >= 4.5,
+					`${accent} own embed hover muted < 4.5:1`
+				);
+				assert.ok(contrastRatio(ownFg, restBg) >= 3.0, `${accent} play icon rest < 3.0:1`);
+				assert.ok(contrastRatio(ownFg, hoverBg) >= 3.0, `${accent} play icon hover < 3.0:1`);
+			}
+		}
 	});
 
 	it('uses theme-aware AA colors and Forced Colors fallback in static/boot.css', () => {

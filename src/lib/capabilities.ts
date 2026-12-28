@@ -17,6 +17,8 @@ export interface RuntimeCapabilities {
 	inviteLinks: boolean;
 	/** Legacy browser `wasm_bootstrap_group_metadata` export availability. */
 	metadataBootstrap: boolean;
+	/** Send an image attachment with an attached reply reference. */
+	imageReplies: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -33,6 +35,12 @@ export interface RuntimeCapabilityContext {
 	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
 	 */
 	hasMetadataBootstrapExport?: boolean;
+	/**
+	 * Explicit indicator for whether the active browser WASM client supports
+	 * image replies (`WasmMlsClient.prototype.sendMediaAttachmentMessage.length >= 11`).
+	 * Defaults to `false`.
+	 */
+	hasImageRepliesSupport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
@@ -63,7 +71,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			// Tauri desktop bootstraps group metadata natively in Rust.
-			metadataBootstrap: false
+			metadataBootstrap: false,
+			imageReplies: true
 		};
 	}
 
@@ -72,12 +81,14 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		: true;
 
 	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
+	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
 
 	return {
 		roleManagement: false,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
-		metadataBootstrap
+		metadataBootstrap,
+		imageReplies
 	};
 }
