@@ -1278,8 +1278,10 @@ struct AccountSyncState {
     generation: u64,
 }
 
+type AccountSyncSlot = Arc<(Mutex<AccountSyncState>, Condvar)>;
+
 struct SyncFlightGuard {
-    slot: Arc<(Mutex<AccountSyncState>, Condvar)>,
+    slot: AccountSyncSlot,
     completed: bool,
 }
 
@@ -1362,7 +1364,7 @@ pub struct TauriMlsManager {
     observer: Arc<TauriChangeObserver>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
-    sync_states: Mutex<HashMap<String, Arc<(Mutex<AccountSyncState>, Condvar)>>>,
+    sync_states: Mutex<HashMap<String, AccountSyncSlot>>,
     sync_cooldown: Duration,
     summary_cache_epoch: Arc<AtomicU64>,
     summary_cache: Mutex<SummaryCacheMap>,
@@ -1877,10 +1879,7 @@ impl TauriMlsManager {
         client.is_device_pending_approval().unwrap_or(false)
     }
 
-    fn sync_slot_for_did(
-        &self,
-        did: &str,
-    ) -> Result<Arc<(Mutex<AccountSyncState>, Condvar)>, String> {
+    fn sync_slot_for_did(&self, did: &str) -> Result<AccountSyncSlot, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
         let mut states = self
@@ -4480,6 +4479,10 @@ pub(crate) fn split_attachment_locator(locator: &str) -> Option<(&str, &str, &st
 #[cfg(test)]
 mod attachment_locator_tests {
     use super::split_attachment_locator;
+    use catbird_mls::{PlatformChangeEvent, PlatformChangeObserver};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     const SPACE: &str =
         "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
