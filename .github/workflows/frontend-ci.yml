@@ -146,13 +146,15 @@ jobs:
           cargo install --locked --version 0.14.0 wasm-pack
           ./build.sh
 
-      - name: Verify qualified desktop and WASM inputs
+      - name: Smoke-check Linux WASM build against pinned inputs
         working-directory: catmos
-        # Cross-host Linux CI WASM builds differ in embedded rustc/C metadata
-        # hashes from the macOS release host, so verify sibling pins, provenance
-        # fixture alignment, Cargo/npm lockfile SHA-256s, fallback .d.ts hash,
-        # and non-empty WASM artifact emission here.
-        run: python3 scripts/verify-qualified-inputs.py --no-wasm-hashes
+        # Non-release Linux CI smoke check (not full artifact qualification):
+        # strictly verifies all 6 pinned sibling revisions, provenance fixture
+        # alignment, Cargo metadata, lockfile SHA-256s, and all host-independent
+        # WASM package files (.d.ts, .js, .wasm.d.ts, package.json) against
+        # their recorded digests, while validating the cross-host compiled
+        # .wasm binary header without requiring macOS byte-for-byte equality.
+        run: python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke
 
       - name: Install npm dependencies
         working-directory: catmos
