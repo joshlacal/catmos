@@ -163,9 +163,7 @@ export async function getFollowsPage(
 		throw new Error(`Could not load the people you follow (Bluesky answered ${response.status}).`);
 	}
 	const body = (await response.json()) as { follows?: RawFollow[]; cursor?: unknown };
-	const follows = (body.follows ?? [])
-		.map(mapFollow)
-		.filter((p): p is FollowProfile => p !== null);
+	const follows = (body.follows ?? []).map(mapFollow).filter((p): p is FollowProfile => p !== null);
 	const next = typeof body.cursor === 'string' && body.cursor ? body.cursor : undefined;
 	return next ? { follows, cursor: next } : { follows };
 }

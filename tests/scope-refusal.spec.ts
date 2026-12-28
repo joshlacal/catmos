@@ -57,7 +57,11 @@ describe('scope refusal classification', () => {
 	});
 
 	it('turns an error state carrying the refusal into blocked_scopes before it is published', () => {
-		const result = scopeRefusalAsSignInAgain({ did: DID, state: 'error', message: DESKTOP_REFUSAL });
+		const result = scopeRefusalAsSignInAgain({
+			did: DID,
+			state: 'error',
+			message: DESKTOP_REFUSAL
+		});
 		assert.equal(result.state, 'blocked_scopes');
 		assert.equal(result.message, SCOPE_REFUSAL_MESSAGE);
 		const other = { did: DID, state: 'error' as const, message: 'offline' };

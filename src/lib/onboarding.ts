@@ -14,7 +14,10 @@ function defaultStorage(): Storage | null {
 	}
 }
 
-export function isWelcomeDone(did: string, storage: Pick<Storage, 'getItem'> | null = defaultStorage()): boolean {
+export function isWelcomeDone(
+	did: string,
+	storage: Pick<Storage, 'getItem'> | null = defaultStorage()
+): boolean {
 	const k = key(did);
 	if (!k || !storage) return false;
 	try {

@@ -100,11 +100,7 @@
 			</span>
 			<p class="toast-message">{toast.message}</p>
 			{#if toast.actionLabel && toast.onAction}
-				<button
-					type="button"
-					class="toast-action"
-					onclick={() => handleAction(toast)}
-				>
+				<button type="button" class="toast-action" onclick={() => handleAction(toast)}>
 					{toast.actionLabel}
 				</button>
 			{/if}

@@ -19,20 +19,146 @@ interface QrVersionSpec {
 }
 
 const VERSION_SPECS: readonly QrVersionSpec[] = [
-	{ version: 1, totalCodewords: 26, eccPerBlock: 10, group1Blocks: 1, group1Data: 16, group2Blocks: 0, group2Data: 0, alignmentCenters: [] },
-	{ version: 2, totalCodewords: 44, eccPerBlock: 16, group1Blocks: 1, group1Data: 28, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 18] },
-	{ version: 3, totalCodewords: 70, eccPerBlock: 26, group1Blocks: 1, group1Data: 44, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 22] },
-	{ version: 4, totalCodewords: 100, eccPerBlock: 18, group1Blocks: 2, group1Data: 32, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 26] },
-	{ version: 5, totalCodewords: 134, eccPerBlock: 24, group1Blocks: 2, group1Data: 43, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 30] },
-	{ version: 6, totalCodewords: 172, eccPerBlock: 16, group1Blocks: 4, group1Data: 27, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 34] },
-	{ version: 7, totalCodewords: 196, eccPerBlock: 18, group1Blocks: 4, group1Data: 31, group2Blocks: 0, group2Data: 0, alignmentCenters: [6, 22, 38] },
-	{ version: 8, totalCodewords: 242, eccPerBlock: 22, group1Blocks: 2, group1Data: 38, group2Blocks: 2, group2Data: 39, alignmentCenters: [6, 24, 42] },
-	{ version: 9, totalCodewords: 292, eccPerBlock: 22, group1Blocks: 3, group1Data: 36, group2Blocks: 2, group2Data: 37, alignmentCenters: [6, 26, 46] },
-	{ version: 10, totalCodewords: 346, eccPerBlock: 26, group1Blocks: 4, group1Data: 43, group2Blocks: 1, group2Data: 44, alignmentCenters: [6, 28, 50] },
-	{ version: 11, totalCodewords: 404, eccPerBlock: 30, group1Blocks: 1, group1Data: 50, group2Blocks: 4, group2Data: 51, alignmentCenters: [6, 30, 54] },
-	{ version: 12, totalCodewords: 466, eccPerBlock: 22, group1Blocks: 6, group1Data: 36, group2Blocks: 2, group2Data: 37, alignmentCenters: [6, 32, 58] },
-	{ version: 13, totalCodewords: 532, eccPerBlock: 22, group1Blocks: 8, group1Data: 37, group2Blocks: 1, group2Data: 38, alignmentCenters: [6, 34, 62] },
-	{ version: 14, totalCodewords: 581, eccPerBlock: 24, group1Blocks: 4, group1Data: 40, group2Blocks: 5, group2Data: 41, alignmentCenters: [6, 26, 46, 66] }
+	{
+		version: 1,
+		totalCodewords: 26,
+		eccPerBlock: 10,
+		group1Blocks: 1,
+		group1Data: 16,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: []
+	},
+	{
+		version: 2,
+		totalCodewords: 44,
+		eccPerBlock: 16,
+		group1Blocks: 1,
+		group1Data: 28,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 18]
+	},
+	{
+		version: 3,
+		totalCodewords: 70,
+		eccPerBlock: 26,
+		group1Blocks: 1,
+		group1Data: 44,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 22]
+	},
+	{
+		version: 4,
+		totalCodewords: 100,
+		eccPerBlock: 18,
+		group1Blocks: 2,
+		group1Data: 32,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 26]
+	},
+	{
+		version: 5,
+		totalCodewords: 134,
+		eccPerBlock: 24,
+		group1Blocks: 2,
+		group1Data: 43,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 30]
+	},
+	{
+		version: 6,
+		totalCodewords: 172,
+		eccPerBlock: 16,
+		group1Blocks: 4,
+		group1Data: 27,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 34]
+	},
+	{
+		version: 7,
+		totalCodewords: 196,
+		eccPerBlock: 18,
+		group1Blocks: 4,
+		group1Data: 31,
+		group2Blocks: 0,
+		group2Data: 0,
+		alignmentCenters: [6, 22, 38]
+	},
+	{
+		version: 8,
+		totalCodewords: 242,
+		eccPerBlock: 22,
+		group1Blocks: 2,
+		group1Data: 38,
+		group2Blocks: 2,
+		group2Data: 39,
+		alignmentCenters: [6, 24, 42]
+	},
+	{
+		version: 9,
+		totalCodewords: 292,
+		eccPerBlock: 22,
+		group1Blocks: 3,
+		group1Data: 36,
+		group2Blocks: 2,
+		group2Data: 37,
+		alignmentCenters: [6, 26, 46]
+	},
+	{
+		version: 10,
+		totalCodewords: 346,
+		eccPerBlock: 26,
+		group1Blocks: 4,
+		group1Data: 43,
+		group2Blocks: 1,
+		group2Data: 44,
+		alignmentCenters: [6, 28, 50]
+	},
+	{
+		version: 11,
+		totalCodewords: 404,
+		eccPerBlock: 30,
+		group1Blocks: 1,
+		group1Data: 50,
+		group2Blocks: 4,
+		group2Data: 51,
+		alignmentCenters: [6, 30, 54]
+	},
+	{
+		version: 12,
+		totalCodewords: 466,
+		eccPerBlock: 22,
+		group1Blocks: 6,
+		group1Data: 36,
+		group2Blocks: 2,
+		group2Data: 37,
+		alignmentCenters: [6, 32, 58]
+	},
+	{
+		version: 13,
+		totalCodewords: 532,
+		eccPerBlock: 22,
+		group1Blocks: 8,
+		group1Data: 37,
+		group2Blocks: 1,
+		group2Data: 38,
+		alignmentCenters: [6, 34, 62]
+	},
+	{
+		version: 14,
+		totalCodewords: 581,
+		eccPerBlock: 24,
+		group1Blocks: 4,
+		group1Data: 40,
+		group2Blocks: 5,
+		group2Data: 41,
+		alignmentCenters: [6, 26, 46, 66]
+	}
 ];
 
 // GF(256) with primitive polynomial 0x11d
@@ -412,7 +538,10 @@ export function generateQrMatrix(text: string): QrMatrix {
 	};
 }
 
-export function qrMatrixToSvgPath(matrix: QrMatrix, quietZone = 4): {
+export function qrMatrixToSvgPath(
+	matrix: QrMatrix,
+	quietZone = 4
+): {
 	viewBoxSize: number;
 	pathData: string;
 } {

@@ -1,12 +1,7 @@
 import { get, writable } from 'svelte/store';
 import { recoveryNotice, type RecoveryCategory } from '#lib/recovery.ts';
 
-export type ConnectionState =
-	| 'connected'
-	| 'connecting'
-	| 'reconnecting'
-	| 'offline'
-	| 'error';
+export type ConnectionState = 'connected' | 'connecting' | 'reconnecting' | 'offline' | 'error';
 
 export interface ConnectionStore {
 	state: ConnectionState;
@@ -138,7 +133,10 @@ function createConnectionStore() {
 					: s
 			);
 		},
-		setReconnecting(retryCount = 1, lastError: string | null = 'Reconnecting to message stream...') {
+		setReconnecting(
+			retryCount = 1,
+			lastError: string | null = 'Reconnecting to message stream...'
+		) {
 			clearTimer();
 			set({ state: 'reconnecting', retryCount, lastError, category: 'retry' });
 		},
@@ -150,11 +148,21 @@ function createConnectionStore() {
 			const notice = recoveryNotice(reason ?? 'Connection lost');
 			if (notice.category !== 'retry') {
 				clearTimer();
-				set({ state: 'error', retryCount: 0, lastError: notice.message, category: notice.category });
+				set({
+					state: 'error',
+					retryCount: 0,
+					lastError: notice.message,
+					category: notice.category
+				});
 				return;
 			}
 			if (!isOnline) {
-				set({ state: 'offline', retryCount: 0, lastError: notice.message, category: notice.category });
+				set({
+					state: 'offline',
+					retryCount: 0,
+					lastError: notice.message,
+					category: notice.category
+				});
 				return;
 			}
 			const existing = get(store);

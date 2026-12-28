@@ -14,6 +14,12 @@
 	import { tick } from 'svelte';
 	import { describeInviteLinkError } from '#lib/chat-errors.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import {
+		computeInviteLinkExpiresAt,
+		isInviteLinkExpired,
+		syncExpiryPresetFromLink,
+		type ExpiryPreset
+	} from '#lib/invite-links.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { inviteLinksUi } from '#lib/stores/invite-links.ts';
@@ -27,8 +33,8 @@
 	import Icon from './Icon.svelte';
 	import InviteQrDialog from './InviteQrDialog.svelte';
 
-	type ExpiryPreset = 'never' | '24h' | '7d' | '30d';
 	type MaxUsesPreset = 'unlimited' | '5' | '10' | '25' | 'custom';
+	type PendingLinkAction = 'reset' | 'replace-coadmin' | 'toggle-approval' | null;
 
 	let {
 		conversation,
@@ -55,7 +61,7 @@
 	let expiryPreset = $state<ExpiryPreset>('never');
 	let maxUsesPreset = $state<MaxUsesPreset>('unlimited');
 	let customMaxUses = $state('15');
-	let confirmingReset = $state(false);
+	let pendingLinkAction = $state<PendingLinkAction>(null);
 
 	// QR dialog state
 	let qrLink = $state<InviteLinkInfo | null>(null);
@@ -96,18 +102,7 @@
 			customMaxUses = '15';
 			return;
 		}
-		if (!link.expiresAt) {
-			expiryPreset = 'never';
-		} else {
-			const remainingHours = (Date.parse(link.expiresAt) - Date.now()) / 3_600_000;
-			if (remainingHours <= 36) {
-				expiryPreset = '24h';
-			} else if (remainingHours <= 24 * 10) {
-				expiryPreset = '7d';
-			} else {
-				expiryPreset = '30d';
-			}
-		}
+		expiryPreset = syncExpiryPresetFromLink(link.expiresAt);
 
 		if (link.maxUses == null) {
 			maxUsesPreset = 'unlimited';
@@ -117,14 +112,6 @@
 			maxUsesPreset = 'custom';
 			customMaxUses = String(link.maxUses);
 		}
-	}
-
-	function computeExpiresAt(preset: ExpiryPreset): string | undefined {
-		const now = Date.now();
-		if (preset === '24h') return new Date(now + 24 * 3_600_000).toISOString();
-		if (preset === '7d') return new Date(now + 7 * 24 * 3_600_000).toISOString();
-		if (preset === '30d') return new Date(now + 30 * 24 * 3_600_000).toISOString();
-		return undefined;
 	}
 
 	function computeMaxUses(preset: MaxUsesPreset, customValue: string): number | undefined {
@@ -166,7 +153,7 @@
 	}
 
 	function scopedTargetSummary(allowedDids: string[] | null | undefined): string {
-		if (!allowedDids || allowedDids.length === 0) return 'Restricted link';
+		if (!allowedDids || allowedDids.length === 0) return 'Private invite link';
 		const names = allowedDids.slice(0, 2).map((did) => resolveProfileName($profiles.cache, did));
 		const rest = allowedDids.length - names.length;
 		if (rest > 0) {
@@ -249,7 +236,7 @@
 		const admin = isAdmin;
 		// React to live updates pushed via `InviteLinksUpdated` / `JoinRequestsUpdated`
 		void convoRevision;
-		confirmingReset = false;
+		pendingLinkAction = null;
 		actionError = null;
 		if (admin && convoId) {
 			void loadData(convoId);
@@ -274,7 +261,7 @@
 		if (busyAction) return;
 		const convoId = conversation.id;
 		actionError = null;
-		confirmingReset = false;
+		pendingLinkAction = null;
 		busyAction = 'toggle-link';
 		try {
 			if (generalLink) {
@@ -283,7 +270,7 @@
 				showToast({ message: 'Invite link turned off.', tone: 'info' });
 			} else {
 				await api.createInviteLink({
-				conversationId: convoId,
+					conversationId: convoId,
 					mode: 'open',
 					previewTitle: conversation.displayName.trim() || 'Encrypted Group',
 					previewDescription: conversation.description?.trim() || undefined,
@@ -300,13 +287,22 @@
 		}
 	}
 
+	function handleApprovalSwitchChange(event: Event) {
+		const target = event.currentTarget as HTMLInputElement;
+		const currentChecked = generalLink?.mode === 'approvalRequired';
+		// Keep the switch visually synced to the active link until the admin confirms
+		target.checked = currentChecked;
+		if (busyAction || !generalLink) return;
+		actionError = null;
+		pendingLinkAction = 'toggle-approval';
+	}
+
 	async function handleToggleApprovalRequired() {
 		if (busyAction || !generalLink) return;
 		const convoId = conversation.id;
 		const nextMode: InviteLinkMode =
 			generalLink.mode === 'approvalRequired' ? 'open' : 'approvalRequired';
 		actionError = null;
-		confirmingReset = false;
 		busyAction = 'toggle-approval';
 		try {
 			const replacement = await api.createInviteLink({
@@ -319,6 +315,7 @@
 				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
+			pendingLinkAction = null;
 			inviteLinksUi.reconcileSoloBanner(convoId, replacement);
 			showToast({
 				message:
@@ -341,14 +338,23 @@
 		if (busyAction || !generalLink) return;
 		const convoId = conversation.id;
 		actionError = null;
-		confirmingReset = false;
+		let nextExpiresAt: string | undefined;
+		try {
+			nextExpiresAt = computeInviteLinkExpiresAt(expiryPreset, generalLink.expiresAt);
+		} catch (err) {
+			actionError =
+				err instanceof Error ? err.message : 'Choose a new expiry duration before updating.';
+			announce(actionError, 'assertive');
+			return;
+		}
+		pendingLinkAction = null;
 		busyAction = 'apply-options';
 		try {
 			const replacement = await api.createInviteLink({
 				conversationId: convoId,
 				mode: generalLink.mode,
 				maxUses: computeMaxUses(maxUsesPreset, customMaxUses),
-				expiresAt: computeExpiresAt(expiryPreset),
+				expiresAt: nextExpiresAt,
 				previewTitle: conversation.displayName.trim() || 'Encrypted Group',
 				previewDescription: conversation.description?.trim() || undefined,
 				inviterHandle: buildInviterHandleHint(),
@@ -384,7 +390,7 @@
 				inviterHandle: buildInviterHandleHint(),
 				replaceInviteLinkId: generalLink.inviteLinkId
 			});
-			confirmingReset = false;
+			pendingLinkAction = null;
 			inviteLinksUi.reconcileSoloBanner(convoId, replaced);
 			showToast({
 				message: 'Invite link reset. The previous link no longer works.',
@@ -406,7 +412,7 @@
 		busyAction = `revoke:${link.inviteLinkId}`;
 		try {
 			await api.revokeInviteLink(convoId, link.inviteLinkId);
-			showToast({ message: 'Scoped invite link revoked.', tone: 'info' });
+			showToast({ message: 'Private invite link revoked.', tone: 'info' });
 			await loadData(convoId);
 		} catch (err) {
 			actionError = describeInviteLinkError(err).message;
@@ -492,7 +498,8 @@
 				<h3 class="section-heading">Invite link</h3>
 			{/if}
 			{#if loading}
-				<progress class="catmos-progress section-spinner" aria-label="Loading invite links"></progress>
+				<progress class="catmos-progress section-spinner" aria-label="Loading invite links"
+				></progress>
 			{/if}
 		</div>
 
@@ -604,15 +611,53 @@
 							Created on another admin's device. Only that device holds the private invite secret
 							needed to copy or display this link.
 						</p>
-						<button
-							type="button"
-							class="catmos-btn-secondary btn-compact"
-							disabled={Boolean(busyAction)}
-							onclick={handleConfirmResetLink}
-						>
-							<Icon name="refresh" size={14} />
-							<span>Replace with your link</span>
-						</button>
+						{#if pendingLinkAction === 'replace-coadmin'}
+							<div
+								class="reset-confirm-box"
+								role="region"
+								aria-label="Confirm replacing co-admin invite link"
+							>
+								<p class="reset-confirm-copy">
+									The current link created on another admin's device will stop working immediately
+									and a new link will be generated on this device.
+								</p>
+								<div class="reset-confirm-actions">
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										disabled={Boolean(busyAction)}
+										onclick={() => {
+											pendingLinkAction = null;
+										}}
+									>
+										Cancel
+									</button>
+									<button
+										type="button"
+										class="catmos-btn-danger btn-compact"
+										data-testid="confirm-replace-coadmin-invite-link-btn"
+										disabled={Boolean(busyAction)}
+										onclick={handleConfirmResetLink}
+									>
+										{busyAction === 'reset-link' ? 'Replacing...' : 'Replace link'}
+									</button>
+								</div>
+							</div>
+						{:else}
+							<button
+								type="button"
+								class="catmos-btn-secondary btn-compact"
+								data-testid="replace-coadmin-invite-link-btn"
+								disabled={Boolean(busyAction)}
+								onclick={() => {
+									actionError = null;
+									pendingLinkAction = 'replace-coadmin';
+								}}
+							>
+								<Icon name="refresh" size={14} />
+								<span>Replace with your link</span>
+							</button>
+						{/if}
 					</div>
 				{/if}
 
@@ -633,9 +678,43 @@
 							use:applySwitchAttr
 							checked={generalLink.mode === 'approvalRequired'}
 							disabled={Boolean(busyAction)}
-							onchange={handleToggleApprovalRequired}
+							onchange={handleApprovalSwitchChange}
 						/>
 					</label>
+					{#if pendingLinkAction === 'toggle-approval'}
+						<div class="reset-confirm-box" role="region" aria-label="Confirm approval mode change">
+							<p class="reset-confirm-copy">
+								{generalLink.mode === 'approvalRequired'
+									? 'Turning off admin approval will stop the current link from working immediately and generate a new open invite link.'
+									: 'Requiring admin approval will stop the current link from working immediately and generate a new approval-required link.'}
+							</p>
+							<div class="reset-confirm-actions">
+								<button
+									type="button"
+									class="catmos-btn-secondary btn-compact"
+									disabled={Boolean(busyAction)}
+									onclick={() => {
+										pendingLinkAction = null;
+									}}
+								>
+									Cancel
+								</button>
+								<button
+									type="button"
+									class="catmos-btn-danger btn-compact"
+									data-testid="confirm-toggle-approval-btn"
+									disabled={Boolean(busyAction)}
+									onclick={handleToggleApprovalRequired}
+								>
+									{busyAction === 'toggle-approval'
+										? 'Updating...'
+										: generalLink.mode === 'approvalRequired'
+											? 'Turn off approval'
+											: 'Require approval'}
+								</button>
+							</div>
+						</div>
+					{/if}
 				</div>
 
 				<!-- Expandable Link Options -->
@@ -653,11 +732,21 @@
 								bind:value={expiryPreset}
 								disabled={Boolean(busyAction)}
 							>
+								{#if generalLink.expiresAt}
+									<option value="keep">
+										Keep current ({formatExpiryLabel(generalLink.expiresAt)})
+									</option>
+								{/if}
 								<option value="never">Never</option>
 								<option value="24h">24 hours</option>
 								<option value="7d">7 days</option>
 								<option value="30d">30 days</option>
 							</select>
+							{#if expiryPreset === 'keep' && isInviteLinkExpired(generalLink.expiresAt)}
+								<p class="option-warning" role="alert">
+									The current expiry has passed. Choose a new duration before updating.
+								</p>
+							{/if}
 						</div>
 
 						<div class="option-field">
@@ -678,7 +767,9 @@
 
 						{#if maxUsesPreset === 'custom'}
 							<div class="option-field">
-								<label class="option-label" for="invite-custom-max-uses">Custom limit (1-100)</label>
+								<label class="option-label" for="invite-custom-max-uses">
+									Custom limit (1-100)
+								</label>
 								<input
 									id="invite-custom-max-uses"
 									class="option-input"
@@ -703,7 +794,7 @@
 
 				<!-- Reset Link destructive action -->
 				<div class="reset-row">
-					{#if confirmingReset}
+					{#if pendingLinkAction === 'reset'}
 						<div class="reset-confirm-box" role="region" aria-label="Confirm link reset">
 							<p class="reset-confirm-copy">
 								The current link will stop working immediately and a new link will be generated.
@@ -714,7 +805,7 @@
 									class="catmos-btn-secondary btn-compact"
 									disabled={Boolean(busyAction)}
 									onclick={() => {
-										confirmingReset = false;
+										pendingLinkAction = null;
 									}}
 								>
 									Cancel
@@ -737,7 +828,8 @@
 							data-testid="reset-invite-link-btn"
 							disabled={Boolean(busyAction)}
 							onclick={() => {
-								confirmingReset = true;
+								actionError = null;
+								pendingLinkAction = 'reset';
 							}}
 						>
 							<Icon name="refresh" size={14} />
@@ -748,10 +840,10 @@
 			</div>
 		{/if}
 
-		<!-- Scoped invites list (`allowedDids`) -->
+		<!-- Private invite links list (`allowedDids`) -->
 		{#if scopedLinks.length > 0}
 			<div class="scoped-block" data-testid="scoped-invites-list">
-				<h4 class="subsection-heading">Scoped invites ({scopedLinks.length})</h4>
+				<h4 class="subsection-heading">Private invite links ({scopedLinks.length})</h4>
 				<ul class="scoped-list" role="list">
 					{#each scopedLinks as scoped (scoped.inviteLinkId)}
 						<li class="scoped-row">
@@ -766,7 +858,7 @@
 									<button
 										type="button"
 										class="icon-action-btn"
-										aria-label="Copy scoped invite link"
+										aria-label="Copy private invite link"
 										title="Copy link"
 										onclick={() => handleCopyUrl(scoped.inviteUrl)}
 									>
@@ -775,10 +867,9 @@
 									<button
 										type="button"
 										class="icon-action-btn"
-										aria-label="Show QR code for scoped invite link"
+										aria-label="Show QR code for private invite link"
 										title="Show QR code"
-										onclick={() =>
-											openQrForLink(scoped, scopedTargetSummary(scoped.allowedDids))}
+										onclick={() => openQrForLink(scoped, scopedTargetSummary(scoped.allowedDids))}
 									>
 										<Icon name="qr-code" size={14} />
 									</button>
@@ -1090,6 +1181,9 @@
 	}
 
 	.approval-row {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
 		border-block-start: 1px solid var(--border);
 		padding-block-start: var(--space-2);
 	}
@@ -1147,6 +1241,12 @@
 		background: var(--bg-input);
 		color: var(--text-primary);
 		font-size: var(--text-xs);
+	}
+
+	.option-warning {
+		font-size: var(--text-xs);
+		color: var(--danger-text);
+		line-height: 1.35;
 	}
 
 	.reset-row {

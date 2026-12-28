@@ -9,12 +9,7 @@ export function supportsClosedBy(): boolean {
 }
 
 function isOutsideRect(clientX: number, clientY: number, rect: DOMRect): boolean {
-	return (
-		clientX < rect.left ||
-		clientX > rect.right ||
-		clientY < rect.top ||
-		clientY > rect.bottom
-	);
+	return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
 }
 
 /**

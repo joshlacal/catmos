@@ -3,15 +3,15 @@ import assert from 'node:assert/strict';
 import {
 	isDocumentFallback,
 	isUsableAsset,
-	pathExtension,
+	pathExtension
 } from '../src/service-worker/cache-policy.ts';
 
 function response(ok: boolean, contentType: string | null) {
 	return {
 		ok,
 		headers: {
-			get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null),
-		},
+			get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null)
+		}
 	};
 }
 
@@ -19,7 +19,7 @@ test('pathExtension reads the last segment only', () => {
 	assert.equal(pathExtension('/_app/immutable/nodes/2.DCsr4JPd.js'), 'js');
 	assert.equal(
 		pathExtension('/_app/immutable/workers/assets/catbird_mls_web_bg-DeaVwIkn.wasm'),
-		'wasm',
+		'wasm'
 	);
 	assert.equal(pathExtension('/boot.css'), 'css');
 	assert.equal(pathExtension('/settings/backup'), '');
@@ -34,7 +34,7 @@ for (const path of [
 	'/_app/immutable/nodes/2.DCsr4JPd.js',
 	'/_app/immutable/nodes/7.BfPNrYWK.js',
 	'/_app/immutable/workers/assets/catbird_mls_web_bg-DeaVwIkn.wasm',
-	'/boot.css',
+	'/boot.css'
 ]) {
 	test(`HTML under ${path} is a document fallback and is not usable`, () => {
 		assert.equal(isDocumentFallback(path, 'text/html; charset=utf-8'), true);
@@ -44,11 +44,8 @@ for (const path of [
 
 test('the real file types are usable', () => {
 	assert.equal(
-		isUsableAsset(
-			'/_app/immutable/nodes/2.DCsr4JPd.js',
-			response(true, 'application/javascript'),
-		),
-		true,
+		isUsableAsset('/_app/immutable/nodes/2.DCsr4JPd.js', response(true, 'application/javascript')),
+		true
 	);
 	assert.equal(isUsableAsset('/x.wasm', response(true, 'application/wasm')), true);
 	assert.equal(isUsableAsset('/boot.css', response(true, 'text/css; charset=utf-8')), true);

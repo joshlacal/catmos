@@ -48,13 +48,21 @@ try {
 	// demo worker boundary. Exercise the real composer and message retry store.
 	const [a, b, png] = await page.evaluate(async () => {
 		const load = (name: string) => import('/src/lib/' + name + '.ts');
-		const { auth } = await load('stores/auth') as typeof import('#lib/stores/auth.ts');
-		const { conversations } = await load('stores/conversations') as typeof import('#lib/stores/conversations.ts');
-		const { drafts } = await load('stores/drafts') as typeof import('#lib/stores/drafts.ts');
-		const { quarantine } = await load('stores/quarantine') as typeof import('#lib/stores/quarantine.ts');
-		const { createDemoWorkerFactory, createDemoDataset } = await load('dev/fixtures') as typeof import('#lib/dev/fixtures.ts');
-		const { __setWorkerFactoryForTests } = await load('wasm') as typeof import('#lib/wasm.ts');
-		const { messages } = await load('stores/messages') as typeof import('#lib/stores/messages.ts');
+		const { auth } = (await load('stores/auth')) as typeof import('#lib/stores/auth.ts');
+		const { conversations } = (await load(
+			'stores/conversations'
+		)) as typeof import('#lib/stores/conversations.ts');
+		const { drafts } = (await load('stores/drafts')) as typeof import('#lib/stores/drafts.ts');
+		const { quarantine } = (await load(
+			'stores/quarantine'
+		)) as typeof import('#lib/stores/quarantine.ts');
+		const { createDemoWorkerFactory, createDemoDataset } = (await load(
+			'dev/fixtures'
+		)) as typeof import('#lib/dev/fixtures.ts');
+		const { __setWorkerFactoryForTests } = (await load('wasm')) as typeof import('#lib/wasm.ts');
+		const { messages } = (await load(
+			'stores/messages'
+		)) as typeof import('#lib/stores/messages.ts');
 		let rooms!: import('#lib/stores/conversations.ts').ConversationsStore;
 		conversations.subscribe((state) => (rooms = state))();
 		const a = rooms.selectedId!;
@@ -63,15 +71,22 @@ try {
 		const demo = createDemoDataset();
 		const fixture = createDemoWorkerFactory(demo)();
 		const test: DemoControls = {
-			auth, conversations, quarantine, messages, user: demo.user, calls: [], revoked: []
+			auth,
+			conversations,
+			quarantine,
+			messages,
+			user: demo.user,
+			calls: [],
+			revoked: []
 		};
 		Object.assign(window, { testChat: test });
 		const sendImage = fixture.worker.sendImage;
 		const intercept = async (...args: Parameters<typeof sendImage>) => {
 			test.calls.push([args[0], args[1], args[6]]);
-			if (test.calls.length === 1) await new Promise((_, reject) => {
-				test.fail = () => reject(new Error('Fixture interrupted'));
-			});
+			if (test.calls.length === 1)
+				await new Promise((_, reject) => {
+					test.fail = () => reject(new Error('Fixture interrupted'));
+				});
 			return sendImage(...args);
 		};
 		Object.assign(fixture.worker, { sendImage: intercept });
@@ -86,7 +101,10 @@ try {
 			}
 		});
 		const revoke = URL.revokeObjectURL;
-		URL.revokeObjectURL = (url) => { test.revoked.push(url); revoke(url); };
+		URL.revokeObjectURL = (url) => {
+			test.revoked.push(url);
+			revoke(url);
+		};
 		const canvas = document.createElement('canvas');
 		canvas.width = canvas.height = 40;
 		const ctx = canvas.getContext('2d')!;
@@ -95,13 +113,18 @@ try {
 		return [a, b, canvas.toDataURL().split(',')[1]];
 	});
 
-	const select = (id: string) => page.evaluate((id: string) => testChat.conversations.select(id), id);
+	const select = (id: string) =>
+		page.evaluate((id: string) => testChat.conversations.select(id), id);
 	const calls = () => page.evaluate(() => testChat.calls);
 	const start = async (text = 'Room A caption') => {
-		await page.evaluate(() => { testChat.release = undefined; });
+		await page.evaluate(() => {
+			testChat.release = undefined;
+		});
 		await caption.fill(text);
 		await page.locator('.composer-form input[type=file]').setInputFiles({
-			name: 'draft.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64')
+			name: 'draft.png',
+			mimeType: 'image/png',
+			buffer: Buffer.from(png, 'base64')
 		});
 		await alt.fill('Blue square');
 		await caption.press('Enter');
@@ -114,7 +137,10 @@ try {
 			testChat.release!();
 			return testChat.revoked.length;
 		});
-		await page.waitForFunction((n: number) => testChat.revoked.length > n || testChat.calls.length, count);
+		await page.waitForFunction(
+			(n: number) => testChat.revoked.length > n || testChat.calls.length,
+			count
+		);
 		assert.deepEqual(await calls(), []);
 	};
 	const snap = async (name: string) => {
@@ -142,14 +168,16 @@ try {
 
 	// Reject a pending microphone prompt without accessing any device.
 	await page.evaluate(() => {
-		navigator.mediaDevices.getUserMedia = () => new Promise<MediaStream>((_, reject) => {
-			testChat.denyVoice = () => reject(new DOMException('Fixture', 'NotAllowedError'));
-		});
+		navigator.mediaDevices.getUserMedia = () =>
+			new Promise<MediaStream>((_, reject) => {
+				testChat.denyVoice = () => reject(new DOMException('Fixture', 'NotAllowedError'));
+			});
 		const send = testChat.messages.send;
-		testChat.messages.send = () => new Promise<void>((_, reject) => {
-			testChat.messages.send = send;
-			testChat.rejectText = () => reject(new Error('Room A only'));
-		});
+		testChat.messages.send = () =>
+			new Promise<void>((_, reject) => {
+				testChat.messages.send = send;
+				testChat.rejectText = () => reject(new Error('Room A only'));
+			});
 	});
 	await page.getByRole('button', { name: 'Record voice message' }).click();
 	await page.waitForFunction(() => testChat.denyVoice);
@@ -198,7 +226,11 @@ try {
 	assert.equal(await alt.count(), 0);
 	await snap('keep-reply');
 	await caption.press('Enter');
-	await page.getByRole('article').filter({ hasText: 'New caption' }).locator('.reply-quote').waitFor();
+	await page
+		.getByRole('article')
+		.filter({ hasText: 'New caption' })
+		.locator('.reply-quote')
+		.waitFor();
 	console.log('PASS 320px choice keeps the caption and sends a quoted text reply only on Enter');
 
 	await page.setViewportSize({ width: 1200, height: 800 });
@@ -206,9 +238,14 @@ try {
 	await caption.fill('Pasted caption');
 	await caption.evaluate((el: Element, data: string) => {
 		const clipboardData = new DataTransfer();
-		clipboardData.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))],
-			'draft.png', { type: 'image/png' }));
-		el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+		clipboardData.items.add(
+			new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], 'draft.png', {
+				type: 'image/png'
+			})
+		);
+		el.dispatchEvent(
+			new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true })
+		);
 	}, png);
 	await removeReply.waitFor();
 	assert.equal(await send.isDisabled(), true);
@@ -251,9 +288,15 @@ try {
 	console.log('PASS description edit cancels preparation without removing the image');
 
 	await start();
-	await page.evaluate((convoId: string) => testChat.quarantine.applyEnteredEvent({
-		convoId, reasonTag: 'peer_bad_commit', suspectedDids: []
-	}), a);
+	await page.evaluate(
+		(convoId: string) =>
+			testChat.quarantine.applyEnteredEvent({
+				convoId,
+				reasonTag: 'peer_bad_commit',
+				suspectedDids: []
+			}),
+		a
+	);
 	assert.equal(await caption.isDisabled(), true);
 	assert.equal(await alt.count(), 0);
 	await page.evaluate(() => testChat.quarantine.reset());
@@ -278,9 +321,9 @@ try {
 	await page.waitForFunction((id: string) => {
 		let found;
 		testChat.messages.subscribe((s) => {
-			found = s.byConversation.get(id)?.some((m) =>
-				m.content === 'Room A caption' && m.status === 'failed'
-			);
+			found = s.byConversation
+				.get(id)
+				?.some((m) => m.content === 'Room A caption' && m.status === 'failed');
 		})();
 		return found;
 	}, a);
@@ -291,7 +334,10 @@ try {
 	assert.equal(await alt.count(), 0);
 	assert.equal(await caption.inputValue(), '');
 	await retry.scrollIntoViewIfNeeded();
-	await failed.getByAltText('Blue square', { exact: true }).first().evaluate((img: HTMLImageElement) => img.decode());
+	await failed
+		.getByAltText('Blue square', { exact: true })
+		.first()
+		.evaluate((img: HTMLImageElement) => img.decode());
 	await snap('before-retry');
 	await retry.press('Enter');
 	await page.waitForFunction(() => testChat.calls.length === 2);

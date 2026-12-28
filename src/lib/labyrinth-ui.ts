@@ -46,19 +46,11 @@ export interface PasskeyPrfCapabilityResult {
 
 export interface PublicKeyCredentialStaticLike {
 	getClientCapabilities?: () => Promise<Record<string, boolean | undefined>>;
-	signalUnknownCredential?: (options: {
-		rpId: string;
-		credentialId: string;
-	}) => Promise<void>;
+	signalUnknownCredential?: (options: { rpId: string; credentialId: string }) => Promise<void>;
 }
 
 export type LabyrinthDeviceLifecycleState =
-	| 'active'
-	| 'pending_approval'
-	| 'dormant'
-	| 'pds_only'
-	| 'ds_unavailable'
-	| 'revoked';
+	'active' | 'pending_approval' | 'dormant' | 'pds_only' | 'ds_unavailable' | 'revoked';
 
 export interface LabyrinthDeviceEntryView {
 	deviceId: string;
@@ -83,9 +75,7 @@ export function getSecurityAlertDevices(
 		(device) =>
 			!device.isCurrent &&
 			device.status !== 'revoked' &&
-			(device.unrecognized ||
-				device.status === 'pds_only' ||
-				device.status === 'pending_approval')
+			(device.unrecognized || device.status === 'pds_only' || device.status === 'pending_approval')
 	);
 }
 
@@ -249,10 +239,7 @@ function repoScopeGranted(grantedScopes: readonly string[], required: string): b
 				if (!k || !v) return false;
 				if (k === 'action' && VALID_REPO_RECORD_ACTIONS.has(v)) {
 					grantedActions.push(v);
-				} else if (
-					k === 'collection' &&
-					(v === '*' || VALID_NSID_COLLECTION_RE.test(v))
-				) {
+				} else if (k === 'collection' && (v === '*' || VALID_NSID_COLLECTION_RE.test(v))) {
 					grantedCollections.push(v);
 				} else {
 					return false;
@@ -363,8 +350,7 @@ export function scopeGranted(
 					(reqKey === 'action' &&
 						reqVal === 'read_self' &&
 						params.some(([pk, pv]) => pk === 'action' && pv === 'read')) ||
-					(reqKey === 'collection' &&
-						params.some(([pk, pv]) => pk === 'collection' && pv === '*'))
+					(reqKey === 'collection' && params.some(([pk, pv]) => pk === 'collection' && pv === '*'))
 			);
 		});
 	}
@@ -421,7 +407,8 @@ export function evaluateSpacesGateForUi(
 		return {
 			eligible: false,
 			missingScopes,
-			message: 'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.'
+			message:
+				'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.'
 		};
 	}
 
@@ -441,11 +428,13 @@ export function resolveLabyrinthPasskeyRpId(
 	if (!host) return LABYRINTH_PASSKEY_RP_ID;
 	const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
 	if (loopback && (protocol === 'https:' || protocol === 'http:')) return host;
-	if (protocol === 'https:' && (
-		host === LABYRINTH_PASSKEY_RP_ID ||
-		host.endsWith('.' + LABYRINTH_PASSKEY_RP_ID) ||
-		host === 'catmos.catbird.blue'
-	)) return LABYRINTH_PASSKEY_RP_ID;
+	if (
+		protocol === 'https:' &&
+		(host === LABYRINTH_PASSKEY_RP_ID ||
+			host.endsWith('.' + LABYRINTH_PASSKEY_RP_ID) ||
+			host === 'catmos.catbird.blue')
+	)
+		return LABYRINTH_PASSKEY_RP_ID;
 	throw new Error('Passkeys work in the Catbird Chat web app; on this device use a recovery code.');
 }
 
@@ -462,7 +451,9 @@ export async function requireBackupEligiblePasskey(
 	if (!bytes || bytes.length < 37 || (bytes[32] & requiredFlags) !== requiredFlags) {
 		throw new Error('Use a passkey that syncs across your devices, or use a recovery code.');
 	}
-	const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rpId)));
+	const rpHash = new Uint8Array(
+		await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rpId))
+	);
 	if (!rpHash.every((byte, index) => bytes[index] === byte)) {
 		throw new Error("This passkey wasn't made for Catbird Chat.");
 	}
@@ -543,16 +534,16 @@ export async function performPasskeyPrfAssertion(params: {
 	}
 
 	await requireBackupEligiblePasskey(
-		(assertion.response as AuthenticatorAssertionResponse).authenticatorData, rpId, 'assertion'
+		(assertion.response as AuthenticatorAssertionResponse).authenticatorData,
+		rpId,
+		'assertion'
 	);
 	const ext = assertion.getClientExtensionResults() as {
 		prf?: { results?: { first?: BufferSource } };
 	};
 	const firstOut = ext.prf?.results?.first;
 	if (!firstOut) {
-		throw new Error(
-			"This passkey can't unlock your backup. Use your recovery code instead."
-		);
+		throw new Error("This passkey can't unlock your backup. Use your recovery code instead.");
 	}
 
 	const prfOutput32 =
@@ -590,7 +581,9 @@ export function assertCanRevokeLabyrinthDevice(
 		throw new Error('Target device identifier is required for revocation.');
 	}
 	if (isCurrentLabyrinthDevice(trimmedTarget, currentDeviceId)) {
-		throw new Error('Cannot revoke this device from itself; sign out to retire this device instead.');
+		throw new Error(
+			'Cannot revoke this device from itself; sign out to retire this device instead.'
+		);
 	}
 }
 
@@ -625,7 +618,9 @@ export function normalizeLabyrinthDeviceList(
 			isCurrentLabyrinthDevice(deviceId, currentDeviceId);
 		const dormantAt = coerceOptionalIsoTimestamp(rec.dormant_at ?? rec.dormantAt);
 		const lastActiveAt = coerceOptionalIsoTimestamp(rec.last_active_at ?? rec.lastActiveAt);
-		const rawLifecycle = String(rec.status ?? rec.state ?? '').trim().toLowerCase();
+		const rawLifecycle = String(rec.status ?? rec.state ?? '')
+			.trim()
+			.toLowerCase();
 		const isPending =
 			Boolean(rec.pending_approval ?? rec.pendingApproval) ||
 			rawLifecycle === 'pending_approval' ||
@@ -689,7 +684,9 @@ export function normalizeLabyrinthDeviceList(
 		});
 	}
 
-	const pendingIds = Array.isArray(statusObj.pending_device_ids) ? statusObj.pending_device_ids : [];
+	const pendingIds = Array.isArray(statusObj.pending_device_ids)
+		? statusObj.pending_device_ids
+		: [];
 	for (const rawId of pendingIds) {
 		const deviceId = String(rawId ?? '').trim();
 		if (!deviceId) continue;
@@ -698,9 +695,7 @@ export function normalizeLabyrinthDeviceList(
 		const existing = byId.get(key);
 		byId.set(key, {
 			deviceId,
-			deviceName:
-				existing?.deviceName ??
-				(isCurrent ? 'This device' : 'Another device'),
+			deviceName: existing?.deviceName ?? (isCurrent ? 'This device' : 'Another device'),
 			isCurrent,
 			status: 'pending_approval',
 			unrecognized: existing?.unrecognized ?? false,
@@ -799,20 +794,13 @@ export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfil
 		};
 	}
 
-	if (
-		rawState === 'complete' ||
-		rawState === 'up_to_date' ||
-		Boolean(statusObj.enrolled)
-	) {
+	if (rawState === 'complete' || rawState === 'up_to_date' || Boolean(statusObj.enrolled)) {
 		return {
 			state: 'complete',
 			syncedBatchCount,
 			totalBatchCount,
 			lastSyncedAt,
-			label:
-				syncedBatchCount > 0
-					? 'Backed up'
-					: 'Up to date'
+			label: syncedBatchCount > 0 ? 'Backed up' : 'Up to date'
 		};
 	}
 
@@ -837,7 +825,9 @@ export async function detectPasskeyPrfCapability(
 				}
 			).PublicKeyCredential
 		: undefined,
-	location: Pick<Location, 'hostname' | 'protocol'> | undefined = typeof window !== 'undefined' ? window.location : undefined
+	location: Pick<Location, 'hostname' | 'protocol'> | undefined = typeof window !== 'undefined'
+		? window.location
+		: undefined
 ): Promise<PasskeyPrfCapabilityResult> {
 	if (location) {
 		try {
@@ -860,8 +850,7 @@ export async function detectPasskeyPrfCapability(
 		if (!hasPlatform || !hasConditional) {
 			return {
 				canRegisterPasskeyPrf: false,
-				reason:
-					"Passkeys aren't available on this device. Use a recovery code instead."
+				reason: "Passkeys aren't available on this device. Use a recovery code instead."
 			};
 		}
 		return {
@@ -900,7 +889,9 @@ export function mapWebAuthnErrorToMessage(err: unknown): string {
 					: typeof err === 'object' && err !== null && 'message' in err
 						? (err as { message?: unknown }).message
 						: null;
-			return typeof detail === 'string' && detail.trim() ? detail.trim() : 'Passkey operation failed.';
+			return typeof detail === 'string' && detail.trim()
+				? detail.trim()
+				: 'Passkey operation failed.';
 		}
 	}
 }

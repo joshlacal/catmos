@@ -1,9 +1,14 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { auth } from '#lib/stores/auth.ts';
+	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { chatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
-	import { ensureChatEnrolled, isTauri, readBrowserAuth, refreshChatEnrollment } from '#lib/wasm.ts';
+	import {
+		ensureChatEnrolled,
+		isTauri,
+		readBrowserAuth,
+		refreshChatEnrollment
+	} from '#lib/wasm.ts';
 	import {
 		detectPasskeyPrfCapability,
 		REQUIRED_LABYRINTH_OAUTH_SCOPES
@@ -90,12 +95,20 @@
 		}
 	}
 
+	async function resetAccount() {
+		if (!user) return;
+		await auth.deleteAccountData(user.did);
+		await goto('/');
+	}
+
 	async function upgrade() {
 		upgradeBusy = true;
 		blockedError = '';
 		try {
 			await auth.upgradeScopes(
-				enrollment.missingScopes?.length ? enrollment.missingScopes : REQUIRED_LABYRINTH_OAUTH_SCOPES,
+				enrollment.missingScopes?.length
+					? enrollment.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES,
 				'/welcome'
 			);
 		} catch (e) {
@@ -128,13 +141,10 @@
 	let guardTimer: ReturnType<typeof setTimeout> | undefined;
 	$effect(() => {
 		clearTimeout(guardTimer);
-		if (user || $auth.loading || $auth.waitingForOAuth) return;
+		if (user || $auth.loading || $auth.waitingForOAuth || !$authRestoreSettled) return;
 		const demo = import.meta.env.DEV && new URLSearchParams(location.search).has('demo');
 		const noSession = !isTauri && !readBrowserAuth()?.did;
-		guardTimer = setTimeout(
-			() => void goto('/'),
-			demo ? 4000 : noSession ? 0 : 2500
-		);
+		guardTimer = setTimeout(() => void goto('/'), demo ? 4000 : noSession ? 0 : 2500);
 		return () => clearTimeout(guardTimer);
 	});
 
@@ -195,6 +205,7 @@
 					name={displayName}
 					busy={!classified}
 					onNext={advanceFromHello}
+					onSignOut={signOut}
 				/>
 			{:else if step === 'people'}
 				<StepPeople did={user.did} onNext={advance} />
@@ -216,6 +227,7 @@
 					approverAvailable={enrollment.approverAvailable ?? true}
 					onNext={advance}
 					onSignOut={signOut}
+					onResetAccount={resetAccount}
 				/>
 			{:else}
 				<StepDone onStart={finish} />

@@ -1,9 +1,4 @@
-export type RecoveryCategory =
-	| 'retry'
-	| 'reauthenticate'
-	| 'rebind'
-	| 'rejoin'
-	| 'access-ended';
+export type RecoveryCategory = 'retry' | 'reauthenticate' | 'rebind' | 'rejoin' | 'access-ended';
 
 export interface RecoveryNotice {
 	category: RecoveryCategory;

@@ -26,7 +26,10 @@ import {
 	isWasmTrap,
 	WASM_TRAP_MESSAGE
 } from '../src/lib/wasm-recovery.ts';
-import { accountDidHashHex, resetKeyStoreMemoryFallbackForTests } from '../src/lib/webcrypto-keystore.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 class MemoryStorage implements Storage {
 	#map = new Map<string, string>();
@@ -104,14 +107,28 @@ describe('B: serial queue for client open / OAuth bind', () => {
 					resolve(name);
 				}, ms);
 			});
-		const results = await Promise.all([run(task('open', 20)), run(task('bind', 1)), run(task('open2', 1))]);
+		const results = await Promise.all([
+			run(task('open', 20)),
+			run(task('bind', 1)),
+			run(task('open2', 1))
+		]);
 		assert.deepEqual(results, ['open', 'bind', 'open2']);
-		assert.deepEqual(log, ['open:start', 'open:end', 'bind:start', 'bind:end', 'open2:start', 'open2:end']);
+		assert.deepEqual(log, [
+			'open:start',
+			'open:end',
+			'bind:start',
+			'bind:end',
+			'open2:start',
+			'open2:end'
+		]);
 	});
 
 	it('keeps going after a task rejects', async () => {
 		const run = createSerialQueue();
-		await assert.rejects(run(() => Promise.reject(new Error('boom'))), /boom/);
+		await assert.rejects(
+			run(() => Promise.reject(new Error('boom'))),
+			/boom/
+		);
 		assert.equal(await run(() => 'next'), 'next');
 	});
 });

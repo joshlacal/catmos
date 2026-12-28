@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { get } from 'svelte/store';
 import {
@@ -6,28 +9,36 @@ import {
 	OAUTH_RETURN_TO_KEY,
 	canonicalUuidToBytes,
 	clearPendingInviteLink,
+	computeInviteLinkExpiresAt,
 	consumePendingInviteAutoRedeem,
 	decodeInviteLinkInput,
 	encodeCanonicalDagCbor,
+	isInviteLinkExpired,
 	markOAuthReturnToJoin,
 	readPendingInviteLink,
 	resolveOAuthCallbackDestination,
 	savePendingInviteLink,
+	syncExpiryPresetFromLink,
 	type StorageLike
 } from '#lib/invite-links.ts';
 import { classifySmartSplitCandidate } from '#lib/smart-split.ts';
 import { generateQrMatrix } from '#lib/qr.ts';
 import { inviteLinksUi } from '#lib/stores/invite-links.ts';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SRC_ROOT = path.resolve(__dirname, '../src');
+
 const inviteLinkId = '6b84df18-d3cc-4e62-9e95-ac6b11798810';
 const sequencerDid = 'did:web:chat.catbird.blue';
 const fragment = Buffer.from(
-	encodeCanonicalDagCbor(new Map<string, string | number | Uint8Array>([
-		['i', canonicalUuidToBytes(inviteLinkId)],
-		['k', new Uint8Array(32).fill(7)],
-		['s', sequencerDid],
-		['v', 1]
-	]))
+	encodeCanonicalDagCbor(
+		new Map<string, string | number | Uint8Array>([
+			['i', canonicalUuidToBytes(inviteLinkId)],
+			['k', new Uint8Array(32).fill(7)],
+			['s', sequencerDid],
+			['v', 1]
+		])
+	)
 ).toString('base64url');
 const inviteUrl = CANONICAL_INVITE_URL_PREFIX + fragment;
 
@@ -35,8 +46,12 @@ function memoryStorage(): StorageLike {
 	const values = new Map<string, string>();
 	return {
 		getItem: (key) => values.get(key) ?? null,
-		setItem: (key, value) => { values.set(key, value); },
-		removeItem: (key) => { values.delete(key); }
+		setItem: (key, value) => {
+			values.set(key, value);
+		},
+		removeItem: (key) => {
+			values.delete(key);
+		}
 	};
 }
 
@@ -97,7 +112,11 @@ it('keeps the solo group banner on the replacement link and removes it on revoca
 		createdAt: '2026-12-02T12:00:00Z',
 		inviteUrl
 	};
-	const replacement = { ...link, inviteLinkId: conversationId, inviteUrl: inviteUrl + '-replacement' };
+	const replacement = {
+		...link,
+		inviteLinkId: conversationId,
+		inviteUrl: inviteUrl + '-replacement'
+	};
 
 	inviteLinksUi.setSoloBanner(conversationId, 'Trail Planning', link);
 	try {
@@ -123,21 +142,37 @@ describe('smart split', () => {
 
 	it('honors the known opt-out even when the capability signal is unavailable', () => {
 		const result = classifySmartSplitCandidate({
-			...candidate, capable: false, allowIncoming: 'none'
+			...candidate,
+			capable: false,
+			allowIncoming: 'none'
 		});
 		assert.equal(result.bucket, 'excludedNotAccepting');
 	});
 
 	it('honors blocks before routing and only directly adds followers under the following policy', () => {
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, blocked: true, allowIncoming: 'all'
-		}).bucket, 'excludedBlocked');
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, followedByViewerTarget: false, allowIncoming: 'following'
-		}).bucket, 'scopedLink');
-		assert.equal(classifySmartSplitCandidate({
-			...candidate, allowIncoming: 'following'
-		}).bucket, 'direct');
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				blocked: true,
+				allowIncoming: 'all'
+			}).bucket,
+			'excludedBlocked'
+		);
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				followedByViewerTarget: false,
+				allowIncoming: 'following'
+			}).bucket,
+			'scopedLink'
+		);
+		assert.equal(
+			classifySmartSplitCandidate({
+				...candidate,
+				allowIncoming: 'following'
+			}).bucket,
+			'direct'
+		);
 	});
 });
 
@@ -176,18 +211,38 @@ describe('QR code ISO/IEC 18004 Fig. 25 format placement', () => {
 	it('places identical MSB-first BCH(15,5) format strings in both copies without overwriting the dark module across v1..v14', () => {
 		for (const [expectedVersion, payload] of payloadsByVersion) {
 			const matrix = generateQrMatrix(payload);
-			assert.equal(matrix.version, expectedVersion, `payload length ${payload.length} should select v${expectedVersion}`);
+			assert.equal(
+				matrix.version,
+				expectedVersion,
+				`payload length ${payload.length} should select v${expectedVersion}`
+			);
 			const { size, modules } = matrix;
 
 			// Fixed dark module at (size - 8, 8)
-			assert.equal(modules[size - 8][8], true, `v${expectedVersion}: dark module at (size-8, 8) must be dark`);
+			assert.equal(
+				modules[size - 8][8],
+				true,
+				`v${expectedVersion}: dark module at (size-8, 8) must be dark`
+			);
 
 			// Copy 1 (MSB bit 14 -> LSB bit 0 around top-left finder):
 			// (8,0..5) = bits 14..9, (8,7) = bit 8, (8,8) = bit 7, (7,8) = bit 6, (5..0,8) = bits 5..0
 			const copy1Coords: [number, number][] = [
-				[8, 0], [8, 1], [8, 2], [8, 3], [8, 4], [8, 5],
-				[8, 7], [8, 8], [7, 8],
-				[5, 8], [4, 8], [3, 8], [2, 8], [1, 8], [0, 8]
+				[8, 0],
+				[8, 1],
+				[8, 2],
+				[8, 3],
+				[8, 4],
+				[8, 5],
+				[8, 7],
+				[8, 8],
+				[7, 8],
+				[5, 8],
+				[4, 8],
+				[3, 8],
+				[2, 8],
+				[1, 8],
+				[0, 8]
 			];
 			let copy1 = 0;
 			for (const [r, c] of copy1Coords) {
@@ -215,5 +270,104 @@ describe('QR code ISO/IEC 18004 Fig. 25 format placement', () => {
 				`v${expectedVersion}: format bits 0b${copy1.toString(2).padStart(15, '0')} must be a valid ECC Level M BCH(15,5) string`
 			);
 		}
+	});
+});
+
+describe('invite link expiry preset helpers', () => {
+	const baseNow = Date.parse('2026-12-27T12:00:00.000Z');
+
+	it('selects keep whenever a link has expiresAt and never when unset', () => {
+		assert.equal(syncExpiryPresetFromLink(undefined), 'never');
+		assert.equal(syncExpiryPresetFromLink(null), 'never');
+		assert.equal(syncExpiryPresetFromLink(''), 'never');
+		assert.equal(syncExpiryPresetFromLink('2027-01-01T00:00:00.000Z'), 'keep');
+		assert.equal(syncExpiryPresetFromLink('2026-12-27T18:00:00.000Z'), 'keep');
+	});
+
+	it('preserves existing expiresAt unchanged when reopening options with keep active', () => {
+		// Previously, a 30d link reopened with 5 days remaining would bucket into 7d or 24h on save.
+		const originalExpiresAt = '2027-01-01T12:00:00.000Z';
+		const preset = syncExpiryPresetFromLink(originalExpiresAt);
+		assert.equal(preset, 'keep');
+		assert.equal(computeInviteLinkExpiresAt(preset, originalExpiresAt, baseNow), originalExpiresAt);
+		assert.equal(isInviteLinkExpired(originalExpiresAt, baseNow), false);
+	});
+
+	it('refuses to submit an already-expired or invalid timestamp when keep is selected', () => {
+		const pastExpiresAt = '2026-12-27T11:59:59.000Z';
+		const exactNowExpiresAt = '2026-12-27T12:00:00.000Z';
+
+		assert.equal(isInviteLinkExpired(pastExpiresAt, baseNow), true);
+		assert.equal(isInviteLinkExpired(exactNowExpiresAt, baseNow), true);
+		assert.equal(isInviteLinkExpired('not-a-date', baseNow), true);
+		assert.equal(isInviteLinkExpired(null, baseNow), false);
+
+		assert.throws(
+			() => computeInviteLinkExpiresAt('keep', pastExpiresAt, baseNow),
+			/already passed/i
+		);
+		assert.throws(
+			() => computeInviteLinkExpiresAt('keep', exactNowExpiresAt, baseNow),
+			/already passed/i
+		);
+		assert.throws(
+			() => computeInviteLinkExpiresAt('keep', 'not-a-date', baseNow),
+			/already passed/i
+		);
+		assert.throws(
+			() => computeInviteLinkExpiresAt('keep', undefined, baseNow),
+			/new expiry duration/i
+		);
+	});
+
+	it('applies explicit presets relative to now and clears expiry on never', () => {
+		const existing = '2027-01-05T00:00:00.000Z';
+		assert.equal(computeInviteLinkExpiresAt('never', existing, baseNow), undefined);
+		assert.equal(
+			computeInviteLinkExpiresAt('24h', existing, baseNow),
+			new Date(baseNow + 24 * 3_600_000).toISOString()
+		);
+		assert.equal(
+			computeInviteLinkExpiresAt('7d', existing, baseNow),
+			new Date(baseNow + 7 * 24 * 3_600_000).toISOString()
+		);
+		assert.equal(
+			computeInviteLinkExpiresAt('30d', existing, baseNow),
+			new Date(baseNow + 30 * 24 * 3_600_000).toISOString()
+		);
+	});
+});
+
+describe('invite link confirmation and unified private invite link labels', () => {
+	it('gates co-admin replacement and approval toggle behind inline confirmation and keeps unified labels', () => {
+		const settingsSrc = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/GroupInviteSettings.svelte'),
+			'utf8'
+		);
+		const joinSrc = fs.readFileSync(path.join(SRC_ROOT, 'routes/join/+page.svelte'), 'utf8');
+
+		// Typed pending confirmation state replaces boolean confirmingReset
+		assert.doesNotMatch(settingsSrc, /\bconfirmingReset\b/);
+		assert.match(
+			settingsSrc,
+			/'reset'\s*\|\s*'replace-coadmin'\s*\|\s*'toggle-approval'\s*\|\s*null/
+		);
+		assert.match(settingsSrc, /data-testid="confirm-reset-invite-link-btn"/);
+		assert.match(settingsSrc, /data-testid="confirm-replace-coadmin-invite-link-btn"/);
+		assert.match(settingsSrc, /data-testid="confirm-toggle-approval-btn"/);
+
+		// Keep current expiry option
+		assert.match(settingsSrc, /<option value="keep">/);
+		assert.match(settingsSrc, /Keep current/);
+
+		// Unified allowlisted link terminology across admin settings and join preview
+		assert.match(settingsSrc, /Private invite links \(\{scopedLinks\.length\}\)/);
+		assert.match(settingsSrc, /Private invite link revoked\./);
+		assert.match(settingsSrc, /aria-label="Copy private invite link"/);
+		assert.match(settingsSrc, /aria-label="Show QR code for private invite link"/);
+		assert.doesNotMatch(settingsSrc, /Restricted link|Scoped invites|Scoped invite link/);
+
+		assert.match(joinSrc, /<span>Private invite link<\/span>/);
+		assert.doesNotMatch(joinSrc, /Private invite list/);
 	});
 });

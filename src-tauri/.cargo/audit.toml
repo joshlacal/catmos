@@ -13,4 +13,7 @@ ignore = [
     # (shared with pinned sibling `catbird-mls`). Upgrading to `sqlcipher-src >=420.0.0` requires
     # a coordinated semver-breaking `rusqlite` upgrade across `catbird-mls` and `catmos`.
     "RUSTSEC-2026-0502",
+    # `zbus 5.19.0` is transitively pinned by `tauri-plugin-notification 2.8.1` (latest 2.x release);
+    # no 5.x fix exists (`>=6.9.0` only, which is already used by `notify-rust`).
+    "RUSTSEC-2026-0724",
 ]

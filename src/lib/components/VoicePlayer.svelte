@@ -95,12 +95,7 @@
 		if (!srcUrl) {
 			const keyBytes = resolveBytes(audio.key, audio.keyB64);
 			const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-			const decrypted = await fetchAndDecryptBlob(
-				audio.blobId,
-				keyBytes,
-				ivBytes,
-				audio.sha256
-			);
+			const decrypted = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
 			const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
 			const blob = new Blob([decrypted as BlobPart], { type: mime });
 			createdObjectUrl = URL.createObjectURL(blob);
@@ -193,7 +188,8 @@
 			aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
 		>
 			{#if isLoading}
-				<progress class="catmos-progress voice-spinner" aria-label="Loading voice message"></progress>
+				<progress class="catmos-progress voice-spinner" aria-label="Loading voice message"
+				></progress>
 			{:else if isPlaying}
 				<Icon name="pause" size={16} />
 			{:else}
