@@ -9,7 +9,7 @@
   },
   "sha256": {
     "src-tauri/Cargo.lock": "9d3483ac5897f1485a4cd0e17ff027420cfb0c94e91f2422b61d0d2cd19bd622",
-    "package-lock.json": "0feb1e89d9d7512715136fdd2a0824d5df78d0bfe567256a65047ab24641315c",
+    "package-lock.json": "9a1b2072d70f2662097fe501187baff6ce4ac0537ad431b91badb31d22435177",
     "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "740c80258362d671946c19eb6b520bc9c542aa4d2e442e9510f3c6f0b96ecba8",
     "../catbird-mls-web/pkg/catbird_mls_web.js": "1453e3790abc2397a712e281cd64b2e83b40d4ff361cd119e863b2a5888afab0",
     "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "a2912d5a70034227ab21cdb2a6cb51f87081afc41a747fab25b6a4b29b75b329",
