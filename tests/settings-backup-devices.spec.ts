@@ -4,10 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { get } from 'svelte/store';
+import type { Remote } from 'comlink';
 import { wasmPkgEntry } from '../scripts/wasm-package.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import {
+	__setWorkerFactoryForTests,
+	syncLabyrinthBackfill,
+	type LabyrinthBackupStatusView
+} from '../src/lib/wasm.ts';
 import { openSettings, resetUi, ui, type SettingsTab } from '../src/lib/stores/ui.ts';
 import { plainBackupMessage } from '../src/lib/backup-actions.ts';
-import { deriveBackupEnrollmentFlags } from '../src/lib/components/settings/backup-settings-helpers.ts';
+import {
+	deriveBackupEnrollmentFlags,
+	deriveWebBackfillSyncBanners
+} from '../src/lib/components/settings/backup-settings-helpers.ts';
 import { OAUTH_RETURN_TO_KEY, resolveOAuthCallbackDestination } from '../src/lib/invite-links.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -274,8 +284,12 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 			'handleSyncBackfillNow must run syncLabyrinthBackfill (including queue flush) on web'
 		);
 		assert.ok(
-			syncHandler.includes("statusBanner = 'History synced and backup queue flushed.';"),
-			'handleSyncBackfillNow must report accurate web sync + queue flush banner'
+			syncHandler.includes('deriveWebBackfillSyncBanners(result)'),
+			'handleSyncBackfillNow must derive web sync/flush banners from the structured sync result'
+		);
+		assert.ok(
+			!syncHandler.includes("statusBanner = 'History synced and backup queue flushed.';"),
+			'handleSyncBackfillNow must not unconditionally report a successful queue flush'
 		);
 		assert.ok(
 			backupTab.includes('{#if supportsLabyrinthArchiveRestore}'),
@@ -328,6 +342,100 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 				'function',
 				`mls-worker.ts calls requireUnified().${method}() which is missing on WasmMlsClient.prototype`
 			);
+		}
+	});
+
+	it('reports a partial result and never claims a flushed queue when syncUnified succeeds but flushLabyrinthQueue rejects', async () => {
+		const did = 'did:plc:flushfailtest123';
+		const normalStatus: LabyrinthBackupStatusView = {
+			backup_enabled: true,
+			mailbox_space_uri: 'at://did:plc:flushfailtest123/blue.catbird.mlsChat.labyrinth/self',
+			epoch_seq: 4,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			current_device_id: 'dev-web-1',
+			active_device_ids: ['dev-web-1'],
+			devices: []
+		};
+		let syncCalls = 0;
+		let flushCalls = 0;
+		let statusCalls = 0;
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-flush' }),
+				syncUnified: async () => {
+					syncCalls += 1;
+					return 1;
+				},
+				flushLabyrinthQueue: async () => {
+					flushCalls += 1;
+					throw new Error('ATProto Spaces 503 service unavailable');
+				},
+				labyrinthStatus: async () => {
+					statusCalls += 1;
+					return normalStatus;
+				}
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const partial = await syncLabyrinthBackfill(did);
+			assert.equal(syncCalls, 1);
+			assert.equal(flushCalls, 1);
+			assert.equal(statusCalls, 1);
+			assert.deepEqual(partial.status, normalStatus);
+			assert.equal(partial.queueFlushed, false);
+			assert.equal(partial.flushError, 'ATProto Spaces 503 service unavailable');
+
+			const banners = deriveWebBackfillSyncBanners(partial);
+			assert.equal(
+				banners.statusBanner,
+				null,
+				'partial flush failure must never display a success status banner'
+			);
+			assert.ok(
+				banners.errorBanner && banners.errorBanner.includes('backup is still pending'),
+				'partial flush failure must inform the user that their backup is still pending'
+			);
+			assert.doesNotMatch(
+				banners.errorBanner ?? '',
+				/backup queue flushed/i,
+				'partial flush failure must never report a successful flush'
+			);
+			assert.doesNotMatch(
+				banners.errorBanner ?? '',
+				/ATProto Spaces/i,
+				'flush failure banner must strip protocol jargon via plainBackupMessage'
+			);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+
+		// Verify the full success path still reports a flushed queue.
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-flush' }),
+				syncUnified: async () => 1,
+				flushLabyrinthQueue: async () => 2,
+				labyrinthStatus: async () => normalStatus
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const ok = await syncLabyrinthBackfill(did);
+			assert.deepEqual(ok, {
+				status: normalStatus,
+				queueFlushed: true,
+				flushError: null
+			});
+			const banners = deriveWebBackfillSyncBanners(ok);
+			assert.equal(banners.statusBanner, 'History synced and backup queue flushed.');
+			assert.equal(banners.errorBanner, null);
+		} finally {
+			__setWorkerFactoryForTests(null);
 		}
 	});
 });

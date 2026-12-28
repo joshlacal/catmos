@@ -60,7 +60,10 @@
 	} from '#lib/labyrinth-ui.ts';
 	import BackupStatusSection from './BackupStatusSection.svelte';
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
-	import { deriveBackupEnrollmentFlags } from './backup-settings-helpers.ts';
+	import {
+		deriveBackupEnrollmentFlags,
+		deriveWebBackfillSyncBanners
+	} from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -325,11 +328,13 @@
 					errorBanner = plainBackupMessage(summary.errors.join(' | '));
 				}
 			} else {
-				const nextStatus = await syncLabyrinthBackfill(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				const result = await syncLabyrinthBackfill(did);
+				if (!(await applyAccountStatus(did, session, result.status))) return;
 				await refreshDeviceIdentityAndStatus(did);
 				await conversations.load();
-				statusBanner = 'History synced and backup queue flushed.';
+				const banners = deriveWebBackfillSyncBanners(result);
+				statusBanner = banners.statusBanner;
+				errorBanner = banners.errorBanner;
 			}
 		} catch (err) {
 			if (session !== accountSession) return;

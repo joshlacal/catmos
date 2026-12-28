@@ -3455,24 +3455,34 @@ export async function flushLabyrinthQueue(did: string): Promise<number> {
 	return callWorker((w) => w.flushLabyrinthQueue(), { did });
 }
 
-export async function syncLabyrinthBackfill(
-	did: string
-): Promise<LabyrinthBackupStatusView | null> {
+export interface LabyrinthBackfillSyncResult {
+	status: LabyrinthBackupStatusView | null;
+	queueFlushed: boolean;
+	flushError: string | null;
+}
+
+export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackfillSyncResult> {
 	if (isTauri) {
-		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		const status = await tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return { status, queueFlushed: true, flushError: null };
 	}
-	return (await callWorker(
+	return callWorker(
 		async (w) => {
 			await w.syncUnified();
+			let queueFlushed = true;
+			let flushError: string | null = null;
 			try {
 				await w.flushLabyrinthQueue();
 			} catch (err) {
+				queueFlushed = false;
+				flushError = err instanceof Error ? err.message : String(err);
 				console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
 			}
-			return w.labyrinthStatus();
+			const status = (await w.labyrinthStatus()) as LabyrinthBackupStatusView | null;
+			return { status, queueFlushed, flushError };
 		},
 		{ did }
-	)) as LabyrinthBackupStatusView;
+	);
 }
 
 export async function initiateLabyrinthOtcPairing(did: string): Promise<OtcPairingOfferView> {
