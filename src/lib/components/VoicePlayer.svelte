@@ -165,7 +165,7 @@
 
 	function handleSeek(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
-		const ratio = Math.min(1, Math.max(0, Number(input.value) / 1000));
+		const ratio = Math.min(1, Math.max(0, Number(input.value) / 100));
 		progress = ratio;
 		currentTimeMs = Math.round(totalDurationMs * ratio);
 		if (audioElement && Number.isFinite(audioElement.duration) && audioElement.duration > 0) {
@@ -213,9 +213,9 @@
 				type="range"
 				class="seek-input"
 				min="0"
-				max="1000"
-				step="1"
-				value={Math.round(progress * 1000)}
+				max="100"
+				step="5"
+				value={Math.round(progress * 100)}
 				oninput={handleSeek}
 				disabled={!canPlay}
 				aria-label="Seek voice message"
