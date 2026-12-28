@@ -278,9 +278,99 @@ test('worker sendReaction calls typed WasmMlsClient.sendReaction, never sendMess
 
 	failNext = true;
 	await assert.rejects(
-		api.sendReaction(convoId, target, '❤️', 'invalid'),
+		api.sendReaction(convoId, target, '❤️', 'add'),
 		/unsupported reaction action/
 	);
+});
+
+test('worker sendReaction falls back to sendMessage when pinned WasmMlsClient omits sendReaction', async (t) => {
+	let api!: WorkerApi;
+	const sendMessageCalls: Array<[string, string, string]> = [];
+	let flushCalls = 0;
+	let failNext = false;
+
+	// Matches pinned catbird-mls-web 7550e4f7 export surface (no WasmMlsClient.sendReaction).
+	const client = {
+		accountDid: () => 'did:plc:alice',
+		accountDidHash: () => 'alice-hash',
+		setAuthToken: () => {},
+		listMessages: () => [],
+		sendMessage: async (conversationId: string, messageId: string, text: string) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error('pinned sendMessage failed');
+			}
+			sendMessageCalls.push([conversationId, messageId, text]);
+			return {
+				message_id: messageId,
+				conversation_id: conversationId,
+				plaintext_json: text
+			};
+		},
+		warmSendServiceAuth: async () => true,
+		flushLabyrinthQueue: async () => {
+			flushCalls += 1;
+		}
+	};
+
+	const capture = (worker: WorkerApi) => {
+		api = worker;
+	};
+	Object.assign(globalThis, { catmosPinnedReactionTestBindings: { capture, client } });
+	const modules: Record<string, string> = {
+		comlink: 'export const expose = globalThis.catmosPinnedReactionTestBindings.capture;',
+		'catbird-mls-web':
+			'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosPinnedReactionTestBindings.client };'
+	};
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const source = modules[specifier];
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+				: nextResolve(specifier, context);
+		}
+	});
+	t.after(() => {
+		hooks.deregister();
+		Reflect.deleteProperty(globalThis, 'catmosPinnedReactionTestBindings');
+	});
+
+	await import(`../src/lib/mls-worker.ts?reaction-pinned=${Date.now()}`);
+	await api.openUnifiedClient({
+		accountDid: client.accountDid(),
+		deviceId: 'device-1',
+		homeDsDid: '',
+		homeDsEndpoint: '',
+		pdsEndpoint: '',
+		dbKeyHex: '',
+		authToken: 'token'
+	});
+
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	await api.sendReaction(convoId, target, '❤️', 'add');
+	await api.sendReaction(convoId, target, '❤️', 'remove');
+
+	assert.equal(sendMessageCalls.length, 2);
+	assert.equal(sendMessageCalls[0][0], convoId);
+	assert.match(sendMessageCalls[0][1], UUID_V4_LOWER_RE);
+	assert.deepEqual(JSON.parse(sendMessageCalls[0][2]), {
+		version: 1,
+		messageType: 'reaction',
+		reaction: { messageId: target, emoji: '❤️', action: 'add' }
+	});
+
+	assert.equal(sendMessageCalls[1][0], convoId);
+	assert.match(sendMessageCalls[1][1], UUID_V4_LOWER_RE);
+	assert.notEqual(sendMessageCalls[0][1], sendMessageCalls[1][1]);
+	assert.deepEqual(JSON.parse(sendMessageCalls[1][2]), {
+		version: 1,
+		messageType: 'reaction',
+		reaction: { messageId: target, emoji: '❤️', action: 'remove' }
+	});
+	assert.equal(flushCalls, 2);
+
+	failNext = true;
+	await assert.rejects(api.sendReaction(convoId, target, '❤️', 'add'), /pinned sendMessage failed/);
 });
 
 test('typed WasmMlsClient reaction payload (no text wrapper) folds and persists across reload', () => {

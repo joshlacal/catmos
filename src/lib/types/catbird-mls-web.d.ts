@@ -218,7 +218,6 @@ export class WasmMlsClient {
     revokeLabyrinthDevice(target_device_id: string): Promise<any>;
     sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null): Promise<any>;
     sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
-    sendReaction(conversation_id: string, message_id: string, target_message_id: string, emoji: string, action: string): Promise<any>;
     /**
      * Inject or refresh the legacy bearer session token for live XRPC dispatches.
      */
@@ -466,7 +465,6 @@ export interface InitOutput {
     readonly wasmmlsclient_revokeLabyrinthDevice: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number) => any;
     readonly wasmmlsclient_sendMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
-    readonly wasmmlsclient_sendReaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
     readonly wasmmlsclient_setAuthToken: (a: number, b: number, c: number) => void;
     readonly wasmmlsclient_setHistoryBackupEnabled: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmlsclient_setPetrelAuth: (a: number, b: number) => void;
