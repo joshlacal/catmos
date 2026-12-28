@@ -999,9 +999,13 @@ const api = {
 		if (typeof typedClient.sendReaction === 'function') {
 			await typedClient.sendReaction(convoId, reactionMsgId, msgId, emoji, normalizedAction);
 		} else {
+			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
+			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
+			// double-wrapping it as plain text for other clients.
 			const payload = JSON.stringify({
 				version: 1,
 				messageType: 'reaction',
+				text: '',
 				reaction: {
 					messageId: msgId,
 					emoji,

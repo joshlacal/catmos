@@ -275,6 +275,7 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 		const sendMessageCalls: Array<[string, string, string]> = [];
 		const uploadCalls: unknown[][] = [];
 		const mediaCalls: unknown[][] = [];
+		let storedRows: Array<Record<string, unknown>> = [];
 
 		// Matches pinned catbird-mls-web 7550e4f7: sendMediaAttachmentMessage.length === 10, no sendReaction.
 		const pinnedClient = {
@@ -285,7 +286,7 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 			clearPetrelAuth: () => {},
 			listConversations: () => [],
 			listConversationsDetailed: () => [],
-			listMessages: () => [],
+			listMessages: () => storedRows,
 			flushLabyrinthQueue: async () => 0,
 			sendMessage: async (convoId: string, msgId: string, text: string) => {
 				sendMessageCalls.push([convoId, msgId, text]);
@@ -404,14 +405,90 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 		});
 		assert.equal(openResult.supportsImageReplies, false);
 
-		// 1. Reaction falls back to client.sendMessage (compatible with Catmos #118)
+		// 1. Reaction falls back to client.sendMessage with `text: ''` (compatible with pinned
+		// catbird-mls-web 7550e4f7 canonical_labyrinth_frame_for_text and Catmos #118).
 		await workerApi.sendReaction('convo-1', 'target-msg-1', '❤️', 'add');
-		assert.equal(sendMessageCalls.length, 1);
+		await workerApi.sendReaction('convo-1', 'target-msg-1', '❤️', 'remove');
+		assert.equal(sendMessageCalls.length, 2);
 		assert.deepEqual(JSON.parse(sendMessageCalls[0][2]), {
 			version: 1,
 			messageType: 'reaction',
+			text: '',
 			reaction: { messageId: 'target-msg-1', emoji: '❤️', action: 'add' }
 		});
+		assert.deepEqual(JSON.parse(sendMessageCalls[1][2]), {
+			version: 1,
+			messageType: 'reaction',
+			text: '',
+			reaction: { messageId: 'target-msg-1', emoji: '❤️', action: 'remove' }
+		});
+
+		// Verify realistic stored sender and receiver rows after reload (add + remove).
+		const baseTargetRow = {
+			message_id: 'target-msg-1',
+			conversation_id: 'convo-1',
+			sender_did: 'did:plc:bob',
+			plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'hello' }),
+			created_at_ms: 1_763_120_000_000,
+			seq: 1,
+			is_own: false
+		};
+		const senderAddRow = {
+			message_id: sendMessageCalls[0][1],
+			conversation_id: 'convo-1',
+			sender_did: 'did:plc:alice',
+			plaintext_json: sendMessageCalls[0][2],
+			created_at_ms: 1_763_120_001_000,
+			seq: 2,
+			is_own: true
+		};
+		const senderRemoveRow = {
+			message_id: sendMessageCalls[1][1],
+			conversation_id: 'convo-1',
+			sender_did: 'did:plc:alice',
+			plaintext_json: sendMessageCalls[1][2],
+			created_at_ms: 1_763_120_002_000,
+			seq: 3,
+			is_own: true
+		};
+		const receiverAddRow = {
+			...senderAddRow,
+			plaintext_json: JSON.stringify({ ...JSON.parse(sendMessageCalls[0][2]), backupPolicy: 1 }),
+			is_own: false
+		};
+		const receiverRemoveRow = {
+			...senderRemoveRow,
+			plaintext_json: JSON.stringify({ ...JSON.parse(sendMessageCalls[1][2]), backupPolicy: 1 }),
+			is_own: false
+		};
+
+		for (const [addRow, removeRow] of [
+			[senderAddRow, senderRemoveRow],
+			[receiverAddRow, receiverRemoveRow]
+		]) {
+			storedRows = [baseTargetRow, addRow];
+			const reloadedAdd = (await workerApi.getMessages('convo-1', undefined, false)) as Message[];
+			const reconciledAdd = reconcileMessages([], reloadedAdd);
+			assert.deepEqual(
+				reconciledAdd.map((m) => m.id),
+				['target-msg-1']
+			);
+			assert.deepEqual(reconciledAdd[0].reactions, { '❤️': ['did:plc:alice'] });
+
+			storedRows = [baseTargetRow, addRow, removeRow];
+			const reloadedRemove = (await workerApi.getMessages(
+				'convo-1',
+				undefined,
+				false
+			)) as Message[];
+			const reconciledRemove = reconcileMessages([], reloadedRemove);
+			assert.deepEqual(
+				reconciledRemove.map((m) => m.id),
+				['target-msg-1']
+			);
+			assert.deepEqual(reconciledRemove[0].reactions, {});
+		}
+		storedRows = [];
 
 		// 2. Image reply is rejected before uploading on a 10-arg client (never silently dropped)
 		await assert.rejects(
