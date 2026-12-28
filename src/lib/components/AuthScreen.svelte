@@ -5,6 +5,7 @@
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import { auth, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { preferences, setScheme, type ThemeScheme } from '#lib/stores/preferences.ts';
+	import { focusAfterTick, useAutoFocus } from '#lib/utils/focus.ts';
 	import {
 		qrRendezvousCancelLogin,
 		qrRendezvousPollLogin,
@@ -15,6 +16,8 @@
 	let identifier = $state('');
 	let validationError = $state<string | null>(null);
 	let inputEl = $state<HTMLInputElement | null>(null);
+	let qrTriggerBtn = $state<HTMLButtonElement | null>(null);
+	let prevWaitingForOAuth = false;
 
 	let qrMode = $state(false);
 	let qrLoading = $state(false);
@@ -86,6 +89,7 @@
 		qrCheckCode = null;
 		qrError = null;
 		qrStatusNote = null;
+		void focusAfterTick(() => qrTriggerBtn ?? inputEl);
 		await qrRendezvousCancelLogin().catch(() => {});
 	}
 
@@ -150,7 +154,16 @@
 	function handleCancelWaiting() {
 		validationError = null;
 		void auth.cancelLogin();
+		void focusAfterTick(() => inputEl);
 	}
+
+	$effect(() => {
+		const waiting = $auth.waitingForOAuth;
+		if (prevWaitingForOAuth && !waiting) {
+			void focusAfterTick(() => inputEl);
+		}
+		prevWaitingForOAuth = waiting;
+	});
 </script>
 
 <main id="main-thread" tabindex="-1" class="auth-workspace">
@@ -237,7 +250,12 @@
 							</div>
 						{/if}
 
-						<button type="button" class="catmos-btn-ghost full-width" onclick={cancelQrLogin}>
+						<button
+							type="button"
+							class="catmos-btn-ghost full-width"
+							use:useAutoFocus
+							onclick={cancelQrLogin}
+						>
 							Use Bluesky handle instead
 						</button>
 					</div>
@@ -248,6 +266,7 @@
 						<button
 							type="button"
 							class="catmos-btn-secondary full-width"
+							use:useAutoFocus
 							onclick={handleCancelWaiting}
 						>
 							Cancel
@@ -315,6 +334,7 @@
 							{/if}
 						</button>
 						<button
+							bind:this={qrTriggerBtn}
 							type="button"
 							class="catmos-btn-secondary full-width qr-trigger-btn"
 							data-testid="auth-qr-login-btn"
@@ -495,7 +515,15 @@
 	.handle-input:focus {
 		border-color: var(--focus-ring);
 		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
-		outline: none;
+		outline: 2px solid transparent;
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.handle-input:focus {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	.handle-input[aria-invalid='true'] {

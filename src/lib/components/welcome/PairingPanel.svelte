@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import {
 		cancelDevicePairing,
 		completeDevicePairing,
@@ -158,7 +159,9 @@
 		{#if error}
 			<button type="button" class="catmos-btn-secondary" onclick={begin}>Try again</button>
 		{/if}
-		<button type="button" class="catmos-btn-ghost" onclick={handleCancel}>Back</button>
+		<button type="button" class="catmos-btn-ghost" use:useAutoFocus onclick={handleCancel}>
+			Back
+		</button>
 	</div>
 </div>
 

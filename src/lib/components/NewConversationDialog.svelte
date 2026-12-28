@@ -14,6 +14,7 @@
 	import * as api from '#lib/wasm.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import { closeWithReset, useDialogLightDismiss } from '#lib/utils/dialog.ts';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import Icon from './Icon.svelte';
 	import InviteQrDialog from './InviteQrDialog.svelte';
 	import UserSearch from './UserSearch.svelte';
@@ -444,6 +445,7 @@
 					<button
 						type="button"
 						class="catmos-btn-primary"
+						use:useAutoFocus
 						onclick={copyHandoffLink}
 						data-testid="handoff-copy-link"
 					>
@@ -475,6 +477,7 @@
 			<button
 				type="button"
 				class="catmos-btn-primary"
+				use:useAutoFocus={!handoff.link.inviteUrl}
 				onclick={finishHandoff}
 				data-testid="handoff-open-group"
 			>

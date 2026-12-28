@@ -788,7 +788,6 @@
 	.settings-dialog {
 		inline-size: min(44rem, calc(100vw - 2rem));
 		max-block-size: min(84svh, 42rem);
-		outline: none;
 	}
 
 	.dialog-header {
