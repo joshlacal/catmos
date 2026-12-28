@@ -676,4 +676,153 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 
 		unlistenUpgraded();
 	});
+
+	it('ignores delayed platform-change callbacks from replaced or terminated workers and guards stale registration completion', async () => {
+		const workers: MockWorkerHarness[] = [];
+		const worker1Registration: {
+			resolve: ((result: { supported: boolean; attached: boolean }) => void) | null;
+		} = { resolve: null };
+
+		const makeHarnessFactory = (options: { deferRegistration?: boolean; supported?: boolean }) => {
+			return () => {
+				const harness: MockWorkerHarness = {
+					index: workers.length,
+					terminated: false,
+					observer: null,
+					observerRegistrations: 0,
+					witnessEndpoints: [],
+					witnessCalls: []
+				};
+				workers.push(harness);
+
+				const api: Partial<WorkerApi> = {
+					oauthRestoreSession: async () => ({
+						did: DID,
+						handle: 'alice.example.test',
+						pds: 'https://pds.example.test',
+						grantedScopes: SCOPES
+					}),
+					openUnifiedClient: async (params) => ({
+						accountDid: params.accountDid,
+						accountDidHash: await accountDidHashHex(params.accountDid)
+					}),
+					setPlatformChangeObserver: async (handler) => {
+						harness.observer = handler;
+						if (handler) harness.observerRegistrations += 1;
+						if (options.deferRegistration && handler) {
+							return new Promise((resolve) => {
+								worker1Registration.resolve = resolve;
+							});
+						}
+						const supported = options.supported ?? true;
+						return { supported, attached: supported && Boolean(handler) };
+					},
+					getMessages: (async () => []) as unknown as WorkerApi['getMessages']
+				};
+
+				return {
+					worker: api as unknown as Remote<WorkerApi>,
+					rawWorker: {
+						terminate() {
+							harness.terminated = true;
+						}
+					}
+				};
+			};
+		};
+
+		const received: PlatformSecurityEventPayload[] = [];
+		const unlisten = await listenForEvent<PlatformSecurityEventPayload>(
+			'mls://platform-change',
+			(event) => {
+				received.push(event);
+				securityAlerts.applyPlatformChangeEvent(event);
+			}
+		);
+
+		// 1. Start opening worker 1 whose observer registration stays in-flight.
+		__setWorkerFactoryForTests(makeHarnessFactory({ deferRegistration: true }));
+		const pendingWorker1Open = getMessages(CONVO_ID);
+		while (!worker1Registration.resolve) {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		assert.equal(workers.length, 1);
+		assert.ok(workers[0]?.observer, 'worker 1 received observer callback');
+
+		// 2. Replace worker 1 with worker 2 (unsupported pinned fallback) BEFORE worker 1 resolves.
+		__setWorkerFactoryForTests(makeHarnessFactory({ supported: false }));
+		assert.equal(workers[0]?.terminated, true, 'worker 1 must be terminated on replacement');
+		await getMessages(CONVO_ID);
+		assert.equal(getPlatformChangeObservationStatus(), 'unsupported');
+
+		// 3. Now let worker 1's stale registration resolve as supported; it must NOT clobber worker 2's status.
+		worker1Registration.resolve({ supported: true, attached: true });
+		await pendingWorker1Open.catch(() => {});
+		assert.equal(
+			getPlatformChangeObservationStatus(),
+			'unsupported',
+			'stale registration from replaced worker must not overwrite current worker observer status'
+		);
+
+		// Delayed callback from terminated worker 1 must produce no event or alert.
+		workers[0]!.observer!({
+			PeerDeviceAdded: {
+				conversation_id: CONVO_ID,
+				peer_did: PEER_DID,
+				device_id: 'stale-worker-1-device'
+			}
+		});
+		assert.equal(received.length, 0);
+		assert.equal(get(securityAlerts).noticesByConversation.get(CONVO_ID)?.length ?? 0, 0);
+
+		// 4. Replace worker 2 with worker 3 (supported) and then worker 4 (supported).
+		__setWorkerFactoryForTests(makeHarnessFactory({ supported: true }));
+		await getMessages(CONVO_ID);
+		assert.equal(getPlatformChangeObservationStatus(), 'attached');
+		const worker3 = workers[2]!;
+		assert.ok(worker3.observer);
+
+		__setWorkerFactoryForTests(makeHarnessFactory({ supported: true }));
+		assert.equal(worker3.terminated, true, 'worker 3 must be terminated on replacement');
+		await getMessages(CONVO_ID);
+		assert.equal(getPlatformChangeObservationStatus(), 'attached');
+		const worker4 = workers[3]!;
+		assert.ok(worker4.observer);
+
+		// Delayed callback from terminated worker 3 must produce no notice.
+		worker3.observer!({
+			PeerDeviceAdded: {
+				conversation_id: CONVO_ID,
+				peer_did: PEER_DID,
+				device_id: 'stale-worker-3-device'
+			}
+		});
+		assert.equal(received.length, 0);
+		assert.equal(get(securityAlerts).noticesByConversation.get(CONVO_ID)?.length ?? 0, 0);
+
+		// Current worker 4 callback produces exactly one notice.
+		worker4.observer!({
+			PeerDeviceAdded: {
+				conversation_id: CONVO_ID,
+				peer_did: PEER_DID,
+				device_id: 'current-worker-4-device'
+			}
+		});
+		assert.equal(received.length, 1);
+		assert.equal(get(securityAlerts).noticesByConversation.get(CONVO_ID)?.length, 1);
+
+		// Terminating worker 4 drops any subsequent callback from worker 4.
+		__setWorkerFactoryForTests(null);
+		assert.equal(worker4.terminated, true);
+		worker4.observer!({
+			PeerDeviceAdded: {
+				conversation_id: CONVO_ID,
+				peer_did: PEER_DID,
+				device_id: 'after-termination-device'
+			}
+		});
+		assert.equal(received.length, 1);
+
+		unlisten();
+	});
 });

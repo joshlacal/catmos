@@ -202,6 +202,7 @@ function terminateWorkerInstance(): void {
 	_openUnifiedClientWorker = null;
 	_openUnifiedClientPromise = null;
 	_subscriptionsWorker = null;
+	_platformChangeObserverGeneration += 1;
 	_platformChangeObserverWorker = null;
 	_platformChangeUnsupportedWorker = null;
 	_platformChangeObservationStatus = 'unknown';
@@ -260,6 +261,22 @@ const _browserEventListeners = new Map<string, Set<(payload: unknown) => void>>(
 let _platformChangeObserverWorker: Remote<WorkerApi> | null = null;
 let _platformChangeUnsupportedWorker: Remote<WorkerApi> | null = null;
 let _platformChangeObservationStatus: PlatformChangeObservationStatus = 'unknown';
+let _platformChangeObserverGeneration = 0;
+
+function bindSubscriptionCallback<T>(
+	w: Remote<WorkerApi>,
+	conversationId: string,
+	entry: ActiveConversationSubscription,
+	callback?: (value: T) => void
+): (value: T) => void {
+	if (!callback) return () => {};
+	return (value: T) => {
+		if (_worker !== w || _activeSubscriptions.get(conversationId) !== entry) {
+			return;
+		}
+		callback(value);
+	};
+}
 
 export function getPlatformChangeObservationStatus(): PlatformChangeObservationStatus {
 	if (isTauri) return 'tauri';
@@ -283,6 +300,7 @@ async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promi
 	if (
 		!listeners ||
 		listeners.size === 0 ||
+		_worker !== w ||
 		_platformChangeObserverWorker === w ||
 		_platformChangeUnsupportedWorker === w
 	) {
@@ -297,21 +315,34 @@ async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promi
 		);
 		return;
 	}
+	const generation = ++_platformChangeObserverGeneration;
 	_platformChangeObserverWorker = w;
 	try {
 		const result = await w.setPlatformChangeObserver(
 			proxy((payload: unknown) => {
+				if (
+					_worker !== w ||
+					_platformChangeObserverWorker !== w ||
+					_platformChangeObserverGeneration !== generation
+				) {
+					return;
+				}
 				dispatchBrowserEvent('mls://platform-change', payload);
 			})
 		);
+		if (
+			_worker !== w ||
+			_platformChangeObserverWorker !== w ||
+			_platformChangeObserverGeneration !== generation
+		) {
+			return;
+		}
 		const supported =
 			result && typeof result === 'object' && 'supported' in result
 				? Boolean((result as { supported?: unknown }).supported)
 				: true;
 		if (!supported) {
-			if (_platformChangeObserverWorker === w) {
-				_platformChangeObserverWorker = null;
-			}
+			_platformChangeObserverWorker = null;
 			_platformChangeUnsupportedWorker = w;
 			_platformChangeObservationStatus = 'unsupported';
 			console.warn(
@@ -322,13 +353,19 @@ async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promi
 		_platformChangeUnsupportedWorker = null;
 		_platformChangeObservationStatus = 'attached';
 	} catch (err) {
-		if (_platformChangeObserverWorker === w) {
+		const isCurrent =
+			_worker === w &&
+			_platformChangeObserverWorker === w &&
+			_platformChangeObserverGeneration === generation;
+		if (isCurrent) {
 			_platformChangeObserverWorker = null;
 		}
-		if (resetWorkerAfterWasmTrap(err)) {
+		if (isCurrent && resetWorkerAfterWasmTrap(err)) {
 			throw err;
 		}
-		console.warn('[catmos] Failed to attach worker platform-change observer:', err);
+		if (isCurrent) {
+			console.warn('[catmos] Failed to attach worker platform-change observer:', err);
+		}
 	}
 }
 
@@ -336,13 +373,13 @@ async function restoreActiveSubscriptions(w: Remote<WorkerApi>): Promise<void> {
 	if (_activeSubscriptions.size === 0 || _subscriptionsWorker === w) return;
 	_subscriptionsWorker = w;
 	for (const [conversationId, sub] of Array.from(_activeSubscriptions.entries())) {
-		if (_worker !== w || !_activeSubscriptions.has(conversationId)) return;
+		if (_worker !== w || _activeSubscriptions.get(conversationId) !== sub) return;
 		try {
 			await w.subscribe(
 				conversationId,
-				proxy(sub.onMessage ?? (() => {})),
-				proxy(sub.onEvent ?? (() => {})),
-				proxy(sub.onStatus ?? (() => {})),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onMessage)),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onEvent)),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onStatus)),
 				sub.cursor
 			);
 		} catch (err) {
@@ -986,6 +1023,7 @@ export async function listenForEvent<T>(
 		if (current.size === 0) {
 			_browserEventListeners.delete(event);
 			if (event === 'mls://platform-change') {
+				_platformChangeObserverGeneration += 1;
 				if (_worker && _platformChangeObserverWorker === _worker) {
 					const activeWorker = _worker;
 					_platformChangeObserverWorker = null;
@@ -994,6 +1032,7 @@ export async function listenForEvent<T>(
 						void activeWorker.setPlatformChangeObserver(null).catch(() => {});
 					}
 				} else {
+					_platformChangeObserverWorker = null;
 					_platformChangeUnsupportedWorker = null;
 					_platformChangeObservationStatus = 'unknown';
 				}
@@ -1774,15 +1813,18 @@ export async function subscribeConversation(
 		return tauriInvoke('subscribe_conversation', { conversationId, cursor });
 	}
 	await callWorker(async (w) => {
-		_activeSubscriptions.set(conversationId, { onMessage, onEvent, onStatus, cursor });
+		const entry: ActiveConversationSubscription = { onMessage, onEvent, onStatus, cursor };
+		_activeSubscriptions.set(conversationId, entry);
 		await w.subscribe(
 			conversationId,
-			proxy(onMessage ?? (() => {})),
-			proxy(onEvent ?? (() => {})),
-			proxy(onStatus ?? (() => {})),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onMessage)),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onEvent)),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onStatus)),
 			cursor
 		);
-		_subscriptionsWorker = w;
+		if (_worker === w) {
+			_subscriptionsWorker = w;
+		}
 	});
 }
 
@@ -1810,15 +1852,18 @@ export async function subscribeAllEvents(
 		return tauriInvoke('subscribe_all_events');
 	}
 	await callWorker(async (w) => {
-		_activeSubscriptions.set('*', { onMessage, onEvent, onStatus, cursor });
+		const entry: ActiveConversationSubscription = { onMessage, onEvent, onStatus, cursor };
+		_activeSubscriptions.set('*', entry);
 		await w.subscribe(
 			'*',
-			proxy(onMessage ?? (() => {})),
-			proxy(onEvent ?? (() => {})),
-			proxy(onStatus ?? (() => {})),
+			proxy(bindSubscriptionCallback(w, '*', entry, onMessage)),
+			proxy(bindSubscriptionCallback(w, '*', entry, onEvent)),
+			proxy(bindSubscriptionCallback(w, '*', entry, onStatus)),
 			cursor
 		);
-		_subscriptionsWorker = w;
+		if (_worker === w) {
+			_subscriptionsWorker = w;
+		}
 	});
 }
 
