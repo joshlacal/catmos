@@ -992,8 +992,9 @@ export function clearBrowserAuth(): void {
 	}
 }
 
-/** Abandons a pending desktop sign-in, so finishing it in the browser signs no one in. */
+/** Abandons a pending sign-in, scrubbing any pending QR handoff so finishing it signs no one in. */
 export async function cancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		return tauriInvoke('cancel_login');
 	}
@@ -1318,6 +1319,7 @@ export interface AccountCleanupOptions {
 
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	_lastWarmSendAuthMs = 0;
+	await clearPendingQrHandoff();
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
 	// Sign-out retires and wipes this device, so the enrolled marker no longer describes it.
 	forgetChatEnrollment(stripDidFragment(getChatEnrollment().did || readBrowserAuth()?.did || ''));
@@ -3723,7 +3725,7 @@ export type ApplyPendingQrHandoffOutcome =
 export async function applyPendingQrHandoff(
 	accountDid: string
 ): Promise<ApplyPendingQrHandoffOutcome> {
-	const consumed = consumePendingQrHandoffForDid(accountDid, { isTauri });
+	const consumed = await consumePendingQrHandoffForDid(accountDid, { isTauri });
 	if (consumed.status !== 'matched') {
 		if (consumed.status === 'did_mismatch') {
 			console.warn('[catmos] Discarded pending QR backup handoff due to DID mismatch after OAuth.');
@@ -3755,7 +3757,7 @@ export async function applyPendingQrHandoff(
 			'[catmos] Could not apply pending QR backup handoff; falling back to standard restore:',
 			err
 		);
-		clearPendingQrHandoff();
+		await clearPendingQrHandoff();
 		return { applied: false, reason: 'error' };
 	}
 }
@@ -3919,6 +3921,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 }
 
 export async function qrRendezvousCancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		await tauriInvoke('qr_rendezvous_cancel_login');
 		return;

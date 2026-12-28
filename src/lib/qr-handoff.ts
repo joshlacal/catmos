@@ -1,4 +1,10 @@
 import { normalizeAccountDid } from './did.ts';
+import {
+	clearEncryptedQrHandoffPayload,
+	peekEncryptedQrHandoffPayload,
+	storeEncryptedQrHandoffPayload,
+	takeEncryptedQrHandoffPayloadForDid
+} from './webcrypto-keystore.ts';
 
 /**
  * Mirrors `catbird_mls::client::PartridgeAppHandoff` / `PartridgeAppHandoffView`.
@@ -35,22 +41,18 @@ export interface PendingQrHandoffStorageOptions {
 	nowMs?: number;
 	ttlMs?: number;
 	requestedJkt?: string | null;
-	storage?: Storage | null;
 }
 
-/** Stored ONLY in `sessionStorage` on web (never `localStorage` or disk). */
+/**
+ * Legacy DOM storage key name — NEVER written. Retained solely for defensive cleanup of any
+ * pre-revision entries and regression assertions.
+ */
 export const PENDING_QR_HANDOFF_STORAGE_KEY = 'catmos_pending_qr_handoff_v1';
 
-/** Maximum lifetime for a decrypted QR handoff waiting for Bluesky OAuth completion (10 minutes). */
+/** Maximum lifetime for a QR handoff waiting for Bluesky OAuth completion (10 minutes). */
 export const PENDING_QR_HANDOFF_TTL_MS = 10 * 60 * 1000;
 
 let _memoryPendingHandoff: PendingQrHandoff | null = null;
-
-function resolveSessionStorage(override?: Storage | null): Storage | null {
-	if (override !== undefined) return override;
-	if (typeof sessionStorage === 'undefined') return null;
-	return sessionStorage;
-}
 
 function encodeBase64Url(bytes: Uint8Array): string {
 	let bin = '';
@@ -243,34 +245,28 @@ function parsePendingHandoff(raw: unknown): PendingQrHandoff | null {
 }
 
 /**
- * Scrubs any pending QR handoff from both in-memory desktop state and web `sessionStorage`.
+ * Scrubs any pending QR handoff from in-memory desktop state, protected browser IndexedDB
+ * keystore (both envelope and ephemeral non-extractable wrapping key), and any legacy DOM storage.
  */
-export function clearPendingQrHandoff(
-	opts: Pick<PendingQrHandoffStorageOptions, 'storage'> = {}
-): void {
+export async function clearPendingQrHandoff(): Promise<void> {
 	_memoryPendingHandoff = null;
-	const storage = resolveSessionStorage(opts.storage);
-	if (storage) {
-		try {
-			storage.removeItem(PENDING_QR_HANDOFF_STORAGE_KEY);
-		} catch {
-			// Ignore storage errors
-		}
-	}
+	await clearEncryptedQrHandoffPayload();
 }
 
 /**
- * Persists a decrypted QR backup handoff across Bluesky OAuth:
- * - On web (`!isTauri`): stores in short-lived `sessionStorage` with a 10-minute TTL (never
- *   `localStorage` or disk).
+ * Persists a QR backup handoff across Bluesky OAuth without ever writing plaintext to DOM storage:
+ * - On web (`!isTauri`): seals in IndexedDB (`catbird_mls_webcrypto_v2`) under a fresh ephemeral
+ *   non-extractable `AES-GCM-256` `CryptoKey` with a 12-byte random IV and DID-bound AAD.
+ *   Never writes to `sessionStorage` or `localStorage`. Fails closed (returns `null`) if WebCrypto
+ *   or protected IndexedDB storage is unavailable so standard OAuth + `/welcome` recovery proceeds.
  * - On desktop (`isTauri`): stores in process memory only.
  */
-export function storePendingQrHandoff(
+export async function storePendingQrHandoff(
 	did: string,
 	appHandoff: Partial<PartridgeAppHandoffPayload> | null | undefined,
 	opts: PendingQrHandoffStorageOptions = {}
-): PendingQrHandoff | null {
-	clearPendingQrHandoff({ storage: opts.storage });
+): Promise<PendingQrHandoff | null> {
+	await clearPendingQrHandoff();
 	if (!isCompletePartridgeAppHandoff(appHandoff)) {
 		return null;
 	}
@@ -297,70 +293,92 @@ export function storePendingQrHandoff(
 		_memoryPendingHandoff = record;
 		return record;
 	}
-	const storage = resolveSessionStorage(opts.storage);
-	if (storage) {
-		try {
-			storage.setItem(PENDING_QR_HANDOFF_STORAGE_KEY, JSON.stringify(record));
-		} catch {
-			// If sessionStorage is unavailable (e.g. restricted private mode), do not block OAuth.
-			return null;
-		}
-	}
-	return record;
-}
-
-function readRawPendingHandoff(
-	opts: Pick<PendingQrHandoffStorageOptions, 'isTauri' | 'storage'>
-): PendingQrHandoff | null {
-	if (opts.isTauri) {
-		return _memoryPendingHandoff;
-	}
-	const storage = resolveSessionStorage(opts.storage);
-	if (!storage) return null;
-	try {
-		const raw = storage.getItem(PENDING_QR_HANDOFF_STORAGE_KEY);
-		if (!raw) return null;
-		return parsePendingHandoff(JSON.parse(raw));
-	} catch {
-		return null;
-	}
+	const stored = await storeEncryptedQrHandoffPayload(
+		normalizedDid,
+		JSON.stringify(record),
+		record.expiresAtMs
+	);
+	return stored ? record : null;
 }
 
 /**
  * Peeks at a stored pending QR handoff without consuming it, automatically scrubbing expired or
  * malformed entries.
  */
-export function peekPendingQrHandoff(
-	opts: Pick<PendingQrHandoffStorageOptions, 'isTauri' | 'nowMs' | 'storage'> = {}
-): PendingQrHandoff | null {
-	const record = readRawPendingHandoff(opts);
-	if (!record) {
-		clearPendingQrHandoff({ storage: opts.storage });
+export async function peekPendingQrHandoff(
+	opts: Pick<PendingQrHandoffStorageOptions, 'isTauri' | 'nowMs'> = {}
+): Promise<PendingQrHandoff | null> {
+	const nowMs = opts.nowMs ?? Date.now();
+	if (opts.isTauri) {
+		const record = _memoryPendingHandoff;
+		if (!record || nowMs >= record.expiresAtMs) {
+			await clearPendingQrHandoff();
+			return null;
+		}
+		return record;
+	}
+	const peeked = await peekEncryptedQrHandoffPayload(nowMs);
+	if (!peeked) {
 		return null;
 	}
-	const nowMs = opts.nowMs ?? Date.now();
-	if (nowMs >= record.expiresAtMs) {
-		clearPendingQrHandoff({ storage: opts.storage });
+	let record: PendingQrHandoff | null = null;
+	try {
+		record = parsePendingHandoff(JSON.parse(peeked.plaintextJson));
+	} catch {
+		record = null;
+	}
+	if (!record || nowMs >= record.expiresAtMs) {
+		await clearPendingQrHandoff();
 		return null;
 	}
 	return record;
 }
 
 /**
- * Reads and ALWAYS scrubs the stored pending QR handoff immediately, verifying TTL and exact
- * DID match against the post-OAuth signed-in DID before returning `{ status: 'matched', handoff }`.
+ * Atomically reads and ALWAYS scrubs/shreds the stored pending QR handoff (including its ephemeral
+ * non-extractable wrapping key on web), verifying TTL and exact DID match against the post-OAuth
+ * signed-in DID before returning `{ status: 'matched', handoff }`.
  */
-export function consumePendingQrHandoffForDid(
+export async function consumePendingQrHandoffForDid(
 	signedInDid: string,
-	opts: Pick<PendingQrHandoffStorageOptions, 'isTauri' | 'nowMs' | 'storage'> = {}
-): ConsumePendingQrHandoffResult {
-	const record = readRawPendingHandoff(opts);
-	// Always scrub immediately on read (matched, expired, malformed, or DID mismatch).
-	clearPendingQrHandoff({ storage: opts.storage });
+	opts: Pick<PendingQrHandoffStorageOptions, 'isTauri' | 'nowMs'> = {}
+): Promise<ConsumePendingQrHandoffResult> {
+	const nowMs = opts.nowMs ?? Date.now();
+	if (opts.isTauri) {
+		const record = _memoryPendingHandoff;
+		await clearPendingQrHandoff();
+		if (!record) {
+			return { status: 'none' };
+		}
+		if (nowMs >= record.expiresAtMs) {
+			return { status: 'expired' };
+		}
+		let normalizedSignedInDid: string;
+		try {
+			normalizedSignedInDid = normalizeAccountDid(signedInDid);
+		} catch {
+			return { status: 'did_mismatch' };
+		}
+		if (normalizedSignedInDid !== record.did) {
+			return { status: 'did_mismatch' };
+		}
+		return { status: 'matched', handoff: record };
+	}
+
+	_memoryPendingHandoff = null;
+	const taken = await takeEncryptedQrHandoffPayloadForDid(signedInDid, nowMs);
+	if (taken.status !== 'matched') {
+		return taken;
+	}
+	let record: PendingQrHandoff | null = null;
+	try {
+		record = parsePendingHandoff(JSON.parse(taken.plaintextJson));
+	} catch {
+		return { status: 'none' };
+	}
 	if (!record) {
 		return { status: 'none' };
 	}
-	const nowMs = opts.nowMs ?? Date.now();
 	if (nowMs >= record.expiresAtMs) {
 		return { status: 'expired' };
 	}

@@ -23,18 +23,33 @@ import {
 	__setWorkerFactoryForTests,
 	applyPendingQrHandoff,
 	buildQrPartridgeHandoff,
+	cancelLogin,
+	qrRendezvousCancelLogin,
 	qrRendezvousConfirmHandoff,
 	qrRendezvousScanOffer
 } from '../src/lib/wasm.ts';
+import {
+	inspectQrHandoffEnvelope,
+	inspectQrHandoffWrappingKey,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
 
-function createMemoryStorage(): Storage {
+interface TrackingStorage extends Storage {
+	readonly setItemCalls: Array<{ key: string; value: string }>;
+}
+
+function createTrackingStorage(): TrackingStorage {
 	const map = new Map<string, string>();
+	const setItemCalls: Array<{ key: string; value: string }> = [];
 	return {
 		get length() {
 			return map.size;
+		},
+		get setItemCalls() {
+			return setItemCalls;
 		},
 		clear() {
 			map.clear();
@@ -49,7 +64,8 @@ function createMemoryStorage(): Storage {
 			map.delete(key);
 		},
 		setItem(key: string, value: string) {
-			map.set(key, value);
+			setItemCalls.push({ key, value: String(value) });
+			map.set(key, String(value));
 		}
 	};
 }
@@ -69,8 +85,9 @@ const originalSessionStorage = globalThis.sessionStorage;
 const originalLocalStorage = globalThis.localStorage;
 const originalFetch = globalThis.fetch;
 
-afterEach(() => {
-	clearPendingQrHandoff();
+afterEach(async () => {
+	await clearPendingQrHandoff();
+	resetKeyStoreMemoryFallbackForTests();
 	__setWorkerFactoryForTests(null);
 	Object.defineProperty(globalThis, 'sessionStorage', {
 		value: originalSessionStorage,
@@ -157,11 +174,15 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 		assert.doesNotMatch(root, /\s/);
 	});
 
-	it('stores web handoff in sessionStorage (never localStorage), enforces 10m TTL, and scrubs on consume/mismatch/expiry', () => {
-		const session = createMemoryStorage();
-		const local = createMemoryStorage();
+	it('seals web handoff under a non-extractable WebCrypto key (never writing sessionStorage/localStorage), enforces 10m TTL, and shreds on consume/mismatch/cancel/expiry', async () => {
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+
+		// Seed a legacy plaintext sessionStorage entry to ensure it is actively scrubbed.
+		session.setItem(PENDING_QR_HANDOFF_STORAGE_KEY, '{"legacy":"plaintext"}');
+		session.setItemCalls.length = 0;
 
 		const alice = 'did:plc:alice0000000000000000001';
 		const bob = 'did:plc:bob000000000000000000002';
@@ -169,20 +190,44 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 
 		assert.equal(PENDING_QR_HANDOFF_TTL_MS, 10 * 60 * 1000);
 
-		const stored = storePendingQrHandoff(alice, SAMPLE_HANDOFF, {
+		const stored = await storePendingQrHandoff(alice, SAMPLE_HANDOFF, {
 			isTauri: false,
-			nowMs: t0,
-			storage: session
+			nowMs: t0
 		});
 		assert.ok(stored);
-		assert.ok(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY));
-		assert.equal(local.length, 0, 'decrypted handoff must never be written to localStorage');
 
-		// Matching DID consumes and scrubs immediately
-		const matched = consumePendingQrHandoffForDid(alice, {
+		// Regression invariant: browser NEVER writes decrypted handoff to sessionStorage or localStorage.
+		assert.equal(session.setItemCalls.length, 0, 'must never write to sessionStorage');
+		assert.equal(local.setItemCalls.length, 0, 'must never write to localStorage');
+		assert.equal(session.length, 0, 'legacy sessionStorage entry must be scrubbed');
+		assert.equal(local.length, 0, 'localStorage must remain empty');
+
+		// Verify protected WebCrypto key custody: non-extractable AES-GCM key + ciphertext-only envelope.
+		const kek = await inspectQrHandoffWrappingKey();
+		assert.ok(kek, 'ephemeral wrapping key must exist in keystore');
+		assert.equal(kek.extractable, false, 'wrapping key must be non-extractable');
+		assert.equal(kek.algorithm.name, 'AES-GCM');
+		await assert.rejects(
+			() => crypto.subtle.exportKey('raw', kek),
+			'non-extractable wrapping key must reject exportKey'
+		);
+
+		const envelope = await inspectQrHandoffEnvelope();
+		assert.ok(envelope, 'encrypted envelope must exist in keystore');
+		assert.equal(envelope.v, 1);
+		assert.equal(envelope.iv.byteLength, 12);
+		assert.ok(envelope.ciphertext.byteLength > 16);
+		const envelopeText = new TextDecoder().decode(envelope.ciphertext);
+		assert.ok(!envelopeText.includes(SAMPLE_HANDOFF.sibling_leaf_cert_json));
+		assert.ok(!envelopeText.includes(SAMPLE_HANDOFF.partridge_epoch_root));
+		assert.ok(!envelopeText.includes(SAMPLE_HANDOFF.sibling_approve_sig));
+		assert.ok(!envelopeText.includes(alice));
+		assert.ok(!JSON.stringify(envelope).includes(alice));
+
+		// Matching DID consumes and shreds both envelope and wrapping key immediately
+		const matched = await consumePendingQrHandoffForDid(alice, {
 			isTauri: false,
-			nowMs: t0 + 1000,
-			storage: session
+			nowMs: t0 + 1000
 		});
 		assert.equal(matched.status, 'matched');
 		if (matched.status === 'matched') {
@@ -192,58 +237,64 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 				SAMPLE_HANDOFF.sibling_leaf_cert_json
 			);
 		}
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(session.setItemCalls.length, 0);
+		assert.equal(local.setItemCalls.length, 0);
 		assert.equal(
-			consumePendingQrHandoffForDid(alice, { isTauri: false, nowMs: t0 + 2000, storage: session })
-				.status,
+			(await consumePendingQrHandoffForDid(alice, { isTauri: false, nowMs: t0 + 2000 })).status,
 			'none'
 		);
 
-		// Mismatched DID scrubs immediately
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, nowMs: t0, storage: session });
-		const mismatched = consumePendingQrHandoffForDid(bob, {
+		// Mismatched DID shreds immediately without decrypting
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, nowMs: t0 });
+		const mismatched = await consumePendingQrHandoffForDid(bob, {
 			isTauri: false,
-			nowMs: t0 + 1000,
-			storage: session
+			nowMs: t0 + 1000
 		});
 		assert.equal(mismatched.status, 'did_mismatch');
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(session.setItemCalls.length, 0);
 
-		// Expired handoff (>10 minutes) scrubs immediately
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, nowMs: t0, storage: session });
+		// Expired handoff (>10 minutes) shreds immediately
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, nowMs: t0 });
 		assert.equal(
-			peekPendingQrHandoff({
+			await peekPendingQrHandoff({
 				isTauri: false,
-				nowMs: t0 + PENDING_QR_HANDOFF_TTL_MS + 1,
-				storage: session
+				nowMs: t0 + PENDING_QR_HANDOFF_TTL_MS + 1
 			}),
 			null
 		);
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(session.setItemCalls.length, 0);
 	});
 
-	it('stores desktop (Tauri) handoff in process memory only without touching sessionStorage or localStorage', () => {
-		const session = createMemoryStorage();
-		const local = createMemoryStorage();
+	it('stores desktop (Tauri) handoff in process memory only without touching sessionStorage or localStorage', async () => {
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
 
 		const alice = 'did:plc:alice0000000000000000001';
 		const t0 = 1_700_000_000_000;
 
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: true, nowMs: t0, storage: session });
-		assert.equal(session.length, 0, 'desktop handoff must not write to sessionStorage');
-		assert.equal(local.length, 0, 'desktop handoff must not write to localStorage');
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: true, nowMs: t0 });
+		assert.equal(
+			session.setItemCalls.length,
+			0,
+			'desktop handoff must not write to sessionStorage'
+		);
+		assert.equal(local.setItemCalls.length, 0, 'desktop handoff must not write to localStorage');
 
-		const res = consumePendingQrHandoffForDid(alice, {
+		const res = await consumePendingQrHandoffForDid(alice, {
 			isTauri: true,
-			nowMs: t0 + 5_000,
-			storage: session
+			nowMs: t0 + 5_000
 		});
 		assert.equal(res.status, 'matched');
 		assert.equal(
-			consumePendingQrHandoffForDid(alice, { isTauri: true, nowMs: t0 + 6_000, storage: session })
-				.status,
+			(await consumePendingQrHandoffForDid(alice, { isTauri: true, nowMs: t0 + 6_000 })).status,
 			'none'
 		);
 	});
@@ -251,8 +302,8 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 
 describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', () => {
 	it('builds real PartridgeAppHandoff when backup is unlocked, seals it, and reports handoffSent accurately', async () => {
-		const session = createMemoryStorage();
-		const local = createMemoryStorage();
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
 
@@ -344,9 +395,9 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		assert.equal(sealedBundles[1]?.app_handoff, null);
 	});
 
-	it('applies pending QR handoff after OAuth for matching DID and falls back cleanly on mismatch or error', async () => {
-		const session = createMemoryStorage();
-		const local = createMemoryStorage();
+	it('regression: covers cancellation, account mismatch, and successful handoff without plaintext browser persistence', async () => {
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
 
@@ -371,38 +422,93 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 					enableCalled += 1;
 					return { backup_enabled: true, archive_established: true };
 				},
-				syncUnified: async () => 1
+				syncUnified: async () => 1,
+				qrRendezvousCancelInitiator: async () => {}
 			} as never,
 			rawWorker: { terminate() {} }
 		}));
 
-		// 1. Matching DID applies proof, unlocks backup, and scrubs sessionStorage
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, storage: session });
+		// 1. Cancellation: cancelLogin() and qrRendezvousCancelLogin() shred pending handoff cleanly
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false });
+		assert.ok(await inspectQrHandoffEnvelope());
+		assert.ok(await inspectQrHandoffWrappingKey());
+		await cancelLogin();
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		const afterCancel = await applyPendingQrHandoff(alice);
+		assert.deepEqual(afterCancel, { applied: false, reason: 'none' });
+		assert.equal(storedProofs.length, 0);
+
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false });
+		await qrRendezvousCancelLogin();
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		const afterQrCancel = await applyPendingQrHandoff(alice);
+		assert.deepEqual(afterQrCancel, { applied: false, reason: 'none' });
+		assert.equal(storedProofs.length, 0);
+
+		// 2. Account mismatch: Bob signing in discards Alice's handoff without calling storeOwnAdmissionProof
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false });
+		const mismatchRes = await applyPendingQrHandoff(bob);
+		assert.deepEqual(mismatchRes, { applied: false, reason: 'did_mismatch' });
+		assert.equal(storedProofs.length, 0);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+		// Cannot replay for Alice after mismatch shredded the handoff
+		const replayAfterMismatch = await applyPendingQrHandoff(alice);
+		assert.deepEqual(replayAfterMismatch, { applied: false, reason: 'none' });
+
+		// 3. Successful handoff: Alice applies proof, unlocks backup, and shreds key + ciphertext
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false });
 		const okRes = await applyPendingQrHandoff(alice);
 		assert.deepEqual(okRes, { applied: true, did: alice });
 		assert.equal(storedProofs.length, 1);
 		assert.equal(storedProofs[0], SAMPLE_HANDOFF.sibling_leaf_cert_json);
 		assert.equal(enableCalled, 1);
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
 
-		// 2. Mismatched DID discards handoff without calling storeOwnAdmissionProof
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, storage: session });
-		const mismatchRes = await applyPendingQrHandoff(bob);
-		assert.deepEqual(mismatchRes, { applied: false, reason: 'did_mismatch' });
-		assert.equal(storedProofs.length, 1);
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
-
-		// 3. Store error never throws (does not block OAuth sign-in / /welcome fallback)
+		// 4. Store error never throws (does not block OAuth sign-in / /welcome fallback)
 		throwOnStore = true;
-		storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false, storage: session });
+		await storePendingQrHandoff(alice, SAMPLE_HANDOFF, { isTauri: false });
 		const errRes = await applyPendingQrHandoff(alice);
 		assert.deepEqual(errRes, { applied: false, reason: 'error' });
-		assert.equal(session.getItem(PENDING_QR_HANDOFF_STORAGE_KEY), null);
+		assert.equal(await inspectQrHandoffEnvelope(), undefined);
+		assert.equal(await inspectQrHandoffWrappingKey(), undefined);
+
+		// 5. Across every single path, zero plaintext handoff was ever written to sessionStorage or localStorage
+		assert.equal(session.setItemCalls.length, 0, 'sessionStorage.setItem must never be called');
+		assert.equal(session.length, 0, 'sessionStorage must remain empty');
+		for (const call of local.setItemCalls) {
+			assert.notEqual(
+				call.key,
+				PENDING_QR_HANDOFF_STORAGE_KEY,
+				'localStorage must never store QR handoff key'
+			);
+			assert.ok(
+				!call.value.includes(SAMPLE_HANDOFF.sibling_leaf_cert_json) &&
+					!call.value.includes(SAMPLE_HANDOFF.partridge_epoch_root) &&
+					!call.value.includes(SAMPLE_HANDOFF.sibling_approve_sig),
+				'localStorage must never store plaintext QR handoff fields'
+			);
+		}
 	});
 });
 
 describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
-	it('wires QrApprovalSheet, DeviceLinkingPanel, AuthScreen, auth.ts, and Tauri commands.rs', () => {
+	it('wires QrApprovalSheet, DeviceLinkingPanel, AuthScreen, auth.ts, qr-handoff.ts, and Tauri commands.rs', () => {
+		const qrHandoffSrc = fs.readFileSync(path.join(CATMOS_ROOT, 'src/lib/qr-handoff.ts'), 'utf8');
+		assert.ok(
+			!qrHandoffSrc.includes('sessionStorage.setItem'),
+			'qr-handoff.ts must never write to sessionStorage'
+		);
+		assert.ok(
+			!qrHandoffSrc.includes('localStorage.setItem'),
+			'qr-handoff.ts must never write to localStorage'
+		);
+		assert.ok(qrHandoffSrc.includes('storeEncryptedQrHandoffPayload'));
+		assert.ok(qrHandoffSrc.includes('takeEncryptedQrHandoffPayloadForDid'));
+
 		const approvalSheet = fs.readFileSync(
 			path.join(CATMOS_ROOT, 'src/lib/components/QrApprovalSheet.svelte'),
 			'utf8'
