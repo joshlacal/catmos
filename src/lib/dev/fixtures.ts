@@ -1072,6 +1072,7 @@ export function createDemoWorkerFactory(
 		closeUnifiedClient: async () => {},
 		currentDeviceId: async () => DEMO_DEVICE_ID,
 		syncUnified: async () => 0,
+		flushLabyrinthQueue: async () => 0,
 		evaluateSpacesEligibility: async () => ({ eligible: true, missing_scopes: [] }),
 		enrollUnifiedDevice: async () => buildLabyrinthStatus(),
 		labyrinthStatus: async () => buildLabyrinthStatus(),

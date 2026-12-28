@@ -3452,7 +3452,9 @@ export async function flushLabyrinthQueue(did: string): Promise<number> {
 	if (isTauri) {
 		return 0;
 	}
-	return callWorker((w) => w.flushLabyrinthQueue(), { did });
+	return callWorker((w) => requireWorkerMethod(w, 'flushLabyrinthQueue')() as Promise<number>, {
+		did
+	});
 }
 
 export interface LabyrinthBackfillSyncResult {
@@ -3471,12 +3473,20 @@ export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackf
 			await w.syncUnified();
 			let queueFlushed = true;
 			let flushError: string | null = null;
-			try {
-				await w.flushLabyrinthQueue();
-			} catch (err) {
+			const flushFn = getWorkerMethod(w, 'flushLabyrinthQueue');
+			if (!flushFn) {
 				queueFlushed = false;
-				flushError = err instanceof Error ? err.message : String(err);
-				console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+				console.warn(
+					'[catmos] syncLabyrinthBackfill flush warning: flushLabyrinthQueue is not available on worker'
+				);
+			} else {
+				try {
+					await flushFn();
+				} catch (err) {
+					queueFlushed = false;
+					flushError = err instanceof Error ? err.message : String(err);
+					console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+				}
 			}
 			const status = (await w.labyrinthStatus()) as LabyrinthBackupStatusView | null;
 			return { status, queueFlushed, flushError };

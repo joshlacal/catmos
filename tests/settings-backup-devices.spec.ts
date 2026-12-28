@@ -19,6 +19,7 @@ import {
 	deriveWebBackfillSyncBanners
 } from '../src/lib/components/settings/backup-settings-helpers.ts';
 import { OAUTH_RETURN_TO_KEY, resolveOAuthCallbackDestination } from '../src/lib/invite-links.ts';
+import { createDemoDataset, createDemoWorkerFactory } from '../src/lib/dev/fixtures.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'src');
@@ -264,8 +265,8 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 			'syncLabyrinthBackfill must run syncUnified on web'
 		);
 		assert.ok(
-			backfillFn.includes('await w.flushLabyrinthQueue();'),
-			'syncLabyrinthBackfill must flush outbound archive queue on web'
+			backfillFn.includes("getWorkerMethod(w, 'flushLabyrinthQueue')"),
+			'syncLabyrinthBackfill must flush outbound archive queue on web via getWorkerMethod'
 		);
 		assert.ok(
 			!backfillFn.includes('w.restoreArchivedConversations()'),
@@ -437,5 +438,92 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		} finally {
 			__setWorkerFactoryForTests(null);
 		}
+	});
+
+	it('implements empty-queue flushLabyrinthQueue in the offline demo worker', async () => {
+		const dataset = createDemoDataset();
+		__setWorkerFactoryForTests(createDemoWorkerFactory(dataset));
+
+		try {
+			const result = await syncLabyrinthBackfill(dataset.user.did);
+			assert.equal(result.queueFlushed, true);
+			assert.equal(result.flushError, null);
+			assert.ok(result.status, 'demo syncLabyrinthBackfill should return backup status');
+
+			const banners = deriveWebBackfillSyncBanners(result);
+			assert.equal(banners.statusBanner, 'History synced and backup queue flushed.');
+			assert.equal(banners.errorBanner, null);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+	});
+
+	it('avoids leaking JavaScript implementation errors in the backup notice when flushLabyrinthQueue is missing', async () => {
+		const did = 'did:plc:missingflush123';
+		const normalStatus: LabyrinthBackupStatusView = {
+			backup_enabled: true,
+			mailbox_space_uri: 'at://did:plc:missingflush123/blue.catbird.mlsChat.labyrinth/self',
+			epoch_seq: 2,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			current_device_id: 'dev-web-1',
+			active_device_ids: ['dev-web-1'],
+			devices: []
+		};
+
+		// Worker omits flushLabyrinthQueue completely.
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-missing' }),
+				syncUnified: async () => 1,
+				labyrinthStatus: async () => normalStatus
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const missing = await syncLabyrinthBackfill(did);
+			assert.deepEqual(missing.status, normalStatus);
+			assert.equal(missing.queueFlushed, false);
+			assert.equal(missing.flushError, null);
+
+			const banners = deriveWebBackfillSyncBanners(missing);
+			assert.equal(banners.statusBanner, null);
+			assert.equal(
+				banners.errorBanner,
+				'History synced, but your backup is still pending. Try syncing again in a moment.'
+			);
+			assert.doesNotMatch(banners.errorBanner ?? '', /is not a function|TypeError|flushLabyrinth/i);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+
+		// Even if a remote Comlink proxy rejects with a raw JS TypeError string, never show it to users.
+		const comlinkFallback = deriveWebBackfillSyncBanners({
+			status: normalStatus,
+			queueFlushed: false,
+			flushError: 'w.flushLabyrinthQueue is not a function'
+		});
+		assert.equal(comlinkFallback.statusBanner, null);
+		assert.equal(
+			comlinkFallback.errorBanner,
+			'History synced, but your backup is still pending. Try syncing again in a moment.'
+		);
+		assert.doesNotMatch(
+			comlinkFallback.errorBanner ?? '',
+			/is not a function|TypeError|flushLabyrinth/i
+		);
+
+		assert.equal(
+			plainBackupMessage(new TypeError('w.flushLabyrinthQueue is not a function'), ''),
+			''
+		);
+		assert.equal(
+			plainBackupMessage(
+				'Worker method "flushLabyrinthQueue" is not available in this runtime',
+				''
+			),
+			''
+		);
 	});
 });
