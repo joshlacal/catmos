@@ -143,6 +143,15 @@ export function synthesizeDemoWavBytes(durationMs = 2400, sampleRate = 8000): Ui
 	return new Uint8Array(buffer);
 }
 
+/**
+ * Tiny 2-second 64x48 VP9 WebM clip (650 bytes) for offline demo and Playwright
+ * browser verification under the strict `media-src 'self' blob: data:` CSP.
+ */
+export const DEMO_GIF_WEBM_BASE64 =
+	'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAJaEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEnTbuMU6uEHFO7a1OsggJE7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuMS4xMDBXQYxMYXZmNjEuMS4xMDBEiYhAn0AAAAAAABZUrmvMrgEAAAAAAABD14EBc8WI5PPjsS24hLmcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QdzWUA4JSwgUC6gTCagQJVsIhVt4ECVbiBAhJUw2f+c3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2MS4xLjEwMHNz2WPAi2PFiOTz47EtuIS5Z8ikRaOHRU5DT0RFUkSHl0xhdmM2MS4zLjEwMCBsaWJ2cHgtdnA5Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMi4wMDAwMDAwMDAAH0O2dUCU54EAo66BAACAgkmDQgAD8AL2ADgkHBhCAAAwYAAAE7//91VQACP////tYEP////7yYAAo6SBAfQAhgBAkvABJQAADGAAAAEz/myAAR////6wgf////s/IACjk4ED6ACGAECSnABKwAADIAAAYzCjpIEF3ACGAECSnABJwAADYAAAATP9/4ABH////peR////+uOgABxTu2uRu4+zgQC3iveBAfGCAarwgQM=';
+
+export const DEMO_GIF_WEBM_DATA_URL = `data:video/webm;base64,${DEMO_GIF_WEBM_BASE64}`;
+
 // ---------------------------------------------------------------------------
 // Actors, Sessions & Profiles
 // ---------------------------------------------------------------------------
@@ -386,6 +395,7 @@ const DEMO_ADMIN_DIDS: Record<string, string[]> = {
 export function createDemoDataset(options?: {
 	empty?: boolean;
 	quarantineEng?: boolean;
+	gifUrl?: string;
 }): DemoFixtureDataset {
 	const profilesMap = new Map<string, ProfileView>();
 	for (const p of DEMO_PROFILES) {
@@ -719,13 +729,34 @@ export function createDemoDataset(options?: {
 			}
 		},
 		{
+			id: 'msg-eng-205c',
+			conversationId: DEMO_CONVO_IDS.eng,
+			senderDid: 'did:plc:maya0002',
+			senderHandle: 'maya.catbird.blue',
+			content: '',
+			timestamp: t0918,
+			sequenceNumber: 20,
+			status: 'delivered',
+			isOwn: false,
+			messageType: 'text',
+			embed: {
+				type: 'gif',
+				data: {
+					mp4_url: options?.gifUrl ?? DEMO_GIF_WEBM_DATA_URL,
+					title: 'Epoch sync celebration',
+					width: 320,
+					height: 240
+				}
+			}
+		},
+		{
 			id: 'msg-eng-206',
 			conversationId: DEMO_CONVO_IDS.eng,
 			senderDid: 'did:plc:devon0005',
 			senderHandle: 'devon.studio',
 			content: 'Everything in that flow matches the mobile inspector spec. Ready to sign off.',
 			timestamp: t0919,
-			sequenceNumber: 20,
+			sequenceNumber: 21,
 			status: 'delivered',
 			isOwn: false,
 			messageType: 'text'
@@ -1281,7 +1312,8 @@ export function createDemoWorkerFactory(
 			contentType: string,
 			width: number,
 			height: number,
-			altText?: string
+			altText?: string,
+			reply?: { messageId: string; senderDid: string; preview: string }
 		) => {
 			const blobId = nextMessageId('img-blob');
 			const blob = new Blob([data as BlobPart], { type: contentType });
@@ -1302,6 +1334,7 @@ export function createDemoWorkerFactory(
 				status: 'sent',
 				isOwn: true,
 				messageType: 'image',
+				...(reply ? { reply } : {}),
 				image: {
 					blobId,
 					keyB64: 'ZGVtbw==',

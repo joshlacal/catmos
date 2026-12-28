@@ -22,7 +22,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			metadataBootstrap: false
+			metadataBootstrap: false,
+			imageReplies: true
 		});
 	});
 
@@ -33,7 +34,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
-			metadataBootstrap: false
+			metadataBootstrap: false,
+			imageReplies: false
 		});
 
 		const missingInvites = resolveRuntimeCapabilities({
@@ -48,10 +50,12 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => []
 			},
-			hasMetadataBootstrapExport: true
+			hasMetadataBootstrapExport: true,
+			hasImageRepliesSupport: true
 		});
 		assert.equal(withMetadataExport.inviteLinks, true);
 		assert.equal(withMetadataExport.metadataBootstrap, true);
+		assert.equal(withMetadataExport.imageReplies, true);
 	});
 
 	it('short-circuits bootstrapGroupMetadata on web without calling worker when unsupported', async () => {
