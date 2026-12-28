@@ -16,7 +16,15 @@ interface Rgba {
 }
 
 const THEMES = ['light', 'dim', 'black'] as const;
-const ACCENTS = ['catbird', 'twilight', 'lavender', 'sunrise', 'aurora', 'dusk', 'midnight'] as const;
+const ACCENTS = [
+	'catbird',
+	'twilight',
+	'lavender',
+	'sunrise',
+	'aurora',
+	'dusk',
+	'midnight'
+] as const;
 
 function parseHex(hex: string): Rgba {
 	const raw = hex.trim().replace(/^#/, '');
@@ -72,7 +80,7 @@ function parseColor(raw: string, vars: Record<string, string>): Rgba {
 
 function extractGradientStops(raw: string, vars: Record<string, string>): Rgba[] {
 	const resolved = raw.trim().startsWith('var(')
-		? vars[raw.trim().slice(4, -1).split(',')[0].trim()] ?? raw
+		? (vars[raw.trim().slice(4, -1).split(',')[0].trim()] ?? raw)
 		: raw;
 	const hexes = resolved.match(/#[0-9a-fA-F]{6}\b/g);
 	if (!hexes || hexes.length === 0) {
@@ -195,8 +203,20 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 				const vars = resolveVarsFor(blocks, theme, accent);
 				const tag = `${theme}/${accent}`;
 
-				const surfaces = ['--bg-app', '--bg-sidebar', '--bg-surface', '--bg-elevated', '--bg-bubble-other'];
-				const textTokens = ['--text-primary', '--text-secondary', '--text-muted', '--text-tertiary', '--text-link'];
+				const surfaces = [
+					'--bg-app',
+					'--bg-sidebar',
+					'--bg-surface',
+					'--bg-elevated',
+					'--bg-bubble-other'
+				];
+				const textTokens = [
+					'--text-primary',
+					'--text-secondary',
+					'--text-muted',
+					'--text-tertiary',
+					'--text-link'
+				];
 				for (const surf of surfaces) {
 					const bg = parseColor(vars[surf], vars);
 					for (const tok of textTokens) {

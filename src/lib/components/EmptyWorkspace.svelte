@@ -3,6 +3,7 @@
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	import { auth } from '#lib/stores/auth.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
+	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import * as api from '#lib/wasm.ts';
 
 	let {
@@ -13,9 +14,7 @@
 		onOpenCommandPalette: () => void;
 	} = $props();
 
-	const isApple =
-		typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
-	const shortcutLabel = isApple ? '\u2318K' : 'Ctrl+K';
+	const shortcutLabel = formatShortcut('K');
 
 	const enrollState = $derived($chatEnrollment.state);
 	const needsFinish = $derived(
@@ -41,9 +40,7 @@
 		<BrandMark size={64} tile />
 
 		<h1 id="empty-workspace-heading" class="empty-heading">Start a conversation</h1>
-		<p class="empty-subtitle">
-			Private messages for the people you follow on Bluesky.
-		</p>
+		<p class="empty-subtitle">Private messages for the people you follow on Bluesky.</p>
 		<p class="empty-e2e">
 			<Icon name="shield-filled" size={13} class="shield-glyph" />
 			<span>End-to-end encrypted with MLS</span>
@@ -54,7 +51,12 @@
 		{:else if enrollState === 'error'}
 			<p class="empty-status" role="alert">
 				{$chatEnrollment.message ?? 'Encryption setup hit a snag.'}
-				<button type="button" class="catmos-btn-secondary" disabled={retrying} onclick={retryEnrollment}>
+				<button
+					type="button"
+					class="catmos-btn-secondary"
+					disabled={retrying}
+					onclick={retryEnrollment}
+				>
 					Retry
 				</button>
 			</p>

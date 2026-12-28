@@ -20,22 +20,36 @@ export function createInventoryPoll(now = () => performance.now()) {
 		clients.set(client, state);
 		if (state.discovery) return state.discovery;
 		if (periodic && now() < state.nextDiscovery && client.syncJoinedConversations) {
-			state.joined ??= client.syncJoinedConversations().finally(() => { state.joined = undefined; });
+			state.joined ??= client.syncJoinedConversations().finally(() => {
+				state.joined = undefined;
+			});
 			return state.joined;
 		}
 		state.nextDiscovery = 0;
 		// A user-requested discovery must run after any already-started room pass.
-		const discover = () => client.syncForPoll ? client.syncForPoll() : client.sync();
+		const discover = () => (client.syncForPoll ? client.syncForPoll() : client.sync());
 		const full = state.joined ? state.joined.then(discover, discover) : discover();
-		state.discovery = full.then((count) => {
-			state.nextDiscovery = now() + inventoryIntervalMs;
-			return count;
-		}, (error: unknown) => {
-			if (typeof error === 'object' && error !== null && 'inventoryRead' in error && error.inventoryRead === true) {
-				state.nextDiscovery = now() + inventoryIntervalMs;
-			}
-			throw error;
-		}).finally(() => { state.discovery = undefined; });
+		state.discovery = full
+			.then(
+				(count) => {
+					state.nextDiscovery = now() + inventoryIntervalMs;
+					return count;
+				},
+				(error: unknown) => {
+					if (
+						typeof error === 'object' &&
+						error !== null &&
+						'inventoryRead' in error &&
+						error.inventoryRead === true
+					) {
+						state.nextDiscovery = now() + inventoryIntervalMs;
+					}
+					throw error;
+				}
+			)
+			.finally(() => {
+				state.discovery = undefined;
+			});
 		return state.discovery;
 	};
 }

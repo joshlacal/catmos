@@ -3,8 +3,7 @@
  * `/auth/callback` browser OAuth redirects.
  */
 
-const UUID_V4_RE =
-	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OAUTH_CODE_RE = /^[A-Za-z0-9._~:/+-]{8,512}={0,2}$/;
 const OAUTH_STATE_RE = /^[A-Za-z0-9._~-]{8,256}$/;
 const OAUTH_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -71,6 +70,7 @@ function validateHttpsIssuer(rawIss: string): string {
 }
 
 function sanitizeErrorDescription(raw: string): string {
+	// eslint-disable-next-line no-control-regex
 	const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
 	return cleaned.slice(0, 256);
 }
@@ -157,6 +157,7 @@ export function validateCatmosDeepLinkCallback(rawUrl: string): ValidatedOAuthCa
 	if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048) {
 		throw new Error('Invalid deep-link OAuth callback URL');
 	}
+	// eslint-disable-next-line no-control-regex
 	if (/[\u0000-\u001f\u007f\s]/.test(rawUrl)) {
 		throw new Error('Invalid deep-link OAuth callback URL: control characters or whitespace');
 	}
@@ -198,6 +199,7 @@ function validateHttpsCallbackUrlForPath(
 	expectedOrigin?: string
 ): ValidatedOAuthCallback {
 	const rawString = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString();
+	// eslint-disable-next-line no-control-regex
 	if (!rawString || rawString.length > 2048 || /[\u0000-\u001f\u007f]/.test(rawString)) {
 		throw new Error('Invalid web OAuth callback URL');
 	}
@@ -210,7 +212,9 @@ function validateHttpsCallbackUrlForPath(
 	}
 
 	const isLocalDev =
-		parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+		parsed.hostname === 'localhost' ||
+		parsed.hostname === '127.0.0.1' ||
+		parsed.hostname === '[::1]';
 	if (parsed.protocol !== 'https:' && !(isLocalDev && parsed.protocol === 'http:')) {
 		throw new Error(`Insecure web OAuth callback protocol: ${parsed.protocol}`);
 	}

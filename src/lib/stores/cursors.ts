@@ -17,14 +17,14 @@ const SS_ACTIVE_DID = 'catbird_mls_active_did';
 
 /** True when running inside Tauri desktop shell. */
 const isTauri: boolean =
-  typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__ !== 'undefined';
+	typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__ !== 'undefined';
 
 function getStorage(): Storage {
-  return isTauri ? localStorage : sessionStorage;
+	return isTauri ? localStorage : sessionStorage;
 }
 
 function storageKey(did: string, convoId: string): string {
-  return `${CURSOR_PREFIX}:${did}:${convoId}${CLEAN_STORAGE_SUFFIX}`;
+	return `${CURSOR_PREFIX}:${did}:${convoId}${CLEAN_STORAGE_SUFFIX}`;
 }
 
 /**
@@ -35,17 +35,17 @@ function storageKey(did: string, convoId: string): string {
  * localStorage keys (e.g. `catbird_active_did` / `catbird_mls_user_did`).
  */
 function getCurrentDid(): string | null {
-  const authState = get(auth);
-  if (authState?.user?.did) {
-    return authState.user.did;
-  }
-  if (typeof sessionStorage !== 'undefined') {
-    const did = sessionStorage.getItem(SS_ACTIVE_DID);
-    if (did && did.startsWith('did:')) {
-      return did;
-    }
-  }
-  return null;
+	const authState = get(auth);
+	if (authState?.user?.did) {
+		return authState.user.did;
+	}
+	if (typeof sessionStorage !== 'undefined') {
+		const did = sessionStorage.getItem(SS_ACTIVE_DID);
+		if (did && did.startsWith('did:')) {
+			return did;
+		}
+	}
+	return null;
 }
 
 /**
@@ -53,57 +53,57 @@ function getCurrentDid(): string | null {
  * No-op if no user is logged in.
  */
 export function saveCursor(convoId: string, cursor: string): void {
-  const did = getCurrentDid();
-  if (!did) return;
-  try {
-    getStorage().setItem(storageKey(did, convoId), cursor);
-  } catch {
-    // Storage full or unavailable -- degrade silently
-  }
+	const did = getCurrentDid();
+	if (!did) return;
+	try {
+		getStorage().setItem(storageKey(did, convoId), cursor);
+	} catch {
+		// Storage full or unavailable -- degrade silently
+	}
 }
 
 /**
  * Retrieve the saved cursor for a conversation, or null if none exists.
  */
 export function getCursor(convoId: string): string | null {
-  const did = getCurrentDid();
-  if (!did) return null;
-  try {
-    return getStorage().getItem(storageKey(did, convoId));
-  } catch {
-    return null;
-  }
+	const did = getCurrentDid();
+	if (!did) return null;
+	try {
+		return getStorage().getItem(storageKey(did, convoId));
+	} catch {
+		return null;
+	}
 }
 
 /**
  * Remove the saved cursor for a conversation.
  */
 export function removeCursor(convoId: string): void {
-  const did = getCurrentDid();
-  if (!did) return;
-  try {
-    getStorage().removeItem(storageKey(did, convoId));
-  } catch {
-    // ignore
-  }
+	const did = getCurrentDid();
+	if (!did) return;
+	try {
+		getStorage().removeItem(storageKey(did, convoId));
+	} catch {
+		// ignore
+	}
 }
 
 /**
  * Clear all saved cursors for the current user.
  */
 export function clearAllCursors(): void {
-  const did = getCurrentDid();
-  if (!did) return;
-  const storage = getStorage();
-  const prefix = `${CURSOR_PREFIX}:${did}:`;
-  const keysToRemove: string[] = [];
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (key?.startsWith(prefix)) {
-      keysToRemove.push(key);
-    }
-  }
-  for (const key of keysToRemove) {
-    storage.removeItem(key);
-  }
+	const did = getCurrentDid();
+	if (!did) return;
+	const storage = getStorage();
+	const prefix = `${CURSOR_PREFIX}:${did}:`;
+	const keysToRemove: string[] = [];
+	for (let i = 0; i < storage.length; i++) {
+		const key = storage.key(i);
+		if (key?.startsWith(prefix)) {
+			keysToRemove.push(key);
+		}
+	}
+	for (const key of keysToRemove) {
+		storage.removeItem(key);
+	}
 }

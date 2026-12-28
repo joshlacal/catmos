@@ -19,13 +19,9 @@
 				aria-label="Returning to Catbird Chat setup"
 			></progress>
 			<h1 class="callback-heading">Finishing setup</h1>
-			<p class="callback-body">
-				Taking you back to Catbird Chat.
-			</p>
+			<p class="callback-body">Taking you back to Catbird Chat.</p>
 			<div class="callback-actions">
-				<a class="catmos-btn-primary callback-link" href="/welcome">
-					Back to Catbird Chat setup
-				</a>
+				<a class="catmos-btn-primary callback-link" href="/welcome"> Back to Catbird Chat setup </a>
 			</div>
 		</div>
 	</section>

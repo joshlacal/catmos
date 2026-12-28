@@ -30,7 +30,13 @@ function msg(id: string, seq: number, extra: Partial<Message> = {}): Message {
 	};
 }
 
-function reactionRow(id: string, seq: number, senderDid: string, action: string, mid = target): Message {
+function reactionRow(
+	id: string,
+	seq: number,
+	senderDid: string,
+	action: string,
+	mid = target
+): Message {
 	const d = extractMessageDetails(reactionJson(action, mid));
 	return msg(id, seq, { senderDid, ...d } as Partial<Message>);
 }
@@ -47,20 +53,29 @@ test('unknown messageType payloads never become raw JSON', () => {
 	const d = extractMessageDetails(JSON.stringify({ version: 1, messageType: 'wibble', x: 1 }));
 	assert.equal(d.messageType, 'control');
 	assert.equal(d.content, '');
-	assert.equal(extractMessageDetails(JSON.stringify({ messageType: 'readReceipt' })).messageType, 'control');
+	assert.equal(
+		extractMessageDetails(JSON.stringify({ messageType: 'readReceipt' })).messageType,
+		'control'
+	);
 	assert.equal(
 		extractMessageDetails(JSON.stringify({ messageType: 'adminAction' })).content,
 		'Group settings updated'
 	);
 	// Ordinary text is unchanged.
-	assert.equal(extractMessageDetails(JSON.stringify({ messageType: 'text', text: 'yo' })).content, 'yo');
+	assert.equal(
+		extractMessageDetails(JSON.stringify({ messageType: 'text', text: 'yo' })).content,
+		'yo'
+	);
 });
 
 test('previews use words or skip', () => {
 	assert.equal(controlPayloadPreview(reactionJson('add')), 'Reacted ❤️ to a message');
 	assert.equal(controlPayloadPreview(reactionJson('remove')), null);
 	assert.equal(controlPayloadPreview(JSON.stringify({ messageType: 'typing' })), null);
-	assert.equal(controlPayloadPreview(JSON.stringify({ messageType: 'text', text: 'a' })), undefined);
+	assert.equal(
+		controlPayloadPreview(JSON.stringify({ messageType: 'text', text: 'a' })),
+		undefined
+	);
 	assert.equal(extractMessagePreview(reactionJson('add')), 'Reacted ❤️ to a message');
 	assert.equal(extractMessagePreview(reactionJson('remove')), '');
 	assert.equal(extractMessagePreview(JSON.stringify({ messageType: 'wibble' })), '');
@@ -75,19 +90,35 @@ test('reaction rows fold onto their target and leave the timeline', () => {
 		msg('m2', 5)
 	];
 	const out = foldReactionRows(rows);
-	assert.deepEqual(out.map((m) => m.id), [target, 'm2']);
+	assert.deepEqual(
+		out.map((m) => m.id),
+		[target, 'm2']
+	);
 	assert.deepEqual(out[0].reactions, { '❤️': ['did:plc:carol'] });
 });
 
 test('reaction with a missing target is ignored, never a bubble', () => {
-	const out = foldReactionRows([msg('m1', 1), reactionRow('r1', 2, 'did:plc:bob', 'add', 'missing')]);
-	assert.deepEqual(out.map((m) => m.id), ['m1']);
+	const out = foldReactionRows([
+		msg('m1', 1),
+		reactionRow('r1', 2, 'did:plc:bob', 'add', 'missing')
+	]);
+	assert.deepEqual(
+		out.map((m) => m.id),
+		['m1']
+	);
 	assert.equal(out[0].reactions, undefined);
 });
 
 test('rows with no readable content are hidden (desktop reaction rows arrive as empty text)', () => {
-	const out = foldReactionRows([msg('m1', 1), msg('m2', 2, { content: '' }), msg('m3', 3, { messageType: 'control', content: '' })]);
-	assert.deepEqual(out.map((m) => m.id), ['m1']);
+	const out = foldReactionRows([
+		msg('m1', 1),
+		msg('m2', 2, { content: '' }),
+		msg('m3', 3, { messageType: 'control', content: '' })
+	]);
+	assert.deepEqual(
+		out.map((m) => m.id),
+		['m1']
+	);
 });
 
 /** The row shape the Tauri backend (`ui_message_from_row`) emits for a reaction payload. */
@@ -115,7 +146,10 @@ test('desktop reaction rows fold onto their target through reconcileMessages', (
 		msg('m2', 4)
 	];
 	const first = reconcileMessages([], stored);
-	assert.deepEqual(first.map((m) => m.id), [upperTarget, 'm2']);
+	assert.deepEqual(
+		first.map((m) => m.id),
+		[upperTarget, 'm2']
+	);
 	assert.deepEqual(first[0].reactions, { '👍': ['did:plc:bob', 'did:plc:carol'] });
 
 	// Bob removes his reaction later; the next refresh reflects it per sender.
@@ -123,7 +157,10 @@ test('desktop reaction rows fold onto their target through reconcileMessages', (
 		...stored,
 		desktopReactionRow('r3', 5, 'did:plc:bob', 'remove', upperTarget)
 	]);
-	assert.deepEqual(second.map((m) => m.id), [upperTarget, 'm2']);
+	assert.deepEqual(
+		second.map((m) => m.id),
+		[upperTarget, 'm2']
+	);
 	assert.deepEqual(second[0].reactions, { '👍': ['did:plc:carol'] });
 });
 

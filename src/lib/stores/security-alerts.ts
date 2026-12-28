@@ -13,10 +13,7 @@ import {
 } from '#lib/wasm.ts';
 
 export type PeerSecurityNoticeKind =
-	| 'peer_device_added'
-	| 'peer_key_changed'
-	| 'unexpected_own_leaf'
-	| 'witness_anomaly';
+	'peer_device_added' | 'peer_key_changed' | 'unexpected_own_leaf' | 'witness_anomaly';
 
 export interface PeerSecurityNotice {
 	id: string;
@@ -205,8 +202,11 @@ function createSecurityAlertsStore() {
 			}
 
 			if (event.PeerDeviceAdded) {
-				const { conversation_id: conversationId, peer_did: peerDid, device_id: deviceId } =
-					event.PeerDeviceAdded;
+				const {
+					conversation_id: conversationId,
+					peer_did: peerDid,
+					device_id: deviceId
+				} = event.PeerDeviceAdded;
 				update((state) => ({
 					...state,
 					noticesByConversation: appendConversationNotice(state, conversationId, {

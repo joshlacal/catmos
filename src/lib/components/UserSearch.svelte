@@ -209,12 +209,7 @@
 			enterkeyhint="search"
 		/>
 		{#if query.length > 0}
-			<button
-				type="button"
-				class="search-clear"
-				onclick={clearQuery}
-				aria-label="Clear search"
-			>
+			<button type="button" class="search-clear" onclick={clearQuery} aria-label="Clear search">
 				<Icon name="x" size={15} />
 			</button>
 		{/if}

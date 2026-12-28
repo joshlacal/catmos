@@ -116,9 +116,10 @@
 			// handles both authenticated and public previews. On web before sign-in,
 			// `fetchAndDecryptPublicInvitePreview` decrypts locally with Web Crypto without
 			// requiring an active OAuth session or OPFS client.
-			const result = isDemoActive() || isTauri
-				? await api.previewInviteLink(raw)
-				: await fetchAndDecryptPublicInvitePreview(raw);
+			const result =
+				isDemoActive() || isTauri
+					? await api.previewInviteLink(raw)
+					: await fetchAndDecryptPublicInvitePreview(raw);
 			if (!disposed && revision === previewRevision) preview = result;
 		} catch (err) {
 			if (!disposed && revision === previewRevision) {
@@ -150,7 +151,9 @@
 		did: string,
 		currentPreview: InviteLinkPreviewInfo
 	) {
-		const existingConvo = get(conversations).items.find((c) => c.id === currentPreview.conversationId);
+		const existingConvo = get(conversations).items.find(
+			(c) => c.id === currentPreview.conversationId
+		);
 		if (existingConvo && !existingConvo.awaitingLeaf) {
 			pendingRequest = null;
 			alreadyInGroupId = existingConvo.id;
@@ -323,7 +326,9 @@
 			}
 			stageJoinAfterAuth();
 			await auth.upgradeScopes(
-				enrollment.missingScopes?.length ? enrollment.missingScopes : REQUIRED_LABYRINTH_OAUTH_SCOPES,
+				enrollment.missingScopes?.length
+					? enrollment.missingScopes
+					: REQUIRED_LABYRINTH_OAUTH_SCOPES,
 				'/join'
 			);
 		} catch (e) {
@@ -385,15 +390,41 @@
 		}
 	}
 
+	async function handleResetAccount() {
+		if (!user) return;
+		// Preserve `catmos_pending_invite_link` across account reset so the user returns to the same invite flow.
+		const preserved = rawInviteInput;
+		await auth.deleteAccountData(user.did);
+		if (preserved) {
+			try {
+				savePendingInviteLink(preserved);
+			} catch {
+				// Ignore storage error
+			}
+		}
+		ownRequestsLoadedFor = '';
+		pendingRequest = null;
+		alreadyInGroupId = null;
+		forceInlineRestore = false;
+		redeemError = null;
+		redeemErrorCode = null;
+	}
+
 	function handlePasteInvite(event: SubmitEvent) {
 		event.preventDefault();
+		if (!enteredInviteLink.trim()) {
+			enteredInviteError =
+				'Paste a Catbird group invite link (for example, https://catbird.blue/join#...).';
+			return;
+		}
 		try {
 			const decoded = decodeInviteLinkInput(enteredInviteLink);
 			enteredInviteLink = '';
 			enteredInviteError = null;
 			window.location.hash = decoded.fragment;
 		} catch {
-			enteredInviteError = 'Enter a Catbird group invite link.';
+			enteredInviteError =
+				'That does not look like a valid Catbird group invite link. Paste the full link starting with https://catbird.blue/join#.';
 		}
 	}
 
@@ -483,12 +514,9 @@
 			void loadPreview(canonical);
 		} catch (err) {
 			parseError =
-				err instanceof Error
-					? err.message
-					: 'This invite link is malformed or unsupported.';
+				err instanceof Error ? err.message : 'This invite link is malformed or unsupported.';
 			previewLoading = false;
 		}
-
 	}
 
 	onDestroy(() => {
@@ -503,7 +531,9 @@
 
 <svelte:head>
 	<title>
-		{preview?.active && preview.title ? `Join ${preview.title} · Catbird Chat` : 'Join Encrypted Group · Catbird Chat'}
+		{preview?.active && preview.title
+			? `Join ${preview.title} · Catbird Chat`
+			: 'Join Encrypted Group · Catbird Chat'}
 	</title>
 </svelte:head>
 
@@ -522,11 +552,19 @@
 						class="wl-input"
 						autocomplete="off"
 						spellcheck="false"
+						placeholder="https://catbird.blue/join#..."
 						bind:value={enteredInviteLink}
-						oninput={() => { enteredInviteError = null; }}
+						oninput={() => {
+							enteredInviteError = null;
+						}}
 						aria-invalid={Boolean(enteredInviteError)}
-						aria-describedby={enteredInviteError ? 'group-invite-error' : undefined}
+						aria-describedby={enteredInviteError
+							? 'group-invite-hint group-invite-error'
+							: 'group-invite-hint'}
 					/>
+					<p class="wl-note" id="group-invite-hint">
+						Paste a link starting with https://catbird.blue/join#
+					</p>
 					{#if enteredInviteError}
 						<p class="wl-error" id="group-invite-error" role="alert">{enteredInviteError}</p>
 					{/if}
@@ -623,6 +661,7 @@
 				approverAvailable={enrollment.approverAvailable ?? true}
 				onNext={handleRestoreCompleted}
 				onSignOut={handleSignOut}
+				onResetAccount={handleResetAccount}
 			/>
 		{:else}
 			<div class="wl-step wl-rise" data-testid="join-preview-card">
@@ -651,12 +690,14 @@
 
 					<div class="join-meta-row">
 						{#if preview.inviterHandle}
-							<span class="join-meta-item">Invited by @{preview.inviterHandle.replace(/^@/, '')}</span>
+							<span class="join-meta-item">
+								Invited by @{preview.inviterHandle.replace(/^@/, '')}
+							</span>
 						{/if}
 						{#if preview.restrictedByAllowlist}
 							<span class="join-meta-item join-meta-item--accent">
 								<Icon name="shield" size={13} />
-								<span>Private invite list</span>
+								<span>Private invite link</span>
 							</span>
 						{/if}
 					</div>
@@ -674,11 +715,7 @@
 							<span>Finish signing in using the browser window that opened.</span>
 						</div>
 						<div class="wl-actions">
-							<button
-								type="button"
-								class="catmos-btn-secondary"
-								onclick={handleCancelSignIn}
-							>
+							<button type="button" class="catmos-btn-secondary" onclick={handleCancelSignIn}>
 								Cancel
 							</button>
 						</div>
@@ -696,6 +733,7 @@
 									autocorrect="off"
 									autocapitalize="none"
 									spellcheck="false"
+									enterkeyhint="go"
 									placeholder="alice.bsky.social"
 									bind:value={identifier}
 									oninput={() => {
@@ -703,9 +741,10 @@
 										if ($auth.error) auth.clearError();
 									}}
 									aria-invalid={loginValidationError ? 'true' : 'false'}
+									aria-describedby={loginValidationError ? 'join-login-handle-error' : undefined}
 								/>
 								{#if loginValidationError}
-									<p class="wl-error" role="alert">
+									<p id="join-login-handle-error" class="wl-error" role="alert">
 										<Icon name="alert-triangle" size={16} />
 										<span>{loginValidationError}</span>
 									</p>
@@ -727,7 +766,8 @@
 									data-testid="join-signin-submit"
 								>
 									{#if $auth.loading}
-										<progress class="catmos-progress join-btn-progress" aria-hidden="true"></progress>
+										<progress class="catmos-progress join-btn-progress" aria-hidden="true"
+										></progress>
 										<span>Signing in…</span>
 									{:else}
 										<span>
@@ -746,7 +786,12 @@
 						<span>Setting up encrypted chat for @{user.handle}…</span>
 					</div>
 				{:else if pendingRequest}
-					<div class="join-requested-box" role="status" aria-live="polite" data-testid="join-request-pending">
+					<div
+						class="join-requested-box"
+						role="status"
+						aria-live="polite"
+						data-testid="join-request-pending"
+					>
 						<div class="join-requested-head">
 							<Icon name="clock" size={18} />
 							<strong>Request sent</strong>
@@ -796,7 +841,12 @@
 					</div>
 
 					{#if redeemError}
-						<div class="wl-error" role="alert" data-testid="join-redeem-error" data-error-code={redeemErrorCode ?? ''}>
+						<div
+							class="wl-error"
+							role="alert"
+							data-testid="join-redeem-error"
+							data-error-code={redeemErrorCode ?? ''}
+						>
 							<Icon name="shield-alert" size={16} />
 							<span>{redeemError}</span>
 						</div>
@@ -825,7 +875,7 @@
 
 				<p class="join-e2ee-note">
 					<Icon name="shield-filled" size={13} />
-					<span>End-to-end encrypted with MLS · Preview decrypted locally</span>
+					<span>End-to-end encrypted · Preview decrypted locally</span>
 				</p>
 			</div>
 		{/if}

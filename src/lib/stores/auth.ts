@@ -20,38 +20,26 @@ export interface AuthStore {
 	loading: boolean;
 	error: string | null;
 	waitingForOAuth: boolean;
+	restoreFailed: boolean;
 }
 
 export type LoginIdentifierValidation =
-	| { ok: true; identifier: string }
-	| { ok: false; error: string };
+	{ ok: true; identifier: string } | { ok: false; error: string };
 
 const HANDLE_RE =
 	/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 const DID_PLC_RE = /^did:plc:[a-z2-7]{24}$/i;
-const DID_WEB_RE =
-	/^did:web:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[a-zA-Z0-9._%-]+)*$/;
+const DID_WEB_RE = /^did:web:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[a-zA-Z0-9._%-]+)*$/;
 
 export function validateLoginIdentifier(raw: string): LoginIdentifierValidation {
 	const trimmed = raw.trim();
 	if (!trimmed) {
-		return { ok: false, error: 'Enter your Bluesky handle or DID.' };
+		return { ok: false, error: 'Enter your Bluesky handle.' };
 	}
 
 	const withoutLeadingAt = trimmed.startsWith('@') ? trimmed.slice(1).trim() : trimmed;
 	if (!withoutLeadingAt) {
-		return { ok: false, error: 'Enter your Bluesky handle or DID.' };
-	}
-
-	if (/\s/.test(withoutLeadingAt)) {
-		return { ok: false, error: 'Handles and DIDs cannot contain spaces.' };
-	}
-
-	if (withoutLeadingAt.includes('@')) {
-		return {
-			ok: false,
-			error: 'Use your Bluesky handle (such as alice.bsky.social) or DID, not an email address.'
-		};
+		return { ok: false, error: 'Enter your Bluesky handle.' };
 	}
 
 	if (withoutLeadingAt.toLowerCase().startsWith('did:')) {
@@ -71,10 +59,21 @@ export function validateLoginIdentifier(raw: string): LoginIdentifierValidation 
 		return { ok: false, error: 'Only did:plc and did:web identifiers are supported.' };
 	}
 
+	if (/\s/.test(withoutLeadingAt)) {
+		return { ok: false, error: 'Bluesky handles cannot contain spaces.' };
+	}
+
+	if (withoutLeadingAt.includes('@')) {
+		return {
+			ok: false,
+			error: 'Use your Bluesky handle (such as alice.bsky.social), not an email address.'
+		};
+	}
+
 	if (!HANDLE_RE.test(withoutLeadingAt)) {
 		return {
 			ok: false,
-			error: 'Enter a full Bluesky handle (for example, alice.bsky.social) or a DID.'
+			error: 'Enter a full Bluesky handle (for example, alice.bsky.social).'
 		};
 	}
 
@@ -91,7 +90,8 @@ const initialState: AuthStore = {
 	user: null,
 	loading: false,
 	error: null,
-	waitingForOAuth: false
+	waitingForOAuth: false,
+	restoreFailed: false
 };
 
 function syncUserScope(user: AuthState | null) {
@@ -140,6 +140,7 @@ function createAuthStore() {
 
 	let unlistenOAuth: (() => void) | null = null;
 	let unlistenOAuthError: (() => void) | null = null;
+	let inFlightRestore: Promise<void> | null = null;
 
 	function cleanupOAuthListeners() {
 		if (unlistenOAuth) {
@@ -155,7 +156,7 @@ function createAuthStore() {
 	return {
 		subscribe,
 		clearError() {
-			update((s) => ({ ...s, error: null }));
+			update((s) => ({ ...s, error: null, restoreFailed: false }));
 		},
 		async startLogin(identifier: string) {
 			const validated = validateLoginIdentifier(identifier);
@@ -164,13 +165,20 @@ function createAuthStore() {
 					...s,
 					loading: false,
 					waitingForOAuth: false,
-					error: validated.error
+					error: validated.error,
+					restoreFailed: false
 				}));
 				return;
 			}
 
 			cleanupOAuthListeners();
-			update((s) => ({ ...s, loading: true, error: null, waitingForOAuth: true }));
+			update((s) => ({
+				...s,
+				loading: true,
+				error: null,
+				waitingForOAuth: true,
+				restoreFailed: false
+			}));
 			try {
 				if (isTauri) {
 					// Tauri: the desktop backend finishes the OAuth flow itself and
@@ -180,14 +188,21 @@ function createAuthStore() {
 							const user = api.parseDesktopSignIn(rawPayload);
 							await fetchOwnProfile(user);
 							syncUserScope(user);
-							set({ user, loading: false, error: null, waitingForOAuth: false });
+							set({
+								user,
+								loading: false,
+								error: null,
+								waitingForOAuth: false,
+								restoreFailed: false
+							});
 							startChatEnrollment(user);
 						} catch (e) {
 							set({
 								user: null,
 								loading: false,
 								error: e instanceof Error ? e.message : String(e),
-								waitingForOAuth: false
+								waitingForOAuth: false,
+								restoreFailed: false
 							});
 						} finally {
 							cleanupOAuthListeners();
@@ -196,13 +211,18 @@ function createAuthStore() {
 					unlistenOAuthError = await listenForEvent<string>('oauth-error', (rawErr) => {
 						const safeMessage =
 							typeof rawErr === 'string'
-								? rawErr.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 256)
+								? rawErr
+										// eslint-disable-next-line no-control-regex
+										.replace(/[\u0000-\u001f\u007f]/g, ' ')
+										.trim()
+										.slice(0, 256)
 								: 'OAuth authentication failed';
 						set({
 							user: null,
 							loading: false,
 							error: safeMessage || 'OAuth authentication failed',
-							waitingForOAuth: false
+							waitingForOAuth: false,
+							restoreFailed: false
 						});
 						cleanupOAuthListeners();
 					});
@@ -216,7 +236,8 @@ function createAuthStore() {
 					user: null,
 					loading: false,
 					error: e instanceof Error ? e.message : String(e),
-					waitingForOAuth: false
+					waitingForOAuth: false,
+					restoreFailed: false
 				});
 			}
 		},
@@ -234,6 +255,7 @@ function createAuthStore() {
 			} finally {
 				resetClientStores(prevDid);
 				set(initialState);
+				authRestoreSettled.set(true);
 			}
 		},
 		async deleteAccountData(did?: string) {
@@ -243,33 +265,52 @@ function createAuthStore() {
 			await api.deleteAccountData(did);
 			resetClientStores(prevDid);
 			set(initialState);
+			authRestoreSettled.set(true);
 		},
-		async tryRestore() {
-			update((s) => ({ ...s, loading: true, error: null }));
-			try {
-				const user = await api.tryRestoreSession();
-				if (user) {
-					await fetchOwnProfile(user);
-					syncUserScope(user);
-					set({ user, loading: false, error: null, waitingForOAuth: false });
-					startChatEnrollment(user);
-				} else {
-					syncUserScope(null);
-					set({ ...initialState, loading: false });
-				}
-			} catch (e) {
-				// A transient restore failure must be visible and retryable. The
-				// desktop backend intentionally keeps the keychained session so a
-				// retry can resume the existing encrypted transcript.
-				set({
-					user: null,
-					loading: false,
-					error: e instanceof Error ? e.message : String(e),
-					waitingForOAuth: false
-				});
-			} finally {
-				authRestoreSettled.set(true);
+		tryRestore(): Promise<void> {
+			if (inFlightRestore) {
+				return inFlightRestore;
 			}
+			const run = (async () => {
+				update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
+				try {
+					const user = await api.tryRestoreSession();
+					if (user) {
+						await fetchOwnProfile(user);
+						syncUserScope(user);
+						set({
+							user,
+							loading: false,
+							error: null,
+							waitingForOAuth: false,
+							restoreFailed: false
+						});
+						startChatEnrollment(user);
+					} else {
+						syncUserScope(null);
+						set({ ...initialState, loading: false });
+					}
+				} catch (e) {
+					// A transient restore failure must be visible and retryable. The
+					// desktop backend intentionally keeps the keychained session so a
+					// retry can resume the existing encrypted transcript.
+					set({
+						user: null,
+						loading: false,
+						error: e instanceof Error ? e.message : String(e),
+						waitingForOAuth: false,
+						restoreFailed: true
+					});
+				} finally {
+					authRestoreSettled.set(true);
+				}
+			})().finally(() => {
+				if (inFlightRestore === run) {
+					inFlightRestore = null;
+				}
+			});
+			inFlightRestore = run;
+			return run;
 		},
 		/** Re-authorize with Petrel direct OAuth to grant any missing Spaces/Labyrinth scopes. */
 		async upgradeScopes(
@@ -298,26 +339,41 @@ function createAuthStore() {
 		},
 		/** Complete direct Petrel CAB OAuth redirect callback on `/auth/callback`. */
 		async completeOAuthCallbackUrl(callbackUrl: string) {
-			update((s) => ({ ...s, loading: true, error: null }));
+			update((s) => ({ ...s, loading: true, error: null, restoreFailed: false }));
 			try {
 				const user = await api.completeOAuthRedirect(callbackUrl);
 				await fetchOwnProfile(user);
 				syncUserScope(user);
-				set({ user, loading: false, error: null, waitingForOAuth: false });
+				set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
 				startChatEnrollment(user);
 				return user;
 			} catch (e) {
 				const message = e instanceof Error ? e.message : String(e);
-				set({ user: null, loading: false, error: message, waitingForOAuth: false });
+				set({
+					user: null,
+					loading: false,
+					error: message,
+					waitingForOAuth: false,
+					restoreFailed: false
+				});
 				throw e;
+			} finally {
+				authRestoreSettled.set(true);
 			}
 		},
 		setUser(user: AuthState) {
 			syncUserScope(user);
-			set({ user, loading: false, error: null, waitingForOAuth: false });
+			set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
+			authRestoreSettled.set(true);
 		},
 		setError(error: string | null) {
-			update((s) => ({ ...s, error, loading: false, waitingForOAuth: false }));
+			update((s) => ({
+				...s,
+				error,
+				loading: false,
+				waitingForOAuth: false,
+				restoreFailed: false
+			}));
 		},
 		setWaitingForOAuth(waiting: boolean) {
 			update((s) => ({ ...s, waitingForOAuth: waiting, loading: waiting }));

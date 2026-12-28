@@ -79,7 +79,7 @@ import {
 export interface DemoBootResult {
 	active: boolean;
 	scenario?: string;
-	overrideTabLock?: 'blocked';
+	overrideTabLock?: 'blocked' | 'paused';
 	overrideInitError?: string;
 }
 
@@ -141,11 +141,7 @@ function installDemoFetchInterceptor(
 
 	window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 		const rawUrl =
-			typeof input === 'string'
-				? input
-				: input instanceof URL
-					? input.toString()
-					: input.url;
+			typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
 		let parsed: URL;
 		try {
@@ -203,9 +199,7 @@ function installDemoFetchInterceptor(
 
 			if (parsed.pathname.endsWith('/app.bsky.actor.getProfiles')) {
 				const actors = parsed.searchParams.getAll('actors');
-				const list = actors
-					.map((a) => dataset.profiles.get(a))
-					.filter(Boolean);
+				const list = actors.map((a) => dataset.profiles.get(a)).filter(Boolean);
 				return jsonResponse({ profiles: list });
 			}
 
@@ -410,6 +404,12 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 			return { active: true, scenario, overrideTabLock: 'blocked' };
 		}
 
+		case 'tab-paused': {
+			clearBrowserAuth();
+			resetAllDemoStores();
+			return { active: true, scenario, overrideTabLock: 'paused' };
+		}
+
 		case 'init-error': {
 			clearBrowserAuth();
 			resetAllDemoStores();
@@ -524,6 +524,24 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 		case 'settings': {
 			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
 			openSettings('appearance');
+			return { active: true, scenario };
+		}
+
+		case 'settings-backup': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('backup');
+			return { active: true, scenario };
+		}
+
+		case 'settings-devices': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('devices');
+			return { active: true, scenario };
+		}
+
+		case 'settings-account': {
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			openSettings('account');
 			return { active: true, scenario };
 		}
 

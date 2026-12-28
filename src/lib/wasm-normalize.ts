@@ -4,9 +4,7 @@
  * JSON serialize/parse passes on every message and conversation batch.
  */
 
-const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) =>
-	i.toString(16).padStart(2, '0')
-);
+const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
 export function bytesToHex(bytes: number[] | Uint8Array | undefined | null): string {
 	if (!bytes || bytes.length === 0) return '';

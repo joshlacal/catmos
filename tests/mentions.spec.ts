@@ -434,7 +434,10 @@ describe('Composer encrypted-MLS mention privacy & ARIA contract', () => {
 
 		assert.ok(composerSrc.includes('role="listbox"'), 'Popup must declare role="listbox"');
 		assert.ok(composerSrc.includes('role="option"'), 'Items must declare role="option"');
-		assert.ok(composerSrc.includes('aria-selected={isSelected}'), 'Items must declare aria-selected');
+		assert.ok(
+			composerSrc.includes('aria-selected={isSelected}'),
+			'Items must declare aria-selected'
+		);
 		assert.ok(
 			composerSrc.includes('aria-activedescendant={activeMentionOptionId}'),
 			'Textarea must bind aria-activedescendant'

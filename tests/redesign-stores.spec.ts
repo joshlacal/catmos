@@ -103,7 +103,14 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			identifier: 'did:web:catbird.blue'
 		});
 
-		for (const bad of ['', '   ', 'alice@example.com', 'not a handle', 'singleword', 'did:key:z123']) {
+		for (const bad of [
+			'',
+			'   ',
+			'alice@example.com',
+			'not a handle',
+			'singleword',
+			'did:key:z123'
+		]) {
 			const res = validateLoginIdentifier(bad);
 			assert.equal(res.ok, false, `expected invalid for "${bad}"`);
 		}
@@ -210,7 +217,10 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			]
 		]);
 		assert.equal(resolveProfileName(cache, 'did:plc:maya0002#dev-99'), 'Maya Lin');
-		assert.equal(resolveProfileName(cache, 'did:plc:unknown99999999999999', 'devon.studio'), '@devon.studio');
+		assert.equal(
+			resolveProfileName(cache, 'did:plc:unknown99999999999999', 'devon.studio'),
+			'@devon.studio'
+		);
 		assert.ok(!shortDid('did:plc:abcdefghijklmnopqrstuvwx').includes('—'));
 
 		const now = new Date('2026-11-25T15:00:00Z');
@@ -225,7 +235,10 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 	it('loads pre-paint theme bootstrap from external static/theme-init.js with zero inline script or third-party fonts', () => {
 		const appHtml = fs.readFileSync(path.join(CATMOS_ROOT, 'src/app.html'), 'utf8');
 		assert.ok(appHtml.includes('<script src="/theme-init.js"></script>'));
-		assert.ok(!/<script(?![^>]*\bsrc=)/i.test(appHtml), 'app.html must not contain inline <script> under strict CSP');
+		assert.ok(
+			!/<script(?![^>]*\bsrc=)/i.test(appHtml),
+			'app.html must not contain inline <script> under strict CSP'
+		);
 		assert.ok(!appHtml.includes('rsms.me'));
 		assert.ok(fs.existsSync(path.join(CATMOS_ROOT, 'static/theme-init.js')));
 		assert.ok(fs.statSync(path.join(CATMOS_ROOT, 'static/favicon.png')).size > 0);
