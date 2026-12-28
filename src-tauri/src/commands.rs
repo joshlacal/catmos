@@ -5,7 +5,7 @@ use petrel::xrpc::{CallOptions, XrpcBody, XrpcClient};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_shell::ShellExt;
+use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -726,12 +726,12 @@ pub async fn start_login(
         .await
         .map_err(actionable_error)?;
 
-    #[allow(deprecated)]
+    if let Err(e) = app
+        .opener()
+        .open_url(flow.authorize_url.as_str(), None::<&str>)
     {
-        if let Err(e) = app.shell().open(flow.authorize_url.as_str(), None) {
-            auth.cancel_login(&flow.state).await;
-            return Err(e.to_string());
-        }
+        auth.cancel_login(&flow.state).await;
+        return Err(e.to_string());
     }
 
     let app_handle = app.clone();

@@ -57,9 +57,8 @@
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",
-    "@tauri-apps/plugin-deep-link": "2.6.2",
     "@tauri-apps/plugin-notification": "2.8.1",
-    "@tauri-apps/plugin-shell": "2.5.0",
+    "@tauri-apps/plugin-opener": "2.7.3",
     "comlink": "4.4.2"
   },
   "engines": {

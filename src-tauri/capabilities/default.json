@@ -8,6 +8,6 @@
     "core:window:allow-show",
     "core:window:allow-unminimize",
     "notification:default",
-    "shell:allow-open"
+    "opener:allow-open-url"
   ]
 }

@@ -43,8 +43,8 @@ const defaultDeps: GraphDeps = {
 	openExternal: async (url) => {
 		const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 		if (inTauri) {
-			const { open } = await import('@tauri-apps/plugin-shell');
-			await open(url);
+			const { openUrl } = await import('@tauri-apps/plugin-opener');
+			await openUrl(url);
 			return;
 		}
 		// Do not pass the "noopener" feature: it makes window.open return null even
