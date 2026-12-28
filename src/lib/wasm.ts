@@ -21,6 +21,7 @@ export type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent,
 	GroupResetEvent,
 	AuthState,
@@ -53,6 +54,7 @@ import { createReplenishGate } from './key-package-replenish.ts';
 import type {
 	Conversation,
 	Message,
+	ReplyReference,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -138,6 +140,7 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerMetadataBootstrapSupported = false;
+let _workerImageRepliesSupported = false;
 
 /**
  * Return the typed runtime capability manifest for the active environment
@@ -147,7 +150,8 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
+		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
 
@@ -214,6 +218,7 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerMetadataBootstrapSupported = false;
+	_workerImageRepliesSupported = false;
 	cancelDeviceRecordRetry();
 }
 
@@ -1773,7 +1778,8 @@ export async function sendImage(
 	contentType: string,
 	width: number,
 	height: number,
-	altText?: string
+	altText?: string,
+	reply?: ReplyReference
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
@@ -1784,11 +1790,12 @@ export async function sendImage(
 			contentType,
 			width,
 			height,
-			altText
+			altText,
+			reply
 		});
 	}
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText)
+		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
 	) as Promise<Message>;
 }
 
@@ -2658,6 +2665,9 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
 			);
+			_workerImageRepliesSupported = Boolean(
+				(openResult as { supportsImageReplies?: boolean } | null | undefined)?.supportsImageReplies
+			);
 			if (!_lastClientOpenResetLocalState && _worker === w) {
 				_openUnifiedClientDid = accountDid;
 				_openUnifiedClientWorker = w;
@@ -3446,19 +3456,53 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
-export async function syncLabyrinthBackfill(
-	did: string
-): Promise<LabyrinthBackupStatusView | null> {
+export const supportsLabyrinthArchiveRestore = isTauri;
+
+export async function flushLabyrinthQueue(did: string): Promise<number> {
 	if (isTauri) {
-		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return 0;
 	}
-	return (await callWorker(
+	return callWorker((w) => requireWorkerMethod(w, 'flushLabyrinthQueue')() as Promise<number>, {
+		did
+	});
+}
+
+export interface LabyrinthBackfillSyncResult {
+	status: LabyrinthBackupStatusView | null;
+	queueFlushed: boolean;
+	flushError: string | null;
+}
+
+export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackfillSyncResult> {
+	if (isTauri) {
+		const status = await tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return { status, queueFlushed: true, flushError: null };
+	}
+	return callWorker(
 		async (w) => {
 			await w.syncUnified();
-			return w.labyrinthStatus();
+			let queueFlushed = true;
+			let flushError: string | null = null;
+			const flushFn = getWorkerMethod(w, 'flushLabyrinthQueue');
+			if (!flushFn) {
+				queueFlushed = false;
+				console.warn(
+					'[catmos] syncLabyrinthBackfill flush warning: flushLabyrinthQueue is not available on worker'
+				);
+			} else {
+				try {
+					await flushFn();
+				} catch (err) {
+					queueFlushed = false;
+					flushError = err instanceof Error ? err.message : String(err);
+					console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+				}
+			}
+			const status = (await w.labyrinthStatus()) as LabyrinthBackupStatusView | null;
+			return { status, queueFlushed, flushError };
 		},
 		{ did }
-	)) as LabyrinthBackupStatusView;
+	);
 }
 
 export async function initiateLabyrinthOtcPairing(did: string): Promise<OtcPairingOfferView> {
@@ -4039,13 +4083,7 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	await callWorker((w) => w.syncUnified(), { did });
-	return {
-		conversationsDiscovered: 0,
-		conversationsRestored: 0,
-		messagesRestored: 0,
-		errors: []
-	};
+	throw new Error('Archive restore is not yet available in browser builds.');
 }
 
 export async function restoreLabyrinthConversationHistory(
@@ -4055,7 +4093,9 @@ export async function restoreLabyrinthConversationHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_conversation_history', { did, conversationId });
 	}
-	return verifyAndReindexLabyrinthHistory(did, conversationId);
+	void did;
+	void conversationId;
+	throw new Error('Conversation archive restore is not yet available in browser builds.');
 }
 
 export async function verifyAndReindexLabyrinthHistory(
