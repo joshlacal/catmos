@@ -2,8 +2,14 @@ import { get, writable } from 'svelte/store';
 import * as api from '#lib/wasm.ts';
 import { listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
+import {
+	clearPendingQrHandoff,
+	isCompletePartridgeAppHandoff,
+	storePendingQrHandoff
+} from '#lib/qr-handoff.ts';
 import { stripDidFragment } from '#lib/did.ts';
 import type { AuthState } from '#lib/tauri.ts';
+import type { PartridgeAppHandoffView } from '#lib/wasm.ts';
 import { profiles } from './profiles.ts';
 import { conversations } from './conversations.ts';
 import { messages } from './messages.ts';
@@ -158,9 +164,16 @@ function createAuthStore() {
 		clearError() {
 			update((s) => ({ ...s, error: null, restoreFailed: false }));
 		},
-		async startLogin(identifier: string) {
+		async startLogin(
+			identifier: string,
+			options?: {
+				qrHandoff?: PartridgeAppHandoffView | null;
+				qrRequestedJkt?: string | null;
+			}
+		) {
 			const validated = validateLoginIdentifier(identifier);
 			if (!validated.ok) {
+				clearPendingQrHandoff();
 				update((s) => ({
 					...s,
 					loading: false,
@@ -169,6 +182,15 @@ function createAuthStore() {
 					restoreFailed: false
 				}));
 				return;
+			}
+
+			if (isCompletePartridgeAppHandoff(options?.qrHandoff)) {
+				storePendingQrHandoff(validated.identifier, options.qrHandoff, {
+					isTauri,
+					requestedJkt: options.qrRequestedJkt ?? null
+				});
+			} else {
+				clearPendingQrHandoff();
 			}
 
 			cleanupOAuthListeners();
@@ -209,6 +231,7 @@ function createAuthStore() {
 						}
 					});
 					unlistenOAuthError = await listenForEvent<string>('oauth-error', (rawErr) => {
+						clearPendingQrHandoff();
 						const safeMessage =
 							typeof rawErr === 'string'
 								? rawErr
@@ -231,6 +254,7 @@ function createAuthStore() {
 				// Browser: startLogin redirects to nest OAuth and navigates away.
 				await api.startLogin(validated.identifier);
 			} catch (e) {
+				clearPendingQrHandoff();
 				cleanupOAuthListeners();
 				set({
 					user: null,
@@ -242,12 +266,14 @@ function createAuthStore() {
 			}
 		},
 		async cancelLogin() {
+			clearPendingQrHandoff();
 			cleanupOAuthListeners();
 			set(initialState);
 			await api.cancelLogin().catch(() => undefined);
 		},
 		async logout() {
 			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
+			clearPendingQrHandoff();
 			cleanupOAuthListeners();
 			drafts.purgeAccount(prevDid);
 			try {
@@ -260,6 +286,7 @@ function createAuthStore() {
 		},
 		async deleteAccountData(did?: string) {
 			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
+			clearPendingQrHandoff();
 			cleanupOAuthListeners();
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
 			await api.deleteAccountData(did);

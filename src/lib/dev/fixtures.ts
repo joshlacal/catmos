@@ -958,6 +958,7 @@ export function createDemoWorkerFactory(
 
 	const buildLabyrinthStatus = (): LabyrinthBackupStatusView => ({
 		backup_enabled: true,
+		archive_established: true,
 		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.partridge.mailbox/self`,
 		has_recovery_code: true,
 		has_passkey_prf: false,
@@ -1132,7 +1133,19 @@ export function createDemoWorkerFactory(
 			hold_remaining_ms: 0
 		}),
 		repinPeer: async () => {},
-		signSiblingLeafApproval: async () => '{}',
+		signSiblingLeafApproval: async (
+			targetDeviceId: string,
+			_targetSignaturePublicKey: Uint8Array,
+			targetAuthGeneration: number
+		) =>
+			JSON.stringify({
+				$type: 'blue.catbird.chat.defs#siblingLeafApproval',
+				actorDid: dataset.user.did,
+				actorDeviceId: DEMO_DEVICE_ID,
+				targetDeviceId,
+				targetAuthGeneration,
+				signature: { $bytes: 'ZGVtby1zaWJsaW5nLWFwcHJvdmFsLXNpZw' }
+			}),
 		issuedSiblingLeafApproval: async () => null,
 		storeOwnAdmissionProof: async () => {},
 		parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
