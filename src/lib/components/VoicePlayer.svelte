@@ -326,12 +326,12 @@
 	}
 
 	.own .play-btn {
-		background: rgba(255, 255, 255, 0.24);
+		background: var(--own-embed-bg);
 		color: var(--text-on-bubble-own);
 	}
 
 	.own .play-btn:hover:not(:disabled) {
-		background: rgba(255, 255, 255, 0.34);
+		background: var(--own-embed-bg-hover);
 	}
 
 	.voice-spinner {
