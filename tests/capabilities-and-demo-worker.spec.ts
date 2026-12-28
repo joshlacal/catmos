@@ -26,7 +26,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			metadataBootstrap: false
+			metadataBootstrap: false,
+			imageReplies: true
 		});
 	});
 
@@ -37,7 +38,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
-			metadataBootstrap: false
+			metadataBootstrap: false,
+			imageReplies: false
 		});
 
 		const wrapperOnlyWeb = resolveRuntimeCapabilities({
@@ -73,11 +75,13 @@ describe('runtime capability manifest', () => {
 				demoteMember: async () => {}
 			},
 			hasRoleManagementExport: true,
-			hasMetadataBootstrapExport: true
+			hasMetadataBootstrapExport: true,
+			hasImageRepliesSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
 		assert.equal(withWasmExports.metadataBootstrap, true);
+		assert.equal(withWasmExports.imageReplies, true);
 	});
 
 	it('short-circuits bootstrapGroupMetadata on web without calling worker when unsupported', async () => {

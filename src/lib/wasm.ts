@@ -21,6 +21,7 @@ export type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent,
 	GroupResetEvent,
 	AuthState,
@@ -53,6 +54,7 @@ import { createReplenishGate } from './key-package-replenish.ts';
 import type {
 	Conversation,
 	Message,
+	ReplyReference,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -140,13 +142,15 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerMetadataBootstrapSupported = false;
+let _workerImageRepliesSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
+		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
 
@@ -156,7 +160,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap
+		a.metadataBootstrap === b.metadataBootstrap &&
+		a.imageReplies === b.imageReplies
 	);
 }
 
@@ -164,7 +169,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
+	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+	hasImageRepliesSupport: _workerImageRepliesSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -261,6 +267,7 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerMetadataBootstrapSupported = false;
+	_workerImageRepliesSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -1822,7 +1829,8 @@ export async function sendImage(
 	contentType: string,
 	width: number,
 	height: number,
-	altText?: string
+	altText?: string,
+	reply?: ReplyReference
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
@@ -1833,11 +1841,12 @@ export async function sendImage(
 			contentType,
 			width,
 			height,
-			altText
+			altText,
+			reply
 		});
 	}
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText)
+		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
 	) as Promise<Message>;
 }
 
@@ -2717,6 +2726,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerRoleManagementSupported = Boolean(
 					(openResult as { roleManagementSupported?: boolean } | null | undefined)
 						?.roleManagementSupported
+				);
+				_workerImageRepliesSupported = Boolean(
+					(openResult as { supportsImageReplies?: boolean } | null | undefined)
+						?.supportsImageReplies
 				);
 				syncRuntimeCapabilities();
 			}
