@@ -98,12 +98,21 @@
 		return `composer-mention-option-${index}`;
 	}
 
+	// Older browser WASM builds only accept a plain caption on image messages.
+	// Gate combined photo + reply sends on `capabilities.imageReplies`.
+	const needsChoice = $derived(
+		Boolean(replyTo && pendingImage && !api.getRuntimeCapabilities().imageReplies)
+	);
+	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
 	const offlineHint = $derived(offline && !disabled ? 'composer-offline-hint' : undefined);
-	const inputDescribedBy = $derived(offlineHint);
+	const inputDescribedBy = $derived(
+		[choiceHint, offlineHint].filter(Boolean).join(' ') || undefined
+	);
 	const sendBlocked = $derived(disabled || offline);
 	const canSend = $derived(
 		!sendBlocked &&
 			!sending &&
+			!needsChoice &&
 			(text.trim().length > 0 || pendingImage !== null || pendingVoice !== null)
 	);
 
@@ -337,6 +346,7 @@
 	// Focus composer input when entering reply mode
 	$effect(() => {
 		const nextReplyId = replyTo?.id ?? null;
+		if (needsChoice) cancelImageAttempt();
 		if (nextReplyId && nextReplyId !== prevReplyId && !disabled) {
 			const session = composerSession;
 			void tick().then(() => {
@@ -735,7 +745,9 @@
 			if (!account || account !== prevAccount || room !== prevConvoId) return;
 			const caption = text;
 			const description = staged.altText;
-			const stagedReply = replyTo;
+			const imageRepliesSupported = api.getRuntimeCapabilities().imageReplies;
+			const stagedReply = imageRepliesSupported ? replyTo : null;
+			if (!imageRepliesSupported && replyTo) return;
 			const attempt = Symbol();
 			const current = () =>
 				imageAttempt === attempt &&
@@ -755,7 +767,8 @@
 					pendingImage !== staged ||
 					text !== caption ||
 					staged.altText !== description ||
-					(replyTo?.id ?? null) !== (stagedReply?.id ?? null)
+					(!imageRepliesSupported && replyTo) ||
+					(imageRepliesSupported && (replyTo?.id ?? null) !== (stagedReply?.id ?? null))
 				)
 					return;
 
@@ -995,7 +1008,7 @@
 				{/if}
 
 				{#if replyTo}
-					<ReplyPreview message={replyTo} onCancel={removeReply} />
+					<ReplyPreview message={replyTo} onCancel={needsChoice ? undefined : removeReply} />
 				{/if}
 
 				{#if pendingVoice}
@@ -1043,20 +1056,37 @@
 								class="pending-alt-input"
 								bind:value={pendingImage.altText}
 								oninput={cancelImageAttempt}
+								aria-describedby={choiceHint}
 								placeholder="Add alt text (optional)"
 								{disabled}
 							/>
 						</div>
-						<button
-							type="button"
-							class="pending-remove-btn"
-							onclick={removePhoto}
-							aria-label="Remove image"
-							title="Remove image"
-							{disabled}
-						>
-							<Icon name="x" size={16} />
-						</button>
+						{#if !needsChoice}
+							<button
+								type="button"
+								class="pending-remove-btn"
+								onclick={removePhoto}
+								aria-label="Remove image"
+								title="Remove image"
+								{disabled}
+							>
+								<Icon name="x" size={16} />
+							</button>
+						{/if}
+					</div>
+				{/if}
+
+				{#if needsChoice}
+					<div class="photo-choice">
+						<p id="composer-photo-choice" role="status">
+							Send a photo or a reply. Your caption stays either way.
+						</p>
+						<div class="choice-actions">
+							<button type="button" onclick={removePhoto}>Remove photo</button>
+							<button type="button" onclick={removeReply} aria-keyshortcuts="Escape">
+								Remove reply
+							</button>
+						</div>
 					</div>
 				{/if}
 
@@ -1274,6 +1304,42 @@
 	}
 
 	/* Pre-send staged attachment preview strip (docked inside composer-dock) */
+	.photo-choice {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1) var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border-block-end: 1px solid var(--border);
+		font-size: var(--text-sm);
+	}
+
+	.photo-choice p {
+		flex: 1 1 16rem;
+		margin: 0;
+	}
+
+	.choice-actions {
+		display: flex;
+		flex: 1 1 auto;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+
+	.choice-actions button {
+		flex: 1 0 auto;
+		min-block-size: max(2.75rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		border: 1px solid var(--border-input);
+		border-radius: var(--radius-sm);
+		color: var(--text-primary);
+		background: var(--bg-input);
+	}
+
+	.choice-actions button:hover {
+		background: var(--bg-hover);
+	}
+
 	.pending-attachment {
 		display: flex;
 		align-items: center;

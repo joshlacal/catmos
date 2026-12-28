@@ -16,6 +16,21 @@ import { createSerialQueue } from './wasm-recovery.ts';
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
 export const MAX_LIVE_EVENT_QUEUE_BYTES = 16 * 1024 * 1024;
+/**
+ * Pinned `catbird-mls-web` (`7550e4f7`) exposes a 10-argument
+ * `WasmMlsClient.prototype.sendMediaAttachmentMessage` ending at `transcript`.
+ * Image replies require the 11-argument signature accepting `reply_js`.
+ */
+export const MEDIA_ATTACHMENT_REPLY_ARITY = 11;
+
+export function wasmClientSupportsImageReplies(
+	client: { sendMediaAttachmentMessage?: unknown } | null | undefined
+): boolean {
+	return (
+		typeof client?.sendMediaAttachmentMessage === 'function' &&
+		client.sendMediaAttachmentMessage.length >= MEDIA_ATTACHMENT_REPLY_ARITY
+	);
+}
 
 function utf8ByteLength(text: string): number {
 	let bytes = 0;
@@ -867,40 +882,41 @@ const api = {
 	) => {
 		await wasmReady;
 		const client = requireUnified();
+		if (reply && !wasmClientSupportsImageReplies(client)) {
+			throw new Error('Image replies are not supported by this browser MLS client.');
+		}
 		const uploaded = await client.uploadConversationAttachment(
 			convoId,
 			data,
 			contentType || 'image/jpeg'
 		);
 		const msgId = crypto.randomUUID().toLowerCase();
-		const mediaClient = client as unknown as {
-			sendMediaAttachmentMessage: (
-				convoId: string,
-				msgId: string,
-				text: string,
-				uploaded: unknown,
-				width: number | null,
-				height: number | null,
-				altText: string | null,
-				durationMs: number | null,
-				waveform: number[] | null,
-				transcript: string | null,
-				reply?: { messageId: string; senderDid: string; preview: string } | null
-			) => Promise<unknown>;
-		};
-		const row = await mediaClient.sendMediaAttachmentMessage(
-			convoId,
-			msgId,
-			content,
-			uploaded,
-			width,
-			height,
-			altText ?? null,
-			null,
-			null,
-			null,
-			reply ?? null
-		);
+		const row = reply
+			? await (Reflect.apply(client.sendMediaAttachmentMessage, client, [
+					convoId,
+					msgId,
+					content,
+					uploaded,
+					width,
+					height,
+					altText ?? null,
+					null,
+					null,
+					null,
+					reply
+				]) as Promise<unknown>)
+			: await client.sendMediaAttachmentMessage(
+					convoId,
+					msgId,
+					content,
+					uploaded,
+					width,
+					height,
+					altText ?? null,
+					null,
+					null,
+					null
+				);
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
@@ -1707,7 +1723,12 @@ const api = {
 		dbKeyHex: string;
 		authToken?: string | null;
 		oauthConfig?: BrowserOAuthConfig;
-	}): Promise<{ accountDid: string; accountDidHash: string; localStateWasReset?: boolean }> =>
+	}): Promise<{
+		accountDid: string;
+		accountDidHash: string;
+		localStateWasReset?: boolean;
+		supportsImageReplies?: boolean;
+	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
 			if (params.authToken !== undefined) {
@@ -1729,7 +1750,8 @@ const api = {
 				return {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
-					localStateWasReset: false
+					localStateWasReset: false,
+					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -1767,7 +1789,8 @@ const api = {
 			return {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
-				localStateWasReset
+				localStateWasReset,
+				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>

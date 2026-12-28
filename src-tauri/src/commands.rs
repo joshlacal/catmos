@@ -3768,6 +3768,62 @@ mod tests {
         assert!(aud_msg.audio_attachment.is_some());
     }
 
+    #[test]
+    fn ui_message_from_row_preserves_reply_on_received_image_after_reload() {
+        let img_embed = MLSEmbedData::image(MLSImageEmbed {
+            blob_id:
+                "at://did:plc:bob/blue.catbird.partridge.conversation/tid1|did:plc:bob|bafyreiimg2"
+                    .to_string(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "cc".repeat(32),
+            content_type: "image/jpeg".to_string(),
+            size: 2048,
+            width: 800,
+            height: 600,
+            alt_text: Some("mountain".to_string()),
+            blurhash: None,
+        })
+        .expect("image embed");
+        let mut payload_val = serde_json::to_value(MLSMessagePayload::text_with_embed(
+            "Here is the view",
+            img_embed,
+        ))
+        .expect("payload value");
+        payload_val.as_object_mut().unwrap().insert(
+            "reply".to_string(),
+            serde_json::json!({
+                "messageId": "orig-parent-1",
+                "senderDid": "did:plc:alice",
+                "preview": "Send a photo!"
+            }),
+        );
+        let reloaded = ui_message_from_row(MessageRow {
+            message_id: "msg-img-reply-1".to_string(),
+            conversation_id: "01900000-0000-7000-8000-000000000001".to_string(),
+            group_id: vec![1, 2, 3, 4],
+            seq: 9,
+            epoch: 1,
+            sender_did: "did:plc:bob".to_string(),
+            sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+            plaintext_json: serde_json::to_string(&payload_val).expect("serialize"),
+            created_at_ms: 1_763_120_010_000,
+            is_own: false,
+        });
+        assert_eq!(reloaded.message_type, "image");
+        assert_eq!(reloaded.is_own, Some(false));
+        assert_eq!(reloaded.content, "Here is the view");
+        assert!(reloaded.image.is_some());
+        assert_eq!(
+            reloaded.reply,
+            Some(super::ReplyReference {
+                message_id: "orig-parent-1".to_string(),
+                sender_did: "did:plc:alice".to_string(),
+                preview: "Send a photo!".to_string(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn websocket_exit_only_removes_its_current_handle() {
         let handles = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
