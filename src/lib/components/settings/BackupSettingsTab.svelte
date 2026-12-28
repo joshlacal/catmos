@@ -20,6 +20,7 @@
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		ensureChatEnrolled,
+		flushLabyrinthQueue,
 		getConfiguredWitnessEndpoint,
 		getCurrentLabyrinthDeviceId,
 		getLabyrinthStatus,
@@ -37,7 +38,6 @@
 		restoreWithLabyrinthRecoveryCode,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
-		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
 		type WitnessCrossCheckReportView
@@ -313,21 +313,21 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			if (isTauri) {
-				const summary = await restoreArchivedLabyrinthConversations(did);
-				const nextStatus = await getLabyrinthStatus(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
-				await refreshDeviceIdentityAndStatus(did);
-				await conversations.load();
-				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
-				if (summary.errors.length > 0) {
-					errorBanner = plainBackupMessage(summary.errors.join(' | '));
+			const summary = await restoreArchivedLabyrinthConversations(did);
+			if (!isTauri) {
+				try {
+					await flushLabyrinthQueue(did);
+				} catch (flushErr) {
+					console.warn('[catmos] BackupSettingsTab flushLabyrinthQueue warning:', flushErr);
 				}
-			} else {
-				const nextStatus = await syncLabyrinthBackfill(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
-				await conversations.load();
-				statusBanner = 'History synced.';
+			}
+			const nextStatus = await getLabyrinthStatus(did);
+			if (!(await applyAccountStatus(did, session, nextStatus))) return;
+			await refreshDeviceIdentityAndStatus(did);
+			await conversations.load();
+			statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
+			if (summary.errors.length > 0) {
+				errorBanner = plainBackupMessage(summary.errors.join(' | '));
 			}
 		} catch (err) {
 			if (session !== accountSession) return;

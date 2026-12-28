@@ -194,4 +194,88 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		storage.setItem(OAUTH_RETURN_TO_KEY, '/settings/backup');
 		assert.equal(resolveOAuthCallbackDestination(storage), '/settings/backup');
 	});
+
+	it('wires web archive restore, single-conversation restore, and queue flush to WasmMlsClient without stubs', () => {
+		const worker = read('lib/mls-worker.ts');
+		assert.ok(
+			worker.includes('restoreArchivedConversations: async () =>'),
+			'mls-worker must expose restoreArchivedConversations'
+		);
+		assert.ok(
+			worker.includes('restoreConversationFromOwnerMailbox: async (conversationId: string) =>'),
+			'mls-worker must expose restoreConversationFromOwnerMailbox'
+		);
+		assert.ok(
+			worker.includes('flushLabyrinthQueue: async () =>'),
+			'mls-worker must expose flushLabyrinthQueue'
+		);
+
+		const wasmBridge = read('lib/wasm.ts');
+		const restoreAllFn =
+			wasmBridge.match(
+				/export async function restoreArchivedLabyrinthConversations[\s\S]*?\n\}/
+			)?.[0] ?? '';
+		assert.ok(
+			restoreAllFn.includes('w.restoreArchivedConversations()'),
+			'restoreArchivedLabyrinthConversations must call worker restoreArchivedConversations'
+		);
+		assert.ok(
+			!restoreAllFn.includes('w.syncUnified()'),
+			'restoreArchivedLabyrinthConversations must not fall back to syncUnified'
+		);
+		assert.ok(
+			!restoreAllFn.includes('conversationsDiscovered: 0'),
+			'restoreArchivedLabyrinthConversations must not return hardcoded zeros'
+		);
+
+		const restoreOneFn =
+			wasmBridge.match(
+				/export async function restoreLabyrinthConversationHistory[\s\S]*?\n\}/
+			)?.[0] ?? '';
+		assert.ok(
+			restoreOneFn.includes('w.restoreConversationFromOwnerMailbox('),
+			'restoreLabyrinthConversationHistory must call worker restoreConversationFromOwnerMailbox'
+		);
+		assert.ok(
+			!restoreOneFn.includes('verifyAndReindexLabyrinthHistory'),
+			'restoreLabyrinthConversationHistory must not delegate to verifyAndReindexLabyrinthHistory'
+		);
+
+		const backfillFn =
+			wasmBridge.match(/export async function syncLabyrinthBackfill[\s\S]*?\n\}/)?.[0] ?? '';
+		assert.ok(
+			backfillFn.includes('w.restoreArchivedConversations()'),
+			'syncLabyrinthBackfill must restore archived conversations on web'
+		);
+		assert.ok(
+			backfillFn.includes('w.flushLabyrinthQueue()'),
+			'syncLabyrinthBackfill must flush outbound archive queue on web'
+		);
+		assert.ok(
+			!backfillFn.includes('w.syncUnified()'),
+			'syncLabyrinthBackfill must not call syncUnified directly'
+		);
+
+		const backupTab = read('lib/components/settings/BackupSettingsTab.svelte');
+		const syncHandler =
+			backupTab.match(/async function handleSyncBackfillNow\(\)[\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			syncHandler.includes('restoreArchivedLabyrinthConversations(did)'),
+			'handleSyncBackfillNow must use unified restoreArchivedLabyrinthConversations'
+		);
+		assert.ok(
+			syncHandler.includes('flushLabyrinthQueue(did)'),
+			'handleSyncBackfillNow must flush outbound archive queue on web'
+		);
+		assert.ok(
+			syncHandler.includes(
+				'History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).'
+			),
+			'handleSyncBackfillNow must report restored counts on both web and desktop'
+		);
+		assert.ok(
+			!syncHandler.includes("statusBanner = 'History synced.';"),
+			'handleSyncBackfillNow must not show bare "History synced." banner on web'
+		);
+	});
 });

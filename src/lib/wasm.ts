@@ -3446,6 +3446,13 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
+export async function flushLabyrinthQueue(did: string): Promise<number> {
+	if (isTauri) {
+		return 0;
+	}
+	return callWorker((w) => w.flushLabyrinthQueue(), { did });
+}
+
 export async function syncLabyrinthBackfill(
 	did: string
 ): Promise<LabyrinthBackupStatusView | null> {
@@ -3454,7 +3461,16 @@ export async function syncLabyrinthBackfill(
 	}
 	return (await callWorker(
 		async (w) => {
-			await w.syncUnified();
+			try {
+				await w.restoreArchivedConversations();
+			} catch (err) {
+				console.warn('[catmos] syncLabyrinthBackfill archive restore warning:', err);
+			}
+			try {
+				await w.flushLabyrinthQueue();
+			} catch (err) {
+				console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+			}
 			return w.labyrinthStatus();
 		},
 		{ did }
@@ -4039,13 +4055,9 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	await callWorker((w) => w.syncUnified(), { did });
-	return {
-		conversationsDiscovered: 0,
-		conversationsRestored: 0,
-		messagesRestored: 0,
-		errors: []
-	};
+	return (await callWorker((w) => w.restoreArchivedConversations(), {
+		did
+	})) as LabyrinthArchiveRestoreSummary;
 }
 
 export async function restoreLabyrinthConversationHistory(
@@ -4055,7 +4067,7 @@ export async function restoreLabyrinthConversationHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_conversation_history', { did, conversationId });
 	}
-	return verifyAndReindexLabyrinthHistory(did, conversationId);
+	return callWorker((w) => w.restoreConversationFromOwnerMailbox(conversationId.trim()), { did });
 }
 
 export async function verifyAndReindexLabyrinthHistory(

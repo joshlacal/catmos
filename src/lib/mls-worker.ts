@@ -2040,6 +2040,18 @@ const api = {
 		const client = requireUnified();
 		return plain(await client.revokeLabyrinthDevice(targetDeviceId));
 	},
+	flushLabyrinthQueue: async () => {
+		await wasmReady;
+		return Number(await requireUnified().flushLabyrinthQueue());
+	},
+	restoreArchivedConversations: async () => {
+		await wasmReady;
+		return plain(await requireUnified().restoreArchivedConversations());
+	},
+	restoreConversationFromOwnerMailbox: async (conversationId: string) => {
+		await wasmReady;
+		return Number(await requireUnified().restoreConversationFromOwnerMailbox(conversationId));
+	},
 	verifyAndReindexHistory: async (conversationId: string) => {
 		await wasmReady;
 		return Number(await requireUnified().verifyAndReindexHistory(conversationId));
