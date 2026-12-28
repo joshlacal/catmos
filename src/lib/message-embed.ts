@@ -43,11 +43,19 @@ export interface DisplayEmbed {
 	data: Record<string, unknown>;
 }
 
+export interface ReplyReference {
+	messageId: string;
+	senderDid: string;
+	preview: string;
+}
+
 export interface MessageDetails {
 	messageType: string;
 	content: string;
 	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: ReactionPayload;
+	/** Optional top-level reply reference carried on structured image/media/text envelopes. */
+	reply?: ReplyReference;
 	image?: ImagePayload;
 	audio?: AudioPayload;
 	embed?: DisplayEmbed;
@@ -326,6 +334,40 @@ function num(d: Record<string, unknown>, ...names: string[]): number {
 	return Number.isFinite(n) ? n : 0;
 }
 
+export function parseReplyReference(raw: unknown): ReplyReference | undefined {
+	const obj = asRecord(raw);
+	if (!obj) return undefined;
+	const messageId = typeof obj.messageId === 'string' ? obj.messageId.trim() : '';
+	const senderDid = typeof obj.senderDid === 'string' ? obj.senderDid.trim() : '';
+	if (!messageId || !senderDid) return undefined;
+	const preview = typeof obj.preview === 'string' ? obj.preview : '';
+	return { messageId, senderDid, preview };
+}
+
+/**
+ * Recover historical double-wrapped reaction strings that older web builds sent through
+ * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ */
+function extractDoubleWrappedReaction(text: string): MessageDetails | null {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith('{')) return null;
+	let inner: Record<string, unknown> | null;
+	try {
+		inner = asRecord(JSON.parse(trimmed));
+	} catch {
+		return null;
+	}
+	if (!inner) return null;
+	const innerKind = classifyPayload(inner);
+	if (innerKind.kind !== 'reaction' || !innerKind.reaction) return null;
+	const preview = controlPayloadPreview(trimmed);
+	return {
+		messageType: 'reaction',
+		content: preview ?? '',
+		reaction: innerKind.reaction
+	};
+}
+
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
 	try {
 		const parsed = JSON.parse(plaintextJson) as Record<string, unknown>;
@@ -349,6 +391,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
 		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
+		if (!embed && typeof parsed.text === 'string') {
+			const recovered = extractDoubleWrappedReaction(parsed.text);
+			if (recovered) return recovered;
+		}
+		const reply = parseReplyReference(parsed.reply);
 		const content =
 			typeof parsed.text === 'string'
 				? parsed.text
@@ -359,7 +406,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 						: plaintextJson;
 
 		if (!embed || typeof embed.type !== 'string') {
-			return { messageType, content };
+			return { messageType, content, ...(reply ? { reply } : {}) };
 		}
 		// Wire shape nests fields under `data`; legacy Catmos wrote them flat.
 		const d = asRecord(embed.data) ?? embed;
@@ -368,6 +415,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'image',
 				content,
+				...(reply ? { reply } : {}),
 				image: {
 					blobId: str(d, '', 'blob_id', 'blobId'),
 					keyB64: str(d, '', 'key', 'keyB64'),
@@ -389,6 +437,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'voice',
 				content,
+				...(reply ? { reply } : {}),
 				audio: {
 					blobId: str(d, '', 'blob_id', 'blobId'),
 					key: decodeBase64Bytes(keyB64),
@@ -408,10 +457,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType,
 				content,
+				...(reply ? { reply } : {}),
 				embed: { type: embed.type as DisplayEmbed['type'], data: d }
 			};
 		}
-		return { messageType, content };
+		return { messageType, content, ...(reply ? { reply } : {}) };
 	} catch {
 		return { messageType: 'text', content: plaintextJson };
 	}

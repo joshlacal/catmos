@@ -298,7 +298,7 @@
 	});
 
 	let rawContent = $derived(parsedEnvelope ? parsedEnvelope.text : message.content);
-	let replyRef = $derived<ReplyReference | null>(parsedEnvelope?.reply ?? null);
+	let replyRef = $derived<ReplyReference | null>(message.reply ?? parsedEnvelope?.reply ?? null);
 	let replyAccountDid = $derived(replyRef ? stripDidFragment(replyRef.senderDid) : '');
 
 	$effect(() => {
