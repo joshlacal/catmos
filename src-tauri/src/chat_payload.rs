@@ -93,6 +93,26 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
     })
 }
 
+fn extract_double_wrapped_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
+    if payload.get("embed").is_some_and(Value::is_object) {
+        return None;
+    }
+    let raw_text = non_empty_str(payload.get("text"))?;
+    if !raw_text.starts_with('{') {
+        return None;
+    }
+    let inner: Value = serde_json::from_str(raw_text).ok()?;
+    let inner_obj = inner.as_object()?;
+    let inner_type = inner_obj
+        .get("messageType")
+        .or_else(|| inner_obj.get("type"))
+        .and_then(Value::as_str);
+    if inner_type != Some("reaction") {
+        return None;
+    }
+    parse_reaction(inner_obj)
+}
+
 /// Result of parsing a decrypted chat payload in a single pass.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedChatPayload {
@@ -122,6 +142,20 @@ fn classify_control_object(payload: &Map<String, Value>) -> Option<ControlDispla
             content,
             reaction,
         });
+    }
+    if message_type == "text" {
+        if let Some(reaction) = extract_double_wrapped_reaction(payload) {
+            let content = if reaction.action == "add" {
+                reacted_preview(&reaction.emoji)
+            } else {
+                String::new()
+            };
+            return Some(ControlDisplay {
+                message_type: "reaction",
+                content,
+                reaction: Some(reaction),
+            });
+        }
     }
     if message_type == "adminRoster" || message_type == "adminAction" {
         return Some(ControlDisplay {
@@ -237,6 +271,32 @@ mod tests {
             assert_eq!(c.message_type, "control", "{raw}");
             assert!(c.content.is_empty());
         }
+    }
+
+    #[test]
+    fn double_wrapped_reaction_is_recovered_as_reaction() {
+        let inner_add = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"MSG-42","emoji":"🎉","action":"add"}}"#;
+        let wrapped_add = serde_json::json!({ "text": inner_add }).to_string();
+        let c = classify_control_payload(&wrapped_add).expect("double-wrapped add is reaction");
+        assert_eq!(c.message_type, "reaction");
+        assert_eq!(c.content, "Reacted 🎉 to a message");
+        let r = c.reaction.expect("reaction parsed");
+        assert_eq!(r.message_id, "msg-42");
+        assert_eq!(r.emoji, "🎉");
+        assert_eq!(r.action, "add");
+
+        let inner_rm = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"MSG-42","emoji":"🎉","action":"remove"}}"#;
+        let wrapped_rm = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "text": inner_rm
+        })
+        .to_string();
+        let c_rm =
+            classify_control_payload(&wrapped_rm).expect("double-wrapped remove is reaction");
+        assert_eq!(c_rm.message_type, "reaction");
+        assert_eq!(c_rm.content, "");
+        assert_eq!(c_rm.reaction.unwrap().action, "remove");
     }
 
     #[test]

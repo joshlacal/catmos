@@ -41,5 +41,6 @@
 		}
 	} catch (_e) {
 		document.documentElement.setAttribute('data-theme', 'dim');
+		document.documentElement.setAttribute('data-accent', 'catbird');
 	}
 })();

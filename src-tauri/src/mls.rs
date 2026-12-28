@@ -2377,6 +2377,7 @@ impl TauriMlsManager {
         width: u32,
         height: u32,
         alt_text: Option<String>,
+        reply: Option<serde_json::Value>,
     ) -> Result<catbird_mls::storage::MessageRow, String> {
         let uploaded =
             self.upload_conversation_attachment(did, conversation_id, data, content_type)?;
@@ -2394,9 +2395,39 @@ impl TauriMlsManager {
         })
         .map_err(|e| format!("build image embed: {e}"))?;
         let payload = MLSMessagePayload::text_with_embed(content, embed);
-        let payload_json =
-            serde_json::to_string(&payload).map_err(|e| format!("serialize image payload: {e}"))?;
+        let mut payload_value =
+            serde_json::to_value(&payload).map_err(|e| format!("serialize image payload: {e}"))?;
+        if let Some(reply_value) = reply.filter(|v| v.is_object()) {
+            if let Some(obj) = payload_value.as_object_mut() {
+                obj.insert("reply".to_string(), reply_value);
+            }
+        }
+        let payload_json = serde_json::to_string(&payload_value)
+            .map_err(|e| format!("serialize image payload: {e}"))?;
         self.send_message(did, conversation_id, &payload_json)
+    }
+
+    pub fn send_typing(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        is_typing: bool,
+    ) -> Result<(), String> {
+        #[cfg(catbird_mls_publish_typing)]
+        {
+            let client = self.open_or_get_client(did)?;
+            client
+                .publish_typing(conversation_id, is_typing)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(catbird_mls_publish_typing))]
+        {
+            let _ = (did, conversation_id, is_typing);
+            Err(
+                "Typing is unavailable: catbird-mls build does not include publish_typing"
+                    .to_string(),
+            )
+        }
     }
 
     pub fn send_voice_message(
