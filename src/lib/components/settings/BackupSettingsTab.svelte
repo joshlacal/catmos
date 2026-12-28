@@ -42,6 +42,7 @@
 		restoreWithLabyrinthRecoveryCode,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
+		supportsLabyrinthArchiveRestore,
 		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
@@ -66,6 +67,7 @@
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
 	import {
 		deriveBackupEnrollmentFlags,
+		deriveWebBackfillSyncBanners,
 		validateRecoveryCodeInput,
 		validateReindexConversationId
 	} from './backup-settings-helpers.ts';
@@ -347,7 +349,7 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			if (isTauri) {
+			if (supportsLabyrinthArchiveRestore) {
 				const summary = await restoreArchivedLabyrinthConversations(did);
 				const nextStatus = await getLabyrinthStatus(did);
 				if (!(await applyAccountStatus(did, session, nextStatus))) return;
@@ -358,10 +360,13 @@
 					errorBanner = plainBackupMessage(summary.errors.join(' | '));
 				}
 			} else {
-				const nextStatus = await syncLabyrinthBackfill(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				const result = await syncLabyrinthBackfill(did);
+				if (!(await applyAccountStatus(did, session, result.status))) return;
+				await refreshDeviceIdentityAndStatus(did);
 				await conversations.load();
-				statusBanner = 'History synced.';
+				const banners = deriveWebBackfillSyncBanners(result);
+				statusBanner = banners.statusBanner;
+				errorBanner = banners.errorBanner;
 			}
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -572,6 +577,10 @@
 	}
 
 	async function handleRestoreConversationFromArchive() {
+		if (!supportsLabyrinthArchiveRestore) {
+			errorBanner = 'Restoring archived conversations is not yet available in browser builds.';
+			return;
+		}
 		const validation = validateReindexConversationId(reindexConversationId);
 		if (!validation.valid) {
 			reindexConversationError = validation.errors.conversationId ?? null;
@@ -761,20 +770,28 @@
 								aria-describedby={field.describedBy}
 								disabled={!optedIn || busy}
 							/>
-							<button
-								type="button"
-								class="catmos-btn-primary"
-								disabled={!optedIn || busy}
-								onclick={handleRestoreConversationFromArchive}
-							>
-								Restore from archive
-							</button>
+							{#if supportsLabyrinthArchiveRestore}
+								<button
+									type="button"
+									class="catmos-btn-primary"
+									disabled={!optedIn || busy}
+									onclick={handleRestoreConversationFromArchive}
+								>
+									Restore from archive
+								</button>
+							{/if}
 							<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
 								Verify and re-index
 							</button>
 						</div>
 					{/snippet}
 				</FormField>
+				{#if !supportsLabyrinthArchiveRestore}
+					<p class="hint">
+						Restoring archived conversation history from your encrypted backup is currently
+						available in the desktop app.
+					</p>
+				{/if}
 			</form>
 		</div>
 	</details>

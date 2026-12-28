@@ -3456,19 +3456,53 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
-export async function syncLabyrinthBackfill(
-	did: string
-): Promise<LabyrinthBackupStatusView | null> {
+export const supportsLabyrinthArchiveRestore = isTauri;
+
+export async function flushLabyrinthQueue(did: string): Promise<number> {
 	if (isTauri) {
-		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return 0;
 	}
-	return (await callWorker(
+	return callWorker((w) => requireWorkerMethod(w, 'flushLabyrinthQueue')() as Promise<number>, {
+		did
+	});
+}
+
+export interface LabyrinthBackfillSyncResult {
+	status: LabyrinthBackupStatusView | null;
+	queueFlushed: boolean;
+	flushError: string | null;
+}
+
+export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackfillSyncResult> {
+	if (isTauri) {
+		const status = await tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return { status, queueFlushed: true, flushError: null };
+	}
+	return callWorker(
 		async (w) => {
 			await w.syncUnified();
-			return w.labyrinthStatus();
+			let queueFlushed = true;
+			let flushError: string | null = null;
+			const flushFn = getWorkerMethod(w, 'flushLabyrinthQueue');
+			if (!flushFn) {
+				queueFlushed = false;
+				console.warn(
+					'[catmos] syncLabyrinthBackfill flush warning: flushLabyrinthQueue is not available on worker'
+				);
+			} else {
+				try {
+					await flushFn();
+				} catch (err) {
+					queueFlushed = false;
+					flushError = err instanceof Error ? err.message : String(err);
+					console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+				}
+			}
+			const status = (await w.labyrinthStatus()) as LabyrinthBackupStatusView | null;
+			return { status, queueFlushed, flushError };
 		},
 		{ did }
-	)) as LabyrinthBackupStatusView;
+	);
 }
 
 export async function initiateLabyrinthOtcPairing(did: string): Promise<OtcPairingOfferView> {
@@ -4049,13 +4083,7 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	await callWorker((w) => w.syncUnified(), { did });
-	return {
-		conversationsDiscovered: 0,
-		conversationsRestored: 0,
-		messagesRestored: 0,
-		errors: []
-	};
+	throw new Error('Archive restore is not yet available in browser builds.');
 }
 
 export async function restoreLabyrinthConversationHistory(
@@ -4065,7 +4093,9 @@ export async function restoreLabyrinthConversationHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_conversation_history', { did, conversationId });
 	}
-	return verifyAndReindexLabyrinthHistory(did, conversationId);
+	void did;
+	void conversationId;
+	throw new Error('Conversation archive restore is not yet available in browser builds.');
 }
 
 export async function verifyAndReindexLabyrinthHistory(
