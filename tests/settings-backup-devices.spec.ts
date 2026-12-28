@@ -2,8 +2,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { get } from 'svelte/store';
+import { wasmPkgEntry } from '../scripts/wasm-package.ts';
 import { openSettings, resetUi, ui, type SettingsTab } from '../src/lib/stores/ui.ts';
 import { plainBackupMessage } from '../src/lib/backup-actions.ts';
 import { deriveBackupEnrollmentFlags } from '../src/lib/components/settings/backup-settings-helpers.ts';
@@ -195,33 +196,36 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		assert.equal(resolveOAuthCallbackDestination(storage), '/settings/backup');
 	});
 
-	it('wires web archive restore, single-conversation restore, and queue flush to WasmMlsClient without stubs', () => {
+	it('keeps web queue flush wired while gating unavailable archive restore actions until pinned', () => {
 		const worker = read('lib/mls-worker.ts');
-		assert.ok(
-			worker.includes('restoreArchivedConversations: async () =>'),
-			'mls-worker must expose restoreArchivedConversations'
-		);
-		assert.ok(
-			worker.includes('restoreConversationFromOwnerMailbox: async (conversationId: string) =>'),
-			'mls-worker must expose restoreConversationFromOwnerMailbox'
-		);
 		assert.ok(
 			worker.includes('flushLabyrinthQueue: async () =>'),
 			'mls-worker must expose flushLabyrinthQueue'
 		);
+		assert.ok(
+			!worker.includes('requireUnified().restoreArchivedConversations'),
+			'mls-worker must not call absent restoreArchivedConversations on pinned WasmMlsClient'
+		);
+		assert.ok(
+			!worker.includes('requireUnified().restoreConversationFromOwnerMailbox'),
+			'mls-worker must not call absent restoreConversationFromOwnerMailbox on pinned WasmMlsClient'
+		);
 
 		const wasmBridge = read('lib/wasm.ts');
+		assert.ok(
+			wasmBridge.includes('export const supportsLabyrinthArchiveRestore = isTauri;'),
+			'wasm.ts must export supportsLabyrinthArchiveRestore gated on isTauri until web restore is pinned'
+		);
+
 		const restoreAllFn =
 			wasmBridge.match(
 				/export async function restoreArchivedLabyrinthConversations[\s\S]*?\n\}/
 			)?.[0] ?? '';
 		assert.ok(
-			restoreAllFn.includes('w.restoreArchivedConversations()'),
-			'restoreArchivedLabyrinthConversations must call worker restoreArchivedConversations'
-		);
-		assert.ok(
-			!restoreAllFn.includes('w.syncUnified()'),
-			'restoreArchivedLabyrinthConversations must not fall back to syncUnified'
+			restoreAllFn.includes(
+				"throw new Error('Archive restore is not yet available in browser builds.')"
+			),
+			'restoreArchivedLabyrinthConversations must reject on web rather than returning hardcoded zeros'
 		);
 		assert.ok(
 			!restoreAllFn.includes('conversationsDiscovered: 0'),
@@ -233,8 +237,10 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 				/export async function restoreLabyrinthConversationHistory[\s\S]*?\n\}/
 			)?.[0] ?? '';
 		assert.ok(
-			restoreOneFn.includes('w.restoreConversationFromOwnerMailbox('),
-			'restoreLabyrinthConversationHistory must call worker restoreConversationFromOwnerMailbox'
+			restoreOneFn.includes(
+				"throw new Error('Conversation archive restore is not yet available in browser builds.')"
+			),
+			'restoreLabyrinthConversationHistory must reject on web rather than delegating to verifyAndReindexLabyrinthHistory'
 		);
 		assert.ok(
 			!restoreOneFn.includes('verifyAndReindexLabyrinthHistory'),
@@ -244,38 +250,84 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		const backfillFn =
 			wasmBridge.match(/export async function syncLabyrinthBackfill[\s\S]*?\n\}/)?.[0] ?? '';
 		assert.ok(
-			backfillFn.includes('w.restoreArchivedConversations()'),
-			'syncLabyrinthBackfill must restore archived conversations on web'
+			backfillFn.includes('await w.syncUnified();'),
+			'syncLabyrinthBackfill must run syncUnified on web'
 		);
 		assert.ok(
-			backfillFn.includes('w.flushLabyrinthQueue()'),
+			backfillFn.includes('await w.flushLabyrinthQueue();'),
 			'syncLabyrinthBackfill must flush outbound archive queue on web'
 		);
 		assert.ok(
-			!backfillFn.includes('w.syncUnified()'),
-			'syncLabyrinthBackfill must not call syncUnified directly'
+			!backfillFn.includes('w.restoreArchivedConversations()'),
+			'syncLabyrinthBackfill must not call absent restoreArchivedConversations on web'
 		);
 
 		const backupTab = read('lib/components/settings/BackupSettingsTab.svelte');
 		const syncHandler =
 			backupTab.match(/async function handleSyncBackfillNow\(\)[\s\S]*?\n\t\}/)?.[0] ?? '';
 		assert.ok(
-			syncHandler.includes('restoreArchivedLabyrinthConversations(did)'),
-			'handleSyncBackfillNow must use unified restoreArchivedLabyrinthConversations'
+			syncHandler.includes('if (supportsLabyrinthArchiveRestore)'),
+			'handleSyncBackfillNow must gate archive restore behind supportsLabyrinthArchiveRestore'
 		);
 		assert.ok(
-			syncHandler.includes('flushLabyrinthQueue(did)'),
-			'handleSyncBackfillNow must flush outbound archive queue on web'
+			syncHandler.includes('syncLabyrinthBackfill(did)'),
+			'handleSyncBackfillNow must run syncLabyrinthBackfill (including queue flush) on web'
 		);
 		assert.ok(
-			syncHandler.includes(
-				'History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).'
-			),
-			'handleSyncBackfillNow must report restored counts on both web and desktop'
+			syncHandler.includes("statusBanner = 'History synced and backup queue flushed.';"),
+			'handleSyncBackfillNow must report accurate web sync + queue flush banner'
 		);
 		assert.ok(
-			!syncHandler.includes("statusBanner = 'History synced.';"),
-			'handleSyncBackfillNow must not show bare "History synced." banner on web'
+			backupTab.includes('{#if supportsLabyrinthArchiveRestore}'),
+			'BackupSettingsTab must gate the Restore from archive button behind supportsLabyrinthArchiveRestore'
 		);
+	});
+
+	it('verifies worker WasmMlsClient calls against the real compiled catbird-mls-web package', async (t) => {
+		const pkgEntry = process.env.CATMOS_WASM_PKG_ENTRY
+			? path.resolve(process.env.CATMOS_WASM_PKG_ENTRY)
+			: wasmPkgEntry;
+		const wasmBinaryPath = path.join(path.dirname(pkgEntry), 'catbird_mls_web_bg.wasm');
+		if (!fs.existsSync(pkgEntry) || !fs.existsSync(wasmBinaryPath)) {
+			t.skip(`real compiled catbird-mls-web package not present at ${pkgEntry}`);
+			return;
+		}
+
+		const mod = (await import(pathToFileURL(pkgEntry).href)) as {
+			initSync: (args: { module: Buffer }) => unknown;
+			WasmMlsClient: { prototype: Record<string, unknown> };
+		};
+		mod.initSync({ module: fs.readFileSync(wasmBinaryPath) });
+
+		const proto = mod.WasmMlsClient.prototype;
+		assert.equal(
+			typeof proto.flushLabyrinthQueue,
+			'function',
+			'WasmMlsClient.prototype.flushLabyrinthQueue must exist in the compiled browser package'
+		);
+		assert.equal(
+			typeof proto.verifyAndReindexHistory,
+			'function',
+			'WasmMlsClient.prototype.verifyAndReindexHistory must exist in the compiled browser package'
+		);
+		assert.equal(
+			typeof proto.labyrinthStatus,
+			'function',
+			'WasmMlsClient.prototype.labyrinthStatus must exist in the compiled browser package'
+		);
+
+		const worker = read('lib/mls-worker.ts');
+		const invokedMethods = new Set<string>();
+		for (const match of worker.matchAll(/requireUnified\(\)\.([A-Za-z0-9_]+)\s*\(/g)) {
+			invokedMethods.add(match[1]);
+		}
+		assert.ok(invokedMethods.size > 0, 'expected requireUnified() method calls in mls-worker.ts');
+		for (const method of invokedMethods) {
+			assert.equal(
+				typeof proto[method],
+				'function',
+				`mls-worker.ts calls requireUnified().${method}() which is missing on WasmMlsClient.prototype`
+			);
+		}
 	});
 });

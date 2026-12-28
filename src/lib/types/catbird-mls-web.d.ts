@@ -207,8 +207,6 @@ export class WasmMlsClient {
      */
     resolveJoinRequest(conversation_id: string, join_request_id: string, approve: boolean): Promise<any>;
     respondOtcPairing(session_id_hex: string, six_digit_code?: string | null): Promise<void>;
-    restoreArchivedConversations(): Promise<any>;
-    restoreConversationFromOwnerMailbox(conversation_id: string): Promise<number>;
     restoreWithPasskeyPrf(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[]): Promise<any>;
     restoreWithRecoveryCodeLive(code: string): Promise<any>;
     retireCurrentDevice(): Promise<void>;

@@ -20,7 +20,6 @@
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		ensureChatEnrolled,
-		flushLabyrinthQueue,
 		getConfiguredWitnessEndpoint,
 		getCurrentLabyrinthDeviceId,
 		getLabyrinthStatus,
@@ -38,6 +37,8 @@
 		restoreWithLabyrinthRecoveryCode,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
+		supportsLabyrinthArchiveRestore,
+		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
 		type WitnessCrossCheckReportView
@@ -313,21 +314,22 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			const summary = await restoreArchivedLabyrinthConversations(did);
-			if (!isTauri) {
-				try {
-					await flushLabyrinthQueue(did);
-				} catch (flushErr) {
-					console.warn('[catmos] BackupSettingsTab flushLabyrinthQueue warning:', flushErr);
+			if (supportsLabyrinthArchiveRestore) {
+				const summary = await restoreArchivedLabyrinthConversations(did);
+				const nextStatus = await getLabyrinthStatus(did);
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				await refreshDeviceIdentityAndStatus(did);
+				await conversations.load();
+				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
+				if (summary.errors.length > 0) {
+					errorBanner = plainBackupMessage(summary.errors.join(' | '));
 				}
-			}
-			const nextStatus = await getLabyrinthStatus(did);
-			if (!(await applyAccountStatus(did, session, nextStatus))) return;
-			await refreshDeviceIdentityAndStatus(did);
-			await conversations.load();
-			statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
-			if (summary.errors.length > 0) {
-				errorBanner = plainBackupMessage(summary.errors.join(' | '));
+			} else {
+				const nextStatus = await syncLabyrinthBackfill(did);
+				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				await refreshDeviceIdentityAndStatus(did);
+				await conversations.load();
+				statusBanner = 'History synced and backup queue flushed.';
 			}
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -529,6 +531,10 @@
 	}
 
 	async function handleRestoreConversationFromArchive() {
+		if (!supportsLabyrinthArchiveRestore) {
+			errorBanner = 'Restoring archived conversations is not yet available in browser builds.';
+			return;
+		}
 		if (!reindexConversationId.trim()) return;
 		busy = true;
 		errorBanner = null;
@@ -701,18 +707,26 @@
 						bind:value={reindexConversationId}
 						disabled={!optedIn || busy}
 					/>
-					<button
-						type="button"
-						class="catmos-btn-primary"
-						disabled={!optedIn || busy || !reindexConversationId.trim()}
-						onclick={handleRestoreConversationFromArchive}
-					>
-						Restore from archive
-					</button>
+					{#if supportsLabyrinthArchiveRestore}
+						<button
+							type="button"
+							class="catmos-btn-primary"
+							disabled={!optedIn || busy || !reindexConversationId.trim()}
+							onclick={handleRestoreConversationFromArchive}
+						>
+							Restore from archive
+						</button>
+					{/if}
 					<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
 						Verify and re-index
 					</button>
 				</div>
+				{#if !supportsLabyrinthArchiveRestore}
+					<p class="hint">
+						Restoring archived conversation history from your encrypted backup is currently
+						available in the desktop app.
+					</p>
+				{/if}
 			</form>
 		</div>
 	</details>

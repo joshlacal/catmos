@@ -3446,6 +3446,8 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
+export const supportsLabyrinthArchiveRestore = isTauri;
+
 export async function flushLabyrinthQueue(did: string): Promise<number> {
 	if (isTauri) {
 		return 0;
@@ -3461,11 +3463,7 @@ export async function syncLabyrinthBackfill(
 	}
 	return (await callWorker(
 		async (w) => {
-			try {
-				await w.restoreArchivedConversations();
-			} catch (err) {
-				console.warn('[catmos] syncLabyrinthBackfill archive restore warning:', err);
-			}
+			await w.syncUnified();
 			try {
 				await w.flushLabyrinthQueue();
 			} catch (err) {
@@ -4055,9 +4053,7 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	return (await callWorker((w) => w.restoreArchivedConversations(), {
-		did
-	})) as LabyrinthArchiveRestoreSummary;
+	throw new Error('Archive restore is not yet available in browser builds.');
 }
 
 export async function restoreLabyrinthConversationHistory(
@@ -4067,7 +4063,9 @@ export async function restoreLabyrinthConversationHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_conversation_history', { did, conversationId });
 	}
-	return callWorker((w) => w.restoreConversationFromOwnerMailbox(conversationId.trim()), { did });
+	void did;
+	void conversationId;
+	throw new Error('Conversation archive restore is not yet available in browser builds.');
 }
 
 export async function verifyAndReindexLabyrinthHistory(
