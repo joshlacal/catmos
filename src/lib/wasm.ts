@@ -21,6 +21,7 @@ export type {
 	AudioAttachment,
 	PreparedImageUpload,
 	ReactionEvent,
+	ReplyReference,
 	TypingEvent,
 	GroupResetEvent,
 	AuthState,
@@ -62,6 +63,7 @@ import {
 import type {
 	Conversation,
 	Message,
+	ReplyReference,
 	AuthState,
 	GroupMember,
 	ProfileView,
@@ -147,6 +149,7 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerMetadataBootstrapSupported = false;
+let _workerImageRepliesSupported = false;
 
 /**
  * Return the typed runtime capability manifest for the active environment
@@ -156,7 +159,8 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported
+		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
 
@@ -211,6 +215,10 @@ function terminateWorkerInstance(): void {
 	_openUnifiedClientWorker = null;
 	_openUnifiedClientPromise = null;
 	_subscriptionsWorker = null;
+	_platformChangeObserverGeneration += 1;
+	_platformChangeObserverWorker = null;
+	_platformChangeUnsupportedWorker = null;
+	_platformChangeObservationStatus = 'unknown';
 	if (_rawWorker) {
 		try {
 			_rawWorker.terminate();
@@ -223,6 +231,7 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerMetadataBootstrapSupported = false;
+	_workerImageRepliesSupported = false;
 	cancelDeviceRecordRetry();
 }
 
@@ -259,17 +268,132 @@ interface ActiveConversationSubscription {
 const _activeSubscriptions = new Map<string, ActiveConversationSubscription>();
 let _subscriptionsWorker: Remote<WorkerApi> | null = null;
 
+export type PlatformChangeObservationStatus = 'tauri' | 'unknown' | 'attached' | 'unsupported';
+
+/** Browser-mode event bus listeners registered via `listenForEvent`. */
+const _browserEventListeners = new Map<string, Set<(payload: unknown) => void>>();
+let _platformChangeObserverWorker: Remote<WorkerApi> | null = null;
+let _platformChangeUnsupportedWorker: Remote<WorkerApi> | null = null;
+let _platformChangeObservationStatus: PlatformChangeObservationStatus = 'unknown';
+let _platformChangeObserverGeneration = 0;
+
+function bindSubscriptionCallback<T>(
+	w: Remote<WorkerApi>,
+	conversationId: string,
+	entry: ActiveConversationSubscription,
+	callback?: (value: T) => void
+): (value: T) => void {
+	if (!callback) return () => {};
+	return (value: T) => {
+		if (_worker !== w || _activeSubscriptions.get(conversationId) !== entry) {
+			return;
+		}
+		callback(value);
+	};
+}
+
+export function getPlatformChangeObservationStatus(): PlatformChangeObservationStatus {
+	if (isTauri) return 'tauri';
+	return _platformChangeObservationStatus;
+}
+
+function dispatchBrowserEvent(event: string, payload: unknown): void {
+	const listeners = _browserEventListeners.get(event);
+	if (!listeners || listeners.size === 0) return;
+	for (const listener of Array.from(listeners)) {
+		try {
+			listener(payload);
+		} catch (err) {
+			console.warn(`[catmos] Browser event listener for ${event} failed:`, err);
+		}
+	}
+}
+
+async function ensurePlatformChangeObserverAttached(w: Remote<WorkerApi>): Promise<void> {
+	const listeners = _browserEventListeners.get('mls://platform-change');
+	if (
+		!listeners ||
+		listeners.size === 0 ||
+		_worker !== w ||
+		_platformChangeObserverWorker === w ||
+		_platformChangeUnsupportedWorker === w
+	) {
+		return;
+	}
+	if (typeof w.setPlatformChangeObserver !== 'function') {
+		_platformChangeObserverWorker = null;
+		_platformChangeUnsupportedWorker = w;
+		_platformChangeObservationStatus = 'unsupported';
+		console.warn(
+			'[catmos] Browser worker does not expose setPlatformChangeObserver; live mls://platform-change events are unavailable.'
+		);
+		return;
+	}
+	const generation = ++_platformChangeObserverGeneration;
+	_platformChangeObserverWorker = w;
+	try {
+		const result = await w.setPlatformChangeObserver(
+			proxy((payload: unknown) => {
+				if (
+					_worker !== w ||
+					_platformChangeObserverWorker !== w ||
+					_platformChangeObserverGeneration !== generation
+				) {
+					return;
+				}
+				dispatchBrowserEvent('mls://platform-change', payload);
+			})
+		);
+		if (
+			_worker !== w ||
+			_platformChangeObserverWorker !== w ||
+			_platformChangeObserverGeneration !== generation
+		) {
+			return;
+		}
+		const supported =
+			result && typeof result === 'object' && 'supported' in result
+				? Boolean((result as { supported?: unknown }).supported)
+				: true;
+		if (!supported) {
+			_platformChangeObserverWorker = null;
+			_platformChangeUnsupportedWorker = w;
+			_platformChangeObservationStatus = 'unsupported';
+			console.warn(
+				'[catmos] Pinned browser WASM package does not expose WasmMlsClient.setPlatformChangeObserver; live mls://platform-change events are unavailable.'
+			);
+			return;
+		}
+		_platformChangeUnsupportedWorker = null;
+		_platformChangeObservationStatus = 'attached';
+	} catch (err) {
+		const isCurrent =
+			_worker === w &&
+			_platformChangeObserverWorker === w &&
+			_platformChangeObserverGeneration === generation;
+		if (isCurrent) {
+			_platformChangeObserverWorker = null;
+		}
+		if (isCurrent && resetWorkerAfterWasmTrap(err)) {
+			throw err;
+		}
+		if (isCurrent) {
+			console.warn('[catmos] Failed to attach worker platform-change observer:', err);
+		}
+	}
+}
+
 async function restoreActiveSubscriptions(w: Remote<WorkerApi>): Promise<void> {
 	if (_activeSubscriptions.size === 0 || _subscriptionsWorker === w) return;
 	_subscriptionsWorker = w;
 	for (const [conversationId, sub] of Array.from(_activeSubscriptions.entries())) {
-		if (_worker !== w || !_activeSubscriptions.has(conversationId)) return;
+		if (_worker !== w || _activeSubscriptions.get(conversationId) !== sub) return;
 		try {
 			await w.subscribe(
 				conversationId,
-				proxy(sub.onMessage ?? (() => {})),
-				proxy(sub.onEvent ?? (() => {})),
-				proxy(sub.onStatus ?? (() => {})),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onMessage)),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onEvent)),
+				proxy(bindSubscriptionCallback(w, conversationId, sub, sub.onStatus)),
 				sub.cursor
 			);
 		} catch (err) {
@@ -883,7 +1007,7 @@ export async function initWasm(did?: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Event listeners (Tauri IPC events on desktop, no-op in browser)
+// Event listeners (Tauri IPC events on desktop, worker-bridged event bus in browser)
 // ---------------------------------------------------------------------------
 
 export async function listenForEvent<T>(
@@ -894,7 +1018,41 @@ export async function listenForEvent<T>(
 		const { listen } = await import('@tauri-apps/api/event');
 		return listen<T>(event, (e) => handler(e.payload));
 	}
-	return () => {};
+	let listeners = _browserEventListeners.get(event);
+	if (!listeners) {
+		listeners = new Set();
+		_browserEventListeners.set(event, listeners);
+	}
+	const wrapped = handler as (payload: unknown) => void;
+	listeners.add(wrapped);
+
+	if (event === 'mls://platform-change' && _worker && _platformChangeObserverWorker !== _worker) {
+		await ensurePlatformChangeObserverAttached(_worker);
+	}
+
+	return () => {
+		const current = _browserEventListeners.get(event);
+		if (!current) return;
+		current.delete(wrapped);
+		if (current.size === 0) {
+			_browserEventListeners.delete(event);
+			if (event === 'mls://platform-change') {
+				_platformChangeObserverGeneration += 1;
+				if (_worker && _platformChangeObserverWorker === _worker) {
+					const activeWorker = _worker;
+					_platformChangeObserverWorker = null;
+					_platformChangeObservationStatus = 'unknown';
+					if (typeof activeWorker.setPlatformChangeObserver === 'function') {
+						void activeWorker.setPlatformChangeObserver(null).catch(() => {});
+					}
+				} else {
+					_platformChangeObserverWorker = null;
+					_platformChangeUnsupportedWorker = null;
+					_platformChangeObservationStatus = 'unknown';
+				}
+			}
+		}
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -1671,15 +1829,18 @@ export async function subscribeConversation(
 		return tauriInvoke('subscribe_conversation', { conversationId, cursor });
 	}
 	await callWorker(async (w) => {
-		_activeSubscriptions.set(conversationId, { onMessage, onEvent, onStatus, cursor });
+		const entry: ActiveConversationSubscription = { onMessage, onEvent, onStatus, cursor };
+		_activeSubscriptions.set(conversationId, entry);
 		await w.subscribe(
 			conversationId,
-			proxy(onMessage ?? (() => {})),
-			proxy(onEvent ?? (() => {})),
-			proxy(onStatus ?? (() => {})),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onMessage)),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onEvent)),
+			proxy(bindSubscriptionCallback(w, conversationId, entry, onStatus)),
 			cursor
 		);
-		_subscriptionsWorker = w;
+		if (_worker === w) {
+			_subscriptionsWorker = w;
+		}
 	});
 }
 
@@ -1707,15 +1868,18 @@ export async function subscribeAllEvents(
 		return tauriInvoke('subscribe_all_events');
 	}
 	await callWorker(async (w) => {
-		_activeSubscriptions.set('*', { onMessage, onEvent, onStatus, cursor });
+		const entry: ActiveConversationSubscription = { onMessage, onEvent, onStatus, cursor };
+		_activeSubscriptions.set('*', entry);
 		await w.subscribe(
 			'*',
-			proxy(onMessage ?? (() => {})),
-			proxy(onEvent ?? (() => {})),
-			proxy(onStatus ?? (() => {})),
+			proxy(bindSubscriptionCallback(w, '*', entry, onMessage)),
+			proxy(bindSubscriptionCallback(w, '*', entry, onEvent)),
+			proxy(bindSubscriptionCallback(w, '*', entry, onStatus)),
 			cursor
 		);
-		_subscriptionsWorker = w;
+		if (_worker === w) {
+			_subscriptionsWorker = w;
+		}
 	});
 }
 
@@ -1784,7 +1948,8 @@ export async function sendImage(
 	contentType: string,
 	width: number,
 	height: number,
-	altText?: string
+	altText?: string,
+	reply?: ReplyReference
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
@@ -1795,11 +1960,12 @@ export async function sendImage(
 			contentType,
 			width,
 			height,
-			altText
+			altText,
+			reply
 		});
 	}
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText)
+		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
 	) as Promise<Message>;
 }
 
@@ -2670,11 +2836,15 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
 			);
+			_workerImageRepliesSupported = Boolean(
+				(openResult as { supportsImageReplies?: boolean } | null | undefined)?.supportsImageReplies
+			);
 			if (!_lastClientOpenResetLocalState && _worker === w) {
 				_openUnifiedClientDid = accountDid;
 				_openUnifiedClientWorker = w;
 				_workerDid = accountDid;
 				await restoreActiveSubscriptions(w);
+				await ensurePlatformChangeObserverAttached(w);
 			} else {
 				_openUnifiedClientDid = null;
 				_openUnifiedClientWorker = null;
@@ -3466,19 +3636,53 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
-export async function syncLabyrinthBackfill(
-	did: string
-): Promise<LabyrinthBackupStatusView | null> {
+export const supportsLabyrinthArchiveRestore = isTauri;
+
+export async function flushLabyrinthQueue(did: string): Promise<number> {
 	if (isTauri) {
-		return tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return 0;
 	}
-	return (await callWorker(
+	return callWorker((w) => requireWorkerMethod(w, 'flushLabyrinthQueue')() as Promise<number>, {
+		did
+	});
+}
+
+export interface LabyrinthBackfillSyncResult {
+	status: LabyrinthBackupStatusView | null;
+	queueFlushed: boolean;
+	flushError: string | null;
+}
+
+export async function syncLabyrinthBackfill(did: string): Promise<LabyrinthBackfillSyncResult> {
+	if (isTauri) {
+		const status = await tauriInvoke<LabyrinthBackupStatusView>('labyrinth_sync_backfill', { did });
+		return { status, queueFlushed: true, flushError: null };
+	}
+	return callWorker(
 		async (w) => {
 			await w.syncUnified();
-			return w.labyrinthStatus();
+			let queueFlushed = true;
+			let flushError: string | null = null;
+			const flushFn = getWorkerMethod(w, 'flushLabyrinthQueue');
+			if (!flushFn) {
+				queueFlushed = false;
+				console.warn(
+					'[catmos] syncLabyrinthBackfill flush warning: flushLabyrinthQueue is not available on worker'
+				);
+			} else {
+				try {
+					await flushFn();
+				} catch (err) {
+					queueFlushed = false;
+					flushError = err instanceof Error ? err.message : String(err);
+					console.warn('[catmos] syncLabyrinthBackfill flush warning:', err);
+				}
+			}
+			const status = (await w.labyrinthStatus()) as LabyrinthBackupStatusView | null;
+			return { status, queueFlushed, flushError };
 		},
 		{ did }
-	)) as LabyrinthBackupStatusView;
+	);
 }
 
 export async function initiateLabyrinthOtcPairing(did: string): Promise<OtcPairingOfferView> {
@@ -3584,38 +3788,72 @@ export async function setWitnessEndpoint(did: string, endpoint: string | null): 
 	}
 	if (isTauri) {
 		await tauriInvoke('set_witness_endpoint', { did, endpoint: cleaned });
+		return;
+	}
+	if (did.trim()) {
+		try {
+			await callWorker(
+				async (w) => {
+					if (typeof w.setWitnessEndpoint === 'function') {
+						await w.setWitnessEndpoint(cleaned);
+					}
+				},
+				{ did }
+			);
+		} catch {
+			// Best-effort worker persistence; localStorage remains authoritative for browser calls.
+		}
 	}
 }
 
-export async function crossCheckWitness(
-	did: string,
-	targetDid?: string
+const UNAVAILABLE_WITNESS_REPORT: WitnessCrossCheckReportView = {
+	witness_available: false,
+	anomalies_detected: false,
+	missing_from_pds_devices: [],
+	divergent_device_keys: [],
+	recorded_anomalies: []
+};
+
+function normalizeWitnessCrossCheckReport(raw: unknown): WitnessCrossCheckReportView {
+	if (!raw || typeof raw !== 'object') {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+	const r = raw as Partial<WitnessCrossCheckReportView>;
+	const witnessAvailable = Boolean(r.witness_available);
+	if (!witnessAvailable) {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+	const missing = Array.isArray(r.missing_from_pds_devices)
+		? r.missing_from_pds_devices.map(String).filter(Boolean)
+		: [];
+	const divergent = Array.isArray(r.divergent_device_keys)
+		? r.divergent_device_keys.map(String).filter(Boolean)
+		: [];
+	const recorded = Array.isArray(r.recorded_anomalies)
+		? r.recorded_anomalies.map(String).filter(Boolean)
+		: [];
+	return {
+		witness_available: true,
+		anomalies_detected:
+			Boolean(r.anomalies_detected) ||
+			missing.length > 0 ||
+			divergent.length > 0 ||
+			recorded.length > 0,
+		missing_from_pds_devices: missing,
+		divergent_device_keys: divergent,
+		recorded_anomalies: recorded
+	};
+}
+
+async function crossCheckWitnessViaBrowserFetch(
+	subjectDid: string,
+	endpoint: string
 ): Promise<WitnessCrossCheckReportView> {
-	const subjectDid = normalizeAccountDid(targetDid ?? did);
-	if (isTauri) {
-		return tauriInvoke('cross_check_witness', { did, targetDid: subjectDid });
-	}
-	const endpoint = getConfiguredWitnessEndpoint();
-	if (!endpoint) {
-		return {
-			witness_available: false,
-			anomalies_detected: false,
-			missing_from_pds_devices: [],
-			divergent_device_keys: [],
-			recorded_anomalies: []
-		};
-	}
 	try {
 		const url = `${endpoint.replace(/\/+$/, '')}/witness/v1/actor?did=${encodeURIComponent(subjectDid)}`;
 		const resp = await fetch(url, { headers: { Accept: 'application/json' } });
 		if (!resp.ok) {
-			return {
-				witness_available: false,
-				anomalies_detected: false,
-				missing_from_pds_devices: [],
-				divergent_device_keys: [],
-				recorded_anomalies: []
-			};
+			return { ...UNAVAILABLE_WITNESS_REPORT };
 		}
 		const snapshot = (await resp.json()) as {
 			anomalies?: Array<{ kind?: string; anomalyKind?: string }>;
@@ -3637,13 +3875,38 @@ export async function crossCheckWitness(
 			recorded_anomalies: recorded
 		};
 	} catch {
-		return {
-			witness_available: false,
-			anomalies_detected: false,
-			missing_from_pds_devices: [],
-			divergent_device_keys: [],
-			recorded_anomalies: []
-		};
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+}
+
+export async function crossCheckWitness(
+	did: string,
+	targetDid?: string
+): Promise<WitnessCrossCheckReportView> {
+	const subjectDid = normalizeAccountDid(targetDid ?? did);
+	if (isTauri) {
+		return tauriInvoke('cross_check_witness', { did, targetDid: subjectDid });
+	}
+	const endpoint = getConfiguredWitnessEndpoint();
+	if (!endpoint) {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
+	}
+	try {
+		const raw = await callWorker(
+			async (w) => {
+				if (typeof w.crossCheckWitness !== 'function') {
+					return null;
+				}
+				return w.crossCheckWitness(subjectDid, endpoint);
+			},
+			{ did }
+		);
+		if (raw === null || raw === undefined) {
+			return crossCheckWitnessViaBrowserFetch(subjectDid, endpoint);
+		}
+		return normalizeWitnessCrossCheckReport(raw);
+	} catch {
+		return { ...UNAVAILABLE_WITNESS_REPORT };
 	}
 }
 
@@ -4170,13 +4433,7 @@ export async function restoreArchivedLabyrinthConversations(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_archived_conversations', { did });
 	}
-	await callWorker((w) => w.syncUnified(), { did });
-	return {
-		conversationsDiscovered: 0,
-		conversationsRestored: 0,
-		messagesRestored: 0,
-		errors: []
-	};
+	throw new Error('Archive restore is not yet available in browser builds.');
 }
 
 export async function restoreLabyrinthConversationHistory(
@@ -4186,7 +4443,9 @@ export async function restoreLabyrinthConversationHistory(
 	if (isTauri) {
 		return tauriInvoke('labyrinth_restore_conversation_history', { did, conversationId });
 	}
-	return verifyAndReindexLabyrinthHistory(did, conversationId);
+	void did;
+	void conversationId;
+	throw new Error('Conversation archive restore is not yet available in browser builds.');
 }
 
 export async function verifyAndReindexLabyrinthHistory(

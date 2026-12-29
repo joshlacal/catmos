@@ -294,30 +294,28 @@
 			offInvite();
 			offRequest();
 		};
-		if (isTauri) {
-			void api
-				.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
-					if (typeof event === 'string') return;
-					if (event.InviteLinksUpdated) {
-						api.emitInviteLinksUpdated({
-							conversationId: event.InviteLinksUpdated.conversation_id
-						});
-					}
-					if (event.JoinRequestsUpdated) {
-						const request = event.JoinRequestsUpdated;
-						api.emitJoinRequestsUpdated({
-							conversationId: request.conversation_id,
-							kind: request.kind,
-							joinRequestId: request.join_request_id
-						});
-					}
-				})
-				.then((unlisten) => {
-					if (disposed) unlisten();
-					else unlistenTauriChanges = unlisten;
-				})
-				.catch((err) => console.warn('[catmos] invite change listener failed:', err));
-		}
+		void api
+			.listenForEvent<InvitePlatformChange | string>('mls://platform-change', (event) => {
+				if (typeof event === 'string') return;
+				if (event.InviteLinksUpdated) {
+					api.emitInviteLinksUpdated({
+						conversationId: event.InviteLinksUpdated.conversation_id
+					});
+				}
+				if (event.JoinRequestsUpdated) {
+					const request = event.JoinRequestsUpdated;
+					api.emitJoinRequestsUpdated({
+						conversationId: request.conversation_id,
+						kind: request.kind,
+						joinRequestId: request.join_request_id
+					});
+				}
+			})
+			.then((unlisten) => {
+				if (disposed) unlisten();
+				else unlistenTauriChanges = unlisten;
+			})
+			.catch((err) => console.warn('[catmos] invite change listener failed:', err));
 		window.addEventListener('keydown', handleGlobalKeydown);
 		window.addEventListener('online', handleOnline);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
