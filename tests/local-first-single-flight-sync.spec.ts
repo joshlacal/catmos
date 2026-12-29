@@ -200,8 +200,9 @@ describe('Event-driven single-flight sync with local-first reads', () => {
 			assert.ok(mlsRs.includes('DEFAULT_SYNC_COOLDOWN'));
 			assert.ok(mlsRs.includes('pub fn list_conversation_summaries'));
 			assert.ok(mlsRs.includes('pub fn list_conversation_ids'));
+			assert.ok(mlsRs.includes('pub fn list_conversations_lean'));
 			assert.ok(mlsRs.includes('self.cache_epoch.fetch_add(1, Ordering::Release)'));
-			assert.ok(commandsRs.includes('mgr.list_conversation_ids(&did, 200)'));
+			assert.ok(commandsRs.includes('mgr.list_conversations_lean(&did, 200)'));
 		});
 
 		it('forwards sync flag concurrently in Tauri getConversations and uses watermark tracker in +page.svelte', () => {

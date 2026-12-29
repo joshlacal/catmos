@@ -15,8 +15,6 @@ export interface RuntimeCapabilities {
 	manualQuarantineReset: boolean;
 	/** Manage group invite links and join requests. */
 	inviteLinks: boolean;
-	/** Legacy browser `wasm_bootstrap_group_metadata` export availability. */
-	metadataBootstrap: boolean;
 	/** Send an image attachment with an attached reply reference. */
 	imageReplies: boolean;
 }
@@ -37,11 +35,6 @@ export interface RuntimeCapabilityContext {
 	 * actually supports role transitions.
 	 */
 	hasRoleManagementExport?: boolean;
-	/**
-	 * Explicit indicator for whether the browser WASM module exports legacy
-	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
-	 */
-	hasMetadataBootstrapExport?: boolean;
 	/**
 	 * Explicit indicator for whether the active browser WASM client supports
 	 * image replies (`WasmMlsClient.prototype.sendMediaAttachmentMessage.length >= 11`).
@@ -78,8 +71,6 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			// Tauri desktop bootstraps group metadata natively in Rust.
-			metadataBootstrap: false,
 			imageReplies: true
 		};
 	}
@@ -94,7 +85,6 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
 
-	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
 
 	return {
@@ -102,7 +92,6 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
-		metadataBootstrap,
 		imageReplies
 	};
 }

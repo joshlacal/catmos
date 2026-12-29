@@ -2781,19 +2781,37 @@ impl TauriMlsManager {
         client.flush_labyrinth_queue().map_err(|e| e.to_string())
     }
 
+    /// Lists conversation rows without fetching per-conversation members,
+    /// metadata, or preview messages. Used by desktop search so names are
+    /// resolved lazily only for conversations that produce a hit.
+    pub fn list_conversations_lean(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<catbird_mls::storage::ConversationRow>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_conversations(None, limit)
+            .map_err(|e| e.to_string())
+    }
+
     /// Lightweight listing of conversation IDs (single SQLCipher query without N+1 member,
     /// metadata, or message lookups).
     pub fn list_conversation_ids(&self, did: &str, limit: u32) -> Result<Vec<String>, String> {
-        let client = self.open_or_get_client(did)?;
-        let rows = client
-            .list_conversations(None, limit)
-            .map_err(|e| e.to_string())?;
+        let rows = self.list_conversations_lean(did, limit)?;
         Ok(rows.into_iter().map(|row| row.conversation_id).collect())
     }
 
-    /// Resolves a conversation display name using the in-memory summary cache first,
-    /// falling back to targeted SQLCipher lookups only when needed.
-    pub fn resolve_conversation_display_name(&self, did: &str, conversation_id: &str) -> String {
+    /// Resolves a conversation's display name lazily (summary cache -> metadata
+    /// title -> row title -> member DIDs -> sender DIDs from already-loaded
+    /// messages -> conversation_id). Intended to be called only when a
+    /// conversation has at least one search hit.
+    pub fn resolve_conversation_name(
+        &self,
+        did: &str,
+        row: &catbird_mls::storage::ConversationRow,
+        fallback_msgs: &[catbird_mls::storage::MessageRow],
+    ) -> String {
         if let Ok(normalized) = normalize_account_did(did) {
             if let Ok(did_hash) = account_did_hash_hex(&normalized) {
                 let epoch = self.summary_cache_epoch.load(Ordering::Acquire);
@@ -2802,7 +2820,7 @@ impl TauriMlsManager {
                         if cached_did == &did_hash && *cached_epoch == epoch {
                             if let Some(summary) = summaries
                                 .iter()
-                                .find(|s| s.conversation_id == conversation_id)
+                                .find(|s| s.conversation_id == row.conversation_id)
                             {
                                 return summary
                                     .meta_title
@@ -2825,18 +2843,41 @@ impl TauriMlsManager {
             }
         }
         if let Ok(client) = self.open_or_get_client(did) {
-            if let Ok(Some(meta)) = client.get_group_metadata(conversation_id) {
-                if let Some(title) = meta.title.filter(|t| !t.trim().is_empty()) {
-                    return title;
+            if let Some(title) = client
+                .get_group_metadata(&row.conversation_id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.title)
+                .filter(|t| !t.trim().is_empty())
+            {
+                return title;
+            }
+            if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                return title.to_string();
+            }
+            let mut members = client
+                .list_members(&row.conversation_id)
+                .unwrap_or_default();
+            if members.is_empty() && !fallback_msgs.is_empty() {
+                let mut seen = BTreeSet::new();
+                for msg in fallback_msgs.iter().take(50) {
+                    let sender = msg.sender_did.trim();
+                    if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                        members.push(sender.to_owned());
+                    }
+                }
+                let self_did = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+                if !self_did.is_empty() && seen.insert(self_did.clone()) {
+                    members.push(self_did);
                 }
             }
-            if let Ok(members) = client.list_members(conversation_id) {
-                if !members.is_empty() {
-                    return members.join(", ");
-                }
+            if !members.is_empty() {
+                return members.join(", ");
             }
+        } else if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            return title.to_string();
         }
-        conversation_id.to_string()
+        row.conversation_id.clone()
     }
 
     /// Cached conversation summaries invalidated automatically by `TauriChangeObserver` events.

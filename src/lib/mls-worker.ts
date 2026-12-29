@@ -1742,23 +1742,6 @@ const api = {
 		const result = await client.updateGroupMetadata(convoId, nextTitle, nextDesc);
 		return result ? plain(result) : null;
 	},
-	bootstrapGroupMetadata: async (groupIdHex: string) => {
-		await wasmReady;
-		const bootstrapFn = (wasm as Record<string, unknown>).wasm_bootstrap_group_metadata;
-		if (typeof bootstrapFn !== 'function') {
-			return null;
-		}
-		const result = await (bootstrapFn as (groupId: string) => Promise<unknown>)(groupIdHex);
-		return result ? plain(result) : null;
-	},
-	republishMetadataAfterReset: async (newGroupIdHex: string, resetGeneration?: number) => {
-		const republishFn = (wasm as Record<string, unknown>).wasm_republish_metadata_after_reset as (
-			groupId: string,
-			gen?: number
-		) => Promise<unknown>;
-		const result = await republishFn(newGroupIdHex, resetGeneration);
-		return result ? plain(result) : null;
-	},
 
 	// Voice messages
 	sendVoice: async (
