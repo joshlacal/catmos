@@ -35,6 +35,9 @@ export function resolveProfileName(
 	return shortDid(accountDid || did);
 }
 
+const PROFILE_CHUNK_SIZE = 25;
+const PROFILE_CONCURRENCY = 3;
+
 function createProfilesStore() {
 	const { subscribe, update, set } = writable<ProfilesStore>({
 		cache: new Map(),
@@ -43,6 +46,7 @@ function createProfilesStore() {
 
 	let batchTimeout: ReturnType<typeof setTimeout> | null = null;
 	let batchDids: Set<string> = new Set();
+	let generation = 0;
 
 	async function flushBatch() {
 		batchTimeout = null;
@@ -50,36 +54,55 @@ function createProfilesStore() {
 		batchDids = new Set();
 		if (dids.length === 0) return;
 
-		try {
-			const results = await api.getProfiles(dids);
-			update((s) => {
-				const cache = new Map(s.cache);
-				const pending = new Set(s.pending);
-				for (const p of results) {
-					const accountDid = stripDidFragment(p.did);
-					if (!accountDid) continue;
-					const normalizedProfile = { ...p, did: accountDid };
-					cache.set(accountDid, normalizedProfile);
-					pending.delete(accountDid);
-				}
-				for (const did of dids) {
-					pending.delete(did);
-					if (!cache.has(did)) {
-						cache.set(did, { did, handle: did, displayName: undefined, avatar: undefined });
-					}
-				}
-				return { cache, pending };
-			});
-		} catch (e) {
-			console.error('Failed to fetch profiles:', e);
-			update((s) => {
-				const pending = new Set(s.pending);
-				for (const did of dids) {
-					pending.delete(did);
-				}
-				return { ...s, pending };
-			});
+		const runGeneration = generation;
+		const chunks: string[][] = [];
+		for (let i = 0; i < dids.length; i += PROFILE_CHUNK_SIZE) {
+			chunks.push(dids.slice(i, i + PROFILE_CHUNK_SIZE));
 		}
+
+		let nextChunk = 0;
+		async function worker() {
+			while (nextChunk < chunks.length) {
+				if (generation !== runGeneration) return;
+				const chunk = chunks[nextChunk++];
+				try {
+					const results = await api.getProfiles(chunk);
+					if (generation !== runGeneration) return;
+					update((s) => {
+						const cache = new Map(s.cache);
+						const pending = new Set(s.pending);
+						for (const p of results) {
+							const accountDid = stripDidFragment(p.did);
+							if (!accountDid) continue;
+							const normalizedProfile = { ...p, did: accountDid };
+							cache.set(accountDid, normalizedProfile);
+							pending.delete(accountDid);
+						}
+						for (const did of chunk) {
+							pending.delete(did);
+							if (!cache.has(did)) {
+								cache.set(did, { did, handle: did, displayName: undefined, avatar: undefined });
+							}
+						}
+						return { cache, pending };
+					});
+				} catch (e) {
+					console.error('Failed to fetch profiles:', e);
+					if (generation !== runGeneration) return;
+					update((s) => {
+						const pending = new Set(s.pending);
+						for (const did of chunk) {
+							pending.delete(did);
+						}
+						return { ...s, pending };
+					});
+				}
+			}
+		}
+
+		await Promise.all(
+			Array.from({ length: Math.min(PROFILE_CONCURRENCY, chunks.length) }, () => worker())
+		);
 	}
 
 	return {
@@ -118,6 +141,7 @@ function createProfilesStore() {
 			});
 		},
 		reset() {
+			generation += 1;
 			if (batchTimeout) {
 				clearTimeout(batchTimeout);
 				batchTimeout = null;
