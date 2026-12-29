@@ -12,6 +12,12 @@ import {
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
+import {
+	captureRoomSnapshots,
+	diffChangedRooms,
+	type RawConversationRow,
+	type RoomSnapshot
+} from './worker-room-snapshot.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -620,16 +626,20 @@ const syncAccount = createInventoryPoll();
 
 async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
 	let applied: number | undefined;
+	const targeted = Boolean(conversationId && typeof client.syncConversation === 'function');
 	try {
-		applied =
-			conversationId && typeof client.syncConversation === 'function'
-				? await client.syncConversation(conversationId)
-				: await syncAccount(client, periodic);
+		applied = targeted
+			? await client.syncConversation(conversationId!)
+			: await syncAccount(client, periodic);
 		return applied;
 	} finally {
-		// A rejected sync can still have committed a deletion or an earlier room's entries.
-		// Targeted sync can also fall back to a full account sync inside WASM.
-		if (applied === undefined || applied > 0) notifyStorageChanges(client);
+		// A rejected sync can still have committed a deletion or an earlier room's entries,
+		// so fall back to an unscoped notification when `applied === undefined` or when no
+		// targeted `syncConversation` ran. When a targeted sync succeeds with applied entries,
+		// preserve `conversationId` so listeners scan only that room.
+		if (applied === undefined || applied > 0) {
+			notifyStorageChanges(client, targeted && applied !== undefined ? conversationId : undefined);
+		}
 	}
 }
 
@@ -1151,6 +1161,9 @@ const api = {
 		// history does not fire `onMessage` without running a 50-row seed read, while newer
 		// out-of-order lower-sequence messages still deliver via `seenIds`.
 		const seedHighWaterSeq = new Map<string, number>();
+		// Lightweight per-room metadata snapshot for wildcard subscriptions so unscoped syncs
+		// only scan rooms whose timestamp, unread counter, sequence, or epoch actually changed.
+		const roomSnapshots = new Map<string, RoomSnapshot>();
 
 		const ensureHighWaterSeeded = (cid: string): number => {
 			const existing = seedHighWaterSeq.get(cid);
@@ -1182,12 +1195,11 @@ const api = {
 			ensureHighWaterSeeded(convoId);
 		} else {
 			try {
-				const rooms =
-					(plain(client.listConversations(null, 100)) as { conversation_id?: string }[]) ?? [];
-				for (const room of rooms) {
-					if (room?.conversation_id) {
-						ensureHighWaterSeeded(room.conversation_id);
-					}
+				const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+				const initialSeqs = captureRoomSnapshots(rooms, roomSnapshots);
+				for (const [cid, seq] of initialSeqs) {
+					seedHighWaterSeq.set(cid, seq);
+					recordRoomHighWaterSeq(cid, seq);
 				}
 			} catch {
 				// Ignore seeding errors if local DB has no conversations yet
@@ -1337,8 +1349,9 @@ const api = {
 				} else if (changedId) {
 					emitUnseenMessages([changedId]);
 				} else {
-					const rooms = plain(client.listConversations(null, 100)) as { conversation_id: string }[];
-					emitUnseenMessages(rooms.map((room) => room.conversation_id).filter(Boolean));
+					const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+					const changedIds = diffChangedRooms(rooms, roomSnapshots);
+					if (changedIds.length > 0) emitUnseenMessages(changedIds);
 				}
 			} finally {
 				onEvent(
