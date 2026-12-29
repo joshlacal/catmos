@@ -47,12 +47,12 @@ jobs:
           else
             diff_args=("${BASE_SHA}...${HEAD_SHA}")
           fi
-          changed_files="$(git -c core.quotepath=false diff --name-only "${diff_args[@]}")"
+          changed_files="$(git -c core.quotepath=false diff --no-renames --name-only "${diff_args[@]}")"
           run=false
           while IFS= read -r file; do
             [[ -n "$file" ]] || continue
             case "$file" in
-              src/*|static/*|tests/*|package.json|package-lock.json|.node-version|vite.config.ts|tsconfig.json|eslint.config.js|.prettierrc|playwright.config.ts|scripts/generate-brand.sh|scripts/qualified-inputs.json|scripts/sibling-refs.sh|.github/actions/build-wasm-pkg/*|.github/workflows/frontend-e2e.yml)
+              src/*|static/*|tests/*|scripts/*|package.json|package-lock.json|.node-version|vite.config.ts|tsconfig.json|eslint.config.js|.prettierrc|playwright.config.ts|.github/actions/build-wasm-pkg/*|.github/workflows/frontend-e2e.yml)
                 run=true
                 break
                 ;;
@@ -63,7 +63,7 @@ jobs:
   e2e:
     name: Playwright E2E (demo harness, a11y, and production preview)
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -96,8 +96,8 @@ function runFilterScript(
 	}
 }
 
-function withSingleChangedPathRepo(
-	changedPath: string,
+function withChangedPathsRepo(
+	changedPaths: string[],
 	fn: (ctx: { repoDir: string; baseSha: string; headSha: string }) => void
 ): void {
 	const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'catmos-path-filter-repo-'));
@@ -118,11 +118,53 @@ function withSingleChangedPathRepo(
 		git('commit', '-m', 'base commit');
 		const baseSha = git('rev-parse', 'HEAD');
 
-		const fullTarget = path.join(tmpRoot, changedPath);
-		fs.mkdirSync(path.dirname(fullTarget), { recursive: true });
-		fs.writeFileSync(fullTarget, `changed ${changedPath}\n`);
-		git('add', changedPath);
-		git('commit', '-m', `touch ${changedPath}`);
+		for (const changedPath of changedPaths) {
+			const fullTarget = path.join(tmpRoot, changedPath);
+			fs.mkdirSync(path.dirname(fullTarget), { recursive: true });
+			fs.writeFileSync(fullTarget, `changed ${changedPath}\n`);
+			git('add', changedPath);
+		}
+		git('commit', '-m', `touch ${changedPaths.join(', ')}`);
+		const headSha = git('rev-parse', 'HEAD');
+
+		fn({ repoDir: tmpRoot, baseSha, headSha });
+	} finally {
+		fs.rmSync(tmpRoot, { recursive: true, force: true });
+	}
+}
+
+function withRenamedPathRepo(
+	fromPath: string,
+	toPath: string,
+	fn: (ctx: { repoDir: string; baseSha: string; headSha: string }) => void
+): void {
+	const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'catmos-path-filter-rename-'));
+	const gitEnv = {
+		...process.env,
+		GIT_AUTHOR_NAME: 'Test',
+		GIT_AUTHOR_EMAIL: 'test@example.com',
+		GIT_COMMITTER_NAME: 'Test',
+		GIT_COMMITTER_EMAIL: 'test@example.com'
+	};
+	const git = (...args: string[]) =>
+		execFileSync('git', args, { cwd: tmpRoot, env: gitEnv, encoding: 'utf8' }).trim();
+
+	try {
+		git('init', '-b', 'main');
+		const fullFrom = path.join(tmpRoot, fromPath);
+		fs.mkdirSync(path.dirname(fullFrom), { recursive: true });
+		fs.writeFileSync(
+			fullFrom,
+			`// identical content across rename to trigger git rename detection\nconst origin = ${JSON.stringify(fromPath)};\n`
+		);
+		git('add', fromPath);
+		git('commit', '-m', `add ${fromPath}`);
+		const baseSha = git('rev-parse', 'HEAD');
+
+		const fullTo = path.join(tmpRoot, toPath);
+		fs.mkdirSync(path.dirname(fullTo), { recursive: true });
+		git('mv', fromPath, toPath);
+		git('commit', '-m', `rename ${fromPath} -> ${toPath}`);
 		const headSha = git('rev-parse', 'HEAD');
 
 		fn({ repoDir: tmpRoot, baseSha, headSha });
@@ -182,6 +224,86 @@ describe('CI workflow job-level path filters', () => {
 			}
 		},
 		{
+			label: 'WASM package resolver (imported directly by vite.config.ts)',
+			changedPath: 'scripts/wasm-package.ts',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'qualified inputs verifier (covered by Node tests)',
+			changedPath: 'scripts/verify-qualified-inputs.py',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'offline ruleset script (covered by Node tests and #142)',
+			changedPath: 'scripts/github-ruleset.sh',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'offline ruleset test script (added in #142)',
+			changedPath: 'scripts/test-github-ruleset.sh',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'main branch ruleset template (covered by Node tests and #142)',
+			changedPath: '.github/rulesets/main.json',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'web CD workflow (covered by Node tests)',
+			changedPath: '.github/workflows/web-cd.yml',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'Tauri release workflow (covered by Node tests)',
+			changedPath: '.github/workflows/tauri-release.yml',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'production web deploy workflow (covered by Node tests)',
+			changedPath: '.github/workflows/web-deploy-production.yml',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
 			label: 'documentation-only change (README.md)',
 			changedPath: 'README.md',
 			expected: {
@@ -225,7 +347,7 @@ describe('CI workflow job-level path filters', () => {
 
 	for (const row of matrix) {
 		it(`evaluates pull_request path gates for ${row.label} (${row.changedPath})`, () => {
-			withSingleChangedPathRepo(row.changedPath, ({ repoDir, baseSha, headSha }) => {
+			withChangedPathsRepo([row.changedPath], ({ repoDir, baseSha, headSha }) => {
 				for (const wf of WORKFLOWS) {
 					const actual = runFilterScript(scripts[wf], repoDir, {
 						EVENT_NAME: 'pull_request',
@@ -236,6 +358,132 @@ describe('CI workflow job-level path filters', () => {
 						actual,
 						String(row.expected[wf]),
 						`${wf} returned run=${actual} for ${row.changedPath}, expected ${row.expected[wf]}`
+					);
+				}
+			});
+		});
+	}
+
+	const multiPathMatrix: Array<{
+		label: string;
+		changedPaths: string[];
+		expected: Record<WorkflowName, boolean>;
+	}> = [
+		{
+			label: 'multi-file docs-only diff',
+			changedPaths: ['README.md', 'docs/ci-notes.md'],
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': false,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'docs plus Rust source diff',
+			changedPaths: ['README.md', 'src-tauri/src/auth.rs'],
+			expected: {
+				'desktop-auth.yml': true,
+				'cross-platform-check.yml': true,
+				'frontend-ci.yml': false,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'docs plus frontend script diff',
+			changedPaths: ['docs/ci-notes.md', 'scripts/wasm-package.ts'],
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'frontend plus Rust source diff',
+			changedPaths: ['src/routes/+page.svelte', 'src-tauri/src/auth.rs'],
+			expected: {
+				'desktop-auth.yml': true,
+				'cross-platform-check.yml': true,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		}
+	];
+
+	for (const row of multiPathMatrix) {
+		it(`evaluates multi-path pull_request diff: ${row.label}`, () => {
+			withChangedPathsRepo(row.changedPaths, ({ repoDir, baseSha, headSha }) => {
+				for (const wf of WORKFLOWS) {
+					const actual = runFilterScript(scripts[wf], repoDir, {
+						EVENT_NAME: 'pull_request',
+						BASE_SHA: baseSha,
+						HEAD_SHA: headSha
+					});
+					assert.equal(
+						actual,
+						String(row.expected[wf]),
+						`${wf} returned run=${actual} for [${row.changedPaths.join(', ')}], expected ${row.expected[wf]}`
+					);
+				}
+			});
+		});
+	}
+
+	const renameMatrix: Array<{
+		label: string;
+		fromPath: string;
+		toPath: string;
+		expected: Record<WorkflowName, boolean>;
+	}> = [
+		{
+			label: 'moving a Rust input into docs/ still triggers backend checks',
+			fromPath: 'src-tauri/src/auth.rs',
+			toPath: 'docs/archived-auth.rs',
+			expected: {
+				'desktop-auth.yml': true,
+				'cross-platform-check.yml': true,
+				'frontend-ci.yml': false,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'moving a frontend input into docs/ still triggers frontend checks',
+			fromPath: 'src/lib/helper.ts',
+			toPath: 'docs/archived-helper.ts',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'renaming within docs/ remains skipped',
+			fromPath: 'docs/old-notes.md',
+			toPath: 'docs/new-notes.md',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': false,
+				'frontend-e2e.yml': false
+			}
+		}
+	];
+
+	for (const row of renameMatrix) {
+		it(`handles rename without hiding source path: ${row.label}`, () => {
+			withRenamedPathRepo(row.fromPath, row.toPath, ({ repoDir, baseSha, headSha }) => {
+				for (const wf of WORKFLOWS) {
+					const actual = runFilterScript(scripts[wf], repoDir, {
+						EVENT_NAME: 'pull_request',
+						BASE_SHA: baseSha,
+						HEAD_SHA: headSha
+					});
+					assert.equal(
+						actual,
+						String(row.expected[wf]),
+						`${wf} returned run=${actual} for rename ${row.fromPath} -> ${row.toPath}, expected ${row.expected[wf]}`
 					);
 				}
 			});
@@ -255,8 +503,8 @@ describe('CI workflow job-level path filters', () => {
 		}
 	});
 
-	it('fails open on path detector failure or missing output for required checks', () => {
-		const requiredJobs: Array<{
+	it('fails open on path detector failure or missing output for all gated checks', () => {
+		const gatedJobs: Array<{
 			workflow: WorkflowName;
 			jobId: string;
 			expectedNamePrefix: string;
@@ -276,13 +524,41 @@ describe('CI workflow job-level path filters', () => {
 				workflow: 'frontend-ci.yml',
 				jobId: 'build',
 				expectedNamePrefix: 'Production frontend bundle'
+			},
+			{
+				workflow: 'frontend-e2e.yml',
+				jobId: 'e2e',
+				expectedNamePrefix: 'Playwright E2E (demo harness, a11y, and production preview)'
+			},
+			{
+				workflow: 'cross-platform-check.yml',
+				jobId: 'macos',
+				expectedNamePrefix: 'macOS compile check'
+			},
+			{
+				workflow: 'cross-platform-check.yml',
+				jobId: 'windows',
+				expectedNamePrefix: 'Windows compile check'
+			},
+			{
+				workflow: 'cross-platform-check.yml',
+				jobId: 'android',
+				expectedNamePrefix: 'Android compile check (aarch64-linux-android)'
 			}
 		];
 
-		for (const { workflow, jobId, expectedNamePrefix } of requiredJobs) {
-			const lines = fs
-				.readFileSync(path.join(CATMOS_ROOT, '.github/workflows', workflow), 'utf8')
-				.split(/\r?\n/);
+		for (const { workflow, jobId, expectedNamePrefix } of gatedJobs) {
+			const content = fs.readFileSync(
+				path.join(CATMOS_ROOT, '.github/workflows', workflow),
+				'utf8'
+			);
+			assert.match(
+				content,
+				/^permissions:\s*\n\s+contents:\s+read\s*$/m,
+				`${workflow} must preserve minimal read-only contents permission`
+			);
+
+			const lines = content.split(/\r?\n/);
 			const startIdx = lines.findIndex((line) => line === `  ${jobId}:`);
 			assert.notEqual(startIdx, -1, `Expected job '${jobId}' in ${workflow}`);
 			let endIdx = lines.length;
@@ -296,7 +572,7 @@ describe('CI workflow job-level path filters', () => {
 
 			assert.ok(
 				jobBlock.includes(`name: ${expectedNamePrefix}`),
-				`${workflow} job '${jobId}' must preserve protected check name '${expectedNamePrefix}'`
+				`${workflow} job '${jobId}' must preserve check name '${expectedNamePrefix}'`
 			);
 
 			if (/^\s+needs:\s+changes\s*$/m.test(jobBlock)) {

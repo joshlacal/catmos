@@ -62,7 +62,7 @@ jobs:
           else
             diff_args=("${BASE_SHA}...${HEAD_SHA}")
           fi
-          changed_files="$(git -c core.quotepath=false diff --name-only "${diff_args[@]}")"
+          changed_files="$(git -c core.quotepath=false diff --no-renames --name-only "${diff_args[@]}")"
           run=false
           while IFS= read -r file; do
             [[ -n "$file" ]] || continue

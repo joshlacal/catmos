@@ -57,7 +57,7 @@ jobs:
           else
             diff_args=("${BASE_SHA}...${HEAD_SHA}")
           fi
-          changed_files="$(git -c core.quotepath=false diff --name-only "${diff_args[@]}")"
+          changed_files="$(git -c core.quotepath=false diff --no-renames --name-only "${diff_args[@]}")"
           run=false
           while IFS= read -r file; do
             [[ -n "$file" ]] || continue
@@ -73,7 +73,7 @@ jobs:
   macos:
     name: macOS compile check
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: macos-15
     timeout-minutes: 45
     defaults:
@@ -116,7 +116,7 @@ jobs:
   windows:
     name: Windows compile check
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -192,7 +192,7 @@ jobs:
   android:
     name: Android compile check (aarch64-linux-android)
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
