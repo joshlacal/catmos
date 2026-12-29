@@ -4568,29 +4568,32 @@ mod qr_relay_transport_tests {
         let tx1 = Arc::clone(&transport);
         let url1 = format!("http://127.0.0.1:{port}/rendezvous/chan1");
         let resp_304 = tokio::task::spawn_blocking(move || {
-            catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
-                tx1.as_ref(),
-                &url1,
-                Some("\"1\""),
-            )
+            tx1.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url: url1,
+                headers: vec![PlatformHttpHeader {
+                    name: "If-None-Match".to_string(),
+                    value: "\"1\"".to_string(),
+                }],
+                body: None,
+            })
         })
         .await
         .unwrap()
         .expect("304 poll must succeed");
-        assert!(matches!(
-            resp_304,
-            catbird_mls::client::RendezvousPollResult::NotModified { .. }
-        ));
+        assert_eq!(resp_304.status, 304);
+        assert_eq!(resp_304.header("etag"), Some("\"1\""));
 
         // 2) Oversized chunked response must be rejected cleanly.
         let tx2 = Arc::clone(&transport);
         let url2 = format!("http://127.0.0.1:{port}/rendezvous/chan1");
         let oversized_err = tokio::task::spawn_blocking(move || {
-            catbird_mls::client::qr_rendezvous::relay_http::get_rendezvous_frame(
-                tx2.as_ref(),
-                &url2,
-                None,
-            )
+            tx2.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url: url2,
+                headers: Vec::new(),
+                body: None,
+            })
         })
         .await
         .unwrap()
