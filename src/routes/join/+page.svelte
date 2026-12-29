@@ -999,7 +999,7 @@
 		min-block-size: 2.75rem;
 		padding: var(--space-2) var(--space-3);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);
@@ -1011,7 +1011,15 @@
 	.join-handle-input:focus {
 		border-color: var(--focus-ring);
 		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
-		outline: none;
+		outline: 2px solid transparent;
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.join-handle-input:focus {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	.join-signed-in-bar {

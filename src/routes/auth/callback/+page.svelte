@@ -105,12 +105,11 @@
 		min-block-size: 100dvh;
 		inline-size: 100%;
 		display: flex;
-		align-items: center;
+		align-items: safe center;
 		justify-content: center;
 		padding: var(--space-6) var(--space-4);
 		background: var(--bg-app);
 		color: var(--text-primary);
-		overflow-y: auto;
 	}
 
 	.callback-card {
