@@ -4,7 +4,7 @@
 	 * Shown above the message stream when a conversation is paused due to
 	 * unverified commits or framing failures.
 	 */
-	import { confirmManualReset, getRuntimeCapabilities, type QuarantineState } from '#lib/wasm.ts';
+	import { confirmManualReset, runtimeCapabilities, type QuarantineState } from '#lib/wasm.ts';
 	import { describeInspectorError } from '#lib/chat-errors.ts';
 	import {
 		buildQuarantineDiagnosticsText,
@@ -34,7 +34,7 @@
 	} = $props();
 
 	const quarantineState = $derived(stateProp ?? quarantineStateProp ?? null);
-	const capabilities = $derived(getRuntimeCapabilities());
+	const capabilities = $derived($runtimeCapabilities);
 
 	let resetDialog = $state<HTMLDialogElement | null>(null);
 	let resetting = $state(false);
