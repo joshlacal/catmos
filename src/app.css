@@ -915,7 +915,7 @@ dialog::backdrop {
 	transition-behavior: allow-discrete;
 }
 
-.catmos-dialog:focus {
+.catmos-dialog:focus:not(:focus-visible) {
 	outline: none;
 }
 

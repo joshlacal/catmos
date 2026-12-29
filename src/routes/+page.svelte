@@ -64,6 +64,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
@@ -97,7 +98,7 @@
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
 	let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
-	const bootstrappedGroupIds = new Set<string>();
+	let prevSidebarCollapsed: boolean | undefined;
 
 	const currentConversation = $derived($selectedConversation);
 	const signedInDid = $derived($auth.user?.did);
@@ -408,37 +409,6 @@
 		conversations.markConversationRead(convoId);
 	}
 
-	async function bootstrapMetadataIfNeeded(convoId: string, switchToken: number) {
-		if (isDemoActive() || !api.getRuntimeCapabilities().metadataBootstrap) return;
-		const convo = get(conversations).items.find((c) => c.id === convoId);
-		if (!convo || !convo.isGroup || !convo.groupId) return;
-		if (bootstrappedGroupIds.has(convo.groupId)) return;
-		if (convo.avatarDataUrl && convo.description) {
-			bootstrappedGroupIds.add(convo.groupId);
-			return;
-		}
-
-		bootstrappedGroupIds.add(convo.groupId);
-		try {
-			const meta = await api.bootstrapGroupMetadata(convo.groupId);
-			if (switchToken !== activeSwitchToken || !meta) return;
-			const latest = get(conversations).items.find((c) => c.id === convoId);
-			if (!latest) return;
-			const avatarDataUrl =
-				meta.avatarBytesBase64 && meta.avatarContentType
-					? `data:${meta.avatarContentType};base64,${meta.avatarBytesBase64}`
-					: latest.avatarDataUrl;
-			conversations.updateConversation({
-				...latest,
-				displayName: meta.title || latest.displayName,
-				description: meta.description || latest.description,
-				avatarDataUrl
-			});
-		} catch {
-			bootstrappedGroupIds.delete(convo.groupId);
-		}
-	}
-
 	async function checkWelcome() {
 		if (checkingWelcome) return;
 		checkingWelcome = true;
@@ -499,7 +469,6 @@
 			replyingTo = null;
 			blockReconcileRan = false;
 			lastInitializedDid = null;
-			bootstrappedGroupIds.clear();
 			await auth.logout();
 			resetUi();
 			announce('Signed out of Catbird Chat');
@@ -764,8 +733,6 @@
 
 			if (!demo) {
 				await quarantine.refresh(selectedId);
-				if (!active || switchToken !== activeSwitchToken) return;
-				await bootstrapMetadataIfNeeded(selectedId, switchToken);
 			}
 		})();
 
@@ -799,6 +766,33 @@
 			highlightClearTimer = setTimeout(() => {
 				setHighlightMessageId(null);
 			}, 2600);
+		}
+	});
+
+	// Keep keyboard focus out of the hidden sidebar pane on collapse and return it on expand
+	$effect(() => {
+		const collapsed = $ui.sidebarCollapsed;
+		if (prevSidebarCollapsed === undefined) {
+			prevSidebarCollapsed = collapsed;
+			return;
+		}
+		if (collapsed === prevSidebarCollapsed) return;
+		prevSidebarCollapsed = collapsed;
+
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement;
+		if (collapsed) {
+			if (!active || active === document.body || active.closest('.sidebar-pane')) {
+				void focusAfterTick(() =>
+					document.querySelector<HTMLElement>('.desktop-expand-btn, .expand-sidebar-btn')
+				);
+			}
+		} else if (
+			!active ||
+			active === document.body ||
+			active.closest('.desktop-expand-btn, .expand-sidebar-btn')
+		) {
+			void focusAfterTick('.sidebar-collapse-btn');
 		}
 	});
 
@@ -941,17 +935,19 @@
 						{/if}
 					</div>
 
-					<ConversationInspector
-						conversation={currentConversation}
-						open={$ui.showInspector}
-						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => {
-							inviteAdminConversationId = id;
-						}}
-						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
-						onClose={() => setShowInspector(false)}
-						onLeftConversation={handleLeftConversation}
-					/>
+					{#if $ui.showInspector}
+						<ConversationInspector
+							conversation={currentConversation}
+							open={$ui.showInspector}
+							focusSection={$ui.inspectorFocusSection}
+							onInviteAdminChange={(id) => {
+								inviteAdminConversationId = id;
+							}}
+							onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
+							onClose={() => setShowInspector(false)}
+							onLeftConversation={handleLeftConversation}
+						/>
+					{/if}
 				</div>
 			{:else}
 				<div class="empty-column">

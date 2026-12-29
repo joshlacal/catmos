@@ -150,7 +150,6 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerRoleManagementSupported = false;
-let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
@@ -158,7 +157,6 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
@@ -169,7 +167,6 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap &&
 		a.imageReplies === b.imageReplies
 	);
 }
@@ -178,7 +175,6 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
@@ -279,7 +275,6 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
-	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
@@ -2300,57 +2295,6 @@ export async function getGroupMetadata(conversationId: string): Promise<GroupMet
 		} as GroupMetadataView;
 	}
 	return parsed;
-}
-
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
-export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
-	title: string;
-	description: string;
-	avatarBytesBase64: string | null;
-	avatarContentType: string | null;
-	metadataVersion: number;
-	epoch: number;
-} | null> {
-	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
-		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
-		return null;
-	}
-	const result = await callWorker((w) => {
-		const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
-		if (!bootstrapFn) {
-			return null;
-		}
-		return bootstrapFn(groupIdHex);
-	});
-	return result as never;
-}
-
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
-export async function republishMetadataAfterReset(
-	newGroupIdHex: string,
-	resetGeneration?: number
-): Promise<unknown> {
-	if (isTauri) {
-		return null;
-	}
-	return callWorker((w) =>
-		(
-			w as unknown as {
-				republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-			}
-		).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
-	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {

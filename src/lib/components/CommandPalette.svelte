@@ -7,6 +7,7 @@
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
+	import { announceStatus, cancelStatusAnnouncement } from '#lib/utils/announcer.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
@@ -85,6 +86,7 @@
 			debounceTimer = null;
 		}
 		searchSeq += 1;
+		cancelStatusAnnouncement('command-palette');
 		query = '';
 		messageHits = [];
 		loadingMessages = false;
@@ -266,6 +268,32 @@
 
 	const allItems = $derived<PaletteItem[]>([...conversationItems, ...messageItems, ...actionItems]);
 
+	const liveStatusMessage = $derived.by(() => {
+		if (!open || !trimmedQuery) return '';
+		if (loadingMessages) return 'Searching encrypted messages...';
+		if (searchError) return '';
+		if (searchedMessages && allItems.length === 0) {
+			return `No conversations, messages, or actions match "${trimmedQuery}".`;
+		}
+		if (searchedMessages && messageItems.length === 0) {
+			return `No messages match "${trimmedQuery}".`;
+		}
+		if (searchedMessages) {
+			return `${allItems.length} result${allItems.length === 1 ? '' : 's'} found for "${trimmedQuery}".`;
+		}
+		return '';
+	});
+
+	$effect(() => {
+		if (!liveStatusMessage) {
+			cancelStatusAnnouncement('command-palette');
+			return;
+		}
+		announceStatus('command-palette', liveStatusMessage, {
+			delayMs: loadingMessages ? 220 : 150
+		});
+	});
+
 	// Keep activeIndex in bounds as results update
 	$effect(() => {
 		if (allItems.length === 0) {
@@ -440,6 +468,7 @@
 			clearTimeout(debounceTimer);
 			debounceTimer = null;
 		}
+		cancelStatusAnnouncement('command-palette');
 		searchSeq += 1;
 	});
 </script>
@@ -461,14 +490,17 @@
 		<input
 			bind:this={inputEl}
 			type="search"
+			role="combobox"
 			class="palette-input"
 			bind:value={query}
 			oninput={handleInput}
 			onkeydown={handleInputKeydown}
 			placeholder="Search conversations, messages, or commands..."
 			aria-label="Search conversations and messages"
+			aria-autocomplete="list"
+			aria-expanded={open}
 			aria-controls="palette-results-list"
-			aria-activedescendant={activeItemId}
+			aria-activedescendant={activeItemId || undefined}
 			autocorrect="off"
 			autocapitalize="none"
 			spellcheck="false"
@@ -492,29 +524,36 @@
 			type="button"
 			class="palette-esc-btn"
 			onclick={() => closeWithReset(dialogEl, 'cancel')}
-			aria-label="Close quick switcher"
+			aria-label="Esc, close quick switcher"
 		>
 			Esc
 		</button>
 	</search>
 
-	<div bind:this={resultsEl} id="palette-results-list" class="palette-results">
+	<div
+		bind:this={resultsEl}
+		id="palette-results-list"
+		class="palette-results"
+		role="listbox"
+		aria-label="Search results"
+	>
 		{#if conversationItems.length > 0}
-			<section
-				class="palette-section"
-				aria-label={trimmedQuery ? 'Conversations' : 'Recent conversations'}
-			>
-				<h2 class="section-heading">{trimmedQuery ? 'Conversations' : 'Recent conversations'}</h2>
-				<ul role="list" class="palette-list">
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-conversations">
+				<h2 id="palette-heading-conversations" class="section-heading" role="presentation">
+					{trimmedQuery ? 'Conversations' : 'Recent conversations'}
+				</h2>
+				<ul role="presentation" class="palette-list">
 					{#each conversationItems as item (item.id)}
 						{@const idx = itemIndexById(item.id)}
-						<li>
+						<li role="presentation">
 							<button
 								id={item.id}
 								type="button"
+								role="option"
+								tabindex="-1"
 								class="palette-item"
 								class:is-active={idx === activeIndex}
-								aria-current={idx === activeIndex ? 'true' : undefined}
+								aria-selected={idx === activeIndex}
 								onmouseenter={() => {
 									if (idx >= 0) activeIndex = idx;
 								}}
@@ -550,8 +589,8 @@
 		{/if}
 
 		{#if trimmedQuery}
-			<section class="palette-section" aria-label="Messages">
-				<h2 class="section-heading">Messages</h2>
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-messages">
+				<h2 id="palette-heading-messages" class="section-heading" role="presentation">Messages</h2>
 				{#if loadingMessages}
 					<div class="palette-inline-state">
 						<progress class="catmos-progress palette-progress" aria-label="Searching messages"
@@ -561,16 +600,18 @@
 				{:else if searchError}
 					<p class="palette-error" role="alert">{searchError}</p>
 				{:else if messageItems.length > 0}
-					<ul role="list" class="palette-list">
+					<ul role="presentation" class="palette-list">
 						{#each messageItems as item (item.id)}
 							{@const idx = itemIndexById(item.id)}
-							<li>
+							<li role="presentation">
 								<button
 									id={item.id}
 									type="button"
+									role="option"
+									tabindex="-1"
 									class="palette-item palette-item--message"
 									class:is-active={idx === activeIndex}
-									aria-current={idx === activeIndex ? 'true' : undefined}
+									aria-selected={idx === activeIndex}
 									onmouseenter={() => {
 										if (idx >= 0) activeIndex = idx;
 									}}
@@ -608,18 +649,22 @@
 		{/if}
 
 		{#if actionItems.length > 0}
-			<section class="palette-section" aria-label="Quick actions">
-				<h2 class="section-heading">Quick actions</h2>
-				<ul role="list" class="palette-list">
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-actions">
+				<h2 id="palette-heading-actions" class="section-heading" role="presentation">
+					Quick actions
+				</h2>
+				<ul role="presentation" class="palette-list">
 					{#each actionItems as item (item.id)}
 						{@const idx = itemIndexById(item.id)}
-						<li>
+						<li role="presentation">
 							<button
 								id={item.id}
 								type="button"
+								role="option"
+								tabindex="-1"
 								class="palette-item"
 								class:is-active={idx === activeIndex}
-								aria-current={idx === activeIndex ? 'true' : undefined}
+								aria-selected={idx === activeIndex}
 								onmouseenter={() => {
 									if (idx >= 0) activeIndex = idx;
 								}}
@@ -644,6 +689,10 @@
 				<p>No conversations, messages, or actions match "{trimmedQuery}".</p>
 			</div>
 		{/if}
+	</div>
+
+	<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+		{liveStatusMessage}
 	</div>
 
 	<footer class="palette-footer" aria-hidden="true">
@@ -683,7 +732,24 @@
 		min-block-size: max(2.25rem, var(--touch-min));
 		font-size: var(--text-body);
 		color: var(--text-primary);
+		border-radius: var(--radius-sm);
+	}
+
+	.palette-input:focus:not(:focus-visible) {
 		outline: none;
+	}
+
+	.palette-input:focus-visible {
+		outline: 2px solid var(--focus-ring);
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.palette-input:focus,
+		.palette-input:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	.palette-input::placeholder {
