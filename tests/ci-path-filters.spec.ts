@@ -146,9 +146,29 @@ describe('CI workflow job-level path filters', () => {
 			changedPath: 'static/oauth/client-metadata.json',
 			expected: {
 				'desktop-auth.yml': true,
-				'cross-platform-check.yml': false,
+				'cross-platform-check.yml': true,
 				'frontend-ci.yml': true,
 				'frontend-e2e.yml': true
+			}
+		},
+		{
+			label: 'Prettier ignore config (used by npm run format:check / prettier --check .)',
+			changedPath: '.prettierignore',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
+			}
+		},
+		{
+			label: 'EditorConfig rules (read by Prettier during prettier --check .)',
+			changedPath: '.editorconfig',
+			expected: {
+				'desktop-auth.yml': false,
+				'cross-platform-check.yml': false,
+				'frontend-ci.yml': true,
+				'frontend-e2e.yml': false
 			}
 		},
 		{
@@ -231,6 +251,73 @@ describe('CI workflow job-level path filters', () => {
 					HEAD_SHA: ''
 				});
 				assert.equal(actual, 'true', `${wf} must output run=true for ${eventName} events`);
+			}
+		}
+	});
+
+	it('fails open on path detector failure or missing output for required checks', () => {
+		const requiredJobs: Array<{
+			workflow: WorkflowName;
+			jobId: string;
+			expectedNamePrefix: string;
+		}> = [
+			{
+				workflow: 'desktop-auth.yml',
+				jobId: 'rust',
+				expectedNamePrefix:
+					'Desktop backend tests, with sign-in against the Swift OAuth and CAB servers'
+			},
+			{
+				workflow: 'frontend-ci.yml',
+				jobId: 'check-and-test',
+				expectedNamePrefix: 'SvelteKit check and Node tests'
+			},
+			{
+				workflow: 'frontend-ci.yml',
+				jobId: 'build',
+				expectedNamePrefix: 'Production frontend bundle'
+			}
+		];
+
+		for (const { workflow, jobId, expectedNamePrefix } of requiredJobs) {
+			const lines = fs
+				.readFileSync(path.join(CATMOS_ROOT, '.github/workflows', workflow), 'utf8')
+				.split(/\r?\n/);
+			const startIdx = lines.findIndex((line) => line === `  ${jobId}:`);
+			assert.notEqual(startIdx, -1, `Expected job '${jobId}' in ${workflow}`);
+			let endIdx = lines.length;
+			for (let i = startIdx + 1; i < lines.length; i++) {
+				if (/^ {2}[a-zA-Z0-9_-]+:\s*$/.test(lines[i])) {
+					endIdx = i;
+					break;
+				}
+			}
+			const jobBlock = lines.slice(startIdx + 1, endIdx).join('\n');
+
+			assert.ok(
+				jobBlock.includes(`name: ${expectedNamePrefix}`),
+				`${workflow} job '${jobId}' must preserve protected check name '${expectedNamePrefix}'`
+			);
+
+			if (/^\s+needs:\s+changes\s*$/m.test(jobBlock)) {
+				const ifMatch = jobBlock.match(/^\s+if:\s*(.+)$/m);
+				assert.ok(ifMatch, `${workflow} job '${jobId}' with needs: changes must define an if:`);
+				const condition = ifMatch[1];
+				assert.match(
+					condition,
+					/!cancelled\(\)|always\(\)/,
+					`${workflow} job '${jobId}' must not rely on implicit success() when gating on changes`
+				);
+				assert.match(
+					condition,
+					/needs\.changes\.result\s*!=\s*'success'/,
+					`${workflow} job '${jobId}' must run when changes fails or does not succeed`
+				);
+				assert.match(
+					condition,
+					/needs\.changes\.outputs\.run\s*!=\s*'false'/,
+					`${workflow} job '${jobId}' must run when changes omits its run output`
+				);
 			}
 		}
 	});

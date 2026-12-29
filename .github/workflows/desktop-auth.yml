@@ -79,7 +79,9 @@ jobs:
     # The pinned leg keeps the name it had before the matrix existed.
     name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers${{ matrix.siblings == 'heads' && ' (sibling main heads)' || '' }}
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    # Fail open if the path detector fails or omits its output so a broken
+    # detector can never turn this required check into a skip.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     strategy:
       fail-fast: false
       matrix:
