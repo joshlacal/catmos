@@ -8,7 +8,9 @@ import {
 	buildChannelsSpaceUri,
 	buildWorkspaceSpaceUri,
 	canPostInChannel,
+	channelHistoryVisibilityLabel,
 	channelNotificationModeLabel,
+	clampChannelRollingDays,
 	DEFAULT_GROUP_HOST_DID,
 	DEFAULT_GROUP_HOST_ORIGIN,
 	DEFAULT_WORKSPACE_SEQUENCER_DID,
@@ -17,11 +19,17 @@ import {
 	flattenOrderedChannels,
 	hasActionableDrift,
 	isByoHost,
+	normalizeChannelHistoryVisibility,
 	normalizeHandleForHost,
 	normalizeWorkspaceBindingStatus,
 	resolveSessionMlsRoutingLocal,
+	shouldJoinChannelViaOd1c,
+	toWasmChannelHistoryVisibility,
 	type CategoryRecordDto,
+	type ChannelAuthOutageState,
+	type ChannelEraStateDto,
 	type ChannelHistoryPolicy,
+	type ChannelHistoryVisibilityMode,
 	type ChannelNotificationMode,
 	type ChannelPostPolicy,
 	type ChannelReconciliationOutcome,
@@ -29,6 +37,9 @@ import {
 	type ChannelVerificationProgress,
 	type JoinedGroupWithoutChannels,
 	type NormalizedBindingStatus,
+	type NormalizedChannelHistoryVisibility,
+	type SetWorkspaceBindingResult,
+	type WorkspaceBinding,
 	type WorkspaceDriftReport,
 	type WorkspaceJoinPolicy,
 	type WorkspaceSummary
@@ -68,6 +79,10 @@ export interface WorkspacesStoreState {
 	notificationModeSavingByConvo: Record<string, boolean>;
 	verificationProgressByConvo: Record<string, ChannelVerificationProgress>;
 	verificationAdvancingByConvo: Record<string, boolean>;
+	eraStateByConvo: Record<string, ChannelEraStateDto>;
+	historyVisibilityByConvo: Record<string, NormalizedChannelHistoryVisibility>;
+	historyVisibilitySavingByConvo: Record<string, boolean>;
+	outageStateByConvo: Record<string, ChannelAuthOutageState>;
 	joiningChannelConvoIds: string[];
 	collapsedCategoriesByGroup: Record<string, string[]>;
 	localBlockedDids: string[];
@@ -146,6 +161,10 @@ function createInitialState(): WorkspacesStoreState {
 		notificationModeSavingByConvo: {},
 		verificationProgressByConvo: {},
 		verificationAdvancingByConvo: {},
+		eraStateByConvo: {},
+		historyVisibilityByConvo: {},
+		historyVisibilitySavingByConvo: {},
+		outageStateByConvo: {},
 		joiningChannelConvoIds: [],
 		collapsedCategoriesByGroup: {},
 		localBlockedDids: [],
@@ -447,38 +466,54 @@ function createWorkspacesStore() {
 			update((s) => ({ ...s, selectedWorkspaceDid: groupDid }));
 
 			const existingConvo = get(conversations).items.find((c) => c.id === channel.conversationId);
-			if (!existingConvo && channel.inviteLinkId && channel.inviteSecret && workspace) {
-				assertPersonalMlsReady();
-				update((s) => ({
-					...s,
-					joiningChannelConvoIds: Array.from(
-						new Set([...s.joiningChannelConvoIds, channel.conversationId])
-					)
-				}));
-				try {
-					const redeem = await api.joinChannel({
-						groupDid: workspace.groupDid,
-						hostOrigin: workspace.hostOrigin,
-						hostDid: workspace.hostDid,
-						channelSpaceUri: channel.spaceUri,
-						channelRkey: channel.rkey,
-						conversationId: channel.conversationId,
-						sequencerDid: channel.sequencerDid,
-						inviteLinkId: channel.inviteLinkId,
-						inviteSecret: channel.inviteSecret
-					});
-					ensureChannelConversationInStore(
-						workspace,
-						channel,
-						redeem.outcome === 'joinedAwaitingLeaf' || redeem.outcome === 'joinRequested'
-					);
-				} finally {
+			if (!existingConvo && workspace) {
+				const useOd1cJoin = shouldJoinChannelViaOd1c(channel);
+				if (useOd1cJoin || (channel.inviteLinkId && channel.inviteSecret)) {
+					assertPersonalMlsReady();
 					update((s) => ({
 						...s,
-						joiningChannelConvoIds: s.joiningChannelConvoIds.filter(
-							(id) => id !== channel.conversationId
+						joiningChannelConvoIds: Array.from(
+							new Set([...s.joiningChannelConvoIds, channel.conversationId])
 						)
 					}));
+					try {
+						const redeem = useOd1cJoin
+							? await api.joinChannelWithDelegation({
+									groupDid: workspace.groupDid,
+									hostOrigin: workspace.hostOrigin,
+									hostDid: workspace.hostDid,
+									channelSpaceUri: channel.spaceUri,
+									channelRkey: channel.rkey,
+									conversationId: channel.conversationId,
+									sequencerDid: channel.sequencerDid,
+									approvalRequired: channel.inviteMode === 'approvalRequired'
+								})
+							: await api.joinChannel({
+									groupDid: workspace.groupDid,
+									hostOrigin: workspace.hostOrigin,
+									hostDid: workspace.hostDid,
+									channelSpaceUri: channel.spaceUri,
+									channelRkey: channel.rkey,
+									conversationId: channel.conversationId,
+									sequencerDid: channel.sequencerDid,
+									inviteLinkId: channel.inviteLinkId ?? '',
+									inviteSecret: channel.inviteSecret ?? ''
+								});
+						ensureChannelConversationInStore(
+							workspace,
+							channel,
+							redeem?.outcome === 'joinedAwaitingLeaf' || redeem?.outcome === 'joinRequested'
+						);
+					} finally {
+						update((s) => ({
+							...s,
+							joiningChannelConvoIds: s.joiningChannelConvoIds.filter(
+								(id) => id !== channel.conversationId
+							)
+						}));
+					}
+				} else {
+					ensureChannelConversationInStore(workspace, channel, false);
 				}
 			} else if (workspace) {
 				ensureChannelConversationInStore(workspace, channel, false);
@@ -507,6 +542,8 @@ function createWorkspacesStore() {
 			if (workspace && (!state.activeGroupSession || state.activeGroupSession.memberAuthenticated)) {
 				void this.loadChannelNotificationMode(channel.conversationId, workspace.memberCount);
 				void this.refreshChannelVerificationProgress(channel.conversationId);
+				void this.refreshChannelEraState(channel.conversationId);
+				void this.refreshChannelAuthOutageState(channel.conversationId);
 			}
 		},
 
@@ -854,6 +891,8 @@ function createWorkspacesStore() {
 			categoryRkey?: string | null;
 			postPolicy?: ChannelPostPolicy;
 			historyPolicy?: ChannelHistoryPolicy;
+			historyVisibilityMode?: ChannelHistoryVisibilityMode;
+			rollingDays?: number | null;
 			unlisted?: boolean;
 			allowedRoles?: string[];
 			approvalRequired?: boolean | null;
@@ -863,6 +902,18 @@ function createWorkspacesStore() {
 			if (!ws) throw new Error('Workspace not found.');
 			const cleanName = params.name.trim().replace(/^#+/, '').toLowerCase();
 			if (!cleanName) throw new Error('Enter a channel name.');
+
+			const resolvedMode: ChannelHistoryVisibilityMode =
+				params.historyVisibilityMode ??
+				(params.historyPolicy === 'fromJoin'
+					? 'fromJoin'
+					: typeof params.rollingDays === 'number' && params.rollingDays > 0
+						? 'rollingDays'
+						: 'shared');
+			const resolvedHistoryPolicy: ChannelHistoryPolicy =
+				resolvedMode === 'fromJoin' ? 'fromJoin' : 'shared';
+			const resolvedRollingDays =
+				resolvedMode === 'rollingDays' ? clampChannelRollingDays(params.rollingDays) : null;
 
 			const nextOrder = ws.channels.reduce((max, c) => Math.max(max, c.order), 0) + 100;
 			const created = await api.createChannel({
@@ -874,14 +925,27 @@ function createWorkspacesStore() {
 				name: cleanName,
 				topic: params.topic?.trim() || null,
 				order: nextOrder,
-				historyPolicy: params.historyPolicy ?? 'shared',
-				rollingDays: null,
+				historyPolicy: resolvedHistoryPolicy,
+				rollingDays: resolvedRollingDays,
 				postPolicy: params.postPolicy ?? 'allMembers',
 				unlisted: Boolean(params.unlisted),
 				allowedRoles: params.allowedRoles ?? [],
 				approvalRequired: params.approvalRequired ?? null,
 				sequencerDid: ws.config.defaultSequencerDid || DEFAULT_WORKSPACE_SEQUENCER_DID
 			});
+
+			const normalizedVis: NormalizedChannelHistoryVisibility = {
+				mode: resolvedMode,
+				rollingDays: resolvedRollingDays
+			};
+			try {
+				await api.setChannelHistoryVisibility(
+					created.conversationId,
+					toWasmChannelHistoryVisibility(resolvedMode, resolvedRollingDays)
+				);
+			} catch {
+				// Best-effort sync when worker uses an older build; channel record still carries policy.
+			}
 
 			update((s) => ({
 				...s,
@@ -891,6 +955,10 @@ function createWorkspacesStore() {
 				channelBindingStatusByConvo: {
 					...s.channelBindingStatusByConvo,
 					[created.conversationId]: normalizeWorkspaceBindingStatus(created.bindingStatus)
+				},
+				historyVisibilityByConvo: {
+					...s.historyVisibilityByConvo,
+					[created.conversationId]: normalizedVis
 				}
 			}));
 			ensureChannelConversationInStore(ws, created, false);
@@ -1315,6 +1383,193 @@ function createWorkspacesStore() {
 			}));
 		},
 
+		async refreshChannelEraState(conversationId: string): Promise<ChannelEraStateDto | null> {
+			try {
+				const era = await api.getChannelEraState(conversationId);
+				if (era) {
+					const vis = normalizeChannelHistoryVisibility(era.historyVisibility);
+					update((s) => ({
+						...s,
+						eraStateByConvo: { ...s.eraStateByConvo, [conversationId]: era },
+						historyVisibilityByConvo: { ...s.historyVisibilityByConvo, [conversationId]: vis }
+					}));
+					return era;
+				}
+				const rawVis = await api.getChannelHistoryVisibility(conversationId);
+				if (rawVis) {
+					const vis = normalizeChannelHistoryVisibility(rawVis);
+					update((s) => ({
+						...s,
+						historyVisibilityByConvo: { ...s.historyVisibilityByConvo, [conversationId]: vis }
+					}));
+				}
+				return null;
+			} catch {
+				return null;
+			}
+		},
+
+		async setChannelHistoryVisibility(
+			conversationId: string,
+			mode: ChannelHistoryVisibilityMode,
+			rollingDays?: number | null
+		): Promise<NormalizedChannelHistoryVisibility> {
+			assertPersonalMlsReady();
+			const normalized: NormalizedChannelHistoryVisibility = {
+				mode,
+				rollingDays: mode === 'rollingDays' ? clampChannelRollingDays(rollingDays) : null
+			};
+			const previous = get(store).historyVisibilityByConvo[conversationId];
+			update((s) => ({
+				...s,
+				historyVisibilityByConvo: {
+					...s.historyVisibilityByConvo,
+					[conversationId]: normalized
+				},
+				historyVisibilitySavingByConvo: {
+					...s.historyVisibilitySavingByConvo,
+					[conversationId]: true
+				}
+			}));
+			try {
+				const wire = toWasmChannelHistoryVisibility(mode, normalized.rollingDays);
+				await api.setChannelHistoryVisibility(conversationId, wire);
+				update((s) => ({
+					...s,
+					workspaces: s.workspaces.map((w) => ({
+						...w,
+						channels: w.channels.map((ch) =>
+							ch.conversationId === conversationId
+								? {
+										...ch,
+										historyPolicy: mode === 'fromJoin' ? 'fromJoin' : 'shared',
+										rollingDays: normalized.rollingDays
+									}
+								: ch
+						)
+					})),
+					historyVisibilitySavingByConvo: {
+						...s.historyVisibilitySavingByConvo,
+						[conversationId]: false
+					}
+				}));
+				announce(`Channel history set to ${channelHistoryVisibilityLabel(normalized)}`);
+				return normalized;
+			} catch (err) {
+				update((s) => {
+					const nextVis = { ...s.historyVisibilityByConvo };
+					if (previous) nextVis[conversationId] = previous;
+					else delete nextVis[conversationId];
+					return {
+						...s,
+						historyVisibilityByConvo: nextVis,
+						historyVisibilitySavingByConvo: {
+							...s.historyVisibilitySavingByConvo,
+							[conversationId]: false
+						}
+					};
+				});
+				throw err;
+			}
+		},
+
+		async requestChannelEraRoll(conversationId: string): Promise<ChannelEraStateDto> {
+			assertPersonalMlsReady();
+			const era = await api.requestChannelEraRoll(conversationId);
+			update((s) => ({
+				...s,
+				eraStateByConvo: { ...s.eraStateByConvo, [conversationId]: era }
+			}));
+			announce(`Rolled archive era to era ${era.eraId}`);
+			return era;
+		},
+
+		async setWorkspaceBinding(
+			conversationId: string,
+			binding: WorkspaceBinding
+		): Promise<SetWorkspaceBindingResult> {
+			assertPersonalMlsReady();
+			const res = await api.setWorkspaceBinding(conversationId, binding);
+			update((s) => ({
+				...s,
+				channelBindingStatusByConvo: {
+					...s.channelBindingStatusByConvo,
+					[conversationId]: { kind: 'verified' }
+				}
+			}));
+			announce('Registered server-side workspace binding for channel');
+			return res;
+		},
+
+		async stripChannelInviteSecret(
+			groupDid: string,
+			channel: ChannelRecordDto
+		): Promise<ChannelRecordDto> {
+			assertPersonalMlsReady();
+			const ws = get(store).workspaces.find((w) => w.groupDid === groupDid);
+			if (!ws) throw new Error('Workspace not found.');
+			const updated = await api.stripChannelInviteSecret(
+				ws.groupDid,
+				ws.hostOrigin,
+				ws.hostDid,
+				channel.spaceUri,
+				channel.rkey
+			);
+			update((s) => ({
+				...s,
+				workspaces: s.workspaces.map((w) =>
+					w.groupDid === groupDid
+						? {
+								...w,
+								channels: w.channels.map((ch) =>
+									ch.conversationId === updated.conversationId ? updated : ch
+								)
+							}
+						: w
+				)
+			}));
+			announce(`Migrated #${updated.name} to delegation-token access`);
+			return updated;
+		},
+
+		async mintChannelDelegationToken(
+			channelSpaceUri: string,
+			groupDid: string
+		): Promise<string> {
+			assertPersonalMlsReady();
+			return await api.mintChannelDelegationToken(channelSpaceUri, groupDid);
+		},
+
+		async refreshChannelAuthOutageState(
+			conversationId: string
+		): Promise<ChannelAuthOutageState | null> {
+			try {
+				const outage = await api.getChannelAuthOutageState(conversationId);
+				if (outage) {
+					update((s) => ({
+						...s,
+						outageStateByConvo: {
+							...s.outageStateByConvo,
+							[conversationId]: outage
+						}
+					}));
+				}
+				return outage;
+			} catch {
+				return null;
+			}
+		},
+
+		setChannelAuthOutageState(conversationId: string, outage: ChannelAuthOutageState): void {
+			update((s) => ({
+				...s,
+				outageStateByConvo: {
+					...s.outageStateByConvo,
+					[conversationId]: outage
+				}
+			}));
+		},
+
 		/** Seed offline demo / test state without hitting the network. */
 		seedState(partial: Partial<WorkspacesStoreState>): void {
 			update((s) => {
@@ -1381,6 +1636,9 @@ export const activeChannelContext = derived(
 		postPermission: { allowed: boolean; reason: string | null };
 		notificationMode: ChannelNotificationMode;
 		verificationProgress: ChannelVerificationProgress | null;
+		eraState: ChannelEraStateDto | null;
+		historyVisibility: NormalizedChannelHistoryVisibility;
+		outageState: ChannelAuthOutageState | null;
 	} | null => {
 		if (!$convoId) return null;
 		for (const ws of $w.workspaces) {
@@ -1400,6 +1658,15 @@ export const activeChannelContext = derived(
 				const notificationMode =
 					$w.notificationModeByConvo[$convoId] ?? defaultChannelNotificationMode(ws.memberCount);
 				const verificationProgress = $w.verificationProgressByConvo[$convoId] ?? null;
+				const eraState = $w.eraStateByConvo[$convoId] ?? null;
+				const historyVisibility =
+					$w.historyVisibilityByConvo[$convoId] ??
+					normalizeChannelHistoryVisibility(
+						eraState?.historyVisibility,
+						ch.historyPolicy,
+						ch.rollingDays
+					);
+				const outageState = $w.outageStateByConvo[$convoId] ?? null;
 				return {
 					workspace: ws,
 					channel: ch,
@@ -1408,7 +1675,10 @@ export const activeChannelContext = derived(
 					hostStatus,
 					postPermission,
 					notificationMode,
-					verificationProgress
+					verificationProgress,
+					eraState,
+					historyVisibility,
+					outageState
 				};
 			}
 		}

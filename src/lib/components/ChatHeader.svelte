@@ -5,6 +5,7 @@
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { activeChannelContext } from '#lib/stores/workspaces.ts';
 	import {
+		formatChannelAuthOutageBanner,
 		formatVerificationProgressLabel,
 		isChannelAnnouncement,
 		isChannelRoleGated
@@ -90,6 +91,7 @@
 			? formatVerificationProgressLabel(channelCtx.verificationProgress)
 			: null
 	);
+	let outageBanner = $derived(formatChannelAuthOutageBanner(channelCtx?.outageState));
 
 	let memberCountText = $derived.by(() => {
 		const count = dedupeAccountDids(conversation.members).length || conversation.members.length;
@@ -97,7 +99,8 @@
 	});
 </script>
 
-<header class="chat-header">
+<header class="chat-header" class:has-outage-banner={outageBanner.visible}>
+	<div class="chat-header-row">
 	<div class="chat-header-left">
 		<button
 			type="button"
@@ -223,6 +226,22 @@
 			<Icon name="info" size={18} />
 		</button>
 	</div>
+	</div>
+
+	{#if outageBanner.visible}
+		<div
+			class="channel-outage-banner"
+			role="status"
+			aria-live="polite"
+			data-testid="channel-auth-outage-banner"
+		>
+			<Icon name="alert-triangle" size={14} class="channel-outage-icon" />
+			<div class="channel-outage-copy">
+				<strong class="channel-outage-headline">{outageBanner.headline}</strong>
+				<span class="channel-outage-detail">{outageBanner.detail}</span>
+			</div>
+		</div>
+	{/if}
 </header>
 
 <style>
@@ -231,15 +250,59 @@
 		padding-inline: var(--space-4);
 		padding-block: var(--space-2);
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-3);
+		flex-direction: column;
+		justify-content: center;
+		gap: var(--space-2);
 		border-block-end: 1px solid var(--border);
 		background: var(--bg-sidebar);
 		flex-shrink: 0;
 		position: sticky;
 		inset-block-start: 0;
 		z-index: 5;
+	}
+
+	.chat-header-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+		min-inline-size: 0;
+		inline-size: 100%;
+	}
+
+	.channel-outage-banner {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		line-height: 1.35;
+	}
+
+	.channel-outage-banner :global(.channel-outage-icon) {
+		color: var(--danger-text);
+		flex-shrink: 0;
+		margin-block-start: 2px;
+	}
+
+	.channel-outage-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-inline-size: 0;
+	}
+
+	.channel-outage-headline {
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.channel-outage-detail {
+		color: var(--text-secondary);
 	}
 
 	@supports (backdrop-filter: blur(1px)) {

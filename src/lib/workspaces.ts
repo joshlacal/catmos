@@ -7,7 +7,7 @@
  */
 
 import { stripDidFragment } from './did.ts';
-import type { Conversation } from './tauri.ts';
+import type { Conversation, Message } from './tauri.ts';
 
 // ---------------------------------------------------------------------------
 // Constants & Defaults (`Spec §5.1`, `§8.1`, `OQ-5A`)
@@ -1000,4 +1000,317 @@ export function formatVerificationProgressLabel(
 		label: `Verifying ${progress.verifiedLeaves}/${progress.totalLeaves}`,
 		detail: `Verifying channel member keys in background (${progress.pendingLeaves} remaining).`
 	};
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 Partridge v2 O(1) Channel Archive DTOs & Helpers (`Spec §7.1–§7.3`)
+// ---------------------------------------------------------------------------
+
+export type ChannelHistoryVisibilityMode = 'shared' | 'rollingDays' | 'fromJoin';
+
+export type ChannelHistoryVisibilityDto =
+	| 'shared'
+	| { rollingDays: { rolling_days: number } }
+	| 'fromJoin';
+
+export interface NormalizedChannelHistoryVisibility {
+	mode: ChannelHistoryVisibilityMode;
+	rollingDays: number | null;
+}
+
+export type ChannelScrollbackSource =
+	| 'archiveIndexer'
+	| 'perEraOwnerShards'
+	| 'indexerWithShardFallback';
+
+export interface ChannelEraStateDto {
+	conversationId: string;
+	generation: number;
+	eraId: number;
+	openingEpoch: number;
+	historyVisibility: ChannelHistoryVisibilityDto;
+	knownEraCount: number;
+	knownModeAEpochCount: number;
+	eraArchiveUnavailable: boolean;
+}
+
+export interface VerifiedChannelArchiveMessage {
+	messageId: string;
+	conversationId: string;
+	generation: number;
+	eraId: number;
+	epoch: number;
+	seq: number;
+	timestampMs: number;
+	senderDid: string;
+	senderDeviceId: string;
+	writerDid: string;
+	isWitness: boolean;
+	plaintextJson: string;
+}
+
+export interface ChannelScrollbackPage {
+	conversationId: string;
+	generation: number;
+	messages: VerifiedChannelArchiveMessage[];
+	source: ChannelScrollbackSource;
+	nextBeforeSeq?: number | null;
+	nextAfterSeq?: number | null;
+	hasMore: boolean;
+	rejectedItemCount: number;
+	fallbackReason?: string | null;
+	recoveredEraLinks: number;
+	witnessRecoveredCount: number;
+}
+
+export interface ChannelArchiveFlushReport {
+	conversationId: string;
+	generation: number;
+	eraId: number;
+	batchesWrittenToShard: number;
+	batchesPushedToIndexer: number;
+	itemsArchived: number;
+	witnessItemsArchived: number;
+	eraLinkPublished: boolean;
+	capabilityRegistered: boolean;
+	keyringEntriesFlushed: number;
+	mekRecordsWritten: number;
+}
+
+export interface ChannelArchiveIndexerConfig {
+	archiveIndexerDid?: string | null;
+	archiveIndexerEndpoint?: string | null;
+}
+
+export interface PartridgeV2GoldenVectorReport {
+	schemaVersion: number;
+	checksPassed: number;
+	era0SpaceUri: string;
+	modeAMekIdHex: string;
+	modeBMekIdHex: string;
+	selectedWitnesses: string[];
+}
+
+export const DEFAULT_CHANNEL_ROLLING_DAYS = 30;
+export const MIN_CHANNEL_ROLLING_DAYS = 1;
+export const MAX_CHANNEL_ROLLING_DAYS = 3650;
+
+export function clampChannelRollingDays(days: number | null | undefined): number {
+	const numeric = typeof days === 'number' && Number.isFinite(days) ? Math.floor(days) : DEFAULT_CHANNEL_ROLLING_DAYS;
+	return Math.max(MIN_CHANNEL_ROLLING_DAYS, Math.min(MAX_CHANNEL_ROLLING_DAYS, numeric));
+}
+
+export function normalizeChannelHistoryVisibility(
+	raw: unknown,
+	fallbackPolicy?: ChannelHistoryPolicy,
+	fallbackRollingDays?: number | null
+): NormalizedChannelHistoryVisibility {
+	if (raw === 'fromJoin') {
+		return { mode: 'fromJoin', rollingDays: null };
+	}
+	if (raw === 'shared') {
+		return { mode: 'shared', rollingDays: null };
+	}
+	if (raw && typeof raw === 'object') {
+		const obj = raw as Record<string, unknown>;
+		const inner = obj.rollingDays;
+		if (inner && typeof inner === 'object') {
+			const daysRaw = (inner as Record<string, unknown>).rolling_days ?? (inner as Record<string, unknown>).rollingDays;
+			return {
+				mode: 'rollingDays',
+				rollingDays: clampChannelRollingDays(typeof daysRaw === 'number' ? daysRaw : Number(daysRaw))
+			};
+		}
+		if (typeof inner === 'number' && inner > 0) {
+			return { mode: 'rollingDays', rollingDays: clampChannelRollingDays(inner) };
+		}
+		if (obj.mode === 'fromJoin') return { mode: 'fromJoin', rollingDays: null };
+		if (obj.mode === 'rollingDays') {
+			return {
+				mode: 'rollingDays',
+				rollingDays: clampChannelRollingDays(
+					typeof obj.rollingDays === 'number' ? obj.rollingDays : Number(obj.rollingDays)
+				)
+			};
+		}
+		if (obj.mode === 'shared') return { mode: 'shared', rollingDays: null };
+	}
+	if (fallbackPolicy === 'fromJoin') {
+		return { mode: 'fromJoin', rollingDays: null };
+	}
+	if (typeof fallbackRollingDays === 'number' && fallbackRollingDays > 0) {
+		return { mode: 'rollingDays', rollingDays: clampChannelRollingDays(fallbackRollingDays) };
+	}
+	return { mode: 'shared', rollingDays: null };
+}
+
+export function toWasmChannelHistoryVisibility(
+	mode: ChannelHistoryVisibilityMode,
+	rollingDays?: number | null
+): ChannelHistoryVisibilityDto {
+	if (mode === 'fromJoin') return 'fromJoin';
+	if (mode === 'rollingDays') {
+		return { rollingDays: { rolling_days: clampChannelRollingDays(rollingDays) } };
+	}
+	return 'shared';
+}
+
+export function channelHistoryVisibilityLabel(vis: NormalizedChannelHistoryVisibility): string {
+	if (vis.mode === 'fromJoin') return 'From join only';
+	if (vis.mode === 'rollingDays') {
+		const days = clampChannelRollingDays(vis.rollingDays);
+		return `Rolling ${days} ${days === 1 ? 'day' : 'days'}`;
+	}
+	return 'Shared history';
+}
+
+export function channelScrollbackSourceLabel(source: ChannelScrollbackSource): string {
+	if (source === 'archiveIndexer') return 'Verified archive';
+	if (source === 'indexerWithShardFallback') return 'Verified archive (shard fallback)';
+	return 'Verified owner shards';
+}
+
+export function extractArchivedPlaintextText(plaintextJson: string): string {
+	const trimmed = plaintextJson.trim();
+	if (!trimmed) return '';
+	try {
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		if (typeof parsed.text === 'string') return parsed.text;
+		if (typeof parsed.content === 'string') return parsed.content;
+		if (parsed.message && typeof parsed.message === 'object') {
+			const inner = parsed.message as Record<string, unknown>;
+			if (typeof inner.text === 'string') return inner.text;
+		}
+	} catch {
+		// Fall back to raw plaintext string when not JSON-wrapped.
+	}
+	return trimmed;
+}
+
+export function verifiedArchiveMessageToMessage(
+	item: VerifiedChannelArchiveMessage,
+	viewerDid?: string | null
+): Message {
+	const bareSender = stripDidFragment(item.senderDid) || item.senderDid;
+	const bareViewer = viewerDid ? stripDidFragment(viewerDid) || viewerDid : null;
+	const isOwn = Boolean(bareViewer && bareSender === bareViewer);
+	return {
+		id: item.messageId,
+		conversationId: item.conversationId,
+		senderDid: bareSender,
+		senderHandle: isOwn ? 'You' : bareSender,
+		content: extractArchivedPlaintextText(item.plaintextJson),
+		timestamp: new Date(item.timestampMs > 0 ? item.timestampMs : Date.now()).toISOString(),
+		status: 'sent',
+		isOwn,
+		messageType: 'text',
+		sequenceNumber: item.seq
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4 OD-1C Delegation-Token Auth & Policy B Outage DTOs (`Spec §5.2–§5.5`)
+// ---------------------------------------------------------------------------
+
+export interface ChannelAuthOutageState {
+	active: boolean;
+	groupDid?: string | null;
+	channelSpaceUri?: string | null;
+	staleGraceExpiresAt?: number | null;
+	retryAfterSeconds?: number | null;
+	message?: string | null;
+}
+
+export interface ChannelDelegationLeaseRecord {
+	memberDid: string;
+	channelSpaceUri: string;
+	groupDid: string;
+	lastVerifiedAtMs: number;
+	leaseExpiresAtMs: number;
+	staleAllowActive: boolean;
+	staleGraceExpiresAtMs?: number | null;
+	retryAfterUntilMs?: number | null;
+	retryAfterSeconds?: number | null;
+	outageMessage?: string | null;
+	refreshHolderId?: string | null;
+	refreshSlotExpiresAtMs?: number | null;
+	updatedAtMs: number;
+}
+
+export interface JoinChannelOd1cInput {
+	groupDid: string;
+	hostOrigin: string;
+	hostDid: string;
+	channelSpaceUri: string;
+	channelRkey: string;
+	conversationId: string;
+	sequencerDid: string;
+	approvalRequired: boolean;
+}
+
+export interface SetWorkspaceBindingResult {
+	conversationId: string;
+	seq: number;
+	stateVersion: number;
+	binding: WorkspaceBinding;
+}
+
+export interface OutageBannerPresentation {
+	visible: boolean;
+	headline: string;
+	detail: string;
+	graceRemainingMinutes: number | null;
+}
+
+export const DEFAULT_OUTAGE_BANNER_DETAIL =
+	'Workspace host is temporarily unreachable. Messages continue sending during a 15-minute grace window; new channel joins are paused until the host recovers.';
+
+/**
+ * Format Policy B `ChannelAuthOutageState` into a non-blocking header banner.
+ * Never disables the message composer — returns `visible: false` when inactive or expired.
+ */
+export function formatChannelAuthOutageBanner(
+	state: ChannelAuthOutageState | null | undefined,
+	nowMs = Date.now()
+): OutageBannerPresentation {
+	if (!state || !state.active) {
+		return { visible: false, headline: '', detail: '', graceRemainingMinutes: null };
+	}
+	let graceRemainingMinutes: number | null = null;
+	if (typeof state.staleGraceExpiresAt === 'number' && Number.isFinite(state.staleGraceExpiresAt)) {
+		const remainingMs = state.staleGraceExpiresAt - nowMs;
+		if (remainingMs <= 0) {
+			return { visible: false, headline: '', detail: '', graceRemainingMinutes: null };
+		}
+		graceRemainingMinutes = Math.max(1, Math.ceil(remainingMs / 60_000));
+	}
+	const headline =
+		graceRemainingMinutes !== null
+			? `Workspace host temporarily unreachable (${graceRemainingMinutes} min grace remaining)`
+			: 'Workspace host temporarily unreachable';
+	return {
+		visible: true,
+		headline,
+		detail: state.message?.trim() || DEFAULT_OUTAGE_BANNER_DETAIL,
+		graceRemainingMinutes
+	};
+}
+
+/** True when a channel record still carries a legacy static `inviteSecret` eligible for OD-1C stripping. */
+export function hasLegacyStaticInviteSecret(
+	channel: Pick<ChannelRecordDto, 'inviteSecret'> | null | undefined
+): boolean {
+	return Boolean(channel?.inviteSecret && channel.inviteSecret.trim().length > 0);
+}
+
+/** True when joining `channel` should use Wave 4 OD-1C linkless delegation admission. */
+export function shouldJoinChannelViaOd1c(
+	channel: Pick<ChannelRecordDto, 'inviteLinkId' | 'inviteSecret' | 'inviteMode'> | null | undefined
+): boolean {
+	if (!channel) return false;
+	return (
+		channel.inviteMode === 'delegationAccess' ||
+		channel.inviteMode === 'approvalRequired' ||
+		(!channel.inviteSecret?.trim() && Boolean(channel.inviteMode?.trim()))
+	);
 }

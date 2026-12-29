@@ -6,6 +6,7 @@
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { workspaceConversationIds } from '#lib/stores/workspaces.ts';
+	import { channelScrollbackSourceLabel } from '#lib/workspaces.ts';
 	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -56,6 +57,12 @@
 	);
 	let hasMore = $derived($messages.hasMoreByConversation.get(conversation.id) ?? false);
 	let loadingOlder = $derived($messages.loadingOlderByConversation.get(conversation.id) ?? false);
+	let scrollbackSource = $derived(
+		$messages.scrollbackSourceByConversation.get(conversation.id) ?? null
+	);
+	let scrollbackFallback = $derived(
+		$messages.scrollbackFallbackByConversation.get(conversation.id) ?? null
+	);
 	let errorMsg = $derived($messages.errorByConversation.get(conversation.id) ?? null);
 	let isInitialLoading = $derived($messages.loading && list.length === 0);
 
@@ -419,6 +426,17 @@
 					</div>
 				{/if}
 
+				{#if isChannelConversation && scrollbackSource}
+					<div
+						class="scrollback-source-row"
+						title={scrollbackFallback ?? undefined}
+						data-testid="channel-scrollback-source-pill"
+					>
+						<Icon name="shield-filled" size={11} />
+						<span>{channelScrollbackSourceLabel(scrollbackSource)}</span>
+					</div>
+				{/if}
+
 				{#each renderedRows as row (row.message.id)}
 					{#if row.showDayDivider && row.dayLabel}
 						<div class="day-divider" role="separator" aria-label={row.dayLabel}>
@@ -494,6 +512,20 @@
 		min-inline-size: 0;
 		display: flex;
 		flex-direction: column;
+	}
+
+	.scrollback-source-row {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		align-self: center;
+		margin-block: var(--space-1);
+		padding: 2px 8px;
+		border-radius: var(--radius-full);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+		font-size: 0.6875rem;
 	}
 
 	.message-list {

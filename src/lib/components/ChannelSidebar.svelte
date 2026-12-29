@@ -11,6 +11,8 @@
 	import type { SettingsTab } from '#lib/stores/ui.ts';
 	import { workspaces } from '#lib/stores/workspaces.ts';
 	import {
+		DEFAULT_CHANNEL_ROLLING_DAYS,
+		clampChannelRollingDays,
 		defaultChannelNotificationMode,
 		groupChannelsByCategory,
 		hostBadgeLabel,
@@ -18,7 +20,7 @@
 		isChannelAnnouncement,
 		isChannelRoleGated,
 		normalizeWorkspaceBindingStatus,
-		type ChannelHistoryPolicy,
+		type ChannelHistoryVisibilityMode,
 		type ChannelPostPolicy,
 		type ChannelRecordDto,
 		type WorkspaceSummary
@@ -56,7 +58,8 @@
 	let newChannelTopic = $state('');
 	let newChannelCategoryRkey = $state<string>('');
 	let newChannelPostPolicy = $state<ChannelPostPolicy>('allMembers');
-	let newChannelHistoryPolicy = $state<ChannelHistoryPolicy>('shared');
+	let newChannelHistoryMode = $state<ChannelHistoryVisibilityMode>('shared');
+	let newChannelRollingDays = $state<number>(DEFAULT_CHANNEL_ROLLING_DAYS);
 	let newChannelUnlisted = $state(false);
 	let newChannelAllowedRoles = $state('moderator');
 	let creatingChannel = $state(false);
@@ -98,7 +101,8 @@
 		newChannelTopic = '';
 		newChannelCategoryRkey = defaultCategoryRkey ?? workspace.categories[0]?.rkey ?? '';
 		newChannelPostPolicy = 'allMembers';
-		newChannelHistoryPolicy = 'shared';
+		newChannelHistoryMode = 'shared';
+		newChannelRollingDays = DEFAULT_CHANNEL_ROLLING_DAYS;
 		newChannelUnlisted = false;
 		newChannelAllowedRoles = 'moderator';
 		createChannelError = null;
@@ -130,7 +134,12 @@
 				topic: newChannelTopic,
 				categoryRkey: newChannelCategoryRkey || null,
 				postPolicy: newChannelPostPolicy,
-				historyPolicy: newChannelHistoryPolicy,
+				historyPolicy: newChannelHistoryMode === 'fromJoin' ? 'fromJoin' : 'shared',
+				historyVisibilityMode: newChannelHistoryMode,
+				rollingDays:
+					newChannelHistoryMode === 'rollingDays'
+						? clampChannelRollingDays(newChannelRollingDays)
+						: null,
 				unlisted: newChannelUnlisted,
 				allowedRoles: roles
 			});
@@ -571,12 +580,33 @@
 			</div>
 			<div class="field-group">
 				<label for="ws-ch-history" class="field-label">History for joiners</label>
-				<select id="ws-ch-history" class="catmos-input" bind:value={newChannelHistoryPolicy}>
+				<select
+					id="ws-ch-history"
+					class="catmos-input"
+					bind:value={newChannelHistoryMode}
+					data-testid="ws-ch-history-select"
+				>
 					<option value="shared">Shared history</option>
+					<option value="rollingDays">Rolling window (days)</option>
 					<option value="fromJoin">From join only</option>
 				</select>
 			</div>
 		</div>
+		{#if newChannelHistoryMode === 'rollingDays'}
+			<div class="field-group">
+				<label for="ws-ch-rolling-days" class="field-label">Rolling history window (days)</label>
+				<input
+					id="ws-ch-rolling-days"
+					type="number"
+					min="1"
+					max="3650"
+					step="1"
+					class="catmos-input"
+					bind:value={newChannelRollingDays}
+					data-testid="ws-ch-rolling-days-input"
+				/>
+			</div>
+		{/if}
 		<label class="checkbox-row">
 			<input type="checkbox" bind:checked={newChannelUnlisted} />
 			<span>Private / role-gated channel Space (unlisted)</span>

@@ -54,17 +54,23 @@
 	import {
 		CHANNEL_MENTIONS_DEFAULT_THRESHOLD,
 		CHANNEL_ROSTER_PAGE_SIZE,
+		DEFAULT_CHANNEL_ROLLING_DAYS,
 		MAX_ROSTER_SNAPSHOT_RETRIES,
+		channelHistoryVisibilityLabel,
 		channelNotificationModeLabel,
+		clampChannelRollingDays,
 		collectDormantAccountDids,
 		defaultChannelNotificationMode,
 		formatVerificationProgressLabel,
 		hasActionableDrift,
+		hasLegacyStaticInviteSecret,
 		hostBadgeLabel,
 		isByoHost,
 		isChannelRoleGated,
 		isSnapshotChangedError,
 		mergePaginatedRosterPage,
+		normalizeChannelHistoryVisibility,
+		type ChannelHistoryVisibilityMode,
 		type ChannelRosterParticipant
 	} from '#lib/workspaces.ts';
 	import {
@@ -277,6 +283,33 @@
 	const channelVerificationAdvancing = $derived(
 		Boolean($workspaces.verificationAdvancingByConvo[conversation.id])
 	);
+	const channelEraState = $derived(
+		$workspaces.eraStateByConvo[conversation.id] ?? channelCtx?.eraState ?? null
+	);
+	const channelHistoryVisibility = $derived(
+		$workspaces.historyVisibilityByConvo[conversation.id] ??
+			channelCtx?.historyVisibility ??
+			normalizeChannelHistoryVisibility(
+				channelEraState?.historyVisibility,
+				channelCtx?.channel.historyPolicy,
+				channelCtx?.channel.rollingDays
+			)
+	);
+	const channelHistorySaving = $derived(
+		Boolean($workspaces.historyVisibilitySavingByConvo[conversation.id])
+	);
+	const isWorkspaceChannelAdmin = $derived(channelCtx?.workspace.viewerMlsRole === 'admin');
+	const channelHasLegacyInviteSecret = $derived(hasLegacyStaticInviteSecret(channelCtx?.channel));
+	let rollingDaysDraft = $state<number>(DEFAULT_CHANNEL_ROLLING_DAYS);
+	let rollingEraBusy = $state(false);
+	let bindingWorkspaceBusy = $state(false);
+	let strippingInviteBusy = $state(false);
+
+	$effect(() => {
+		if (channelHistoryVisibility.mode === 'rollingDays' && channelHistoryVisibility.rollingDays) {
+			rollingDaysDraft = channelHistoryVisibility.rollingDays;
+		}
+	});
 	const verificationPresentation = $derived(
 		formatVerificationProgressLabel(channelVerificationProgress)
 	);
@@ -314,6 +347,89 @@
 			});
 		} catch (err) {
 			actionError = describeChatError(err, 'Could not reconcile channel roster.').message;
+		}
+	}
+
+	async function handleSelectChannelHistoryVisibility(
+		mode: ChannelHistoryVisibilityMode,
+		rollingDays?: number | null
+	) {
+		if (channelHistorySaving) return;
+		actionError = null;
+		try {
+			const days =
+				mode === 'rollingDays'
+					? clampChannelRollingDays(rollingDays ?? rollingDaysDraft)
+					: null;
+			const saved = await workspaces.setChannelHistoryVisibility(conversation.id, mode, days);
+			showToast({
+				message: `History visibility: ${channelHistoryVisibilityLabel(saved)}.`,
+				tone: 'success'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not update channel history visibility.').message;
+		}
+	}
+
+	async function handleRollChannelEra() {
+		if (rollingEraBusy) return;
+		rollingEraBusy = true;
+		actionError = null;
+		try {
+			const era = await workspaces.requestChannelEraRoll(conversation.id);
+			showToast({
+				message: `Rolled archive to era ${era.eraId}.`,
+				tone: 'success'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not roll channel archive era.').message;
+		} finally {
+			rollingEraBusy = false;
+		}
+	}
+
+	async function handleSetWorkspaceBinding() {
+		if (!channelCtx || bindingWorkspaceBusy) return;
+		bindingWorkspaceBusy = true;
+		actionError = null;
+		try {
+			await workspaces.setWorkspaceBinding(channelCtx.channel.conversationId, {
+				groupDid: channelCtx.workspace.groupDid,
+				channelSpaceUri: channelCtx.channel.spaceUri,
+				channelRkey: channelCtx.channel.rkey,
+				channelMode: channelCtx.channel.channelMode || 'mls',
+				historyPolicy:
+					channelHistoryVisibility.mode === 'fromJoin' ? 'fromJoin' : 'shared',
+				postPolicy: channelCtx.channel.postPolicy
+			});
+			showToast({
+				message: `Registered verified workspace binding for #${channelCtx.channel.name}.`,
+				tone: 'success'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not register workspace binding.').message;
+		} finally {
+			bindingWorkspaceBusy = false;
+		}
+	}
+
+	async function handleStripChannelInviteSecret() {
+		if (!channelCtx || strippingInviteBusy) return;
+		strippingInviteBusy = true;
+		actionError = null;
+		try {
+			await workspaces.stripChannelInviteSecret(
+				channelCtx.workspace.groupDid,
+				channelCtx.channel
+			);
+			showToast({
+				message: `Migrated #${channelCtx.channel.name} to delegation-token access.`,
+				tone: 'success'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not strip legacy invite secret.').message;
+		} finally {
+			strippingInviteBusy = false;
 		}
 	}
 
@@ -633,6 +749,8 @@
 					channelCtx?.workspace.memberCount ?? conversation.members.length
 				);
 				void workspaces.refreshChannelVerificationProgress(convoId);
+				void workspaces.refreshChannelEraState(convoId);
+				void workspaces.refreshChannelAuthOutageState(convoId);
 			}
 		} else {
 			loadMembersSeq += 1;
@@ -1267,11 +1385,16 @@
 					</dd>
 
 					<dt>History</dt>
-					<dd>
-						{channelCtx.channel.historyPolicy === 'shared'
-							? 'Shared history'
-							: 'From join only'}
+					<dd data-testid="inspector-channel-history-label">
+						{channelHistoryVisibilityLabel(channelHistoryVisibility)}
 					</dd>
+
+					{#if channelEraState}
+						<dt>Archive era</dt>
+						<dd class="tabular-nums" data-testid="inspector-channel-era-state">
+							Era {channelEraState.eraId} (epoch {channelEraState.openingEpoch})
+						</dd>
+					{/if}
 
 					<dt>Binding</dt>
 					<dd
@@ -1281,6 +1404,114 @@
 						{bindingStatusLabel(channelCtx.bindingStatus.kind)}
 					</dd>
 				</dl>
+
+				{#if isWorkspaceChannelAdmin}
+					<div
+						class="channel-notif-block ws-history-block"
+						role="radiogroup"
+						aria-label="Channel history visibility"
+						data-testid="inspector-channel-history-picker"
+					>
+						<div class="channel-notif-header">
+							<span class="pref-label">
+								<Icon name="clock" size={15} />
+								<span>History visibility</span>
+							</span>
+						</div>
+						<div class="channel-notif-segmented">
+							{#each [
+								{ value: 'shared', label: 'Shared' },
+								{ value: 'rollingDays', label: 'Rolling' },
+								{ value: 'fromJoin', label: 'From join' }
+							] as opt (opt.value)}
+								<button
+									type="button"
+									role="radio"
+									aria-checked={channelHistoryVisibility.mode === opt.value}
+									class="channel-notif-option"
+									class:is-active={channelHistoryVisibility.mode === opt.value}
+									disabled={channelHistorySaving}
+									data-testid={`channel-history-opt-${opt.value}`}
+									onclick={() =>
+										handleSelectChannelHistoryVisibility(
+											opt.value as ChannelHistoryVisibilityMode
+										)}
+								>
+									{opt.label}
+								</button>
+							{/each}
+						</div>
+						{#if channelHistoryVisibility.mode === 'rollingDays'}
+							<div class="ws-rolling-days-row">
+								<label for="inspector-rolling-days" class="ws-inspector-sub">Window (days)</label>
+								<input
+									id="inspector-rolling-days"
+									type="number"
+									min="1"
+									max="3650"
+									step="1"
+									class="catmos-input ws-rolling-days-input"
+									bind:value={rollingDaysDraft}
+									disabled={channelHistorySaving}
+									data-testid="inspector-channel-rolling-days-input"
+								/>
+								<button
+									type="button"
+									class="catmos-btn-secondary btn-compact"
+									disabled={channelHistorySaving}
+									data-testid="inspector-channel-rolling-days-apply"
+									onclick={() =>
+										handleSelectChannelHistoryVisibility('rollingDays', rollingDaysDraft)}
+								>
+									Apply
+								</button>
+							</div>
+						{/if}
+					</div>
+
+					<div class="ws-admin-actions">
+						<button
+							type="button"
+							class="catmos-btn-secondary ws-reconcile-inspector-btn"
+							disabled={rollingEraBusy}
+							data-testid="inspector-era-roll-btn"
+							onclick={handleRollChannelEra}
+						>
+							<Icon name="refresh" size={14} />
+							<span>{rollingEraBusy ? 'Rolling era…' : 'Roll archive era'}</span>
+						</button>
+
+						<button
+							type="button"
+							class="catmos-btn-secondary ws-reconcile-inspector-btn"
+							disabled={bindingWorkspaceBusy}
+							data-testid="inspector-set-workspace-binding-btn"
+							onclick={handleSetWorkspaceBinding}
+						>
+							<Icon name="shield" size={14} />
+							<span>
+								{bindingWorkspaceBusy ? 'Registering binding…' : 'Verify workspace binding'}
+							</span>
+						</button>
+
+						{#if channelHasLegacyInviteSecret}
+							<button
+								type="button"
+								class="catmos-btn-secondary ws-reconcile-inspector-btn"
+								disabled={strippingInviteBusy}
+								data-testid="inspector-strip-invite-secret-btn"
+								onclick={handleStripChannelInviteSecret}
+							>
+								<Icon name="lock" size={14} />
+								<span>
+									{strippingInviteBusy
+										? 'Migrating…'
+										: 'Migrate to delegation-token access'}
+								</span>
+							</button>
+						{/if}
+					</div>
+				{/if}
 
 				{#if channelHasDrift}
 					<button
@@ -2912,6 +3143,34 @@
 		justify-content: center;
 		gap: var(--space-2);
 		font-size: var(--text-xs);
+	}
+
+	.ws-history-block {
+		margin-block-start: var(--space-3);
+	}
+
+	.ws-rolling-days-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.ws-rolling-days-input {
+		inline-size: 5rem;
+		padding-block: 4px;
+		padding-inline: var(--space-2);
+		font-size: var(--text-xs);
+	}
+
+	.ws-admin-actions {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		margin-block-start: var(--space-2);
+	}
+
+	.ws-admin-actions .ws-reconcile-inspector-btn {
+		margin-block-start: var(--space-1);
 	}
 
 	/* Wave 2: Per-channel notification mode picker */
