@@ -116,6 +116,11 @@ describe('Structured WASM error contract across Comlink', () => {
 			async throwStructuredError() {
 				throw new WasmStructuredError(protocolPayload);
 			},
+			async throwNestedStructuredError() {
+				const inner = new WasmStructuredError(protocolPayload);
+				const middle = new Error('worker wrapper', { cause: inner });
+				throw new Error('outer wrapper', { cause: middle });
+			},
 			async throwWasmTrap() {
 				throw new WebAssembly.RuntimeError('unreachable');
 			}
@@ -156,6 +161,18 @@ describe('Structured WASM error contract across Comlink', () => {
 				}
 			);
 
+			await assert.rejects(
+				() => remote.throwNestedStructuredError(),
+				(err: unknown) => {
+					assert.ok(err instanceof WasmStructuredError);
+					const extracted = extractWasmErrorPayload(err);
+					assert.deepEqual(extracted, protocolPayload);
+					assert.equal(err.code, 'RelationshipPolicyUnavailable');
+					assert.equal(err.httpStatus, 503);
+					return true;
+				}
+			);
+
 			// WebAssembly.RuntimeError must remain recognizable by isWasmTrap.
 			await assert.rejects(
 				() => remote.throwWasmTrap(),
@@ -169,6 +186,70 @@ describe('Structured WASM error contract across Comlink', () => {
 			channel.port1.close();
 			channel.port2.close();
 		}
+	});
+
+	it('handles circular cause chains safely and extracts legitimately nested typed payloads', () => {
+		const errA = new Error('SQLite error (5): wrapper A') as Error & { cause?: unknown };
+		const errB = new Error('SQLite error (5): wrapper B', { cause: errA }) as Error & {
+			cause?: unknown;
+		};
+		errA.cause = errB;
+
+		const selfRef = new Error('self-referential wrapper') as Error & { cause?: unknown };
+		selfRef.cause = selfRef;
+
+		assert.equal(extractWasmErrorPayload(errA), null);
+		assert.equal(extractWasmErrorPayload(selfRef), null);
+
+		const origErr = console.error;
+		const origWarn = console.warn;
+		console.error = () => {};
+		console.warn = () => {};
+		try {
+			const presentedCycle = presentError(errA, { context: 'general' });
+			assertNoTechnicalLeak(presentedCycle.message);
+			assert.doesNotMatch(presentedCycle.message, /wrapper A|wrapper B/i);
+
+			const presentedOpaqueCycle = presentError(
+				(() => {
+					const a = new Error('unrecognized opaque cycle A') as Error & { cause?: unknown };
+					const b = new Error('unrecognized opaque cycle B', { cause: a }) as Error & {
+						cause?: unknown;
+					};
+					a.cause = b;
+					return a;
+				})(),
+				{ context: 'general' }
+			);
+			assert.equal(presentedOpaqueCycle.code, null);
+			assert.equal(presentedOpaqueCycle.message, 'Something went wrong. Try again.');
+			assertNoTechnicalLeak(presentedOpaqueCycle.message);
+		} finally {
+			console.error = origErr;
+			console.warn = origWarn;
+		}
+
+		const nestedPayload: WasmErrorPayload = {
+			code: 'OpfsLockContention',
+			category: 'storage',
+			recoveryAction: 'close-duplicate-tabs',
+			retryable: true,
+			httpStatus: null,
+			diagnostic: 'SQLite error (5): multipleciphers-opfs-sahpool-mc busy'
+		};
+		const wrappedTyped = new Error('outer wrapper', {
+			cause: new Error('inner wrapper', { cause: nestedPayload })
+		});
+
+		assert.deepEqual(extractWasmErrorPayload(wrappedTyped), nestedPayload);
+		const presentedNested = presentError(wrappedTyped, {
+			context: 'onboarding',
+			logDiagnostics: false
+		});
+		assert.equal(presentedNested.code, 'OpfsLockContention');
+		assert.equal(presentedNested.recoveryAction, 'close-duplicate-tabs');
+		assert.match(presentedNested.message, /other.*tabs/i);
+		assertNoTechnicalLeak(presentedNested.message);
 	});
 
 	it('rejects malformed objects in isWasmErrorPayload', () => {

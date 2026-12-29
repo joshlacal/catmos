@@ -127,21 +127,30 @@ export function isWasmStructuredError(value: unknown): value is WasmStructuredEr
 	);
 }
 
+const MAX_CAUSE_DEPTH = 32;
+
 /** Extract a typed `WasmErrorPayload` from a `WasmStructuredError`, plain payload, or nested `cause`. */
 export function extractWasmErrorPayload(err: unknown): WasmErrorPayload | null {
-	if (!err || typeof err !== 'object') return null;
-	if (isWasmStructuredError(err)) {
-		return normalizePayload(err.wasmError);
-	}
-	if (isWasmErrorPayload(err)) {
-		return normalizePayload(err);
-	}
-	if ('cause' in err) {
-		const nested = (err as { cause?: unknown }).cause;
-		if (nested && nested !== err) {
-			return extractWasmErrorPayload(nested);
+	const visited = new Set<object>();
+	let current: unknown = err;
+
+	for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+		if (!current || typeof current !== 'object') return null;
+		if (visited.has(current)) return null;
+		visited.add(current);
+
+		if (isWasmStructuredError(current)) {
+			return normalizePayload(current.wasmError);
 		}
+		if (isWasmErrorPayload(current)) {
+			return normalizePayload(current);
+		}
+		if (!('cause' in current)) {
+			return null;
+		}
+		current = (current as { cause?: unknown }).cause;
 	}
+
 	return null;
 }
 
