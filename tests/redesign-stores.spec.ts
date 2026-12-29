@@ -8,7 +8,12 @@ import { get } from 'svelte/store';
 import { validateLoginIdentifier } from '../src/lib/stores/auth.ts';
 import { conversations, extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import { drafts } from '../src/lib/stores/drafts.ts';
-import { messages, resolveTypingTtlMs, TYPING_TTL_MS } from '../src/lib/stores/messages.ts';
+import {
+	messages,
+	resolveTypingTtlMs,
+	TYPING_TTL_MS,
+	typingByConversation
+} from '../src/lib/stores/messages.ts';
 import { resolveProfileName, shortDid } from '../src/lib/stores/profiles.ts';
 import { quarantineReasonCopy } from '../src/lib/stores/quarantine.ts';
 import {
@@ -271,7 +276,7 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			isTyping: true,
 			expiresAt: '2026-12-28T12:00:03.000Z'
 		});
-		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:alice']);
+		assert.deepEqual(get(typingByConversation).get('room-1'), ['did:plc:alice']);
 
 		// Refresh at t+2s extends expiry to t+7s (5s from t+2s).
 		t.mock.timers.tick(2_000);
@@ -282,10 +287,10 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			expiresAt: '2026-12-28T12:00:07.000Z'
 		});
 		t.mock.timers.tick(2_000); // t+4s: would have expired at t+3s without refresh
-		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:alice']);
+		assert.deepEqual(get(typingByConversation).get('room-1'), ['did:plc:alice']);
 
 		t.mock.timers.tick(3_000); // t+7s: refreshed timer fires
-		assert.equal(get(messages).typingByConversation.get('room-1'), undefined);
+		assert.equal(get(typingByConversation).get('room-1'), undefined);
 
 		// Missing expiresAt defaults to 8s; message arrival clears sender immediately.
 		messages.applyTyping({
@@ -293,9 +298,9 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			senderDid: 'did:plc:bob#dev-2',
 			isTyping: true
 		});
-		assert.deepEqual(get(messages).typingByConversation.get('room-1'), ['did:plc:bob']);
+		assert.deepEqual(get(typingByConversation).get('room-1'), ['did:plc:bob']);
 		messages.clearTyping('room-1', 'did:plc:bob#dev-9');
-		assert.equal(get(messages).typingByConversation.get('room-1'), undefined);
+		assert.equal(get(typingByConversation).get('room-1'), undefined);
 
 		// reset() clears typing state and cancels pending timers.
 		messages.applyTyping({
@@ -303,11 +308,11 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			senderDid: 'did:plc:carol',
 			isTyping: true
 		});
-		assert.deepEqual(get(messages).typingByConversation.get('room-2'), ['did:plc:carol']);
+		assert.deepEqual(get(typingByConversation).get('room-2'), ['did:plc:carol']);
 		messages.reset();
-		assert.equal(get(messages).typingByConversation.size, 0);
+		assert.equal(get(typingByConversation).size, 0);
 		t.mock.timers.tick(TYPING_TTL_MS + 1_000);
-		assert.equal(get(messages).typingByConversation.size, 0);
+		assert.equal(get(typingByConversation).size, 0);
 
 		// setAccount() switches account, clears typing state, and cancels pending timers.
 		messages.setAccount('did:plc:acct1');
@@ -316,10 +321,10 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 			senderDid: 'did:plc:dave',
 			isTyping: true
 		});
-		assert.deepEqual(get(messages).typingByConversation.get('room-3'), ['did:plc:dave']);
+		assert.deepEqual(get(typingByConversation).get('room-3'), ['did:plc:dave']);
 		messages.setAccount('did:plc:acct2');
-		assert.equal(get(messages).typingByConversation.size, 0);
+		assert.equal(get(typingByConversation).size, 0);
 		t.mock.timers.tick(TYPING_TTL_MS + 1_000);
-		assert.equal(get(messages).typingByConversation.size, 0);
+		assert.equal(get(typingByConversation).size, 0);
 	});
 });

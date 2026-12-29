@@ -96,6 +96,89 @@ let latestAuthToken: string | null = null;
 let backgroundSyncTimer: ReturnType<typeof setInterval> | null = null;
 let activeQrInitiator: wasm.WasmQrRendezvousInitiator | null = null;
 let activeQrResponder: wasm.WasmQrRendezvousResponder | null = null;
+let platformChangeHandler: ((event: unknown) => void) | null = null;
+
+export interface PlatformChangeObserverResult {
+	supported: boolean;
+	attached: boolean;
+}
+
+interface WasmMlsClientSecurityExtensions {
+	setPlatformChangeObserver?: (callback: ((event: unknown) => void) | null) => void;
+	setWitnessEndpoint?: (endpoint: string | null) => void;
+	crossCheckWitness?: (
+		targetDid?: string | null,
+		endpointOverride?: string | null
+	) => Promise<unknown>;
+}
+
+function hasWasmClientSecurityExport(
+	client: wasm.WasmMlsClient | null,
+	method: keyof WasmMlsClientSecurityExtensions
+): boolean {
+	if (client) {
+		return typeof (client as unknown as WasmMlsClientSecurityExtensions)[method] === 'function';
+	}
+	const proto = (wasm.WasmMlsClient as { prototype?: WasmMlsClientSecurityExtensions } | undefined)
+		?.prototype;
+	return typeof proto?.[method] === 'function';
+}
+
+function attachPlatformChangeObserver(
+	client: wasm.WasmMlsClient | null
+): PlatformChangeObserverResult {
+	if (!hasWasmClientSecurityExport(client, 'setPlatformChangeObserver')) {
+		return { supported: false, attached: false };
+	}
+	if (!client) {
+		return { supported: true, attached: false };
+	}
+	const ext = client as unknown as WasmMlsClientSecurityExtensions;
+	const handler = platformChangeHandler;
+	if (!handler) {
+		try {
+			ext.setPlatformChangeObserver?.(null);
+		} catch {
+			// Ignore observer detach errors on closed handles
+		}
+		return { supported: true, attached: false };
+	}
+	ext.setPlatformChangeObserver?.((rawEvent: unknown) => {
+		let parsed: unknown = rawEvent;
+		if (typeof rawEvent === 'string') {
+			const trimmed = rawEvent.trim();
+			if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					parsed = rawEvent;
+				}
+			}
+		}
+		const payload = plain(parsed);
+		// Dispatch asynchronously so a slow or throwing UI listener never stalls OPFS SQLite
+		// transactions or MLS commit processing inside the worker.
+		queueMicrotask(() => {
+			try {
+				void Promise.resolve(handler(payload)).catch(() => {});
+			} catch {
+				// Swallow listener exceptions
+			}
+		});
+	});
+	return { supported: true, attached: true };
+}
+
+function detachPlatformChangeObserver(client: wasm.WasmMlsClient | null): void {
+	if (!client) return;
+	const ext = client as unknown as WasmMlsClientSecurityExtensions;
+	if (typeof ext.setPlatformChangeObserver !== 'function') return;
+	try {
+		ext.setPlatformChangeObserver(null);
+	} catch {
+		// Ignore observer detach errors on closed handles
+	}
+}
 
 export interface BrowserOAuthConfig {
 	clientId?: string;
@@ -501,6 +584,21 @@ function mapConversationRowToUi(
 		unreadCount: Math.max(0, Number(row.unread_count ?? 0)),
 		isGroup: members.length > 2 || members.length <= 1 || meta !== null
 	};
+}
+
+type RoleTransitionClient = wasm.WasmMlsClient & {
+	promoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+};
+
+type TypingClient = wasm.WasmMlsClient & {
+	sendTyping?: (conversationId: string, isTyping: boolean) => Promise<void>;
+};
+
+function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
+	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
 }
 
 function requireUnified(): wasm.WasmMlsClient {
@@ -1442,14 +1540,19 @@ const api = {
 						did: m,
 						handle: '',
 						displayName: undefined,
-						role: 'Member'
+						role: 'Member',
+						status: 'active' as const
 					}
 				: {
 						did: String(m?.did ?? ''),
 						handle: typeof m?.handle === 'string' ? m.handle : '',
 						displayName:
 							typeof m?.displayName === 'string' && m.displayName ? m.displayName : undefined,
-						role: typeof m?.role === 'string' && m.role ? m.role : 'Member'
+						role: typeof m?.role === 'string' && m.role ? m.role : 'Member',
+						status:
+							typeof m?.status === 'string' && m.status.toLowerCase() === 'pending'
+								? ('pending' as const)
+								: ('active' as const)
 					}
 		);
 	},
@@ -1463,12 +1566,17 @@ const api = {
 		const client = requireUnified();
 		await client.addGroupMembers(convoId, memberDids);
 	},
-	demoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role demotion is not supported in Clean-Slate v1');
+	demoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.demoteMember !== 'function') {
+			throw new Error('Member role demotion is not supported by this browser WASM build.');
+		}
+		await client.demoteMember(convoId, did);
 	},
 	sendTyping: async (convoId: string, isTyping: boolean) => {
 		await wasmReady;
-		const client = unifiedClient;
+		const client = unifiedClient as TypingClient | null;
 		if (!client || typeof client.sendTyping !== 'function') return;
 		try {
 			await client.sendTyping(convoId, isTyping);
@@ -1476,8 +1584,13 @@ const api = {
 			console.debug('[mls-worker] Best-effort sendTyping failed:', err);
 		}
 	},
-	promoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role promotion is not supported in Clean-Slate v1');
+	promoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.promoteMember !== 'function') {
+			throw new Error('Member role promotion is not supported by this browser WASM build.');
+		}
+		await client.promoteMember(convoId, did);
 	},
 	removeParticipants: async (convoId: string, did: string) => {
 		await wasmReady;
@@ -1640,23 +1753,6 @@ const api = {
 		const result = await client.updateGroupMetadata(convoId, nextTitle, nextDesc);
 		return result ? plain(result) : null;
 	},
-	bootstrapGroupMetadata: async (groupIdHex: string) => {
-		await wasmReady;
-		const bootstrapFn = (wasm as Record<string, unknown>).wasm_bootstrap_group_metadata;
-		if (typeof bootstrapFn !== 'function') {
-			return null;
-		}
-		const result = await (bootstrapFn as (groupId: string) => Promise<unknown>)(groupIdHex);
-		return result ? plain(result) : null;
-	},
-	republishMetadataAfterReset: async (newGroupIdHex: string, resetGeneration?: number) => {
-		const republishFn = (wasm as Record<string, unknown>).wasm_republish_metadata_after_reset as (
-			groupId: string,
-			gen?: number
-		) => Promise<unknown>;
-		const result = await republishFn(newGroupIdHex, resetGeneration);
-		return result ? plain(result) : null;
-	},
 
 	// Voice messages
 	sendVoice: async (
@@ -1738,6 +1834,7 @@ const api = {
 		accountDid: string;
 		accountDidHash: string;
 		localStateWasReset?: boolean;
+		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
 	}> =>
 		clientLifecycle(async () => {
@@ -1758,14 +1855,17 @@ const api = {
 				if (latestAuthToken !== null) {
 					unifiedClient.setAuthToken(latestAuthToken);
 				}
+				attachPlatformChangeObserver(unifiedClient);
 				return {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
 					localStateWasReset: false,
+					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
+				detachPlatformChangeObserver(unifiedClient);
 				try {
 					unifiedClient.close();
 				} catch {
@@ -1797,10 +1897,12 @@ const api = {
 			if (latestAuthToken !== null) {
 				unifiedClient.setAuthToken(latestAuthToken);
 			}
+			attachPlatformChangeObserver(unifiedClient);
 			return {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
 				localStateWasReset,
+				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 			};
 		}),
@@ -1809,6 +1911,7 @@ const api = {
 			await wasmReady;
 			const normalizedTarget = accountDid.trim().toLowerCase();
 			if (unifiedClient && unifiedClient.accountDid() === normalizedTarget) {
+				detachPlatformChangeObserver(unifiedClient);
 				try {
 					unifiedClient.close();
 				} catch {
@@ -1984,6 +2087,38 @@ const api = {
 		await wasmReady;
 		await requireUnified().repinPeer(peerDid, confirmedHead);
 	},
+	setPlatformChangeObserver: async (
+		handler: ((event: unknown) => void) | null
+	): Promise<PlatformChangeObserverResult> => {
+		await wasmReady;
+		if (!hasWasmClientSecurityExport(unifiedClient, 'setPlatformChangeObserver')) {
+			platformChangeHandler = null;
+			return { supported: false, attached: false };
+		}
+		platformChangeHandler = handler;
+		return attachPlatformChangeObserver(unifiedClient);
+	},
+	setWitnessEndpoint: async (endpoint: string | null): Promise<boolean> => {
+		await wasmReady;
+		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
+		if (typeof ext.setWitnessEndpoint !== 'function') {
+			return false;
+		}
+		ext.setWitnessEndpoint(endpoint);
+		return true;
+	},
+	crossCheckWitness: async (
+		targetDid?: string | null,
+		endpointOverride?: string | null
+	): Promise<object | null> => {
+		await wasmReady;
+		const ext = requireUnified() as unknown as WasmMlsClientSecurityExtensions;
+		if (typeof ext.crossCheckWitness !== 'function') {
+			return null;
+		}
+		return plain(await ext.crossCheckWitness(targetDid ?? null, endpointOverride ?? null)) as
+			object | null;
+	},
 	signSiblingLeafApproval: async (
 		targetDeviceId: string,
 		targetSignaturePublicKey: Uint8Array,
@@ -2112,6 +2247,10 @@ const api = {
 		const client = requireUnified();
 		return plain(await client.revokeLabyrinthDevice(targetDeviceId));
 	},
+	flushLabyrinthQueue: async () => {
+		await wasmReady;
+		return Number(await requireUnified().flushLabyrinthQueue());
+	},
 	verifyAndReindexHistory: async (conversationId: string) => {
 		await wasmReady;
 		return Number(await requireUnified().verifyAndReindexHistory(conversationId));
@@ -2214,6 +2353,7 @@ const api = {
 			subscriptions.clear();
 			resetReadStateWatermarks();
 			if (unifiedClient) {
+				detachPlatformChangeObserver(unifiedClient);
 				unifiedClient.close();
 				unifiedClient = null;
 			}

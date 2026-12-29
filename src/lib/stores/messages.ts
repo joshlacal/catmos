@@ -1,4 +1,4 @@
-import { get, writable } from 'svelte/store';
+import { get, writable, type Readable } from 'svelte/store';
 import type {
 	Message,
 	AudioAttachment,
@@ -32,6 +32,174 @@ export function resolveTypingTtlMs(expiresAt?: string, nowMs = Date.now()): numb
 	const remaining = parsed - nowMs;
 	if (remaining <= 0) return TYPING_TTL_MS;
 	return Math.min(remaining, TYPING_TTL_MS);
+}
+
+const EMPTY_TYPING_DIDS: string[] = [];
+
+type TypingSubscriber = (dids: string[]) => void;
+
+function createTypingStore() {
+	const map = new Map<string, string[]>();
+	const mapStore = writable<Map<string, string[]>>(new Map());
+	const roomSubscribers = new Map<string, Set<TypingSubscriber>>();
+	const timers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+	let epoch = Symbol();
+
+	function notifyRoom(cid: string) {
+		const subs = roomSubscribers.get(cid);
+		if (!subs || subs.size === 0) return;
+		const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+		for (const run of subs) {
+			run(dids);
+		}
+	}
+
+	function notifyAllRooms() {
+		for (const [cid, subs] of roomSubscribers) {
+			const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+			for (const run of subs) {
+				run(dids);
+			}
+		}
+	}
+
+	function clearTimer(conversationId: string, senderDid: string) {
+		const roomTimers = timers.get(conversationId);
+		if (!roomTimers) return;
+		const existing = roomTimers.get(senderDid);
+		if (existing !== undefined) {
+			clearTimeout(existing);
+			roomTimers.delete(senderDid);
+		}
+		if (roomTimers.size === 0) {
+			timers.delete(conversationId);
+		}
+	}
+
+	function clearAllTimers() {
+		for (const roomTimers of timers.values()) {
+			for (const timer of roomTimers.values()) {
+				clearTimeout(timer);
+			}
+		}
+		timers.clear();
+	}
+
+	function removeSender(conversationId: string, senderDid: string) {
+		clearTimer(conversationId, senderDid);
+		const existing = map.get(conversationId);
+		if (!existing || existing.length === 0) return;
+		const next = existing
+			.map((did) => stripDidFragment(did))
+			.filter((did) => did && did !== senderDid);
+		if (next.length === existing.length && next.every((did, i) => did === existing[i])) {
+			return;
+		}
+		if (next.length > 0) {
+			map.set(conversationId, next);
+		} else {
+			map.delete(conversationId);
+		}
+		mapStore.set(new Map(map));
+		notifyRoom(conversationId);
+	}
+
+	function applyTyping(event: TypingEvent) {
+		const accountDidStr = stripDidFragment(event.senderDid);
+		if (!accountDidStr || !event.conversationId) return;
+
+		if (!event.isTyping) {
+			removeSender(event.conversationId, accountDidStr);
+			return;
+		}
+
+		clearTimer(event.conversationId, accountDidStr);
+		const owner = epoch;
+		const ttlMs = resolveTypingTtlMs(event.expiresAt);
+		const timer = setTimeout(() => {
+			if (owner !== epoch) return;
+			removeSender(event.conversationId, accountDidStr);
+		}, ttlMs);
+		if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+			(timer as { unref?: () => void }).unref?.();
+		}
+		let roomTimers = timers.get(event.conversationId);
+		if (!roomTimers) {
+			roomTimers = new Map();
+			timers.set(event.conversationId, roomTimers);
+		}
+		roomTimers.set(accountDidStr, timer);
+
+		const existing = map.get(event.conversationId) ?? EMPTY_TYPING_DIDS;
+		const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
+		if (!next.includes(accountDidStr)) {
+			next.push(accountDidStr);
+		}
+
+		// Skip notification if the typing set for this room is unchanged
+		if (next.length === existing.length && next.every((did, i) => did === existing[i])) {
+			return;
+		}
+
+		map.set(event.conversationId, next);
+		mapStore.set(new Map(map));
+		notifyRoom(event.conversationId);
+	}
+
+	function clearTyping(conversationId: string, senderDid: string) {
+		const accountDidStr = stripDidFragment(senderDid);
+		if (!accountDidStr || !conversationId) return;
+		removeSender(conversationId, accountDidStr);
+	}
+
+	function clear() {
+		epoch = Symbol();
+		clearAllTimers();
+		if (map.size === 0) return;
+		map.clear();
+		mapStore.set(new Map());
+		notifyAllRooms();
+	}
+
+	function forConversation(conversationId: string): Readable<string[]> {
+		return {
+			subscribe(run: TypingSubscriber) {
+				run(map.get(conversationId) ?? EMPTY_TYPING_DIDS);
+				let subs = roomSubscribers.get(conversationId);
+				if (!subs) {
+					subs = new Set();
+					roomSubscribers.set(conversationId, subs);
+				}
+				subs.add(run);
+				return () => {
+					const current = roomSubscribers.get(conversationId);
+					if (!current) return;
+					current.delete(run);
+					if (current.size === 0) {
+						roomSubscribers.delete(conversationId);
+					}
+				};
+			}
+		};
+	}
+
+	return {
+		subscribe: mapStore.subscribe,
+		forConversation,
+		applyTyping,
+		clearTyping,
+		clear
+	};
+}
+
+const typingStore = createTypingStore();
+
+export const typingByConversation: Readable<Map<string, string[]>> = {
+	subscribe: typingStore.subscribe
+};
+
+export function typingFor(conversationId: string): Readable<string[]> {
+	return typingStore.forConversation(conversationId);
 }
 
 interface RetryAction {
@@ -68,51 +236,8 @@ function createMessagesStore() {
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
-	const typingTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
 	let accountDid: string | undefined;
 	let session = Symbol();
-
-	function clearTypingTimer(conversationId: string, senderDid: string) {
-		const roomTimers = typingTimers.get(conversationId);
-		if (!roomTimers) return;
-		const existing = roomTimers.get(senderDid);
-		if (existing !== undefined) {
-			clearTimeout(existing);
-			roomTimers.delete(senderDid);
-		}
-		if (roomTimers.size === 0) {
-			typingTimers.delete(conversationId);
-		}
-	}
-
-	function clearAllTypingTimers() {
-		for (const roomTimers of typingTimers.values()) {
-			for (const timer of roomTimers.values()) {
-				clearTimeout(timer);
-			}
-		}
-		typingTimers.clear();
-	}
-
-	function removeTypingSender(conversationId: string, senderDid: string) {
-		clearTypingTimer(conversationId, senderDid);
-		update((s) => {
-			const existing = s.typingByConversation.get(conversationId);
-			if (!existing || existing.length === 0) return s;
-			const next = existing
-				.map((did) => stripDidFragment(did))
-				.filter((did) => did && did !== senderDid);
-			if (next.length === existing.length) return s;
-
-			const typingByConversation = new Map(s.typingByConversation);
-			if (next.length > 0) {
-				typingByConversation.set(conversationId, next);
-			} else {
-				typingByConversation.delete(conversationId);
-			}
-			return { ...s, typingByConversation };
-		});
-	}
 
 	function rowsReferenceEqual(a: Message[], b: Message[]): boolean {
 		if (a === b) return true;
@@ -337,7 +462,7 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
-			clearAllTypingTimers();
+			typingStore.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -553,44 +678,10 @@ function createMessagesStore() {
 			});
 		},
 		applyTyping(event: TypingEvent) {
-			const accountDidStr = stripDidFragment(event.senderDid);
-			if (!accountDidStr || !event.conversationId) return;
-
-			if (!event.isTyping) {
-				removeTypingSender(event.conversationId, accountDidStr);
-				return;
-			}
-
-			clearTypingTimer(event.conversationId, accountDidStr);
-			const owner = session;
-			const ttlMs = resolveTypingTtlMs(event.expiresAt);
-			const timer = setTimeout(() => {
-				if (owner !== session) return;
-				removeTypingSender(event.conversationId, accountDidStr);
-			}, ttlMs);
-			let roomTimers = typingTimers.get(event.conversationId);
-			if (!roomTimers) {
-				roomTimers = new Map();
-				typingTimers.set(event.conversationId, roomTimers);
-			}
-			roomTimers.set(accountDidStr, timer);
-
-			update((s) => {
-				const existing = s.typingByConversation.get(event.conversationId) ?? [];
-				const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
-				if (next.includes(accountDidStr)) {
-					return s;
-				}
-				next.push(accountDidStr);
-				const typingByConversation = new Map(s.typingByConversation);
-				typingByConversation.set(event.conversationId, next);
-				return { ...s, typingByConversation };
-			});
+			typingStore.applyTyping(event);
 		},
 		clearTyping(conversationId: string, senderDid: string) {
-			const accountDidStr = stripDidFragment(senderDid);
-			if (!accountDidStr || !conversationId) return;
-			removeTypingSender(conversationId, accountDidStr);
+			typingStore.clearTyping(conversationId, senderDid);
 		},
 		reset() {
 			session = Symbol();
@@ -599,7 +690,7 @@ function createMessagesStore() {
 			inFlightLocalSameTick.clear();
 			pendingLocalRerun.clear();
 			retryPayloads.clear();
-			clearAllTypingTimers();
+			typingStore.clear();
 			store.set(createInitialState());
 		}
 	};

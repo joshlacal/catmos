@@ -1,8 +1,15 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import FieldError from '#lib/components/FieldError.svelte';
+	import FormField from '#lib/components/FormField.svelte';
 	import QrApprovalSheet from '#lib/components/QrApprovalSheet.svelte';
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import QrScannerPanel from '#lib/components/QrScannerPanel.svelte';
+	import { announce } from '#lib/utils/announcer.ts';
+	import {
+		validateLiveOtcResponseInput,
+		validateOtcCompletionInput
+	} from './backup-settings-helpers.ts';
 	import {
 		buildPairingUri,
 		parsePairingUri,
@@ -29,6 +36,7 @@
 	let {
 		did,
 		optedIn,
+		backupUnlocked = null,
 		devicePendingApproval,
 		pendingOtcSessions,
 		busy = $bindable(false),
@@ -40,6 +48,7 @@
 	}: {
 		did: string | null;
 		optedIn: boolean;
+		backupUnlocked?: boolean | null;
 		devicePendingApproval: boolean;
 		pendingOtcSessions: PendingOtcSessionView[];
 		busy: boolean;
@@ -56,8 +65,14 @@
 	let otcPollTimer: ReturnType<typeof setInterval> | null = null;
 	let scannedQrOffer = $state<QrRendezvousScannedView | null>(null);
 	let otcInput = $state('');
+	let otcInputError = $state<string | null>(null);
+	let otcInputEl = $state<HTMLInputElement | null>(null);
 	let otcResponderSessionId = $state('');
+	let otcResponderSessionIdError = $state<string | null>(null);
+	let otcResponderSessionIdEl = $state<HTMLInputElement | null>(null);
 	let otcResponderCode = $state('');
+	let otcResponderCodeError = $state<string | null>(null);
+	let otcResponderCodeEl = $state<HTMLInputElement | null>(null);
 	let lastDid = $state<string | null>(null);
 	let sessionSeq = 0;
 
@@ -82,8 +97,11 @@
 			otcPairingUri = '';
 			scannedQrOffer = null;
 			otcInput = '';
+			otcInputError = null;
 			otcResponderSessionId = '';
+			otcResponderSessionIdError = null;
 			otcResponderCode = '';
+			otcResponderCodeError = null;
 		}
 	});
 
@@ -197,7 +215,20 @@
 
 	async function handleCompleteOtc(event: SubmitEvent) {
 		event.preventDefault();
-		if (!did || !otcInput.trim()) return;
+		if (!did) {
+			onError('Sign in to finish linking this device.');
+			return;
+		}
+		const validation = validateOtcCompletionInput(otcInput);
+		if (!validation.valid) {
+			otcInputError = validation.errors.otcCode ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			otcInputEl?.focus();
+			return;
+		}
+		otcInputError = null;
 		busy = true;
 		onError(null);
 		try {
@@ -252,15 +283,40 @@
 		}
 	}
 
-	async function handleQrApproved(_result: QrRendezvousConfirmView) {
+	async function handleQrApproved(result: QrRendezvousConfirmView) {
 		scannedQrOffer = null;
-		onStatus('New device approved. Encrypted backup handoff sent.');
+		if (result.handoffSent) {
+			onStatus('New device approved. Encrypted backup handoff sent.');
+		} else {
+			onStatus(
+				'New device approved for Bluesky sign-in. Encrypted backup was not sent — restore backup on the new device after sign-in.'
+			);
+		}
 		await onLinkedOrApproved();
 	}
 
 	async function handleRespondLiveOtc(event: SubmitEvent) {
 		event.preventDefault();
-		if (!did || !otcResponderSessionId.trim() || !otcResponderCode.trim()) return;
+		if (!did) {
+			onError('Sign in to approve another device.');
+			return;
+		}
+		const validation = validateLiveOtcResponseInput(otcResponderSessionId, otcResponderCode);
+		if (!validation.valid) {
+			otcResponderSessionIdError = validation.errors.sessionId ?? null;
+			otcResponderCodeError = validation.errors.code ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			if (validation.firstInvalidField === 'sessionId') {
+				otcResponderSessionIdEl?.focus();
+			} else if (validation.firstInvalidField === 'code') {
+				otcResponderCodeEl?.focus();
+			}
+			return;
+		}
+		otcResponderSessionIdError = null;
+		otcResponderCodeError = null;
 		busy = true;
 		onError(null);
 		try {
@@ -350,26 +406,36 @@
 				</p>
 			{/if}
 
-			<form class="inline-form form-divider" onsubmit={handleCompleteOtc}>
-				<label for="otc-code-input">Finish linking on this device (6-digit code)</label>
-				<div class="input-row">
-					<input
-						id="otc-code-input"
-						type="text"
-						inputmode="numeric"
-						maxlength="7"
-						placeholder="123-456"
-						bind:value={otcInput}
-						disabled={!optedIn || busy}
-					/>
-					<button
-						type="submit"
-						class="catmos-btn-secondary"
-						disabled={!optedIn || busy || !otcInput.trim()}
-					>
-						Finish linking
-					</button>
-				</div>
+			<form class="inline-form form-divider" onsubmit={handleCompleteOtc} novalidate>
+				<FormField
+					id="otc-code-input"
+					label="Finish linking on this device (6-digit code)"
+					labelClass="inline-form-label"
+					error={otcInputError}
+				>
+					{#snippet children(field)}
+						<div class="input-row">
+							<input
+								bind:this={otcInputEl}
+								id={field.id}
+								type="text"
+								inputmode="numeric"
+								maxlength="7"
+								placeholder="123-456"
+								bind:value={otcInput}
+								oninput={() => {
+									otcInputError = null;
+								}}
+								aria-invalid={field.ariaInvalid}
+								aria-describedby={field.describedBy}
+								disabled={!optedIn || busy}
+							/>
+							<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+								Finish linking
+							</button>
+						</div>
+					{/snippet}
+				</FormField>
 			</form>
 		</div>
 	{:else}
@@ -378,6 +444,7 @@
 				<QrApprovalSheet
 					{did}
 					scanned={scannedQrOffer}
+					{backupUnlocked}
 					onApproved={handleQrApproved}
 					onCancel={() => {
 						scannedQrOffer = null;
@@ -419,38 +486,48 @@
 				</div>
 			{/if}
 
-			<form class="inline-form form-divider" onsubmit={handleRespondLiveOtc}>
+			<form class="inline-form form-divider" onsubmit={handleRespondLiveOtc} novalidate>
 				<label for="otc-session-id-input">Approve with a session ID and 6-digit code</label>
 				<div class="input-row">
 					<input
+						bind:this={otcResponderSessionIdEl}
 						id="otc-session-id-input"
 						type="text"
 						autocomplete="off"
 						spellcheck="false"
 						placeholder="Session ID"
 						bind:value={otcResponderSessionId}
+						oninput={() => {
+							otcResponderSessionIdError = null;
+						}}
+						aria-invalid={otcResponderSessionIdError ? 'true' : 'false'}
+						aria-describedby={otcResponderSessionIdError ? 'otc-session-id-input-error' : undefined}
 						disabled={!optedIn || busy}
 					/>
 					<label class="visually-hidden" for="otc-responder-code-input">
 						6-digit approval code
 					</label>
 					<input
+						bind:this={otcResponderCodeEl}
 						id="otc-responder-code-input"
 						type="text"
 						inputmode="numeric"
 						maxlength="7"
 						placeholder="123-456"
 						bind:value={otcResponderCode}
+						oninput={() => {
+							otcResponderCodeError = null;
+						}}
+						aria-invalid={otcResponderCodeError ? 'true' : 'false'}
+						aria-describedby={otcResponderCodeError ? 'otc-responder-code-input-error' : undefined}
 						disabled={!optedIn || busy}
 					/>
-					<button
-						type="submit"
-						class="catmos-btn-primary"
-						disabled={!optedIn || busy || !otcResponderSessionId.trim() || !otcResponderCode.trim()}
-					>
+					<button type="submit" class="catmos-btn-primary" disabled={!optedIn || busy}>
 						Send code
 					</button>
 				</div>
+				<FieldError id="otc-session-id-input-error" message={otcResponderSessionIdError} />
+				<FieldError id="otc-responder-code-input-error" message={otcResponderCodeError} />
 			</form>
 		</div>
 	{/if}
@@ -558,6 +635,7 @@
 	}
 
 	.inline-form label,
+	.inline-form :global(.inline-form-label),
 	.field-heading {
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -571,7 +649,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		border-radius: var(--radius-md);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		background: var(--bg-input);
 		color: var(--text-primary);
 		font-family: var(--font-mono);
