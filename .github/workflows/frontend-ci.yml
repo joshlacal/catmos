@@ -54,7 +54,7 @@ jobs:
           while IFS= read -r file; do
             [[ -n "$file" ]] || continue
             case "$file" in
-              src/*|static/*|tests/*|package.json|package-lock.json|.node-version|vite.config.ts|tsconfig.json|eslint.config.js|.prettierrc|playwright.config.ts|scripts/qualified-inputs.json|scripts/sibling-refs.sh|.github/actions/build-wasm-pkg/*|.github/workflows/frontend-ci.yml)
+              src/*|static/*|tests/*|package.json|package-lock.json|.node-version|vite.config.ts|tsconfig.json|eslint.config.js|.prettierrc|playwright.config.ts|scripts/generate-brand.sh|scripts/qualified-inputs.json|scripts/sibling-refs.sh|.github/actions/build-wasm-pkg/*|.github/workflows/frontend-ci.yml)
                 run=true
                 break
                 ;;

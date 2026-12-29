@@ -67,7 +67,7 @@ jobs:
           while IFS= read -r file; do
             [[ -n "$file" ]] || continue
             case "$file" in
-              src-tauri/*|rust-toolchain.toml|rustfmt.toml|clippy.toml|scripts/qualified-inputs.json|scripts/sibling-refs.sh|scripts/check-android.sh|.github/actions/checkout-siblings/*|.github/workflows/desktop-auth.yml)
+              src-tauri/*|static/oauth/client-metadata.json|rust-toolchain.toml|rustfmt.toml|clippy.toml|scripts/qualified-inputs.json|scripts/sibling-refs.sh|scripts/check-android.sh|.github/actions/checkout-siblings/*|.github/workflows/desktop-auth.yml)
                 run=true
                 break
                 ;;
