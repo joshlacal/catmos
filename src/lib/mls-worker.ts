@@ -586,6 +586,17 @@ function mapConversationRowToUi(
 	};
 }
 
+type RoleTransitionClient = wasm.WasmMlsClient & {
+	promoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+};
+
+function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
+	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
+}
+
 function requireUnified(): wasm.WasmMlsClient {
 	if (!unifiedClient) {
 		throw new Error('WasmMlsClient is not open');
@@ -1520,14 +1531,19 @@ const api = {
 						did: m,
 						handle: '',
 						displayName: undefined,
-						role: 'Member'
+						role: 'Member',
+						status: 'active' as const
 					}
 				: {
 						did: String(m?.did ?? ''),
 						handle: typeof m?.handle === 'string' ? m.handle : '',
 						displayName:
 							typeof m?.displayName === 'string' && m.displayName ? m.displayName : undefined,
-						role: typeof m?.role === 'string' && m.role ? m.role : 'Member'
+						role: typeof m?.role === 'string' && m.role ? m.role : 'Member',
+						status:
+							typeof m?.status === 'string' && m.status.toLowerCase() === 'pending'
+								? ('pending' as const)
+								: ('active' as const)
 					}
 		);
 	},
@@ -1541,8 +1557,13 @@ const api = {
 		const client = requireUnified();
 		await client.addGroupMembers(convoId, memberDids);
 	},
-	demoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role demotion is not supported in Clean-Slate v1');
+	demoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.demoteMember !== 'function') {
+			throw new Error('Member role demotion is not supported by this browser WASM build.');
+		}
+		await client.demoteMember(convoId, did);
 	},
 	sendTyping: async (convoId: string, isTyping: boolean) => {
 		await wasmReady;
@@ -1552,8 +1573,13 @@ const api = {
 		if (typeof client.sendTyping !== 'function') return;
 		await client.sendTyping(convoId, isTyping);
 	},
-	promoteMember: async (_convoId: string, _did: string) => {
-		throw new Error('Member role promotion is not supported in Clean-Slate v1');
+	promoteMember: async (convoId: string, did: string) => {
+		await wasmReady;
+		const client = requireUnified() as RoleTransitionClient;
+		if (typeof client.promoteMember !== 'function') {
+			throw new Error('Member role promotion is not supported by this browser WASM build.');
+		}
+		await client.promoteMember(convoId, did);
 	},
 	removeParticipants: async (convoId: string, did: string) => {
 		await wasmReady;
@@ -1814,6 +1840,7 @@ const api = {
 		accountDid: string;
 		accountDidHash: string;
 		localStateWasReset?: boolean;
+		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
 	}> =>
 		clientLifecycle(async () => {
@@ -1839,6 +1866,7 @@ const api = {
 					accountDid: unifiedClient.accountDid(),
 					accountDidHash: unifiedClient.accountDidHash(),
 					localStateWasReset: false,
+					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 				};
 			}
@@ -1880,6 +1908,7 @@ const api = {
 				accountDid: unifiedClient.accountDid(),
 				accountDidHash: unifiedClient.accountDidHash(),
 				localStateWasReset,
+				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
 			};
 		}),

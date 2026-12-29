@@ -485,6 +485,7 @@
 		block-size: 100dvh;
 		inline-size: 100%;
 		overflow-y: auto;
+		scroll-padding-block-start: calc(var(--header-height) + var(--space-4));
 		background: var(--bg-app);
 	}
 
