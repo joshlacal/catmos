@@ -16,7 +16,8 @@ use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::workspaces::{
-    is_role_gated_channel, reconcile_channel_drift, refresh_workspaces,
+    D1BadgeTone, format_d1_verification_summary, is_role_gated_channel, reconcile_channel_drift,
+    refresh_channel_notification_mode, refresh_channel_verification_progress, refresh_workspaces,
 };
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
@@ -728,6 +729,18 @@ impl ChatHeaderView {
             return;
         }
 
+        if convo.conversation_kind.as_deref() == Some("channel")
+            || convo.workspace_binding.is_some()
+            || stores
+                .workspaces
+                .read(cx)
+                .workspace_for_conversation(&convo.id)
+                .is_some()
+        {
+            refresh_channel_verification_progress(convo.id.clone(), true, cx);
+            refresh_channel_notification_mode(convo.id.clone(), cx);
+        }
+
         let Some(own_did) = stores.auth.read(cx).current_did().map(normalize_did) else {
             return;
         };
@@ -849,9 +862,25 @@ impl Render for ChatHeaderView {
             let drift_report = ws_store.drift_report_for(&convo.id).cloned();
             let reconciling =
                 ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
-            (matched, binding_status, drift_report, reconciling)
+            let d1_progress = ws_store.verification_progress_for(&convo.id).cloned();
+            let d1_quarantined = ws_store.d1_quarantined_count_for(&convo.id);
+            (
+                matched,
+                binding_status,
+                drift_report,
+                reconciling,
+                d1_progress,
+                d1_quarantined,
+            )
         };
-        let (ws_channel_pair, binding_status, drift_report, is_reconciling) = ws_channel_ctx;
+        let (
+            ws_channel_pair,
+            binding_status,
+            drift_report,
+            is_reconciling,
+            d1_progress,
+            d1_quarantined,
+        ) = ws_channel_ctx;
         let post_policy = ws_channel_pair
             .as_ref()
             .map(|(_, ch)| ch.post_policy)
@@ -1357,27 +1386,79 @@ impl Render for ChatHeaderView {
                             })
                             .flex_shrink_0()
                             .when(!crate::demo::DemoMode::is_active(cx), |el| {
-                                el.child(
-                                    div()
-                                        .id("chat-header-e2ee-badge")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(if compact_header { px(6.) } else { px(10.) })
-                                        .py(px(4.0))
-                                        .rounded_full()
-                                        .bg(shield_bg)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c.encryption_shield)
-                                        .child(catmos_icon(
+                                if is_channel && let Some(ref progress) = d1_progress {
+                                    let (tone, short_label, detail_tip) =
+                                        format_d1_verification_summary(progress, d1_quarantined);
+                                    let (badge_icon, badge_fg, badge_bg) = match tone {
+                                        D1BadgeTone::Verified => (
                                             CatmosIcon::ShieldCheck,
-                                            13.0,
                                             c.encryption_shield,
-                                        ))
-                                        .when(!compact_header, |el| el.child("Encrypted")),
-                                )
+                                            shield_bg,
+                                        ),
+                                        D1BadgeTone::Pending => (
+                                            CatmosIcon::RefreshCw,
+                                            c.accent_text,
+                                            with_alpha(c.accent, 0.14),
+                                        ),
+                                        D1BadgeTone::Warning => (
+                                            CatmosIcon::ShieldAlert,
+                                            c.warning,
+                                            with_alpha(c.warning, 0.16),
+                                        ),
+                                    };
+                                    el.child(
+                                        div()
+                                            .id("chat-header-d1-verification-badge")
+                                            .debug_selector(|| {
+                                                "chat-header-d1-verification-badge".into()
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(if compact_header { px(6.) } else { px(10.) })
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .bg(badge_bg)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(badge_fg)
+                                            .cursor_pointer()
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    detail_tip.clone(),
+                                                )
+                                                .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.toggle_inspector(cx);
+                                            }))
+                                            .child(catmos_icon(badge_icon, 13.0, badge_fg))
+                                            .when(!compact_header, |el| el.child(short_label)),
+                                    )
+                                } else {
+                                    el.child(
+                                        div()
+                                            .id("chat-header-e2ee-badge")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(if compact_header { px(6.) } else { px(10.) })
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .bg(shield_bg)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.encryption_shield)
+                                            .child(catmos_icon(
+                                                CatmosIcon::ShieldCheck,
+                                                13.0,
+                                                c.encryption_shield,
+                                            ))
+                                            .when(!compact_header, |el| el.child("Encrypted")),
+                                    )
+                                }
                             })
                             .child(
                                 div()
@@ -1559,5 +1640,88 @@ mod tests {
             assert!(!stores.ui.read(cx).sidebar_open);
         });
         visual_cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    async fn chat_header_renders_non_blocking_d1_verification_badge_states(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "ch-d1".to_string(),
+                        group_id: "g-d1".to_string(),
+                        display_name: "#engineering".to_string(),
+                        description: None,
+                        members: vec!["did:plc:alice0000000000000000000".to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: None,
+                        post_policy: None,
+                    }],
+                    cx,
+                );
+                c.select(Some("ch-d1".to_string()), cx);
+            });
+            stores
+        });
+
+        let (_header, visual_cx) = cx.add_window_view(ChatHeaderView::new);
+
+        for progress in [
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 4,
+                pending_leaves: 8,
+                failed_leaves: 0,
+                fully_verified: false,
+                quarantined_leaf_identities: vec![],
+            },
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 12,
+                pending_leaves: 0,
+                failed_leaves: 0,
+                fully_verified: true,
+                quarantined_leaf_identities: vec![],
+            },
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 10,
+                pending_leaves: 1,
+                failed_leaves: 1,
+                fully_verified: false,
+                quarantined_leaf_identities: vec!["did:plc:bad#dev1".to_string()],
+            },
+        ] {
+            visual_cx.update(|_window, cx| {
+                stores.workspaces.update(cx, |ws, cx| {
+                    ws.set_channel_verification_progress("ch-d1".to_string(), progress, cx);
+                });
+            });
+            visual_cx.refresh().unwrap();
+            assert!(
+                visual_cx
+                    .debug_bounds("chat-header-d1-verification-badge")
+                    .is_some(),
+                "D-1 verification badge must render in channel header"
+            );
+        }
     }
 }

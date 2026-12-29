@@ -18,17 +18,18 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use catbird_mls::MLSError;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, CreateInviteLinkInput, DeviceRevocationReport,
+    CatbirdMlsClient, CatbirdMlsClientConfig, ChannelD1QuarantineRecord, ChannelNotificationMode,
+    ChannelRosterLeaf, ChannelVerificationProgress, CreateInviteLinkInput, DeviceRevocationReport,
     InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo, JoinRequestInfo,
     LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
     MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
-    PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
-    PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
-    PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES, RedeemInviteLinkResult,
-    RegisteredDeviceInfo, ResolveJoinRequestResult, UploadedConversationAttachment,
-    WitnessCrossCheckReport, account_did_hash_hex, invite_link, normalize_account_did,
-    parse_invite_link_url,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, PaginatedRosterPage,
+    ParsedInviteLinkDto, PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo,
+    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
+    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
+    UploadedConversationAttachment, WitnessCrossCheckReport, account_did_hash_hex, invite_link,
+    normalize_account_did, parse_invite_link_url,
 };
 use catbird_mls::groups::lifecycle::MemberRole;
 use catbird_mls::metadata::{
@@ -4458,9 +4459,160 @@ impl DesktopMlsManager {
         Ok((binding, post_policy, None))
     }
 
+    // -----------------------------------------------------------------------
+    // Wave 2 Scalable MLS Channels (`Task W2-4`): Paginated Roster, Scheduled D-1,
+    // Per-Channel Notification Modes, and Dormant Leaf Inspection
+    // -----------------------------------------------------------------------
+
+    /// Fetch a single snapshot-committed page from `blue.catbird.chat.getConversationRoster`.
+    pub fn get_conversation_roster_page(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+    ) -> Result<PaginatedRosterPage, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_conversation_roster_page(conversation_id, cursor, limit, roster_version)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Paginate `blue.catbird.chat.getConversationRoster` to completion with automatic
+    /// `409 SnapshotChanged` restarts and canonical `O8` `rosterHash` verification.
+    pub fn fetch_complete_conversation_roster(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<PaginatedRosterPage, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .fetch_complete_conversation_roster(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read current non-blocking background `D-1` verification progress for a channel.
+    pub fn get_channel_verification_progress(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelVerificationProgress, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_verification_progress(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Advance the bounded 5-way background `D-1` device-proof verification backlog for a channel.
+    pub fn advance_channel_d1_verification_backlog(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        max_dids: Option<u32>,
+    ) -> Result<ChannelVerificationProgress, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .advance_channel_d1_verification_backlog(conversation_id, max_dids)
+            .map_err(|e| e.to_string())
+    }
+
+    /// List `O12` quarantined inbound channel messages whose sender leaf failed `D-1` verification.
+    pub fn list_channel_d1_quarantined_entries(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<ChannelD1QuarantineRecord>, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .list_channel_d1_quarantined_entries(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read this device's cached or default per-channel push notification mode
+    /// (`all | mentions | muted`, defaulting to `mentions` when `> 50` members).
+    pub fn get_channel_notification_mode(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelNotificationMode, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_notification_mode(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Fetch this device's per-channel push notification mode from
+    /// `GET /xrpc/blue.catbird.chat.getConversationPushLevel` and cache it locally.
+    pub fn fetch_channel_notification_mode(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelNotificationMode, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .fetch_channel_notification_mode(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Update this device's per-channel push notification mode via
+    /// `POST /xrpc/blue.catbird.chat.setConversationPushLevel` and persist locally.
+    pub fn set_channel_notification_mode(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        mode: ChannelNotificationMode,
+    ) -> Result<ChannelNotificationMode, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_channel_notification_mode(conversation_id, mode)
+            .map_err(|e| e.to_string())
+    }
+
+    /// List 60-day dormant leaves flagged in `getConversationRoster` for a channel.
+    pub fn list_dormant_channel_leaves(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<ChannelRosterLeaf>, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .list_dormant_channel_leaves(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Remove up to `max_removals` (1..=64) 60-day dormant leaves from a channel in one batch commit.
+    pub fn cleanup_dormant_channel_leaves(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        max_removals: u32,
+    ) -> Result<u32, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .cleanup_dormant_channel_leaves(conversation_id, max_removals)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+/// Returns `true` when an error returned by `getConversationRoster` indicates HTTP `409 SnapshotChanged`
+/// and pagination must restart cleanly from page 1 (`Spec §6.4 #1`).
+pub fn is_snapshot_changed_error(err: &str) -> bool {
+    err.contains("SnapshotChanged")
 }
 
 /// Returns `true` iff `plaintext_json` represents a user-displayable message
@@ -4648,9 +4800,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const LIVE_PDS_URL: &str = "https://pds.catmos.test";
-    const LIVE_DS_URL: &str = "https://ds.catmos.test";
-    const LIVE_DS_DID: &str = "did:web:ds.catmos.test";
+    pub(super) const LIVE_PDS_URL: &str = "https://pds.catmos.test";
+    pub(super) const LIVE_DS_URL: &str = "https://ds.catmos.test";
+    pub(super) const LIVE_DS_DID: &str = "did:web:ds.catmos.test";
 
     struct FixtureAuth {
         seen: Mutex<Vec<(String, String)>>,
@@ -4956,7 +5108,7 @@ mod tests {
         chat_keys: HashMap<String, Vec<(String, serde_json::Value)>>,
     }
 
-    struct FaultableLiveTransport {
+    pub(super) struct FaultableLiveTransport {
         did: String,
         archive_auth: Arc<native_archive_auth::NativeArchiveAuthFixture>,
         state: Mutex<LiveMockState>,
@@ -4964,7 +5116,7 @@ mod tests {
     }
 
     impl FaultableLiveTransport {
-        fn new(did: &str) -> Arc<Self> {
+        pub(super) fn new(did: &str) -> Arc<Self> {
             Arc::new(Self {
                 did: did.to_string(),
                 archive_auth: Arc::new(native_archive_auth::NativeArchiveAuthFixture::new(
@@ -6753,5 +6905,280 @@ mod workspace_tests {
         assert_eq!(joined.status, "admitted");
         assert!(joined.has_channels);
         assert_eq!(join_requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn desktop_mls_wave2_roster_pagination_snapshot_restart_push_mode_and_d1_progress() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:alicewtwocoreaaaaaaaaaaa";
+        let bob = "did:plc:bobwtwocoreaaaaaaaaaaaaa";
+        let carol = "did:plc:carolwtwocoreaaaaaaaaaaa";
+        let cid = "11111111-1111-4111-8111-111111111111";
+
+        let roster_calls = Arc::new(AtomicUsize::new(0));
+        let roster_calls_ref = Arc::clone(&roster_calls);
+        let push_level_state = Arc::new(Mutex::new("mentions".to_string()));
+        let push_level_ref = Arc::clone(&push_level_state);
+        let set_push_calls = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let set_push_ref = Arc::clone(&set_push_calls);
+
+        let all_participants = vec![
+            catbird_mls::ChannelRosterParticipant {
+                user_did: alice.to_string(),
+                role: "admin".to_string(),
+                status: "active".to_string(),
+                leaf_count: 1,
+                invitation_transition_id: None,
+                invited_by_did: None,
+                invited_by_device_id: None,
+            },
+            catbird_mls::ChannelRosterParticipant {
+                user_did: bob.to_string(),
+                role: "moderator".to_string(),
+                status: "active".to_string(),
+                leaf_count: 2,
+                invitation_transition_id: None,
+                invited_by_did: None,
+                invited_by_device_id: None,
+            },
+            catbird_mls::ChannelRosterParticipant {
+                user_did: carol.to_string(),
+                role: "member".to_string(),
+                status: "active".to_string(),
+                leaf_count: 1,
+                invitation_transition_id: None,
+                invited_by_did: None,
+                invited_by_device_id: None,
+            },
+        ];
+        let canonical_hash =
+            catbird_mls::client::channel_scaling::compute_canonical_roster_hash(&all_participants)
+                .expect("compute roster hash");
+        let hash_b64 = BASE64_STANDARD.encode(canonical_hash);
+
+        struct ClosureTransport {
+            handler: Box<
+                dyn Fn(PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> + Send + Sync,
+            >,
+        }
+        impl PlatformTransport for ClosureTransport {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                (self.handler)(request)
+            }
+            fn connect_realtime_stream(
+                &self,
+                _home_ds_endpoint: String,
+                _cursor_seq: Option<i64>,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let json_resp = |status: u16, body: serde_json::Value| PlatformHttpResponse {
+            status,
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+
+        let fallback = super::tests::FaultableLiveTransport::new(alice);
+        let tx: Arc<dyn PlatformTransport> = Arc::new(ClosureTransport {
+            handler: Box::new(move |req| {
+                let url = req.url.as_str();
+                if url.contains("com.atproto.server.getServiceAuth") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({ "token": "mock.service.jwt" }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.getConversationRoster") {
+                    let call_idx = roster_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    // Call 0: page 1 at rosterVersion=7 with cursor=p2
+                    // Call 1: page 2 with rosterVersion=7 returns 409 SnapshotChanged!
+                    // Call 2: restarted page 1 at rosterVersion=8 with cursor=p2
+                    // Call 3: page 2 at rosterVersion=8 with final participant + dormant leaf
+                    if call_idx == 1 && url.contains("rosterVersion=7") {
+                        return Ok(json_resp(
+                            409,
+                            serde_json::json!({
+                                "error": "SnapshotChanged",
+                                "message": "roster snapshot advanced from 7 to 8"
+                            }),
+                        ));
+                    }
+                    let version = if call_idx == 0 { 7 } else { 8 };
+                    if url.contains("cursor=p2") {
+                        return Ok(json_resp(
+                            200,
+                            serde_json::json!({
+                                "conversationId": cid,
+                                "rosterVersion": version,
+                                "rosterHash": { "$bytes": hash_b64 },
+                                "memberCount": 64,
+                                "leafCount": 4,
+                                "participants": [
+                                    { "userDid": carol, "role": "member", "status": "active", "leafCount": 1 }
+                                ],
+                                "leaves": [
+                                    {
+                                        "userDid": carol,
+                                        "deviceId": "dev-carol-old",
+                                        "leafOrigin": "member",
+                                        "keyId": "kid-carol-1",
+                                        "deviceStatus": "dormant"
+                                    }
+                                ]
+                            }),
+                        ));
+                    }
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "conversationId": cid,
+                            "rosterVersion": version,
+                            "rosterHash": { "$bytes": hash_b64 },
+                            "memberCount": 64,
+                            "leafCount": 4,
+                            "cursor": "p2",
+                            "participants": [
+                                { "userDid": alice, "role": "admin", "status": "active", "leafCount": 1 },
+                                { "userDid": bob, "role": "moderator", "status": "active", "leafCount": 2 }
+                            ],
+                            "leaves": [
+                                {
+                                    "userDid": alice,
+                                    "deviceId": "dev-alice-1",
+                                    "leafOrigin": "member",
+                                    "keyId": "kid-alice-1",
+                                    "deviceStatus": "active"
+                                },
+                                {
+                                    "userDid": bob,
+                                    "deviceId": "dev-bob-active",
+                                    "leafOrigin": "member",
+                                    "keyId": "kid-bob-1",
+                                    "deviceStatus": "active"
+                                },
+                                {
+                                    "userDid": bob,
+                                    "deviceId": "dev-bob-dormant",
+                                    "leafOrigin": "member",
+                                    "keyId": "kid-bob-2",
+                                    "deviceStatus": "dormant"
+                                }
+                            ]
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.setConversationPushLevel") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let level = body["level"].as_str().unwrap_or("all").to_string();
+                    let device_id = body["deviceId"].as_str().unwrap_or("dev-self").to_string();
+                    *push_level_ref.lock().unwrap() = level.clone();
+                    set_push_ref.lock().unwrap().push(body);
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "conversationId": cid,
+                            "deviceId": device_id,
+                            "level": level,
+                            "updatedAt": "2026-12-28T23:00:00Z"
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.getConversationPushLevel") {
+                    let level = push_level_ref.lock().unwrap().clone();
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "conversationId": cid,
+                            "deviceId": "dev-self",
+                            "level": level,
+                            "isExplicit": true,
+                            "updatedAt": "2026-12-28T23:00:00Z"
+                        }),
+                    ));
+                }
+                fallback.execute_http(req)
+            }),
+        });
+
+        let mgr = DesktopMlsManager::new_with_live_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            super::tests::LIVE_PDS_URL,
+            super::tests::LIVE_DS_URL,
+            super::tests::LIVE_DS_DID,
+        );
+        mgr.enable_and_enroll(alice, None).expect("enroll alice");
+
+        // 1. Page 1 succeeds with cursor="p2" & rosterVersion=7; page 2 triggers 409 SnapshotChanged!
+        let p1 = mgr
+            .get_conversation_roster_page(alice, cid, None, Some(2), None)
+            .expect("page 1");
+        assert_eq!(p1.roster_version, 7);
+        assert_eq!(p1.member_count, 64);
+        assert_eq!(p1.next_cursor.as_deref(), Some("p2"));
+        assert_eq!(p1.participants.len(), 2);
+        assert!(p1.leaves.iter().any(|l| l.user_did == bob && l.is_dormant));
+
+        let err = mgr
+            .get_conversation_roster_page(
+                alice,
+                cid,
+                p1.next_cursor.as_deref(),
+                Some(2),
+                Some(p1.roster_version),
+            )
+            .expect_err("page 2 on stale version must return 409 SnapshotChanged");
+        assert!(is_snapshot_changed_error(&err), "unexpected err: {err}");
+
+        // 2. Complete paginated roster auto-walks across cursor pages & verifies O8 rosterHash.
+        let complete = mgr
+            .fetch_complete_conversation_roster(alice, cid)
+            .expect("complete roster");
+        assert_eq!(complete.roster_version, 8);
+        assert_eq!(complete.participants.len(), 3);
+        assert_eq!(complete.leaves.iter().filter(|l| l.is_dormant).count(), 2);
+
+        // 3. Channel with >50 members defaults to Mentions before any explicit override.
+        let default_mode = mgr
+            .get_channel_notification_mode(alice, cid)
+            .expect("default notification mode");
+        assert_eq!(default_mode, ChannelNotificationMode::Mentions);
+
+        // 4. Setting and fetching push level hits setConversationPushLevel / getConversationPushLevel.
+        let updated = mgr
+            .set_channel_notification_mode(alice, cid, ChannelNotificationMode::Muted)
+            .expect("set push level muted");
+        assert_eq!(updated, ChannelNotificationMode::Muted);
+        assert_eq!(set_push_calls.lock().unwrap().len(), 1);
+        assert_eq!(set_push_calls.lock().unwrap()[0]["level"], "muted");
+
+        let fetched = mgr
+            .fetch_channel_notification_mode(alice, cid)
+            .expect("fetch push level");
+        assert_eq!(fetched, ChannelNotificationMode::Muted);
+
+        // 5. D-1 verification progress & quarantine listing succeed cleanly offline/non-blocking.
+        let progress = mgr
+            .get_channel_verification_progress(alice, cid)
+            .expect("verification progress");
+        assert_eq!(progress.conversation_id, cid);
+        assert_eq!(progress.failed_leaves, 0);
+        assert!(
+            mgr.list_channel_d1_quarantined_entries(alice, cid)
+                .expect("quarantined entries")
+                .is_empty()
+        );
     }
 }

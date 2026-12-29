@@ -3355,6 +3355,203 @@ impl DesktopEngine {
             .map_err(|e| format!("task join error: {e}"))?
             .map_err(actionable_error)
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 2 Scalable MLS Channels (`Task W2-4`): Paginated Roster, Scheduled D-1,
+    // Per-Channel Notification Modes, and Dormant Leaf Inspection
+    // -----------------------------------------------------------------------
+
+    pub async fn get_conversation_roster_page(
+        &self,
+        conversation_id: String,
+        cursor: Option<String>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+    ) -> DesktopResult<catbird_mls::PaginatedRosterPage> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before loading channel roster",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_conversation_roster_page(
+                &did,
+                &conversation_id,
+                cursor.as_deref(),
+                limit,
+                roster_version,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn fetch_complete_conversation_roster(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::PaginatedRosterPage> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before loading channel roster",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.fetch_complete_conversation_roster(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn get_channel_verification_progress(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelVerificationProgress> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before checking verification progress",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_channel_verification_progress(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn advance_channel_d1_verification_backlog(
+        &self,
+        conversation_id: String,
+        max_dids: Option<u32>,
+    ) -> DesktopResult<catbird_mls::ChannelVerificationProgress> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before running background verification",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.advance_channel_d1_verification_backlog(&did, &conversation_id, max_dids)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_channel_d1_quarantined_entries(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<Vec<catbird_mls::ChannelD1QuarantineRecord>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.list_channel_d1_quarantined_entries(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn get_channel_notification_mode(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelNotificationMode> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelNotificationMode::All);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_channel_notification_mode(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn fetch_channel_notification_mode(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelNotificationMode> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelNotificationMode::All);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.fetch_channel_notification_mode(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn set_channel_notification_mode(
+        &self,
+        conversation_id: String,
+        mode: catbird_mls::ChannelNotificationMode,
+    ) -> DesktopResult<catbird_mls::ChannelNotificationMode> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before changing channel notification mode",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.set_channel_notification_mode(&did, &conversation_id, mode)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_dormant_channel_leaves(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<Vec<catbird_mls::ChannelRosterLeaf>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_dormant_channel_leaves(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn cleanup_dormant_channel_leaves(
+        &self,
+        conversation_id: String,
+        max_removals: u32,
+    ) -> DesktopResult<u32> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before cleaning up dormant leaves",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.cleanup_dormant_channel_leaves(&did, &conversation_id, max_removals)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
 }
 
 const PUBLIC_APPVIEW: &str = "https://public.api.bsky.app";

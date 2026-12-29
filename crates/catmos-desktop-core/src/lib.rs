@@ -26,12 +26,14 @@ pub mod types;
 pub use catbird_mls;
 pub use catbird_mls::groups::lifecycle::MemberRole;
 pub use catbird_mls::{
-    CategoryRecordDto, ChannelHistoryPolicy, ChannelMessageRow, ChannelPostPolicy,
-    ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput,
-    EnableChannelsInput, GroupRosterReconciler, JoinChannelInput, JoinedGroupWithoutChannels,
-    MlsSessionRouting, PostPolicyRejectionRecord, SessionIdentityContext,
-    UpdateChannelCategoryInput, WorkspaceBinding, WorkspaceBindingStatus, WorkspaceClient,
-    WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate, WorkspaceSummary,
+    CategoryRecordDto, ChannelD1QuarantineRecord, ChannelHistoryPolicy, ChannelMessageRow,
+    ChannelNotificationMode, ChannelPostPolicy, ChannelReconciliationOutcome, ChannelRecordDto,
+    ChannelRosterLeaf, ChannelRosterParticipant, ChannelVerificationProgress, CreateChannelInput,
+    CreateWorkspaceInput, EnableChannelsInput, GroupRosterReconciler, JoinChannelInput,
+    JoinedGroupWithoutChannels, MlsSessionRouting, PaginatedRosterPage, PostPolicyRejectionRecord,
+    SessionIdentityContext, UpdateChannelCategoryInput, WorkspaceBinding, WorkspaceBindingStatus,
+    WorkspaceClient, WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate,
+    WorkspaceSummary,
 };
 pub use chat_payload::ReactionRef;
 pub use events::{DesktopEvent, platform_change_kind};
@@ -53,7 +55,7 @@ pub use media_voice::{
 };
 pub use mls::{
     DesktopChangeObserver, DesktopKeyStore, DesktopMlsManager, DesktopTransport,
-    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary,
+    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary, is_snapshot_changed_error,
 };
 pub use prefs::{DesktopPreferences, PrefsStore};
 pub use realtime::{

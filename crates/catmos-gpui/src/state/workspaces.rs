@@ -8,9 +8,10 @@
 use std::collections::{HashMap, HashSet};
 
 use catmos_desktop_core::{
-    CategoryRecordDto, ChannelRecordDto, Conversation, DEFAULT_WORKSPACE_HOST_ORIGIN,
-    JoinChannelInput, JoinedGroupWithoutChannels, MemberRole, WorkspaceBindingStatus,
-    WorkspaceDiscoverySnapshot, WorkspaceDriftReport, WorkspaceHostIssue, WorkspaceSummary,
+    CategoryRecordDto, ChannelNotificationMode, ChannelRecordDto, ChannelVerificationProgress,
+    Conversation, DEFAULT_WORKSPACE_HOST_ORIGIN, JoinChannelInput, JoinedGroupWithoutChannels,
+    MemberRole, WorkspaceBindingStatus, WorkspaceDiscoverySnapshot, WorkspaceDriftReport,
+    WorkspaceHostIssue, WorkspaceSummary,
 };
 use gpui::{App, Context};
 
@@ -161,6 +162,75 @@ pub fn channel_drift_check_target(
     })
 }
 
+/// Visual tone for the non-blocking background `D-1` channel key verification indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D1BadgeTone {
+    /// Every live leaf in the channel MLS tree passed PDS `blue.catbird.chat.device` verification.
+    Verified,
+    /// Bounded 5-way background verification is still catching up on silent/pre-join leaves.
+    Pending,
+    /// One or more leaves failed verification or had inbound messages quarantined (`O12`).
+    Warning,
+}
+
+/// Pure formatter for `ChannelVerificationProgress` shared across the chat header badge and
+/// conversation inspector security card (`Spec §6.4 #4`, `O12`).
+pub fn format_d1_verification_summary(
+    progress: &ChannelVerificationProgress,
+    quarantined_count: usize,
+) -> (D1BadgeTone, String, String) {
+    let total_quarantined = quarantined_count.max(progress.quarantined_leaf_identities.len());
+    if progress.failed_leaves > 0 || total_quarantined > 0 {
+        let short = if progress.failed_leaves > 0 {
+            format!("Verify alert ({})", progress.failed_leaves)
+        } else {
+            format!("Quarantined ({total_quarantined})")
+        };
+        let detail = format!(
+            "{}/{} leaves verified · {} failed · {} quarantined",
+            progress.verified_leaves,
+            progress.total_leaves,
+            progress.failed_leaves,
+            total_quarantined
+        );
+        (D1BadgeTone::Warning, short, detail)
+    } else if progress.fully_verified && progress.pending_leaves == 0 {
+        let detail = if progress.total_leaves == 0 {
+            "All active device keys verified".to_string()
+        } else {
+            format!(
+                "{}/{} device keys verified",
+                progress.verified_leaves, progress.total_leaves
+            )
+        };
+        (D1BadgeTone::Verified, "Keys verified".to_string(), detail)
+    } else {
+        let short = format!(
+            "Verifying {}/{}",
+            progress.verified_leaves, progress.total_leaves
+        );
+        let detail = format!(
+            "{} device key{} verifying in background",
+            progress.pending_leaves,
+            if progress.pending_leaves == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+        (D1BadgeTone::Pending, short, detail)
+    }
+}
+
+/// Human-readable label for a [`ChannelNotificationMode`].
+pub const fn channel_notification_mode_label(mode: ChannelNotificationMode) -> &'static str {
+    match mode {
+        ChannelNotificationMode::All => "All",
+        ChannelNotificationMode::Mentions => "Mentions",
+        ChannelNotificationMode::Muted => "Muted",
+    }
+}
+
 /// Reactive GPUI store for Atmosphere Group Workspaces & `#channels`.
 #[derive(Debug)]
 pub struct WorkspaceStore {
@@ -173,6 +243,16 @@ pub struct WorkspaceStore {
     pub channel_binding_overrides: HashMap<String, WorkspaceBindingStatus>,
     pub channel_mentions: HashMap<String, u32>,
     pub local_blocked_dids: HashSet<String>,
+    /// Per-channel non-blocking `D-1` background key verification progress (`Spec §6.4 #4`).
+    pub channel_verification_progress: HashMap<String, ChannelVerificationProgress>,
+    /// Per-channel `O12` quarantined message counts (`list_channel_d1_quarantined_entries`).
+    pub channel_d1_quarantined_counts: HashMap<String, usize>,
+    /// Per-channel push notification modes (`all | mentions | muted`, `Spec §6.5`).
+    pub channel_notification_modes: HashMap<String, ChannelNotificationMode>,
+    /// Channel conversation IDs currently advancing background `D-1` verification.
+    pub verifying_d1_conversations: HashSet<String>,
+    /// Channel conversation ID whose push notification mode update is currently in flight.
+    pub updating_notification_mode_for: Option<String>,
     /// When signed in with `Session.member != nil` (`"Acting as @group via @member"`),
     /// stores `(group_did, approving_member_did)`.
     pub active_group_session: Option<(String, String)>,
@@ -211,6 +291,11 @@ impl WorkspaceStore {
             channel_binding_overrides: HashMap::new(),
             channel_mentions: HashMap::new(),
             local_blocked_dids: HashSet::new(),
+            channel_verification_progress: HashMap::new(),
+            channel_d1_quarantined_counts: HashMap::new(),
+            channel_notification_modes: HashMap::new(),
+            verifying_d1_conversations: HashSet::new(),
+            updating_notification_mode_for: None,
             active_group_session: None,
             group_session_chat_state: GroupSessionChatState::Ready,
             loading: false,
@@ -667,6 +752,110 @@ impl WorkspaceStore {
         cx.notify();
     }
 
+    /// Return the effective per-channel notification mode (`all | mentions | muted`),
+    /// defaulting to `Mentions` when `member_count_hint > 50` and `All` otherwise (`Spec §6.5`).
+    pub fn effective_notification_mode(
+        &self,
+        conversation_id: &str,
+        member_count_hint: u64,
+    ) -> ChannelNotificationMode {
+        if let Some(&mode) = self.channel_notification_modes.get(conversation_id) {
+            return mode;
+        }
+        let ws_members = self
+            .workspace_for_conversation(conversation_id)
+            .map(|(ws, _)| ws.member_count)
+            .unwrap_or(0);
+        let count = u32::try_from(member_count_hint.max(ws_members)).unwrap_or(u32::MAX);
+        ChannelNotificationMode::default_for_channel_member_count(count)
+    }
+
+    pub fn set_channel_notification_mode(
+        &mut self,
+        conversation_id: String,
+        mode: ChannelNotificationMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel_notification_modes
+            .insert(conversation_id, mode);
+        cx.notify();
+    }
+
+    pub fn set_updating_notification_mode(
+        &mut self,
+        conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating_notification_mode_for = conversation_id;
+        cx.notify();
+    }
+
+    pub fn is_updating_notification_mode(&self, conversation_id: &str) -> bool {
+        self.updating_notification_mode_for.as_deref() == Some(conversation_id)
+    }
+
+    pub fn set_channel_verification_progress(
+        &mut self,
+        conversation_id: String,
+        progress: ChannelVerificationProgress,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel_verification_progress
+            .insert(conversation_id, progress);
+        cx.notify();
+    }
+
+    pub fn verification_progress_for(
+        &self,
+        conversation_id: &str,
+    ) -> Option<&ChannelVerificationProgress> {
+        self.channel_verification_progress.get(conversation_id)
+    }
+
+    pub fn set_channel_d1_quarantined_count(
+        &mut self,
+        conversation_id: String,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if count == 0 {
+            self.channel_d1_quarantined_counts.remove(&conversation_id);
+        } else {
+            self.channel_d1_quarantined_counts
+                .insert(conversation_id, count);
+        }
+        cx.notify();
+    }
+
+    pub fn d1_quarantined_count_for(&self, conversation_id: &str) -> usize {
+        self.channel_d1_quarantined_counts
+            .get(conversation_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn begin_d1_verification(
+        &mut self,
+        conversation_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let inserted = self.verifying_d1_conversations.insert(conversation_id);
+        if inserted {
+            cx.notify();
+        }
+        inserted
+    }
+
+    pub fn finish_d1_verification(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        if self.verifying_d1_conversations.remove(conversation_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn is_verifying_d1(&self, conversation_id: &str) -> bool {
+        self.verifying_d1_conversations.contains(conversation_id)
+    }
+
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.selection = WorkspaceSelection::DirectMessages;
         self.workspaces.clear();
@@ -677,6 +866,11 @@ impl WorkspaceStore {
         self.channel_binding_overrides.clear();
         self.channel_mentions.clear();
         self.local_blocked_dids.clear();
+        self.channel_verification_progress.clear();
+        self.channel_d1_quarantined_counts.clear();
+        self.channel_notification_modes.clear();
+        self.verifying_d1_conversations.clear();
+        self.updating_notification_mode_for = None;
         self.active_group_session = None;
         self.group_session_chat_state = GroupSessionChatState::Ready;
         self.loading = false;
@@ -875,7 +1069,9 @@ pub fn select_channel_and_load(group_did: String, conversation_id: String, cx: &
         {
             load_conversation_messages(conversation_id.clone(), cx);
         }
-        check_selected_channel_drift(conversation_id, cx);
+        check_selected_channel_drift(conversation_id.clone(), cx);
+        refresh_channel_verification_progress(conversation_id.clone(), true, cx);
+        refresh_channel_notification_mode(conversation_id, cx);
     }
 }
 
@@ -933,8 +1129,231 @@ pub fn walk_channel_selection(delta: isize, cx: &mut App) {
         if stores.messages.read(cx).messages_for(&target_id).is_empty() {
             load_conversation_messages(target_id.clone(), cx);
         }
-        check_selected_channel_drift(target_id, cx);
+        check_selected_channel_drift(target_id.clone(), cx);
+        let is_channel = stores
+            .workspaces
+            .read(cx)
+            .workspace_for_conversation(&target_id)
+            .is_some();
+        if is_channel {
+            refresh_channel_verification_progress(target_id.clone(), true, cx);
+            refresh_channel_notification_mode(target_id, cx);
+        }
     }
+}
+
+/// Non-blocking background `D-1` verification status loader & bounded backlog advancer (`Spec §6.4 #4`).
+///
+/// Preserves `ctl #2`: does zero work in `--demo` mode or before MLS opt-in.
+pub fn refresh_channel_verification_progress(
+    conversation_id: String,
+    advance_backlog: bool,
+    cx: &mut App,
+) {
+    if DemoMode::is_active(cx) {
+        return;
+    }
+    let stores = AppStores::global(cx).clone();
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    if !stores.workspaces.update(cx, |ws, cx| {
+        ws.begin_d1_verification(conversation_id.clone(), cx)
+    }) {
+        return;
+    }
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        let initial = engine
+            .get_channel_verification_progress(cid_for_task.clone())
+            .await?;
+        let final_progress = if advance_backlog && initial.pending_leaves > 0 {
+            match engine
+                .advance_channel_d1_verification_backlog(cid_for_task.clone(), None)
+                .await
+            {
+                Ok(updated) => updated,
+                Err(_) => initial,
+            }
+        } else {
+            initial
+        };
+        let quarantined = engine
+            .list_channel_d1_quarantined_entries(cid_for_task)
+            .await
+            .map(|items| items.len())
+            .unwrap_or(0);
+        Ok::<_, String>((final_progress, quarantined))
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.finish_d1_verification(&conversation_id, cx);
+                if let Ok(Ok((progress, quarantined))) = outcome {
+                    ws.set_channel_verification_progress(conversation_id.clone(), progress, cx);
+                    ws.set_channel_d1_quarantined_count(conversation_id, quarantined, cx);
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+/// Loads the effective per-channel push notification mode from local SQLCipher cache and refreshes
+/// from `GET /xrpc/blue.catbird.chat.getConversationPushLevel` (`Spec §6.5`).
+pub fn refresh_channel_notification_mode(conversation_id: String, cx: &mut App) {
+    if DemoMode::is_active(cx) {
+        return;
+    }
+    let stores = AppStores::global(cx).clone();
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        match engine
+            .fetch_channel_notification_mode(cid_for_task.clone())
+            .await
+        {
+            Ok(mode) => Ok(mode),
+            Err(_) => engine.get_channel_notification_mode(cid_for_task).await,
+        }
+    });
+
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(mode)) = task.await {
+            cx.update(|cx| {
+                workspaces_entity.update(cx, |ws, cx| {
+                    ws.set_channel_notification_mode(conversation_id, mode, cx);
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+/// Updates this device's per-channel notification mode (`all | mentions | muted`) via
+/// `POST /xrpc/blue.catbird.chat.setConversationPushLevel` and updates `WorkspaceStore` + local mute state.
+pub fn update_channel_notification_mode(
+    conversation_id: String,
+    mode: ChannelNotificationMode,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    let prev_mode = stores
+        .workspaces
+        .read(cx)
+        .channel_notification_modes
+        .get(&conversation_id)
+        .copied();
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_channel_notification_mode(conversation_id.clone(), mode, cx);
+    });
+    let should_mute = mode == ChannelNotificationMode::Muted;
+    stores.prefs.update(cx, |prefs, cx| {
+        if prefs.is_muted(&conversation_id) != should_mute {
+            let _ = prefs.toggle_mute(&conversation_id, cx);
+        }
+    });
+
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |ui, cx| {
+            ui.push_toast(
+                format!(
+                    "Channel notifications set to {}.",
+                    channel_notification_mode_label(mode)
+                ),
+                ToastKind::Info,
+                cx,
+            );
+        });
+        return;
+    }
+
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_updating_notification_mode(Some(conversation_id.clone()), cx);
+    });
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .set_channel_notification_mode(cid_for_task, mode)
+            .await
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.set_updating_notification_mode(None, cx);
+                match outcome {
+                    Ok(Ok(confirmed)) => {
+                        ws.set_channel_notification_mode(conversation_id.clone(), confirmed, cx);
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.push_toast(
+                                format!(
+                                    "Channel notifications: {}.",
+                                    channel_notification_mode_label(confirmed)
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(prev) = prev_mode {
+                            ws.set_channel_notification_mode(conversation_id.clone(), prev, cx);
+                        } else {
+                            ws.channel_notification_modes.remove(&conversation_id);
+                            cx.notify();
+                        }
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.push_toast(
+                                format!("Failed to update channel notifications: {err}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(join_err) => {
+                        ui_entity.update(cx, |ui, cx| {
+                            ui.push_toast(
+                                format!("Notification update cancelled: {join_err}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            });
+        });
+    })
+    .detach();
 }
 
 /// Joins an unjoined workspace `#channel` via its Space `{ inviteLinkId, inviteSecret }` record.
@@ -1251,5 +1670,84 @@ mod tests {
         let mut with_rotate = clean;
         with_rotate.invite_link_rotation_needed = true;
         assert!(drift_report_has_actionable_drift(&with_rotate));
+    }
+
+    #[test]
+    fn channel_notification_mode_defaults_to_mentions_over_50_members_and_respects_override() {
+        let mut store = WorkspaceStore::new();
+        let mut small_ws = sample_workspace(MemberRole::Member);
+        small_ws.member_count = 50;
+        store.workspaces = vec![small_ws];
+
+        // 50 members => default All
+        assert_eq!(
+            store.effective_notification_mode("ch-general", 50),
+            ChannelNotificationMode::All
+        );
+        // >50 members hint => default Mentions
+        assert_eq!(
+            store.effective_notification_mode("ch-general", 51),
+            ChannelNotificationMode::Mentions
+        );
+        // Workspace >50 members => default Mentions even with smaller local member hint
+        store.workspaces[0].member_count = 120;
+        assert_eq!(
+            store.effective_notification_mode("ch-general", 2),
+            ChannelNotificationMode::Mentions
+        );
+        // Explicit per-channel override takes precedence over size default
+        store
+            .channel_notification_modes
+            .insert("ch-general".to_string(), ChannelNotificationMode::Muted);
+        assert_eq!(
+            store.effective_notification_mode("ch-general", 120),
+            ChannelNotificationMode::Muted
+        );
+    }
+
+    #[test]
+    fn d1_verification_summary_formats_pending_verified_and_warning_states() {
+        let pending = ChannelVerificationProgress {
+            conversation_id: "ch-1".to_string(),
+            total_leaves: 10,
+            verified_leaves: 3,
+            pending_leaves: 7,
+            failed_leaves: 0,
+            fully_verified: false,
+            quarantined_leaf_identities: Vec::new(),
+        };
+        let (tone, short, detail) = format_d1_verification_summary(&pending, 0);
+        assert_eq!(tone, D1BadgeTone::Pending);
+        assert_eq!(short, "Verifying 3/10");
+        assert!(detail.contains("7 device keys verifying in background"));
+
+        let verified = ChannelVerificationProgress {
+            conversation_id: "ch-1".to_string(),
+            total_leaves: 10,
+            verified_leaves: 10,
+            pending_leaves: 0,
+            failed_leaves: 0,
+            fully_verified: true,
+            quarantined_leaf_identities: Vec::new(),
+        };
+        let (tone, short, detail) = format_d1_verification_summary(&verified, 0);
+        assert_eq!(tone, D1BadgeTone::Verified);
+        assert_eq!(short, "Keys verified");
+        assert!(detail.contains("10/10 device keys verified"));
+
+        let failed = ChannelVerificationProgress {
+            conversation_id: "ch-1".to_string(),
+            total_leaves: 10,
+            verified_leaves: 8,
+            pending_leaves: 1,
+            failed_leaves: 1,
+            fully_verified: false,
+            quarantined_leaf_identities: vec!["did:plc:rogue#dev1".to_string()],
+        };
+        let (tone, short, detail) = format_d1_verification_summary(&failed, 2);
+        assert_eq!(tone, D1BadgeTone::Warning);
+        assert_eq!(short, "Verify alert (1)");
+        assert!(detail.contains("1 failed"));
+        assert!(detail.contains("2 quarantined"));
     }
 }

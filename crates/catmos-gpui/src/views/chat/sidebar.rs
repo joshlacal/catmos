@@ -1309,6 +1309,7 @@ impl SidebarView {
         unread: u32,
         mentions: u32,
         is_muted: bool,
+        notification_mode: catmos_desktop_core::ChannelNotificationMode,
         is_joining: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1393,8 +1394,20 @@ impl SidebarView {
                     .child(channel.name.clone()),
             );
 
-        if is_muted {
+        if is_muted || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted {
             row = row.child(catmos_icon(CatmosIcon::BellOff, 12.0, c.text_secondary));
+        } else if notification_mode == catmos_desktop_core::ChannelNotificationMode::Mentions {
+            row = row.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(theme.radius_xs())
+                    .bg(theme.hover_surface())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_secondary)
+                    .child("@"),
+            );
         }
 
         if channel.archived {
@@ -1438,7 +1451,10 @@ impl SidebarView {
                     .text_color(c.on_accent)
                     .child(format!("@{mentions}")),
             );
-        } else if unread > 0 && !is_muted {
+        } else if unread > 0
+            && !is_muted
+            && notification_mode == catmos_desktop_core::ChannelNotificationMode::All
+        {
             row = row.child(
                 div()
                     .min_w(px(18.0))
@@ -1906,7 +1922,12 @@ impl SidebarView {
                         selected_convo_id.as_deref() == Some(ch.conversation_id.as_str());
                     let unread = joined_map.get(&ch.conversation_id).copied().unwrap_or(0);
                     let is_joined = joined_map.contains_key(&ch.conversation_id);
-                    let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id);
+                    let notification_mode = stores
+                        .workspaces
+                        .read(cx)
+                        .effective_notification_mode(&ch.conversation_id, ws.member_count);
+                    let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id)
+                        || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted;
                     let mentions = stores
                         .workspaces
                         .read(cx)
@@ -1923,6 +1944,7 @@ impl SidebarView {
                         unread,
                         mentions,
                         is_muted,
+                        notification_mode,
                         is_joining,
                         cx,
                     ));
@@ -1954,7 +1976,12 @@ impl SidebarView {
                 let is_selected = selected_convo_id.as_deref() == Some(ch.conversation_id.as_str());
                 let unread = joined_map.get(&ch.conversation_id).copied().unwrap_or(0);
                 let is_joined = joined_map.contains_key(&ch.conversation_id);
-                let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id);
+                let notification_mode = stores
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode(&ch.conversation_id, ws.member_count);
+                let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id)
+                    || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted;
                 let mentions = stores
                     .workspaces
                     .read(cx)
@@ -1971,6 +1998,7 @@ impl SidebarView {
                     unread,
                     mentions,
                     is_muted,
+                    notification_mode,
                     is_joining,
                     cx,
                 ));
