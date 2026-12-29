@@ -50,6 +50,15 @@ export type {
 	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 import { createReplenishGate } from './key-package-replenish.ts';
+import {
+	buildPartridgeEpochRoot,
+	clearPendingQrHandoff,
+	consumePendingQrHandoffForDid,
+	deriveProvisionalDeviceIdentity,
+	extractApprovalSignature,
+	isBackupUnlockedForHandoff,
+	isCompletePartridgeAppHandoff
+} from './qr-handoff.ts';
 
 import type {
 	Conversation,
@@ -147,7 +156,6 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerRoleManagementSupported = false;
-let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
@@ -155,7 +163,6 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
@@ -166,7 +173,6 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap &&
 		a.imageReplies === b.imageReplies
 	);
 }
@@ -175,7 +181,6 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
@@ -300,7 +305,6 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
-	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
@@ -1222,8 +1226,9 @@ export function clearBrowserAuth(): void {
 	}
 }
 
-/** Abandons a pending desktop sign-in, so finishing it in the browser signs no one in. */
+/** Abandons a pending sign-in, scrubbing any pending QR handoff so finishing it signs no one in. */
 export async function cancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		return tauriInvoke('cancel_login');
 	}
@@ -1548,6 +1553,7 @@ export interface AccountCleanupOptions {
 
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	_lastWarmSendAuthMs = 0;
+	await clearPendingQrHandoff();
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
 	// Sign-out retires and wipes this device, so the enrolled marker no longer describes it.
 	forgetChatEnrollment(stripDidFragment(getChatEnrollment().did || readBrowserAuth()?.did || ''));
@@ -2054,12 +2060,17 @@ export async function sendImage(
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2218,11 +2229,15 @@ export async function getAudioAttachment(
 	);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
@@ -2307,7 +2322,7 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids), { mode: 'raw' }) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
@@ -2386,57 +2401,6 @@ export async function getGroupMetadata(conversationId: string): Promise<GroupMet
 		} as GroupMetadataView;
 	}
 	return parsed;
-}
-
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
-export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
-	title: string;
-	description: string;
-	avatarBytesBase64: string | null;
-	avatarContentType: string | null;
-	metadataVersion: number;
-	epoch: number;
-} | null> {
-	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
-		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
-		return null;
-	}
-	const result = await callWorker((w) => {
-		const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
-		if (!bootstrapFn) {
-			return null;
-		}
-		return bootstrapFn(groupIdHex);
-	});
-	return result as never;
-}
-
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
-export async function republishMetadataAfterReset(
-	newGroupIdHex: string,
-	resetGeneration?: number
-): Promise<unknown> {
-	if (isTauri) {
-		return null;
-	}
-	return callWorker((w) =>
-		(
-			w as unknown as {
-				republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-			}
-		).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
-	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
@@ -2548,19 +2512,46 @@ export async function reportSpam(
 // ---------------------------------------------------------------------------
 
 import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+import {
+	addBlockedDidToCache,
+	getBlockCacheActiveDid,
+	getBlockCacheSessionGeneration,
+	readCachedBlocks,
+	removeBlockedDidFromCache,
+	writeCachedBlocks
+} from './block-cache.ts';
 
 export { extractBlockRecordKey };
+
+function resolveActiveBlockAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+}
+
+function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
+	if (!expectedDid) return false;
+	return (
+		getBlockCacheSessionGeneration() === expectedGen &&
+		resolveActiveBlockAccountDid() === expectedDid
+	);
+}
 
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			addBlockedDidToCache(activeDid, targetDid);
+		}
 		return;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
 		repo: saved.did,
 		collection: 'app.bsky.graph.block',
@@ -2587,22 +2578,42 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		addBlockedDidToCache(savedBareDid, targetDid);
+	}
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
+ * Returns a unique Set of subject DIDs, serving fresh per-account in-memory
+ * cached results within the block-cache TTL unless `forceRefresh` is requested.
  */
-export async function listOwnBlocks(): Promise<Set<string>> {
+export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
+	const activeDid = resolveActiveBlockAccountDid();
+	const sessionGen = getBlockCacheSessionGeneration();
+	if (!opts?.forceRefresh && activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return cached.blocks;
+		}
+	}
+
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			writeCachedBlocks(activeDid, blocked);
+		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
+	const savedBareDid = stripDidFragment(saved.did) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
@@ -2641,6 +2652,12 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		writeCachedBlocks(savedBareDid, blocked);
+	}
 	return blocked;
 }
 
@@ -2652,16 +2669,34 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
-		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
+		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			removeBlockedDidFromCache(activeDid, cleanTarget);
+		}
+		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
-			mode: 'auth'
-		})
+	const deleted = await deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+				mode: 'auth'
+			})
 	);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		removeBlockedDidFromCache(savedBareDid, cleanTarget);
+	}
+	return deleted;
 }
 
 // ---------------------------------------------------------------------------
@@ -2889,6 +2924,7 @@ export interface QrRendezvousScannedView {
 
 export interface QrRendezvousConfirmView {
 	channelUrl: string;
+	handoffSent: boolean;
 }
 
 export interface LabyrinthBackupStatusView {
@@ -3506,6 +3542,8 @@ async function runEnrollment(
 		const existing = await getLabyrinthStatus(accountDid);
 		check();
 		if (existing) {
+			await applyPendingQrHandoff(accountDid);
+			check();
 			backfillWelcomeIfEstablished(accountDid, true);
 			return publishEnrollment(await classifyEnrollment(accountDid, false));
 		}
@@ -3515,6 +3553,8 @@ async function runEnrollment(
 		if (stop) return publishEnrollment(stop);
 		publishEnrollment({ did: accountDid, state: 'enrolling' });
 		await enableMlsAndEnroll(accountDid, true, scopes);
+		check();
+		await applyPendingQrHandoff(accountDid);
 		check();
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
@@ -3546,6 +3586,8 @@ async function runEnrollment(
 		if (!resetForGeneration) {
 			setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 			void resumePendingDeviceRecord(accountDid, scopes);
+			await applyPendingQrHandoff(accountDid);
+			check();
 			const owed = await deviceRecordPending(accountDid);
 			check();
 			const result = await classifyEnrollment(accountDid, owed);
@@ -3569,6 +3611,8 @@ async function runEnrollment(
 	check();
 	// enableMlsAndEnroll opens the client but skips what a reload does: finish it here.
 	await activateWebClient(accountDid, check);
+	await applyPendingQrHandoff(accountDid);
+	check();
 	const result = await classifyEnrollment(accountDid, owed);
 	check();
 	return publishEnrollment(result);
@@ -4072,6 +4116,113 @@ export async function storeOwnAdmissionProof(did: string, proofJson: string): Pr
 	await callWorker((w) => w.storeOwnAdmissionProof(proofJson), { did });
 }
 
+export async function signSiblingLeafApproval(
+	did: string,
+	targetDeviceId: string,
+	targetSignaturePublicKey: Uint8Array,
+	targetAuthGeneration: number
+): Promise<string> {
+	if (isTauri) {
+		return tauriInvoke<string>('sign_sibling_leaf_approval', {
+			did,
+			targetDeviceId,
+			targetSignaturePublicKey: Array.from(targetSignaturePublicKey),
+			targetAuthGeneration
+		});
+	}
+	return callWorker(
+		(w) =>
+			w.signSiblingLeafApproval(targetDeviceId, targetSignaturePublicKey, targetAuthGeneration),
+		{ did }
+	);
+}
+
+/**
+ * Constructs a complete `PartridgeAppHandoff` bound to the new device's QR rendezvous
+ * provisional key (`requestedJkt`) when this approving device has an active, unlocked backup.
+ * Returns `null` if backup is locked, pending approval, or unavailable.
+ */
+export async function buildQrPartridgeHandoff(
+	did: string,
+	requestedJkt: string
+): Promise<PartridgeAppHandoffView | null> {
+	const accountDid = normalizeAccountDid(did);
+	const status = await getLabyrinthStatus(accountDid).catch(() => null);
+	const pendingApproval = await isLabyrinthDevicePendingApproval(accountDid).catch(() => false);
+	if (!isBackupUnlockedForHandoff(status, pendingApproval) || !status) {
+		return null;
+	}
+	const { deviceId, signaturePublicKey } = await deriveProvisionalDeviceIdentity(requestedJkt);
+	const authGeneration = Math.max(1, Number(status.epoch_seq ?? 1));
+	const siblingLeafCertJson = await signSiblingLeafApproval(
+		accountDid,
+		deviceId,
+		signaturePublicKey,
+		authGeneration
+	);
+	if (!siblingLeafCertJson?.trim()) {
+		return null;
+	}
+	const siblingApproveSig = await extractApprovalSignature(siblingLeafCertJson);
+	const partridgeEpochRoot = buildPartridgeEpochRoot(status, requestedJkt);
+	const handoff: PartridgeAppHandoffView = {
+		partridge_epoch_root: partridgeEpochRoot,
+		sibling_approve_sig: siblingApproveSig,
+		sibling_leaf_cert_json: siblingLeafCertJson.trim()
+	};
+	return isCompletePartridgeAppHandoff(handoff) ? handoff : null;
+}
+
+export type ApplyPendingQrHandoffOutcome =
+	| { applied: true; did: string }
+	| { applied: false; reason: 'none' | 'expired' | 'did_mismatch' | 'error' };
+
+/**
+ * Consumes any pending post-OAuth QR backup handoff for `accountDid`, verifying an exact DID
+ * match and TTL before storing the admission proof and unlocking backup state. Always scrubs
+ * the stored handoff immediately and never throws so standard Bluesky OAuth sign-in / `/welcome`
+ * restore is never blocked.
+ */
+export async function applyPendingQrHandoff(
+	accountDid: string
+): Promise<ApplyPendingQrHandoffOutcome> {
+	const consumed = await consumePendingQrHandoffForDid(accountDid, { isTauri });
+	if (consumed.status !== 'matched') {
+		if (consumed.status === 'did_mismatch') {
+			console.warn('[catmos] Discarded pending QR backup handoff due to DID mismatch after OAuth.');
+		} else if (consumed.status === 'expired') {
+			console.warn('[catmos] Discarded expired pending QR backup handoff after OAuth.');
+		}
+		return { applied: false, reason: consumed.status };
+	}
+	try {
+		await storeOwnAdmissionProof(accountDid, consumed.handoff.appHandoff.sibling_leaf_cert_json);
+		if (isTauri) {
+			await tauriInvoke('labyrinth_sync_backfill', { did: accountDid }).catch((err) => {
+				console.warn('[catmos] Post-QR desktop backup unlock sync failed; continuing:', err);
+			});
+		} else {
+			await callWorker(
+				async (w) => {
+					await w.enableLabyrinthLive();
+					await w.syncUnified().catch(() => 0);
+				},
+				{ did: accountDid }
+			).catch((err) => {
+				console.warn('[catmos] Post-QR web backup unlock failed; continuing:', err);
+			});
+		}
+		return { applied: true, did: consumed.handoff.did };
+	} catch (err) {
+		console.warn(
+			'[catmos] Could not apply pending QR backup handoff; falling back to standard restore:',
+			err
+		);
+		await clearPendingQrHandoff();
+		return { applied: false, reason: 'error' };
+	}
+}
+
 interface WebQrInitiatorSession {
 	channelUrl: string;
 	lastEtag: string;
@@ -4231,6 +4382,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 }
 
 export async function qrRendezvousCancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		await tauriInvoke('qr_rendezvous_cancel_login');
 		return;
@@ -4298,12 +4450,19 @@ export async function qrRendezvousConfirmHandoff(
 	enteredCheckCode: string,
 	handoff?: Partial<PartridgeAppHandoffView>
 ): Promise<QrRendezvousConfirmView> {
+	const completeHandoff = isCompletePartridgeAppHandoff(handoff)
+		? {
+				partridge_epoch_root: handoff.partridge_epoch_root.trim(),
+				sibling_approve_sig: handoff.sibling_approve_sig.trim(),
+				sibling_leaf_cert_json: handoff.sibling_leaf_cert_json.trim()
+			}
+		: null;
 	if (isTauri) {
 		return tauriInvoke('qr_rendezvous_confirm_handoff', {
 			enteredCheckCode,
-			partridgeEpochRoot: handoff?.partridge_epoch_root ?? null,
-			siblingApproveSig: handoff?.sibling_approve_sig ?? null,
-			siblingLeafCertJson: handoff?.sibling_leaf_cert_json ?? null
+			partridgeEpochRoot: completeHandoff?.partridge_epoch_root ?? null,
+			siblingApproveSig: completeHandoff?.sibling_approve_sig ?? null,
+			siblingLeafCertJson: completeHandoff?.sibling_leaf_cert_json ?? null
 		});
 	}
 	const active = _webQrResponder;
@@ -4325,12 +4484,7 @@ export async function qrRendezvousConfirmHandoff(
 		token_endpoint: null,
 		delegated_auth_code: null,
 		scope: null,
-		app_handoff:
-			handoff?.partridge_epoch_root &&
-			handoff?.sibling_approve_sig &&
-			handoff?.sibling_leaf_cert_json
-				? handoff
-				: null
+		app_handoff: completeHandoff
 	};
 	let sealed: Uint8Array;
 	try {
@@ -4353,7 +4507,8 @@ export async function qrRendezvousConfirmHandoff(
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
-		channelUrl: active.channelUrl
+		channelUrl: active.channelUrl,
+		handoffSent: completeHandoff !== null
 	};
 }
 

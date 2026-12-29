@@ -7,19 +7,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PARENT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SAFE_LINK="/tmp/catmos-build"
-SAFE_PARENT_LINK="/tmp/catbird-petrel-build"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+[ -n "$TMP_BASE" ] || TMP_BASE="/tmp"
+BUILD_TMPDIR="$(mktemp -d "$TMP_BASE/catmos-deploy.XXXXXX")"
+SAFE_LINK="$BUILD_TMPDIR/catmos"
+SAFE_PARENT_LINK="$BUILD_TMPDIR/workspace"
 
 # Clean up on exit
 cleanup() {
-    rm -f "$SAFE_LINK"
-    rm -f "$SAFE_PARENT_LINK"
+    rm -rf "$BUILD_TMPDIR"
 }
 trap cleanup EXIT
 
 # Create symlinks with paths that have no special characters
-rm -f "$SAFE_LINK"
-rm -f "$SAFE_PARENT_LINK"
 ln -s "$SCRIPT_DIR" "$SAFE_LINK"
 ln -s "$PARENT_DIR" "$SAFE_PARENT_LINK"
 
@@ -54,10 +55,21 @@ repo_head() {
     fi
 }
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        echo "Error: neither sha256sum nor shasum is available on PATH" >&2
+        return 1
+    fi
+}
+
 CATMOS_HEAD="$(repo_head "$SCRIPT_DIR")"
 MLS_WEB_REV="$(repo_head "$PARENT_DIR/catbird-mls-web")"
-WASM_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web_bg.wasm" | awk '{print $1}')"
-WASM_JS_SHA256="$(shasum -a 256 "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web.js" | awk '{print $1}')"
+WASM_SHA256="$(sha256_file "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web_bg.wasm")"
+WASM_JS_SHA256="$(sha256_file "$PARENT_DIR/catbird-mls-web/pkg/catbird_mls_web.js")"
 
 python3 - "$SAFE_LINK/build/deploy-provenance.json" "$SCRIPT_DIR/scripts/qualified-inputs.json" "$CATMOS_HEAD" "$MLS_WEB_REV" "$WASM_SHA256" "$WASM_JS_SHA256" <<'PY'
 import json

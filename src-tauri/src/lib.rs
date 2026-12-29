@@ -10,6 +10,7 @@ mod native_keyring;
 mod recovery;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
@@ -70,6 +71,9 @@ pub struct AppState {
     /// a new sign-in, Cancel, or sign-out. A flow only finishes, emits or
     /// activates its account while the generation it started with is current.
     pub(crate) login_generation: tokio::sync::watch::Sender<u64>,
+    /// Monotonically incremented whenever a new desktop message search begins
+    /// so superseded background scans abort early between conversations.
+    pub(crate) search_generation: Arc<AtomicU64>,
     /// Held while a flow checks that it is current and activates its account,
     /// and while Cancel or sign-out invalidates it, so the two cannot interleave.
     pub(crate) login_gate: Mutex<()>,
@@ -150,6 +154,7 @@ pub fn run() {
         sync_loop: Mutex::new(None),
         data_dir,
         login_generation: tokio::sync::watch::Sender::new(0),
+        search_generation: Arc::new(AtomicU64::new(0)),
         login_gate: Mutex::new(()),
         login_completion: Mutex::new(()),
         qr_initiator: Mutex::new(None),
@@ -236,6 +241,7 @@ pub fn run() {
             commands::set_witness_endpoint,
             commands::cross_check_witness,
             commands::store_own_admission_proof,
+            commands::sign_sibling_leaf_approval,
             commands::qr_rendezvous_start_login,
             commands::qr_rendezvous_poll_login,
             commands::qr_rendezvous_cancel_login,

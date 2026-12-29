@@ -1,4 +1,4 @@
-import { get, writable } from 'svelte/store';
+import { get, writable, type Readable } from 'svelte/store';
 import type {
 	Message,
 	AudioAttachment,
@@ -10,7 +10,14 @@ import type {
 import { applyReactionToMap, stripDidFragment } from '#lib/did.ts';
 import { describeChatError } from '#lib/chat-errors.ts';
 import { mediaCache } from '#lib/media-cache.ts';
-import { readMessageWindow, reconcileMessages } from '../message-window.ts';
+import {
+	computeMessageWindowLimit,
+	DEFAULT_MESSAGE_PAGE_SIZE,
+	isHiddenRow,
+	readMessageWindow,
+	reconcileCommittedSend,
+	reconcileMessages
+} from '../message-window.ts';
 import { conversations } from './conversations.ts';
 import * as api from '#lib/wasm.ts';
 
@@ -23,7 +30,113 @@ export interface MessagesStore {
 	loading: boolean;
 }
 
-const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_PAGE_SIZE = DEFAULT_MESSAGE_PAGE_SIZE;
+export const ROOM_SYNC_STALENESS_MS = 60_000;
+const EMPTY_TYPING_DIDS: string[] = [];
+
+type TypingSubscriber = (dids: string[]) => void;
+
+function createTypingStore() {
+	const map = new Map<string, string[]>();
+	const mapStore = writable<Map<string, string[]>>(new Map());
+	const roomSubscribers = new Map<string, Set<TypingSubscriber>>();
+
+	function notifyRoom(cid: string) {
+		const subs = roomSubscribers.get(cid);
+		if (!subs || subs.size === 0) return;
+		const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+		for (const run of subs) {
+			run(dids);
+		}
+	}
+
+	function notifyAllRooms() {
+		for (const [cid, subs] of roomSubscribers) {
+			const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+			for (const run of subs) {
+				run(dids);
+			}
+		}
+	}
+
+	function applyTyping(event: TypingEvent) {
+		const accountDidStr = stripDidFragment(event.senderDid);
+		if (!accountDidStr) return;
+
+		const existing = map.get(event.conversationId) ?? EMPTY_TYPING_DIDS;
+		const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
+
+		if (event.isTyping) {
+			if (!next.includes(accountDidStr)) {
+				next.push(accountDidStr);
+			}
+		} else {
+			for (let i = next.length - 1; i >= 0; i -= 1) {
+				if (next[i] === accountDidStr) next.splice(i, 1);
+			}
+		}
+
+		// Skip notification if the typing set for this room is unchanged
+		if (next.length === existing.length && next.every((did, i) => did === existing[i])) {
+			return;
+		}
+
+		if (next.length > 0) {
+			map.set(event.conversationId, next);
+		} else {
+			map.delete(event.conversationId);
+		}
+
+		mapStore.set(new Map(map));
+		notifyRoom(event.conversationId);
+	}
+
+	function clear() {
+		if (map.size === 0) return;
+		map.clear();
+		mapStore.set(new Map());
+		notifyAllRooms();
+	}
+
+	function forConversation(conversationId: string): Readable<string[]> {
+		return {
+			subscribe(run: TypingSubscriber) {
+				run(map.get(conversationId) ?? EMPTY_TYPING_DIDS);
+				let subs = roomSubscribers.get(conversationId);
+				if (!subs) {
+					subs = new Set();
+					roomSubscribers.set(conversationId, subs);
+				}
+				subs.add(run);
+				return () => {
+					const current = roomSubscribers.get(conversationId);
+					if (!current) return;
+					current.delete(run);
+					if (current.size === 0) {
+						roomSubscribers.delete(conversationId);
+					}
+				};
+			}
+		};
+	}
+
+	return {
+		subscribe: mapStore.subscribe,
+		forConversation,
+		applyTyping,
+		clear
+	};
+}
+
+const typingStore = createTypingStore();
+
+export const typingByConversation: Readable<Map<string, string[]>> = {
+	subscribe: typingStore.subscribe
+};
+
+export function typingFor(conversationId: string): Readable<string[]> {
+	return typingStore.forConversation(conversationId);
+}
 
 interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
@@ -62,6 +175,8 @@ function createMessagesStore() {
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
+	const lastSyncedAtByRoom = new Map<string, number>();
+	const dirtyRooms = new Set<string>();
 	let accountDid: string | undefined;
 	let session = Symbol();
 
@@ -161,18 +276,24 @@ function createMessagesStore() {
 			const request = Symbol();
 			latest.set(conversationId, request);
 			const previous = get(store).byConversation.get(conversationId) ?? [];
+			const windowLimit = computeMessageWindowLimit(previous);
 			if (source === 'open') update((s) => (s.loading ? s : { ...s, loading: true }));
 			try {
 				const page =
 					source === 'server'
-						? await api.fetchNewMessages(conversationId)
-						: await api.getMessages(conversationId, undefined, source === 'open');
+						? await api.fetchNewMessages(conversationId, windowLimit)
+						: await api.getMessages(
+								conversationId,
+								undefined,
+								source === 'open',
+								windowLimit === DEFAULT_PAGE_SIZE ? undefined : windowLimit
+							);
 				if (source === 'local' && inFlightLocal.get(conversationId) === holder.run) {
 					inFlightLocal.delete(conversationId);
 					inFlightLocalSameTick.delete(conversationId);
 				}
-				const stored = await readMessageWindow(previous, page, (before) =>
-					api.getMessages(conversationId, before, false)
+				const stored = await readMessageWindow(previous, page, (before, limit) =>
+					api.getMessages(conversationId, before, false, limit)
 				);
 				if (latest.get(conversationId) !== request) {
 					// A parallel local read may have completed before the server sync committed.
@@ -180,11 +301,23 @@ function createMessagesStore() {
 						await refresh(conversationId, 'local', true);
 					return;
 				}
-				const hasMore = page.length >= DEFAULT_PAGE_SIZE;
+				dirtyRooms.delete(conversationId);
+				if (source === 'server') {
+					lastSyncedAtByRoom.set(conversationId, Date.now());
+				}
+				const existingHasMore = get(store).hasMoreByConversation.get(conversationId);
+				const hasMore =
+					source === 'open'
+						? previous.length === 0 || existingHasMore === undefined
+							? page.length >= DEFAULT_PAGE_SIZE
+							: stored.length < DEFAULT_PAGE_SIZE
+								? false
+								: existingHasMore
+						: undefined;
 				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, stored), {
 					loading: false,
 					error: null,
-					hasMore: source === 'open' ? hasMore : undefined
+					hasMore
 				});
 			} catch (error) {
 				if (latest.get(conversationId) !== request) return;
@@ -213,6 +346,22 @@ function createMessagesStore() {
 			});
 		}
 		return run;
+	}
+
+	function isCompleteCommittedMessage(
+		committed: Message | undefined | null,
+		optimistic: Message
+	): committed is Message {
+		if (!committed || typeof committed !== 'object') return false;
+		if (typeof committed.id !== 'string' || !committed.id || committed.id.startsWith('temp-')) {
+			return false;
+		}
+		if (isHiddenRow(committed)) return false;
+		if (optimistic.messageType === 'image' && !committed.image) return false;
+		if (optimistic.messageType === 'voice' && !committed.audio && !committed.audioAttachment) {
+			return false;
+		}
+		return true;
 	}
 
 	async function submit(
@@ -246,7 +395,7 @@ function createMessagesStore() {
 		const chained = priorSend.then(() => currentTurn);
 		sendQueues.set(cid, chained);
 
-		let committed: Message;
+		let committed: Message | undefined;
 		try {
 			await priorSend;
 			if (owner !== session) return;
@@ -269,9 +418,30 @@ function createMessagesStore() {
 		}
 		if (owner !== session) return;
 		retryPayloads.delete(optimistic.id);
-		onCommitted?.(committed);
-		// Swap optimistic -> committed stored rows atomically inside refresh() so the bubble never
-		// flashes out of the DOM while still honoring erasures committed before/after the response.
+		if (committed) {
+			onCommitted?.(committed);
+		}
+
+		if (isCompleteCommittedMessage(committed, optimistic)) {
+			const normalized: Message = {
+				...committed,
+				conversationId: committed.conversationId || cid,
+				status: committed.status ?? 'sent',
+				isOwn: committed.isOwn ?? true,
+				...(optimistic.image?.localUrl && committed.image && !committed.image.localUrl
+					? { image: { ...committed.image, localUrl: optimistic.image.localUrl } }
+					: {})
+			};
+			updateRoom(cid, (rows) => reconcileCommittedSend(rows, optimistic.id, normalized));
+			// If a local refresh was already in flight, queue one coalesced trailing read so an
+			// older SQLite snapshot cannot drop this newly committed message.
+			if (inFlightLocal.has(cid)) {
+				void refresh(cid, 'local');
+			}
+			return;
+		}
+
+		// Fallback: incomplete payload or hidden/control row (e.g. erasure) requires local read.
 		const settled = settledByRoom.get(cid) ?? new Set<string>();
 		settled.add(optimistic.id);
 		settledByRoom.set(cid, settled);
@@ -293,6 +463,9 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			lastSyncedAtByRoom.clear();
+			dirtyRooms.clear();
+			typingStore.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -301,6 +474,30 @@ function createMessagesStore() {
 		load: (cid: string) => refresh(cid, 'open'),
 		fetchFromServer: (cid: string) => refresh(cid, 'server'),
 		refreshLocal: (cid: string) => refresh(cid, 'local'),
+		isRoomSyncFresh(cid: string, stalenessMs = ROOM_SYNC_STALENESS_MS): boolean {
+			const syncedAt = lastSyncedAtByRoom.get(cid);
+			return syncedAt !== undefined && Date.now() - syncedAt < stalenessMs;
+		},
+		shouldFetchFromServer(
+			cid: string,
+			wsConnected: boolean,
+			stalenessMs = ROOM_SYNC_STALENESS_MS
+		): boolean {
+			if (!wsConnected) return true;
+			const syncedAt = lastSyncedAtByRoom.get(cid);
+			return syncedAt === undefined || Date.now() - syncedAt >= stalenessMs;
+		},
+		markRoomSynced(cid: string, syncedAt = Date.now()) {
+			lastSyncedAtByRoom.set(cid, syncedAt);
+		},
+		markRoomDirty(cid: string) {
+			if (get(store).byConversation.has(cid)) {
+				dirtyRooms.add(cid);
+			}
+		},
+		isRoomDirty(cid: string): boolean {
+			return dirtyRooms.has(cid);
+		},
 		async loadOlder(conversationId: string): Promise<number> {
 			const current = get(store);
 			if (current.loadingOlderByConversation.get(conversationId)) return 0;
@@ -350,9 +547,15 @@ function createMessagesStore() {
 			}
 		},
 		async refreshCached(active?: string) {
-			const rooms = new Set(get(store).byConversation.keys());
-			if (active) rooms.add(active);
-			await Promise.all(Array.from(rooms, (cid) => refresh(cid, 'local', true)));
+			for (const cid of get(store).byConversation.keys()) {
+				if (cid !== active) {
+					dirtyRooms.add(cid);
+				}
+			}
+			if (active) {
+				dirtyRooms.delete(active);
+				await refresh(active, 'local', true);
+			}
 		},
 		async send(conversationId: string, content: string) {
 			const optimistic: Message = {
@@ -567,31 +770,7 @@ function createMessagesStore() {
 			});
 		},
 		applyTyping(event: TypingEvent) {
-			const accountDidStr = stripDidFragment(event.senderDid);
-			if (!accountDidStr) return;
-			update((s) => {
-				const typingByConversation = new Map(s.typingByConversation);
-				const existing = typingByConversation.get(event.conversationId) ?? [];
-				const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
-
-				if (event.isTyping) {
-					if (!next.includes(accountDidStr)) {
-						next.push(accountDidStr);
-					}
-				} else {
-					for (let i = next.length - 1; i >= 0; i -= 1) {
-						if (next[i] === accountDidStr) next.splice(i, 1);
-					}
-				}
-
-				if (next.length > 0) {
-					typingByConversation.set(event.conversationId, next);
-				} else {
-					typingByConversation.delete(event.conversationId);
-				}
-
-				return { ...s, typingByConversation };
-			});
+			typingStore.applyTyping(event);
 		},
 		reset() {
 			session = Symbol();
@@ -601,6 +780,11 @@ function createMessagesStore() {
 			inFlightLocalSameTick.clear();
 			pendingLocalRerun.clear();
 			retryPayloads.clear();
+			sendQueues.clear();
+			settledByRoom.clear();
+			lastSyncedAtByRoom.clear();
+			dirtyRooms.clear();
+			typingStore.clear();
 			store.set(createInitialState());
 		}
 	};

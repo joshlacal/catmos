@@ -28,6 +28,7 @@
 	import type { Conversation, InviteLinkInfo, InviteLinkMode, JoinRequestInfo } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick, useAutoFocus } from '#lib/utils/focus.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -71,6 +72,8 @@
 	// Section DOM refs for focused scroll
 	let inviteSectionEl = $state<HTMLElement | null>(null);
 	let requestsSectionEl = $state<HTMLElement | null>(null);
+	let resetTriggerBtn = $state<HTMLButtonElement | null>(null);
+	let approvalSwitchEl = $state<HTMLInputElement | null>(null);
 
 	let loadSeq = 0;
 
@@ -325,6 +328,7 @@
 				tone: 'success'
 			});
 			await loadData(convoId);
+			void focusAfterTick(() => approvalSwitchEl);
 		} catch (err) {
 			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
@@ -397,6 +401,7 @@
 				tone: 'success'
 			});
 			await loadData(convoId);
+			void focusAfterTick(() => resetTriggerBtn);
 		} catch (err) {
 			actionError = describeInviteLinkError(err).message;
 			announce(actionError, 'assertive');
@@ -671,6 +676,7 @@
 							</span>
 						</span>
 						<input
+							bind:this={approvalSwitchEl}
 							id="inspector-approval-switch"
 							type="checkbox"
 							role="switch"
@@ -692,9 +698,11 @@
 								<button
 									type="button"
 									class="catmos-btn-secondary btn-compact"
+									use:useAutoFocus
 									disabled={Boolean(busyAction)}
 									onclick={() => {
 										pendingLinkAction = null;
+										void focusAfterTick(() => approvalSwitchEl);
 									}}
 								>
 									Cancel
@@ -803,9 +811,11 @@
 								<button
 									type="button"
 									class="catmos-btn-secondary btn-compact"
+									use:useAutoFocus
 									disabled={Boolean(busyAction)}
 									onclick={() => {
 										pendingLinkAction = null;
+										void focusAfterTick(() => resetTriggerBtn);
 									}}
 								>
 									Cancel
@@ -823,6 +833,7 @@
 						</div>
 					{:else}
 						<button
+							bind:this={resetTriggerBtn}
 							type="button"
 							class="reset-trigger-btn"
 							data-testid="reset-invite-link-btn"
@@ -843,7 +854,11 @@
 		<!-- Private invite links list (`allowedDids`) -->
 		{#if scopedLinks.length > 0}
 			<div class="scoped-block" data-testid="scoped-invites-list">
-				<h4 class="subsection-heading">Private invite links ({scopedLinks.length})</h4>
+				{#if isModal}
+					<h3 class="subsection-heading">Private invite links ({scopedLinks.length})</h3>
+				{:else}
+					<h4 class="subsection-heading">Private invite links ({scopedLinks.length})</h4>
+				{/if}
 				<ul class="scoped-list" role="list">
 					{#each scopedLinks as scoped (scoped.inviteLinkId)}
 						<li class="scoped-row">
