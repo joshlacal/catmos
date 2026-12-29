@@ -186,7 +186,7 @@
 		flex: 1 1 14rem;
 		min-block-size: 2.35rem;
 		padding: var(--space-2) var(--space-3);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		background: var(--bg-input);
 		color: var(--text-primary);

@@ -86,7 +86,12 @@ import type {
 import { wrap, proxy, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
-import { normalizeAccountDid, stripDidFragment } from './did.ts';
+import {
+	isSameAccountDid,
+	normalizeAccountDid,
+	stripDidFragment,
+	tryNormalizeAccountDid
+} from './did.ts';
 import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
@@ -150,7 +155,6 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerRoleManagementSupported = false;
-let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
 let _workerRecoveryAttentionAcknowledgementSupported = false;
 
@@ -159,7 +163,6 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported,
 		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
@@ -171,7 +174,6 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap &&
 		a.imageReplies === b.imageReplies &&
 		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
@@ -181,7 +183,6 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported,
 	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
@@ -283,7 +284,6 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
-	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
 	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
@@ -1312,21 +1312,40 @@ export function parseDesktopSignIn(payload: unknown): AuthState {
 	};
 }
 
+export const IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR =
+	'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+
+export interface CompleteOAuthRedirectOptions {
+	expectedDid?: string | null;
+}
+
 /**
  * Complete direct Petrel CAB OAuth browser callback (`/auth/callback?code=...&state=...&iss=...`).
  * Respects `ctl #2`: zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
  * until explicit opt-in.
  */
-export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthState> {
+export async function completeOAuthRedirect(
+	callbackUrl: string,
+	options?: CompleteOAuthRedirectOptions
+): Promise<AuthState> {
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
+	const expectedDid = options?.expectedDid
+		? tryNormalizeAccountDid(options.expectedDid) || null
+		: null;
 	const signedIn = await callWorker(
-		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		(w) =>
+			expectedDid
+				? w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig(), expectedDid)
+				: w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
 		{ mode: 'raw' }
 	);
-	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
+	if (expectedDid && !isSameAccountDid(did, expectedDid)) {
+		throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+	}
+	_restoreAuthOnNextOpen = false;
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
@@ -2028,12 +2047,17 @@ export async function sendImage(
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2137,11 +2161,15 @@ export async function getImageAttachment(
 	}, signal);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
@@ -2226,7 +2254,7 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids), { mode: 'raw' }) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
@@ -2305,57 +2333,6 @@ export async function getGroupMetadata(conversationId: string): Promise<GroupMet
 		} as GroupMetadataView;
 	}
 	return parsed;
-}
-
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
-export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
-	title: string;
-	description: string;
-	avatarBytesBase64: string | null;
-	avatarContentType: string | null;
-	metadataVersion: number;
-	epoch: number;
-} | null> {
-	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
-		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
-		return null;
-	}
-	const result = await callWorker((w) => {
-		const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
-		if (!bootstrapFn) {
-			return null;
-		}
-		return bootstrapFn(groupIdHex);
-	});
-	return result as never;
-}
-
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
-export async function republishMetadataAfterReset(
-	newGroupIdHex: string,
-	resetGeneration?: number
-): Promise<unknown> {
-	if (isTauri) {
-		return null;
-	}
-	return callWorker((w) =>
-		(
-			w as unknown as {
-				republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-			}
-		).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
-	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
@@ -2467,19 +2444,46 @@ export async function reportSpam(
 // ---------------------------------------------------------------------------
 
 import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+import {
+	addBlockedDidToCache,
+	getBlockCacheActiveDid,
+	getBlockCacheSessionGeneration,
+	readCachedBlocks,
+	removeBlockedDidFromCache,
+	writeCachedBlocks
+} from './block-cache.ts';
 
 export { extractBlockRecordKey };
+
+function resolveActiveBlockAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+}
+
+function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
+	if (!expectedDid) return false;
+	return (
+		getBlockCacheSessionGeneration() === expectedGen &&
+		resolveActiveBlockAccountDid() === expectedDid
+	);
+}
 
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			addBlockedDidToCache(activeDid, targetDid);
+		}
 		return;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
 		repo: saved.did,
 		collection: 'app.bsky.graph.block',
@@ -2506,22 +2510,42 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		addBlockedDidToCache(savedBareDid, targetDid);
+	}
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
+ * Returns a unique Set of subject DIDs, serving fresh per-account in-memory
+ * cached results within the block-cache TTL unless `forceRefresh` is requested.
  */
-export async function listOwnBlocks(): Promise<Set<string>> {
+export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
+	const activeDid = resolveActiveBlockAccountDid();
+	const sessionGen = getBlockCacheSessionGeneration();
+	if (!opts?.forceRefresh && activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return cached.blocks;
+		}
+	}
+
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			writeCachedBlocks(activeDid, blocked);
+		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
+	const savedBareDid = stripDidFragment(saved.did) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
@@ -2560,6 +2584,12 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		writeCachedBlocks(savedBareDid, blocked);
+	}
 	return blocked;
 }
 
@@ -2571,16 +2601,34 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
-		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
+		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			removeBlockedDidFromCache(activeDid, cleanTarget);
+		}
+		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
-			mode: 'auth'
-		})
+	const deleted = await deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+				mode: 'auth'
+			})
 	);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		removeBlockedDidFromCache(savedBareDid, cleanTarget);
+	}
+	return deleted;
 }
 
 // ---------------------------------------------------------------------------

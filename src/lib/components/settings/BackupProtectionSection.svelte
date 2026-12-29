@@ -1,5 +1,6 @@
 <script lang="ts">
 	import '#lib/components/welcome/welcome.css';
+	import FormField from '#lib/components/FormField.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import RecoveryCodePanel from '#lib/components/welcome/RecoveryCodePanel.svelte';
 	import { PROTECTION_UNAVAILABLE_COPY, REPLACE_RECOVERY_CODE_CONFIRM } from '#lib/backup-copy.ts';
@@ -23,6 +24,9 @@
 		generatedRecoveryCode,
 		userHandle,
 		restoreCodeInput = $bindable(''),
+		restoreCodeError = null,
+		restoreCodeInputEl = $bindable<HTMLInputElement | null>(null),
+		onClearRestoreCodeError,
 		onRegisterPasskey,
 		onGenerateRecoveryCode,
 		onDismissRecoveryCode,
@@ -41,6 +45,9 @@
 		generatedRecoveryCode: string | null;
 		userHandle: string;
 		restoreCodeInput: string;
+		restoreCodeError?: string | null;
+		restoreCodeInputEl?: HTMLInputElement | null;
+		onClearRestoreCodeError?: () => void;
 		onRegisterPasskey: () => void;
 		onGenerateRecoveryCode: () => void;
 		onDismissRecoveryCode: () => void;
@@ -107,22 +114,34 @@
 				</p>
 			{/if}
 
-			<form class="inline-form" onsubmit={onRestoreRecoveryCode}>
-				<label for="restore-code-input">Restore with a recovery code</label>
-				<div class="input-row">
-					<input
-						id="restore-code-input"
-						type="text"
-						autocomplete="off"
-						spellcheck="false"
-						placeholder="XXXX-XXXX-XXXX-…"
-						bind:value={restoreCodeInput}
-						disabled={!optedIn || busy}
-					/>
-					<button type="submit" class="catmos-btn-primary" disabled={!optedIn || busy}>
-						Restore history
-					</button>
-				</div>
+			<form class="inline-form" onsubmit={onRestoreRecoveryCode} novalidate>
+				<FormField
+					id="restore-code-input"
+					label="Restore with a recovery code"
+					labelClass="inline-form-label"
+					error={restoreCodeError}
+				>
+					{#snippet children(field)}
+						<div class="input-row">
+							<input
+								bind:this={restoreCodeInputEl}
+								id={field.id}
+								type="text"
+								autocomplete="off"
+								spellcheck="false"
+								placeholder="XXXX-XXXX-XXXX-…"
+								bind:value={restoreCodeInput}
+								oninput={() => onClearRestoreCodeError?.()}
+								aria-invalid={field.ariaInvalid}
+								aria-describedby={field.describedBy}
+								disabled={!optedIn || busy}
+							/>
+							<button type="submit" class="catmos-btn-primary" disabled={!optedIn || busy}>
+								Restore history
+							</button>
+						</div>
+					{/snippet}
+				</FormField>
 			</form>
 		</div>
 	{:else}
@@ -188,22 +207,34 @@
 					</p>
 				{/if}
 
-				<form class="inline-form" onsubmit={onRestoreRecoveryCode}>
-					<label for="restore-code-input">Restore with a recovery code</label>
-					<div class="input-row">
-						<input
-							id="restore-code-input"
-							type="text"
-							autocomplete="off"
-							spellcheck="false"
-							placeholder="XXXX-XXXX-XXXX-…"
-							bind:value={restoreCodeInput}
-							disabled={!optedIn || busy}
-						/>
-						<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
-							Restore history
-						</button>
-					</div>
+				<form class="inline-form" onsubmit={onRestoreRecoveryCode} novalidate>
+					<FormField
+						id="restore-code-input"
+						label="Restore with a recovery code"
+						labelClass="inline-form-label"
+						error={restoreCodeError}
+					>
+						{#snippet children(field)}
+							<div class="input-row">
+								<input
+									bind:this={restoreCodeInputEl}
+									id={field.id}
+									type="text"
+									autocomplete="off"
+									spellcheck="false"
+									placeholder="XXXX-XXXX-XXXX-…"
+									bind:value={restoreCodeInput}
+									oninput={() => onClearRestoreCodeError?.()}
+									aria-invalid={field.ariaInvalid}
+									aria-describedby={field.describedBy}
+									disabled={!optedIn || busy}
+								/>
+								<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+									Restore history
+								</button>
+							</div>
+						{/snippet}
+					</FormField>
 				</form>
 			</div>
 		</details>
@@ -306,7 +337,7 @@
 		gap: var(--space-2);
 	}
 
-	.inline-form label {
+	.inline-form :global(.inline-form-label) {
 		font-size: var(--text-sm);
 		font-weight: 600;
 		color: var(--text-primary);
@@ -319,7 +350,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		border-radius: var(--radius-md);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		background: var(--bg-input);
 		color: var(--text-primary);
 		font-family: var(--font-mono);
