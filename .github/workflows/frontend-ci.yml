@@ -15,12 +15,57 @@ concurrency:
 
 env:
   # The sibling commits (PETREL_REF and the rest) are not written here. The
-  # `Load pinned sibling commits` step reads them from scripts/qualified-inputs.json.
+  # `build-wasm-pkg` action reads them from scripts/qualified-inputs.json.
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: filter
+        name: Check changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            diff_args=(HEAD^1 HEAD)
+          else
+            diff_args=("${BASE_SHA}...${HEAD_SHA}")
+          fi
+          changed_files="$(git -c core.quotepath=false diff --name-only "${diff_args[@]}")"
+          run=false
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            case "$file" in
+              src/*|static/*|tests/*|package.json|package-lock.json|.node-version|vite.config.ts|tsconfig.json|eslint.config.js|.prettierrc|playwright.config.ts|scripts/qualified-inputs.json|scripts/sibling-refs.sh|.github/actions/build-wasm-pkg/*|.github/workflows/frontend-ci.yml)
+                run=true
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
   check-and-test:
     name: SvelteKit check and Node tests
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -51,6 +96,8 @@ jobs:
 
   build:
     name: Production frontend bundle
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -59,92 +106,15 @@ jobs:
           path: catmos
           persist-credentials: false
 
-      - name: Load pinned sibling commits
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: catmos/.node-version
           cache: npm
           cache-dependency-path: catmos/package-lock.json
 
-      - id: wasm-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./catmos/.github/actions/build-wasm-pkg
         with:
-          path: catbird-mls-web/pkg
-          key: catmos-wasm-pkg-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls-web
-          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
-          path: catbird-mls-web
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls
-          ref: ${{ env.CATBIRD_MLS_REF }}
-          path: catbird-mls
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REF }}
-          path: catbird-atproto
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REF }}
-          path: labyrinth
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REF }}
-          path: Petrel
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REF }}
-          path: PetrelCatbird
-          persist-credentials: false
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        name: Install Rust toolchain for WASM package
-        working-directory: catbird-mls-web
-        run: |
-          set -euo pipefail
-          rustup toolchain install
-          rustup component add llvm-tools
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: catbird-mls-web
-          shared-key: catmos-frontend-wasm
-
-      - if: steps.wasm-cache.outputs.cache-hit != 'true'
-        name: Build catbird-mls-web WASM package
-        working-directory: catbird-mls-web
-        run: |
-          set -euo pipefail
-          cargo install --locked --version 0.14.0 wasm-pack
-          ./build.sh
+          github-token: ${{ github.token }}
 
       - name: Install checksum-pinned pkl
         env:

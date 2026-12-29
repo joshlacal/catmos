@@ -84,6 +84,7 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		assert.equal(checkJobSection.includes('wasm-pack'), false);
 		assert.equal(checkJobSection.includes('rustup'), false);
 		assert.equal(checkJobSection.includes('joshlacal/catbird-mls-web'), false);
-		assert.equal(checkJobSection.includes('needs:'), false);
+		assert.equal(checkJobSection.includes('needs: build'), false);
+		assert.ok(checkJobSection.includes('needs: changes'));
 	});
 });

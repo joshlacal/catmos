@@ -32,9 +32,54 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: filter
+        name: Check changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            diff_args=(HEAD^1 HEAD)
+          else
+            diff_args=("${BASE_SHA}...${HEAD_SHA}")
+          fi
+          changed_files="$(git -c core.quotepath=false diff --name-only "${diff_args[@]}")"
+          run=false
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            case "$file" in
+              src-tauri/*|rust-toolchain.toml|rustfmt.toml|clippy.toml|scripts/qualified-inputs.json|scripts/sibling-refs.sh|scripts/check-android.sh|.github/actions/checkout-siblings/*|.github/workflows/desktop-auth.yml)
+                run=true
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
   rust:
     # The pinned leg keeps the name it had before the matrix existed.
     name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers${{ matrix.siblings == 'heads' && ' (sibling main heads)' || '' }}
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     strategy:
       fail-fast: false
       matrix:
