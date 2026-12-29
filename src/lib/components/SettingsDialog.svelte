@@ -403,335 +403,384 @@
 		</div>
 
 		<div
-			id={`settings-panel-${activeTab}`}
+			id="settings-panel-appearance"
 			class="settings-panel"
 			role="tabpanel"
-			aria-labelledby={`settings-tab-${activeTab}`}
+			aria-labelledby="settings-tab-appearance"
+			tabindex="0"
+			hidden={activeTab !== 'appearance'}
 		>
-			{#if activeTab === 'appearance'}
-				<div class="panel-stack">
-					<fieldset class="setting-fieldset">
-						<legend class="setting-legend">Theme</legend>
-						<div class="catmos-segmented theme-segmented">
-							{#each schemeOptions as option (option.value)}
-								<label>
-									<input
-										type="radio"
-										name="settings-theme"
-										value={option.value}
-										checked={$preferences.scheme === option.value}
-										onchange={() => setScheme(option.value)}
-									/>
-									<span>{option.label}</span>
-								</label>
-							{/each}
-						</div>
-						{#if $preferences.scheme === 'system'}
-							<p class="setting-caption">{systemLabel}</p>
-						{/if}
-					</fieldset>
-
-					<fieldset class="setting-fieldset">
-						<legend class="setting-legend">Accent color</legend>
-						<div class="accent-grid">
-							{#each ACCENT_PALETTES as palette (palette.id)}
-								{@const selected = $preferences.accent === palette.id}
-								{@const swatchHex = isLightEffective ? palette.swatchLight : palette.swatchDark}
-								<label class="accent-option" class:is-selected={selected}>
-									<input
-										type="radio"
-										name="settings-accent"
-										value={palette.id}
-										checked={selected}
-										onchange={() => setAccent(palette.id)}
-									/>
-									<span
-										class="accent-swatch"
-										style={`background-color: ${swatchHex}; color: ${swatchCheckColor(swatchHex)};`}
-										aria-hidden="true"
-									>
-										{#if selected}
-											<Icon name="check" size={14} class="swatch-check" />
-										{/if}
-									</span>
-									<span class="accent-label">{palette.label}</span>
-								</label>
-							{/each}
-						</div>
-					</fieldset>
-
-					<div class="setting-row">
-						<label for="settings-contrast-switch" class="setting-row-text">
-							<span class="setting-title">Increase contrast</span>
-							<span class="setting-desc">
-								Use stronger borders and opaque panels instead of translucent blur.
-							</span>
-						</label>
-						<input
-							id="settings-contrast-switch"
-							type="checkbox"
-							role="switch"
-							class="catmos-switch"
-							checked={$preferences.contrast === 'more'}
-							onchange={(e) => setContrast(e.currentTarget.checked ? 'more' : 'system')}
-						/>
-					</div>
-
-					<fieldset class="setting-fieldset">
-						<legend class="setting-legend">Message density</legend>
-						<div class="catmos-segmented density-segmented">
-							{#each densityOptions as option (option.value)}
-								<label>
-									<input
-										type="radio"
-										name="settings-density"
-										value={option.value}
-										checked={$preferences.density === option.value}
-										onchange={() => setDensity(option.value)}
-									/>
-									<span>{option.label}</span>
-								</label>
-							{/each}
-						</div>
-					</fieldset>
-				</div>
-			{:else if activeTab === 'notifications'}
-				<div class="panel-stack">
-					<div class="status-surface">
-						<div class="status-surface-text">
-							<span class="setting-title">Notification permission</span>
-							<span class="setting-desc">
-								{#if isTauri}
-									{#if notificationPermission === 'granted'}
-										Desktop notifications are allowed for Catbird Chat.
-									{:else if notificationPermission === 'denied'}
-										Desktop notifications are blocked in your operating system settings.
-									{:else if notificationPermission === 'unsupported'}
-										Desktop notifications are unavailable on this system.
-									{:else}
-										Enable desktop notifications to get alerts when Catbird Chat is unfocused.
-									{/if}
-								{:else if notificationPermission === 'granted'}
-									Browser notifications are allowed. Web and PWA alerts work while Catbird Chat
-									stays open in the background.
-								{:else if notificationPermission === 'denied'}
-									Browser notifications are blocked in your browser site settings.
-								{:else if notificationPermission === 'unsupported'}
-									This browser does not support notifications.
-								{:else}
-									Enable browser notifications to get alerts while Catbird Chat stays open in the
-									background.
-								{/if}
-							</span>
-						</div>
-						{#if notificationPermission === 'default'}
-							<button
-								type="button"
-								class="catmos-btn-secondary"
-								disabled={requestingPermission}
-								onclick={handleEnableNotifications}
-							>
-								{isTauri ? 'Enable desktop notifications' : 'Enable browser notifications'}
-							</button>
-						{/if}
-					</div>
-
-					<div class="setting-row">
-						<label for="settings-notif-enabled" class="setting-row-text">
-							<span class="setting-title">Enable notifications</span>
-							<span class="setting-desc">
-								{#if isTauri}
-									Alert you when new messages arrive in unmuted conversations while the app is
-									unfocused.
-								{:else}
-									Alert you when new messages arrive in unmuted conversations while Catbird Chat
-									remains open in the background.
-								{/if}
-							</span>
-						</label>
-						<input
-							id="settings-notif-enabled"
-							type="checkbox"
-							role="switch"
-							class="catmos-switch"
-							checked={$preferences.notificationsEnabled}
-							disabled={notificationsUnavailable}
-							onchange={(e) => setNotificationsEnabled(e.currentTarget.checked)}
-						/>
-					</div>
-
-					<div class="setting-row">
-						<label for="settings-notif-previews" class="setting-row-text">
-							<span class="setting-title">Show message preview text</span>
-							<span class="setting-desc">
-								Display decrypted message text inside notification alerts. Turn off for private lock
-								screens.
-							</span>
-						</label>
-						<input
-							id="settings-notif-previews"
-							type="checkbox"
-							role="switch"
-							class="catmos-switch"
-							checked={$preferences.notificationPreviews}
-							disabled={notificationsUnavailable || !$preferences.notificationsEnabled}
-							onchange={(e) => setNotificationPreviews(e.currentTarget.checked)}
-						/>
-					</div>
-				</div>
-			{:else if activeTab === 'backup'}
-				<BackupSettingsTab />
-			{:else if activeTab === 'devices'}
-				<DevicesSettingsTab />
-			{:else if activeTab === 'account'}
-				<div class="panel-stack">
-					<div class="account-summary">
-						<Avatar
-							src={$auth.user?.avatar ?? null}
-							name={userDisplayName}
-							id={$auth.user?.did}
-							size={48}
-							shape="circle"
-						/>
-						<div class="account-summary-info">
-							<span class="account-summary-name">{userDisplayName}</span>
-							<span class="account-summary-handle">{userHandle}</span>
-						</div>
-					</div>
-
-					<div class="labyrinth-section">
-						<div class="blocked-header">
-							<div class="danger-text-block">
-								<span class="setting-title">Blocked accounts</span>
-								<span class="setting-desc">
-									Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record
-									without rejoining left conversations.
-								</span>
-							</div>
-							<button
-								type="button"
-								class="catmos-btn-secondary copy-btn"
-								disabled={blocksLoading || unblockingDid !== null}
-								onclick={() => void loadBlockedAccounts()}
-							>
-								{blocksLoading ? 'Loading…' : 'Refresh'}
-							</button>
-						</div>
-
-						{#if blocksError}
-							<p class="blocked-error" role="alert">{blocksError}</p>
-						{/if}
-
-						{#if blocksLoading && blockedDids.length === 0}
-							<p class="blocked-empty">Loading blocked accounts…</p>
-						{:else if blockedDids.length === 0}
-							<p class="blocked-empty">No blocked accounts.</p>
-						{:else}
-							<ul class="blocked-list" aria-label="Blocked accounts">
-								{#each blockedDids as did (did)}
-									{@const profile = $profiles.cache.get(did)}
-									{@const name = resolveProfileName($profiles.cache, did)}
-									{@const handle =
-										profile?.handle && !profile.handle.startsWith('did:')
-											? `@${profile.handle.replace(/^@/, '')}`
-											: shortDid(did)}
-									<li class="blocked-row">
-										<div class="blocked-identity">
-											<Avatar src={profile?.avatar ?? null} {name} id={did} size={32} />
-											<div class="blocked-meta">
-												<span class="blocked-name">{name}</span>
-												<span class="blocked-handle">{handle}</span>
-											</div>
-										</div>
-										<button
-											type="button"
-											class="catmos-btn-secondary copy-btn"
-											disabled={unblockingDid === did}
-											onclick={() => void handleUnblock(did)}
-										>
-											{unblockingDid === did ? 'Unblocking…' : 'Unblock'}
-										</button>
-									</li>
-								{/each}
-							</ul>
-						{/if}
-					</div>
-
-					<div class="danger-section">
-						<div class="danger-text-block">
-							<span class="setting-title">Encrypted account data</span>
-							<span class="setting-desc">
-								Permanently remove chat history, backups, and keys on this device, then sign out.
-							</span>
-						</div>
-						<div class="account-actions">
-							<button
-								type="button"
-								class="catmos-btn-danger-soft"
-								onclick={() => {
-									resetError = '';
-									showResetConfirm = true;
-								}}
-							>
-								Delete all encrypted account data
-							</button>
-							<button type="button" class="catmos-btn-secondary" onclick={onRequestSignOut}>
-								<Icon name="log-out" size={16} />
-								<span>Sign out</span>
-							</button>
-						</div>
-					</div>
-
-					<details class="technical-details">
-						<summary class="technical-summary">
-							<Icon name="chevron-right" size={15} class="details-chevron" />
-							<span>Technical details</span>
-						</summary>
-						<dl class="account-meta-list technical-body">
-							<div class="meta-row">
-								<dt>DID</dt>
-								<dd class="did-row">
-									<code class="mono did-value">{accountDid || 'Not signed in'}</code>
-									{#if accountDid}
-										<button type="button" class="catmos-btn-ghost copy-btn" onclick={handleCopyDid}>
-											<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
-											<span>{copiedDid ? 'Copied' : 'Copy'}</span>
-										</button>
-									{/if}
-								</dd>
-							</div>
-
-							<div class="meta-row">
-								<dt>Runtime</dt>
-								<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
-							</div>
-
-							<div class="meta-row">
-								<dt>Encryption</dt>
-								<dd class="encryption-row">
-									<span class="shield-wrap" aria-hidden="true">
-										<Icon name="shield-filled" size={15} />
-									</span>
-									<span>End-to-end encrypted with MLS</span>
-								</dd>
-							</div>
-						</dl>
-					</details>
-				</div>
-			{:else if activeTab === 'shortcuts'}
-				<div class="panel-stack">
-					<dl class="shortcuts-list">
-						{#each shortcutsList as item (item.keys)}
-							<div class="shortcut-row">
-								<dt class="shortcut-desc">{item.label}</dt>
-								<dd>
-									<kbd class="shortcut-kbd">{item.keys}</kbd>
-								</dd>
-							</div>
+			<div class="panel-stack">
+				<fieldset class="setting-fieldset">
+					<legend class="setting-legend">Theme</legend>
+					<div class="catmos-segmented theme-segmented">
+						{#each schemeOptions as option (option.value)}
+							<label>
+								<input
+									type="radio"
+									name="settings-theme"
+									value={option.value}
+									checked={$preferences.scheme === option.value}
+									onchange={() => setScheme(option.value)}
+								/>
+								<span>{option.label}</span>
+							</label>
 						{/each}
-					</dl>
+					</div>
+					{#if $preferences.scheme === 'system'}
+						<p class="setting-caption">{systemLabel}</p>
+					{/if}
+				</fieldset>
+
+				<fieldset class="setting-fieldset">
+					<legend class="setting-legend">Accent color</legend>
+					<div class="accent-grid">
+						{#each ACCENT_PALETTES as palette (palette.id)}
+							{@const selected = $preferences.accent === palette.id}
+							{@const swatchHex = isLightEffective ? palette.swatchLight : palette.swatchDark}
+							<label class="accent-option" class:is-selected={selected}>
+								<input
+									type="radio"
+									name="settings-accent"
+									value={palette.id}
+									checked={selected}
+									onchange={() => setAccent(palette.id)}
+								/>
+								<span
+									class="accent-swatch"
+									style={`background-color: ${swatchHex}; color: ${swatchCheckColor(swatchHex)};`}
+									aria-hidden="true"
+								>
+									{#if selected}
+										<Icon name="check" size={14} class="swatch-check" />
+									{/if}
+								</span>
+								<span class="accent-label">{palette.label}</span>
+							</label>
+						{/each}
+					</div>
+				</fieldset>
+
+				<div class="setting-row">
+					<label for="settings-contrast-switch" class="setting-row-text">
+						<span class="setting-title">Increase contrast</span>
+						<span class="setting-desc">
+							Use stronger borders and opaque panels instead of translucent blur.
+						</span>
+					</label>
+					<input
+						id="settings-contrast-switch"
+						type="checkbox"
+						role="switch"
+						class="catmos-switch"
+						checked={$preferences.contrast === 'more'}
+						onchange={(e) => setContrast(e.currentTarget.checked ? 'more' : 'system')}
+					/>
 				</div>
+
+				<fieldset class="setting-fieldset">
+					<legend class="setting-legend">Message density</legend>
+					<div class="catmos-segmented density-segmented">
+						{#each densityOptions as option (option.value)}
+							<label>
+								<input
+									type="radio"
+									name="settings-density"
+									value={option.value}
+									checked={$preferences.density === option.value}
+									onchange={() => setDensity(option.value)}
+								/>
+								<span>{option.label}</span>
+							</label>
+						{/each}
+					</div>
+				</fieldset>
+			</div>
+		</div>
+
+		<div
+			id="settings-panel-notifications"
+			class="settings-panel"
+			role="tabpanel"
+			aria-labelledby="settings-tab-notifications"
+			tabindex="0"
+			hidden={activeTab !== 'notifications'}
+		>
+			<div class="panel-stack">
+				<div class="status-surface">
+					<div class="status-surface-text">
+						<span class="setting-title">Notification permission</span>
+						<span class="setting-desc">
+							{#if isTauri}
+								{#if notificationPermission === 'granted'}
+									Desktop notifications are allowed for Catbird Chat.
+								{:else if notificationPermission === 'denied'}
+									Desktop notifications are blocked in your operating system settings.
+								{:else if notificationPermission === 'unsupported'}
+									Desktop notifications are unavailable on this system.
+								{:else}
+									Enable desktop notifications to get alerts when Catbird Chat is unfocused.
+								{/if}
+							{:else if notificationPermission === 'granted'}
+								Browser notifications are allowed. Web and PWA alerts work while Catbird Chat stays
+								open in the background.
+							{:else if notificationPermission === 'denied'}
+								Browser notifications are blocked in your browser site settings.
+							{:else if notificationPermission === 'unsupported'}
+								This browser does not support notifications.
+							{:else}
+								Enable browser notifications to get alerts while Catbird Chat stays open in the
+								background.
+							{/if}
+						</span>
+					</div>
+					{#if notificationPermission === 'default'}
+						<button
+							type="button"
+							class="catmos-btn-secondary"
+							disabled={requestingPermission}
+							onclick={handleEnableNotifications}
+						>
+							{isTauri ? 'Enable desktop notifications' : 'Enable browser notifications'}
+						</button>
+					{/if}
+				</div>
+
+				<div class="setting-row">
+					<label for="settings-notif-enabled" class="setting-row-text">
+						<span class="setting-title">Enable notifications</span>
+						<span class="setting-desc">
+							{#if isTauri}
+								Alert you when new messages arrive in unmuted conversations while the app is
+								unfocused.
+							{:else}
+								Alert you when new messages arrive in unmuted conversations while Catbird Chat
+								remains open in the background.
+							{/if}
+						</span>
+					</label>
+					<input
+						id="settings-notif-enabled"
+						type="checkbox"
+						role="switch"
+						class="catmos-switch"
+						checked={$preferences.notificationsEnabled}
+						disabled={notificationsUnavailable}
+						onchange={(e) => setNotificationsEnabled(e.currentTarget.checked)}
+					/>
+				</div>
+
+				<div class="setting-row">
+					<label for="settings-notif-previews" class="setting-row-text">
+						<span class="setting-title">Show message preview text</span>
+						<span class="setting-desc">
+							Display decrypted message text inside notification alerts. Turn off for private lock
+							screens.
+						</span>
+					</label>
+					<input
+						id="settings-notif-previews"
+						type="checkbox"
+						role="switch"
+						class="catmos-switch"
+						checked={$preferences.notificationPreviews}
+						disabled={notificationsUnavailable || !$preferences.notificationsEnabled}
+						onchange={(e) => setNotificationPreviews(e.currentTarget.checked)}
+					/>
+				</div>
+			</div>
+		</div>
+
+		<div
+			id="settings-panel-backup"
+			class="settings-panel"
+			role="tabpanel"
+			aria-labelledby="settings-tab-backup"
+			tabindex="0"
+			hidden={activeTab !== 'backup'}
+		>
+			{#if activeTab === 'backup'}
+				<BackupSettingsTab />
 			{/if}
+		</div>
+
+		<div
+			id="settings-panel-devices"
+			class="settings-panel"
+			role="tabpanel"
+			aria-labelledby="settings-tab-devices"
+			tabindex="0"
+			hidden={activeTab !== 'devices'}
+		>
+			{#if activeTab === 'devices'}
+				<DevicesSettingsTab />
+			{/if}
+		</div>
+
+		<div
+			id="settings-panel-account"
+			class="settings-panel"
+			role="tabpanel"
+			aria-labelledby="settings-tab-account"
+			tabindex="0"
+			hidden={activeTab !== 'account'}
+		>
+			<div class="panel-stack">
+				<div class="account-summary">
+					<Avatar
+						src={$auth.user?.avatar ?? null}
+						name={userDisplayName}
+						id={$auth.user?.did}
+						size={48}
+						shape="circle"
+					/>
+					<div class="account-summary-info">
+						<span class="account-summary-name">{userDisplayName}</span>
+						<span class="account-summary-handle">{userHandle}</span>
+					</div>
+				</div>
+
+				<div class="labyrinth-section">
+					<div class="blocked-header">
+						<div class="danger-text-block">
+							<span class="setting-title">Blocked accounts</span>
+							<span class="setting-desc">
+								Accounts blocked on Bluesky and Catbird Chat. Unblocking removes your block record
+								without rejoining left conversations.
+							</span>
+						</div>
+						<button
+							type="button"
+							class="catmos-btn-secondary copy-btn"
+							disabled={blocksLoading || unblockingDid !== null}
+							onclick={() => void loadBlockedAccounts()}
+						>
+							{blocksLoading ? 'Loading…' : 'Refresh'}
+						</button>
+					</div>
+
+					{#if blocksError}
+						<p class="blocked-error" role="alert">{blocksError}</p>
+					{/if}
+
+					{#if blocksLoading && blockedDids.length === 0}
+						<p class="blocked-empty">Loading blocked accounts…</p>
+					{:else if blockedDids.length === 0}
+						<p class="blocked-empty">No blocked accounts.</p>
+					{:else}
+						<ul class="blocked-list" aria-label="Blocked accounts">
+							{#each blockedDids as did (did)}
+								{@const profile = $profiles.cache.get(did)}
+								{@const name = resolveProfileName($profiles.cache, did)}
+								{@const handle =
+									profile?.handle && !profile.handle.startsWith('did:')
+										? `@${profile.handle.replace(/^@/, '')}`
+										: shortDid(did)}
+								<li class="blocked-row">
+									<div class="blocked-identity">
+										<Avatar src={profile?.avatar ?? null} {name} id={did} size={32} />
+										<div class="blocked-meta">
+											<span class="blocked-name">{name}</span>
+											<span class="blocked-handle">{handle}</span>
+										</div>
+									</div>
+									<button
+										type="button"
+										class="catmos-btn-secondary copy-btn"
+										disabled={unblockingDid === did}
+										onclick={() => void handleUnblock(did)}
+									>
+										{unblockingDid === did ? 'Unblocking…' : 'Unblock'}
+									</button>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+
+				<div class="danger-section">
+					<div class="danger-text-block">
+						<span class="setting-title">Encrypted account data</span>
+						<span class="setting-desc">
+							Permanently remove chat history, backups, and keys on this device, then sign out.
+						</span>
+					</div>
+					<div class="account-actions">
+						<button
+							type="button"
+							class="catmos-btn-danger-soft"
+							onclick={() => {
+								resetError = '';
+								showResetConfirm = true;
+							}}
+						>
+							Delete all encrypted account data
+						</button>
+						<button type="button" class="catmos-btn-secondary" onclick={onRequestSignOut}>
+							<Icon name="log-out" size={16} />
+							<span>Sign out</span>
+						</button>
+					</div>
+				</div>
+
+				<details class="technical-details">
+					<summary class="technical-summary">
+						<Icon name="chevron-right" size={15} class="details-chevron" />
+						<span>Technical details</span>
+					</summary>
+					<dl class="account-meta-list technical-body">
+						<div class="meta-row">
+							<dt>DID</dt>
+							<dd class="did-row">
+								<code class="mono did-value">{accountDid || 'Not signed in'}</code>
+								{#if accountDid}
+									<button type="button" class="catmos-btn-ghost copy-btn" onclick={handleCopyDid}>
+										<Icon name={copiedDid ? 'check' : 'copy'} size={15} />
+										<span>{copiedDid ? 'Copied' : 'Copy'}</span>
+									</button>
+								{/if}
+							</dd>
+						</div>
+
+						<div class="meta-row">
+							<dt>Runtime</dt>
+							<dd>{isTauri ? 'Desktop (Tauri)' : 'Web (WASM + OPFS)'}</dd>
+						</div>
+
+						<div class="meta-row">
+							<dt>Encryption</dt>
+							<dd class="encryption-row">
+								<span class="shield-wrap" aria-hidden="true">
+									<Icon name="shield-filled" size={15} />
+								</span>
+								<span>End-to-end encrypted with MLS</span>
+							</dd>
+						</div>
+					</dl>
+				</details>
+			</div>
+		</div>
+
+		<div
+			id="settings-panel-shortcuts"
+			class="settings-panel"
+			role="tabpanel"
+			aria-labelledby="settings-tab-shortcuts"
+			tabindex="0"
+			hidden={activeTab !== 'shortcuts'}
+		>
+			<div class="panel-stack">
+				<dl class="shortcuts-list">
+					{#each shortcutsList as item (item.keys)}
+						<div class="shortcut-row">
+							<dt class="shortcut-desc">{item.label}</dt>
+							<dd>
+								<kbd class="shortcut-kbd">{item.keys}</kbd>
+							</dd>
+						</div>
+					{/each}
+				</dl>
+			</div>
 		</div>
 	</div>
 </dialog>

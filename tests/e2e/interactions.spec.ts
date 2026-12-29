@@ -190,13 +190,13 @@ test.describe('Interactive chat workspace flows', () => {
 		const paletteDialog = page.locator('dialog[open][aria-labelledby="command-palette-title"]');
 		await expect(paletteDialog).toBeVisible();
 
-		const searchInput = paletteDialog.getByRole('searchbox', {
+		const searchInput = paletteDialog.getByRole('combobox', {
 			name: 'Search conversations and messages'
 		});
 		await expect(searchInput).toBeFocused();
 
 		await searchInput.fill('Maya');
-		const mayaOption = paletteDialog.getByRole('button', { name: /Maya Lin/i }).first();
+		const mayaOption = paletteDialog.getByRole('option', { name: /Maya Lin/i }).first();
 		await expect(mayaOption).toBeVisible();
 		await mayaOption.click();
 
