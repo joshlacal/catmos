@@ -1384,6 +1384,86 @@ pub(crate) fn derive_member_roles_from_verified_roster_json(
     out
 }
 
+pub(crate) fn derive_member_statuses_from_verified_roster_json(
+    roster_json: &str,
+) -> HashMap<String, String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(roster_json) else {
+        return HashMap::new();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (did, entry) in obj {
+        let status = entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        let normalized_status = if status.eq_ignore_ascii_case("pending") {
+            "pending"
+        } else {
+            "active"
+        };
+        out.insert(
+            did.trim().to_ascii_lowercase(),
+            normalized_status.to_string(),
+        );
+    }
+    out
+}
+
+pub(crate) fn validate_desktop_role_transition_request(
+    conversation_kind: Option<&str>,
+    stored_roster: Option<&serde_json::Value>,
+    actor_did: &str,
+    target_did: &str,
+    target_role: &str,
+) -> Result<(), String> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(format!(
+            "InvalidRole: unsupported participant role `{target_role}`"
+        ));
+    }
+    if conversation_kind == Some("direct") {
+        return Err(
+            "DirectParticipantMutationForbidden: role changes are only allowed in group conversations"
+                .to_string(),
+        );
+    }
+    let roster_obj = stored_roster
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            "RosterUnverified: verified conversation roster is not yet available".to_string()
+        })?;
+    let actor_is_active_admin = roster_obj.get(actor_did).is_some_and(|row| {
+        row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+    });
+    if !actor_is_active_admin {
+        return Err("Forbidden: only an active group admin can change member roles".to_string());
+    }
+    let target_row = roster_obj
+        .get(target_did)
+        .ok_or_else(|| format!("NotParticipant: {target_did} is not a member of this group"))?;
+    if target_row["status"].as_str() != Some("active") {
+        return Err(
+            "PendingParticipantRoleChangeForbidden: pending group participants cannot have their role changed until active"
+                .to_string(),
+        );
+    }
+    if target_role == "member" && target_row["role"].as_str() == Some("admin") {
+        let active_admin_count = roster_obj
+            .values()
+            .filter(|row| {
+                row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+            })
+            .count();
+        if active_admin_count <= 1 {
+            return Err("LastAdminRequired: cannot demote the last active admin".to_string());
+        }
+    }
+    Ok(())
+}
+
 impl TauriMlsManager {
     pub fn new(data_dir: PathBuf) -> Self {
         #[cfg(test)]
@@ -2670,15 +2750,15 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    fn load_verified_roster_roles(
+    fn load_verified_roster_raw(
         client: &catbird_mls::CatbirdMlsClient,
         conversation_id: &str,
-    ) -> HashMap<String, String> {
+    ) -> Option<String> {
         let trimmed = conversation_id.trim();
         let canonical = uuid::Uuid::parse_str(trimmed)
             .map(|u| u.hyphenated().to_string())
             .unwrap_or_else(|_| trimmed.to_string());
-        let roster_json = client
+        client
             .db()
             .read_tx(|tx| {
                 let key = catbird_mls::client::chat_wire::conversation_roster_key(&canonical);
@@ -2692,8 +2772,14 @@ impl TauriMlsManager {
                 Ok(None)
             })
             .ok()
-            .flatten();
-        roster_json
+            .flatten()
+    }
+
+    fn load_verified_roster_roles(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+    ) -> HashMap<String, String> {
+        Self::load_verified_roster_raw(client, conversation_id)
             .as_deref()
             .map(derive_member_roles_from_verified_roster_json)
             .unwrap_or_default()
@@ -2706,6 +2792,39 @@ impl TauriMlsManager {
     ) -> Result<Vec<(String, String)>, String> {
         let members = self.list_members(did, conversation_id)?;
         self.attach_verified_member_roles(did, conversation_id, members)
+    }
+
+    pub fn list_members_with_roles_and_status(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let members = self.list_members(did, conversation_id)?;
+        let client = self.open_or_get_client(did)?;
+        let raw_roster = Self::load_verified_roster_raw(&client, conversation_id);
+        let roles = raw_roster
+            .as_deref()
+            .map(derive_member_roles_from_verified_roster_json)
+            .unwrap_or_default();
+        let statuses = raw_roster
+            .as_deref()
+            .map(derive_member_statuses_from_verified_roster_json)
+            .unwrap_or_default();
+        Ok(members
+            .into_iter()
+            .map(|member_did| {
+                let key = member_did.trim().to_ascii_lowercase();
+                let role = roles
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "member".to_string());
+                let status = statuses
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "active".to_string());
+                (member_did, role, status)
+            })
+            .collect())
     }
 
     pub(crate) fn attach_verified_member_roles(
@@ -2768,6 +2887,261 @@ impl TauriMlsManager {
         client
             .remove_group_member(caller_role, conversation_id, target_did)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn promote_member(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), String> {
+        self.change_participant_role(did, conversation_id, target_did, "admin")
+    }
+
+    pub fn demote_member(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), String> {
+        self.change_participant_role(did, conversation_id, target_did, "member")
+    }
+
+    /// Sign and submit a `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`) carrying
+    /// `#changeParticipantRole`, retrying on `StaleCoordinates` and updating local coordinates
+    /// and verified roster via `catbird_mls::client::chat_wire::apply_roster_effects`.
+    fn change_participant_role(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+        target_role: &str,
+    ) -> Result<(), String> {
+        const MAX_ATTEMPTS: usize = 3;
+
+        let convo_uuid = uuid::Uuid::parse_str(conversation_id.trim())
+            .ok()
+            .filter(|u| u.get_version_num() == 4)
+            .ok_or_else(|| "conversationId must be a UUIDv4".to_string())?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        let trimmed_target = target_did.trim();
+        if trimmed_target.is_empty() {
+            return Err("targetDid must not be empty".to_string());
+        }
+        let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let normalized_target = normalize_account_did(trimmed_target).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized_self).map_err(|e| e.to_string())?;
+        let device_id = self.load_or_create_device_id(&did_hash)?;
+        let client = self.open_or_get_client(did)?;
+        let ds_base = self
+            .transport
+            .home_ds_endpoint
+            .read()
+            .map(|g| g.trim_end_matches('/').to_string())
+            .unwrap_or_else(|_| "https://chat.catbird.blue".to_string());
+
+        for attempt in 0..MAX_ATTEMPTS {
+            let (kind_meta, roster_opt, coords_json, signer_json, auth_gen, is_closed) = client
+                .db()
+                .read_tx(|tx| {
+                    tx.get_conversation(&canonical_cid)?
+                        .ok_or_else(|| MLSError::group_not_found(&canonical_cid))?;
+                    let kind =
+                        tx.get_account_meta(&format!("conversation_kind:{canonical_cid}"))?;
+                    let roster_key =
+                        catbird_mls::client::chat_wire::conversation_roster_key(&canonical_cid);
+                    let roster_raw = tx.get_account_meta(&roster_key)?;
+                    let roster_val = roster_raw
+                        .as_deref()
+                        .map(serde_json::from_str::<serde_json::Value>)
+                        .transpose()
+                        .map_err(|e| MLSError::Internal(format!("parse stored roster: {e}")))?;
+                    let coords =
+                        tx.get_account_meta(&format!("conversation_coords:{canonical_cid}"))?;
+                    let signer = tx.get_account_meta("enrolled_signer_json")?;
+                    let auth_gen = tx
+                        .get_account_meta("auth_generation")?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let closed = tx
+                        .get_account_meta(&format!("conversation_closed:{canonical_cid}"))?
+                        .is_some();
+                    Ok((kind, roster_val, coords, signer, auth_gen, closed))
+                })
+                .map_err(|e| e.to_string())?;
+
+            if is_closed {
+                return Err("conversation is closed".to_string());
+            }
+
+            validate_desktop_role_transition_request(
+                kind_meta.as_deref(),
+                roster_opt.as_ref(),
+                &normalized_self,
+                &normalized_target,
+                target_role,
+            )?;
+            catbird_mls::client::chat_wire::require_active_admin(
+                roster_opt.as_ref(),
+                &normalized_self,
+                &canonical_cid,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let signer_raw =
+                signer_json.ok_or_else(|| "MLS device signer is not enrolled".to_string())?;
+            let signer_val: serde_json::Value = serde_json::from_str(&signer_raw)
+                .map_err(|e| format!("parse enrolled signer JSON: {e}"))?;
+            let public_key_bytes: Vec<u8> = signer_val
+                .get("public")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .ok_or_else(|| "enrolled signer missing public key bytes".to_string())?;
+            let key_id = catbird_mls::canonical_transport::derive_key_id(&public_key_bytes);
+
+            let prior_raw_str = coords_json.ok_or_else(|| {
+                "conversation coordinates are not synced yet; try again after sync".to_string()
+            })?;
+            let prior_parsed: serde_json::Value = serde_json::from_str(&prior_raw_str)
+                .map_err(|e| format!("parse conversation coordinates: {e}"))?;
+            let prior = catbird_mls::client::chat_wire::canonicalize_wire_coordinate(
+                &prior_parsed,
+                Some(&canonical_cid),
+            )
+            .map_err(|e| e.to_string())?;
+            let prior_sv = prior["stateVersion"]
+                .as_i64()
+                .ok_or_else(|| "conversation coordinates missing stateVersion".to_string())?;
+            let next_sv = prior_sv
+                .checked_add(1)
+                .ok_or_else(|| "stateVersion overflow".to_string())?;
+            let mut next = prior.clone();
+            next["stateVersion"] = serde_json::json!(next_sv);
+
+            let transition_id = uuid::Uuid::new_v4().hyphenated().to_string();
+            let policy_body = serde_json::json!({
+                "$type": "blue.catbird.chat.defs#policyTransitionBody",
+                "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+                "transitionId": transition_id,
+                "idempotencyKey": transition_id,
+                "actorDid": normalized_self,
+                "actorDeviceId": device_id,
+                "keyId": key_id,
+                "authGeneration": auth_gen,
+                "prior": prior,
+                "next": next,
+                "participantChanges": [{
+                    "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                    "userDid": normalized_target,
+                    "role": target_role,
+                }],
+                "signedAt": catbird_mls::client::chat_wire::now_rfc3339_millis(),
+            });
+
+            let signer = serde_json::from_str(&signer_raw)
+                .map_err(|e| format!("deserialize enrolled signer: {e}"))?;
+            let prepared = catbird_mls::client::chat_wire::sign_clean_chat_mutation(
+                &normalized_self,
+                &device_id,
+                Some(auth_gen),
+                catbird_mls::canonical_transport::CanonicalOperation::SubmitTransition,
+                &policy_body,
+                &signer,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let resp = client
+                .transport_handle()
+                .execute_http(PlatformHttpRequest {
+                    method: "POST".to_string(),
+                    url: format!("{ds_base}{}", prepared.path),
+                    headers: vec![PlatformHttpHeader {
+                        name: "Content-Type".to_string(),
+                        value: "application/json".to_string(),
+                    }],
+                    body: prepared.body,
+                })
+                .map_err(|e| e.to_string())?;
+
+            if resp.status >= 400 {
+                let err_val = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+                let err_code = err_val
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if err_code == "StaleCoordinates" && attempt + 1 < MAX_ATTEMPTS {
+                    let _ = client.sync();
+                    continue;
+                }
+                let err_msg = err_val
+                    .as_ref()
+                    .and_then(|v| v.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !err_code.is_empty() && !err_msg.is_empty() {
+                    return Err(format!("{err_code}: {err_msg}"));
+                }
+                if !err_code.is_empty() {
+                    return Err(err_code.to_string());
+                }
+                return Err(format!(
+                    "change participant role failed with HTTP {}",
+                    resp.status
+                ));
+            }
+
+            let resp_val: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse role policy response: {e}"))?;
+            let new_seq = resp_val
+                .pointer("/entry/seq")
+                .or_else(|| resp_val.pointer("/result/entry/seq"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_default();
+            let coords_str = serde_json::to_string(&next)
+                .map_err(|e| format!("serialize updated coordinates: {e}"))?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let roster_key =
+                catbird_mls::client::chat_wire::conversation_roster_key(&canonical_cid);
+
+            let needs_gap_sync = client
+                .db()
+                .write_tx(|tx| {
+                    let Some(mut convo) = tx.get_conversation(&canonical_cid)? else {
+                        return Ok(false);
+                    };
+                    if new_seq != convo.last_seq.saturating_add(1) {
+                        return Ok(new_seq > convo.last_seq);
+                    }
+                    convo.last_seq = new_seq;
+                    convo.updated_at_ms = now_ms;
+                    tx.upsert_conversation(&convo)?;
+                    tx.put_account_meta(
+                        &format!("conversation_coords:{canonical_cid}"),
+                        &coords_str,
+                        now_ms,
+                    )?;
+                    if let Some(stored) = tx.get_account_meta(&roster_key)? {
+                        let mut roster: serde_json::Value = serde_json::from_str(&stored)
+                            .map_err(|e| MLSError::Internal(format!("parse stored roster: {e}")))?;
+                        catbird_mls::client::chat_wire::apply_roster_effects(
+                            &mut roster,
+                            catbird_mls::chat_v2::transcript::SignedMutationKind::PolicyTransition,
+                            &policy_body,
+                        );
+                        tx.put_account_meta(&roster_key, &roster.to_string(), now_ms)?;
+                    }
+                    Ok(false)
+                })
+                .map_err(|e| e.to_string())?;
+
+            if needs_gap_sync {
+                let _ = client.sync();
+            }
+            return Ok(());
+        }
+
+        Err("StaleCoordinates: group state changed while updating member role".to_string())
     }
 
     pub fn get_group_metadata(
@@ -4328,5 +4702,68 @@ mod attachment_locator_tests {
             ],
             "active admin must be reported as admin; active member and pending admin must fail closed to member"
         );
+    }
+
+    #[test]
+    fn desktop_role_transition_validation_blocks_direct_pending_non_admin_and_last_admin() {
+        let roster = serde_json::json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "member", "status": "active" },
+            "did:plc:carol": { "role": "member", "status": "pending" },
+        });
+
+        // Direct conversations cannot change participant roles.
+        let direct_err = super::validate_desktop_role_transition_request(
+            Some("direct"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            "admin",
+        )
+        .expect_err("direct conversation must reject role transition");
+        assert!(direct_err.contains("DirectParticipantMutationForbidden"));
+
+        // Non-admin caller cannot promote.
+        let non_admin_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:bob",
+            "did:plc:alice",
+            "member",
+        )
+        .expect_err("non-admin caller must be rejected");
+        assert!(non_admin_err.contains("Forbidden"));
+
+        // Pending target cannot be promoted.
+        let pending_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:carol",
+            "admin",
+        )
+        .expect_err("pending target must be rejected");
+        assert!(pending_err.contains("PendingParticipantRoleChangeForbidden"));
+
+        // Demoting the sole active admin is blocked.
+        let last_admin_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:alice",
+            "member",
+        )
+        .expect_err("demoting last active admin must be rejected");
+        assert!(last_admin_err.contains("LastAdminRequired"));
+
+        // Promoting an active member succeeds validation.
+        super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            "admin",
+        )
+        .expect("active admin promoting active member should validate");
     }
 }
