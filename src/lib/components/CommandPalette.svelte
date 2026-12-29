@@ -461,14 +461,17 @@
 		<input
 			bind:this={inputEl}
 			type="search"
+			role="combobox"
 			class="palette-input"
 			bind:value={query}
 			oninput={handleInput}
 			onkeydown={handleInputKeydown}
 			placeholder="Search conversations, messages, or commands..."
 			aria-label="Search conversations and messages"
+			aria-autocomplete="list"
+			aria-expanded={open}
 			aria-controls="palette-results-list"
-			aria-activedescendant={activeItemId}
+			aria-activedescendant={activeItemId || undefined}
 			autocorrect="off"
 			autocapitalize="none"
 			spellcheck="false"
@@ -492,29 +495,36 @@
 			type="button"
 			class="palette-esc-btn"
 			onclick={() => closeWithReset(dialogEl, 'cancel')}
-			aria-label="Close quick switcher"
+			aria-label="Esc, close quick switcher"
 		>
 			Esc
 		</button>
 	</search>
 
-	<div bind:this={resultsEl} id="palette-results-list" class="palette-results">
+	<div
+		bind:this={resultsEl}
+		id="palette-results-list"
+		class="palette-results"
+		role="listbox"
+		aria-label="Search results"
+	>
 		{#if conversationItems.length > 0}
-			<section
-				class="palette-section"
-				aria-label={trimmedQuery ? 'Conversations' : 'Recent conversations'}
-			>
-				<h2 class="section-heading">{trimmedQuery ? 'Conversations' : 'Recent conversations'}</h2>
-				<ul role="list" class="palette-list">
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-conversations">
+				<h2 id="palette-heading-conversations" class="section-heading" role="presentation">
+					{trimmedQuery ? 'Conversations' : 'Recent conversations'}
+				</h2>
+				<ul role="presentation" class="palette-list">
 					{#each conversationItems as item (item.id)}
 						{@const idx = itemIndexById(item.id)}
-						<li>
+						<li role="presentation">
 							<button
 								id={item.id}
 								type="button"
+								role="option"
+								tabindex="-1"
 								class="palette-item"
 								class:is-active={idx === activeIndex}
-								aria-current={idx === activeIndex ? 'true' : undefined}
+								aria-selected={idx === activeIndex}
 								onmouseenter={() => {
 									if (idx >= 0) activeIndex = idx;
 								}}
@@ -550,8 +560,8 @@
 		{/if}
 
 		{#if trimmedQuery}
-			<section class="palette-section" aria-label="Messages">
-				<h2 class="section-heading">Messages</h2>
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-messages">
+				<h2 id="palette-heading-messages" class="section-heading" role="presentation">Messages</h2>
 				{#if loadingMessages}
 					<div class="palette-inline-state">
 						<progress class="catmos-progress palette-progress" aria-label="Searching messages"
@@ -561,16 +571,18 @@
 				{:else if searchError}
 					<p class="palette-error" role="alert">{searchError}</p>
 				{:else if messageItems.length > 0}
-					<ul role="list" class="palette-list">
+					<ul role="presentation" class="palette-list">
 						{#each messageItems as item (item.id)}
 							{@const idx = itemIndexById(item.id)}
-							<li>
+							<li role="presentation">
 								<button
 									id={item.id}
 									type="button"
+									role="option"
+									tabindex="-1"
 									class="palette-item palette-item--message"
 									class:is-active={idx === activeIndex}
-									aria-current={idx === activeIndex ? 'true' : undefined}
+									aria-selected={idx === activeIndex}
 									onmouseenter={() => {
 										if (idx >= 0) activeIndex = idx;
 									}}
@@ -608,18 +620,22 @@
 		{/if}
 
 		{#if actionItems.length > 0}
-			<section class="palette-section" aria-label="Quick actions">
-				<h2 class="section-heading">Quick actions</h2>
-				<ul role="list" class="palette-list">
+			<section class="palette-section" role="group" aria-labelledby="palette-heading-actions">
+				<h2 id="palette-heading-actions" class="section-heading" role="presentation">
+					Quick actions
+				</h2>
+				<ul role="presentation" class="palette-list">
 					{#each actionItems as item (item.id)}
 						{@const idx = itemIndexById(item.id)}
-						<li>
+						<li role="presentation">
 							<button
 								id={item.id}
 								type="button"
+								role="option"
+								tabindex="-1"
 								class="palette-item"
 								class:is-active={idx === activeIndex}
-								aria-current={idx === activeIndex ? 'true' : undefined}
+								aria-selected={idx === activeIndex}
 								onmouseenter={() => {
 									if (idx >= 0) activeIndex = idx;
 								}}
