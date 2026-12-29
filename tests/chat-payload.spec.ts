@@ -356,6 +356,7 @@ test('worker sendReaction falls back to sendMessage when pinned WasmMlsClient om
 	assert.deepEqual(JSON.parse(sendMessageCalls[0][2]), {
 		version: 1,
 		messageType: 'reaction',
+		text: '',
 		reaction: { messageId: target, emoji: '❤️', action: 'add' }
 	});
 
@@ -365,6 +366,7 @@ test('worker sendReaction falls back to sendMessage when pinned WasmMlsClient om
 	assert.deepEqual(JSON.parse(sendMessageCalls[1][2]), {
 		version: 1,
 		messageType: 'reaction',
+		text: '',
 		reaction: { messageId: target, emoji: '❤️', action: 'remove' }
 	});
 	assert.equal(flushCalls, 2);
@@ -420,4 +422,72 @@ test('typed WasmMlsClient reaction payload (no text wrapper) folds and persists 
 		[target]
 	);
 	assert.deepEqual(afterRemove[0].reactions, {});
+});
+
+test('legacy fallback reaction rows (with text: "") fold and clear after reload on both sender and receiver', () => {
+	// Realistic stored rows produced by pinned catbird-mls-web 7550e4f7 + catbird-mls 061810ff:
+	// sender stores display_json with `text: ""`, receiver stores the stamped wire frame with
+	// `text: ""` and `backupPolicy: 1`.
+	const senderFallbackJson = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			text: '',
+			reaction: { messageId: target, emoji: '❤️', action }
+		});
+	const receiverFallbackJson = (action: 'add' | 'remove') =>
+		JSON.stringify({
+			version: 1,
+			messageType: 'reaction',
+			text: '',
+			reaction: { messageId: target, emoji: '❤️', action },
+			backupPolicy: 1
+		});
+
+	for (const [role, buildJson, isOwn] of [
+		['sender', senderFallbackJson, true],
+		['receiver', receiverFallbackJson, false]
+	] as const) {
+		const addDetails = extractMessageDetails(buildJson('add'));
+		assert.equal(addDetails.messageType, 'reaction', `${role} add must classify as reaction`);
+		assert.deepEqual(addDetails.reaction, { messageId: target, emoji: '❤️', action: 'add' });
+		assert.equal(addDetails.content, 'Reacted ❤️ to a message');
+		assert.equal(isSilentIncoming(addDetails), false);
+
+		const removeDetails = extractMessageDetails(buildJson('remove'));
+		assert.equal(removeDetails.messageType, 'reaction', `${role} remove must classify as reaction`);
+		assert.deepEqual(removeDetails.reaction, { messageId: target, emoji: '❤️', action: 'remove' });
+		assert.equal(removeDetails.content, '');
+		assert.equal(isSilentIncoming(removeDetails), true);
+
+		const addRow = msg(`r-add-${role}`, 2, {
+			senderDid: 'did:plc:alice',
+			isOwn,
+			...addDetails
+		} as Partial<Message>);
+		const removeRow = msg(`r-rem-${role}`, 3, {
+			senderDid: 'did:plc:alice',
+			isOwn,
+			...removeDetails
+		} as Partial<Message>);
+
+		// Reload after add: target shows one badge, no extra/raw JSON bubbles.
+		const afterAdd = reconcileMessages([], [msg(target, 1, { isOwn: !isOwn }), addRow]);
+		assert.deepEqual(
+			afterAdd.map((m) => m.id),
+			[target]
+		);
+		assert.deepEqual(afterAdd[0].reactions, { '❤️': ['did:plc:alice'] });
+
+		// Reload after remove: badge is removed, no extra/raw JSON bubbles.
+		const afterRemove = reconcileMessages(
+			[],
+			[msg(target, 1, { isOwn: !isOwn }), addRow, removeRow]
+		);
+		assert.deepEqual(
+			afterRemove.map((m) => m.id),
+			[target]
+		);
+		assert.deepEqual(afterRemove[0].reactions, {});
+	}
 });

@@ -28,6 +28,7 @@
 		normalizeLabyrinthDeviceList,
 		setMlsOptedInForDid
 	} from '#lib/labyrinth-ui.ts';
+	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
 
@@ -58,6 +59,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const backupUnlocked = $derived(
+		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
+	);
 	const needsRebind = $derived(
 		$connection.category === 'rebind' ||
 			$chatEnrollment.state === 'needs_restore' ||
@@ -255,7 +259,10 @@
 				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
 			{/if}
 			{#if statusBanner}
-				<p class="banner ok" role="status">{statusBanner}</p>
+				<p class="banner ok" role="status" data-testid="devices-status-banner">
+					<Icon name="check" size={16} />
+					<span>{statusBanner}</span>
+				</p>
 			{/if}
 			{#if errorBanner}
 				<p class="banner err" role="alert">{errorBanner}</p>
@@ -299,6 +306,7 @@
 	<DeviceLinkingPanel
 		did={activeDid}
 		{optedIn}
+		{backupUnlocked}
 		{devicePendingApproval}
 		{pendingOtcSessions}
 		bind:busy
@@ -369,9 +377,12 @@
 	}
 
 	.banner.ok {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
 		background: color-mix(in oklab, var(--shield) 12%, var(--bg-surface));
 		border: 1px solid color-mix(in oklab, var(--shield) 35%, transparent);
-		color: var(--text-primary);
+		color: var(--shield);
 	}
 
 	.banner.warn {
