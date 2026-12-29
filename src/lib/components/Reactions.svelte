@@ -1,7 +1,5 @@
 <script module lang="ts">
 	export const QUICK_REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🔥'] as const;
-
-	let nextPickerUid = 0;
 </script>
 
 <script lang="ts">
@@ -15,11 +13,6 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
-	import {
-		positionPopoverFallback,
-		useRovingMenu,
-		type PopoverPlacement
-	} from '#lib/utils/popover.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Icon from './Icon.svelte';
 
@@ -28,23 +21,20 @@
 		conversationId,
 		messageId,
 		isOwn = false,
-		showAddTrigger = true
+		showAddTrigger = true,
+		pickerOpen = false,
+		onOpenPicker
 	}: {
 		reactions: Record<string, string[]>;
 		conversationId: string;
 		messageId: string;
 		isOwn?: boolean;
 		showAddTrigger?: boolean;
+		pickerOpen?: boolean;
+		onOpenPicker?: (triggerEl: HTMLElement) => void;
 	} = $props();
 
-	const pickerUid = ++nextPickerUid;
-	const pickerId = `catmos-react-picker-${pickerUid}`;
-	const anchorName = `--catmos-react-anchor-${pickerUid}`;
-
 	let triggerEl: HTMLButtonElement | undefined = $state();
-	let pickerEl: HTMLDivElement | undefined = $state();
-
-	let placement = $derived<PopoverPlacement>(isOwn ? 'top-end' : 'bottom-start');
 
 	let foldedReactions = $derived(foldReactionsByAccount(reactions));
 
@@ -81,31 +71,6 @@
 		return names.join(', ');
 	}
 
-	function closePicker() {
-		try {
-			if (
-				pickerEl &&
-				typeof pickerEl.hidePopover === 'function' &&
-				pickerEl.matches(':popover-open')
-			) {
-				pickerEl.hidePopover();
-			}
-		} catch {
-			// Ignore if popover API is unavailable in test DOM
-		}
-	}
-
-	function handlePickerToggle(event: Event) {
-		const toggleEvent = event as ToggleEvent;
-		if (toggleEvent.newState === 'open' && pickerEl && triggerEl) {
-			positionPopoverFallback(pickerEl, triggerEl, placement, 6);
-			requestAnimationFrame(() => {
-				const firstBtn = pickerEl?.querySelector<HTMLButtonElement>('button');
-				firstBtn?.focus();
-			});
-		}
-	}
-
 	async function toggleReaction(emoji: string) {
 		const userDid = stripDidFragment($auth.user?.did);
 		if (!userDid) return;
@@ -118,7 +83,6 @@
 			emoji,
 			action
 		});
-		closePicker();
 		announce(action === 'add' ? `Added ${emoji} reaction` : `Removed ${emoji} reaction`);
 
 		try {
@@ -165,37 +129,16 @@
 				bind:this={triggerEl}
 				type="button"
 				class="reaction-add-btn"
-				popovertarget={pickerId}
-				style={`anchor-name: ${anchorName};`}
+				aria-haspopup="true"
+				aria-expanded={pickerOpen ? 'true' : 'false'}
+				onclick={() => {
+					if (triggerEl) onOpenPicker?.(triggerEl);
+				}}
 				aria-label="Add reaction"
 				title="Add reaction"
 			>
 				<Icon name="smile" size={15} />
 			</button>
-			<div
-				bind:this={pickerEl}
-				id={pickerId}
-				popover="auto"
-				class="catmos-popover reaction-picker"
-				data-anchored="true"
-				data-placement={placement}
-				style={`position-anchor: ${anchorName};`}
-				ontoggle={handlePickerToggle}
-				use:useRovingMenu={{ orientation: 'horizontal' }}
-			>
-				{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-					{@const active = hasReacted(emoji)}
-					<button
-						type="button"
-						class="picker-emoji"
-						aria-pressed={active}
-						onclick={() => toggleReaction(emoji)}
-						aria-label={active ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-					>
-						{emoji}
-					</button>
-				{/each}
-			</div>
 		{/if}
 	</div>
 {/if}
@@ -278,49 +221,5 @@
 		background: var(--bg-hover);
 		border-color: var(--border-strong);
 		color: var(--text-primary);
-	}
-
-	.reaction-picker {
-		min-inline-size: auto;
-		padding: var(--space-1);
-		border-radius: var(--radius-full);
-	}
-
-	.reaction-picker:popover-open {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-	}
-
-	.picker-emoji {
-		min-inline-size: max(2.25rem, var(--touch-min));
-		min-block-size: max(2.25rem, var(--touch-min));
-		border-radius: var(--radius-full);
-		font-size: 1.125rem;
-		line-height: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		transition: background-color var(--dur-fast) var(--ease-out);
-	}
-
-	@media (prefers-reduced-motion: no-preference) {
-		.picker-emoji {
-			transition:
-				background-color var(--dur-fast) var(--ease-out),
-				transform var(--dur-fast) var(--ease-out);
-		}
-
-		.picker-emoji:hover {
-			transform: scale(1.12);
-		}
-	}
-
-	.picker-emoji:hover {
-		background: var(--bg-hover);
-	}
-
-	.picker-emoji[aria-pressed='true'] {
-		background: var(--bg-selected);
 	}
 </style>

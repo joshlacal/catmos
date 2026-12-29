@@ -1,0 +1,998 @@
+name: Tauri Release
+
+# Manual-only staged release pipeline for macOS, Linux, Windows, and Android
+# targeting a specific revision.
+# Stage 1 validates the manual dispatch inputs, resolves the requested commit
+# SHA or tag, and builds/verifies the pinned WASM + SvelteKit production bundle.
+# Stage 2 compiles and signs platform bundles inside the protected `release`
+# environment (enforcing explicit approval via GitHub Environment protection).
+# Stage 3 generates SHA-256 checksums, attaches GitHub build provenance
+# attestations, and uploads all signed artifacts to a draft GitHub Release
+# targeting the verified revision.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Full 40-char git commit SHA or existing tag to build and release (e.g. 40-char SHA, v0.2.0, or refs/tags/v0.2.0; branch names are rejected)'
+        required: true
+        type: string
+      release_tag:
+        description: 'Release tag name (e.g. v0.2.0)'
+        required: true
+        type: string
+      draft_release_id:
+        description: 'Optional existing draft GitHub Release ID to update (required if a draft release for release_tag already exists; leave empty to create a new draft)'
+        required: false
+        default: ''
+        type: string
+      wasm_manifest:
+        description: 'Optional repo-relative path under scripts/ to a separately qualified ubuntu-24.04-x86_64 WASM manifest (leave empty to enforce scripts/qualified-inputs.json)'
+        required: false
+        default: ''
+        type: string
+      confirm_release:
+        description: 'Type "publish-release" to confirm draft GitHub Release publishing'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tauri-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  PKL_VERSION: '0.33.2'
+  PKL_LINUX_AMD64_SHA256: 'bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce'
+  WASM_PACK_VERSION: '0.14.0'
+  WASM_PRODUCER_PLATFORM: 'ubuntu-24.04-x86_64'
+
+jobs:
+  build-frontend-and-wasm:
+    name: Build verified frontend and WASM bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+      draft_release_id: ${{ steps.validate.outputs.draft_release_id }}
+      wasm_manifest: ${{ steps.validate.outputs.wasm_manifest }}
+      wasm_producer_platform: ${{ steps.resolve.outputs.wasm_producer_platform }}
+      resolved_sha: ${{ steps.resolve.outputs.resolved_sha }}
+    steps:
+      - id: validate
+        name: Validate manual dispatch inputs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+          WASM_MANIFEST: ${{ inputs.wasm_manifest }}
+          CONFIRM_RELEASE: ${{ inputs.confirm_release }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM_RELEASE" != "publish-release" ]]; then
+            echo "::error::Confirmation input must be exactly 'publish-release'."
+            exit 1
+          fi
+          if [[ -z "$INPUT_REF" ]]; then
+            echo "::error::ref must specify a full 40-character commit SHA or an existing tag under refs/tags/."
+            exit 1
+          fi
+          if [[ "$INPUT_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            RESOLVED_SHA="$(printf '%s' "$INPUT_REF" | tr 'A-F' 'a-f')"
+          else
+            if [[ "$INPUT_REF" == "HEAD" || "$INPUT_REF" == refs/heads/* || "$INPUT_REF" == refs/remotes/* || "$INPUT_REF" == refs/pull/* ]]; then
+              echo "::error::ref must specify a full 40-character commit SHA or an existing tag under refs/tags/ (branches and HEAD are not allowed)."
+              exit 1
+            fi
+            if [[ "$INPUT_REF" == refs/* && "$INPUT_REF" != refs/tags/* ]]; then
+              echo "::error::ref under refs/ must be an explicit tag under refs/tags/."
+              exit 1
+            fi
+            TAG_NAME="${INPUT_REF#refs/tags/}"
+            if [[ -z "$TAG_NAME" || ! "$TAG_NAME" =~ ^[A-Za-z0-9._/+-]+$ || "$TAG_NAME" == -* || "$TAG_NAME" == /* || "$TAG_NAME" == */ || "$TAG_NAME" == *".."* || "$TAG_NAME" == *"//"* || "$TAG_NAME" == *.lock ]]; then
+              echo "::error::ref '${INPUT_REF}' is not a valid full 40-character commit SHA or tag name."
+              exit 1
+            fi
+            REMOTE_URL="${DISPATCH_REMOTE_URL:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git}"
+            GIT_ARGS=(-c terminal.prompt=0)
+            if [[ -n "${GITHUB_TOKEN:-}" && "$REMOTE_URL" == https://* ]]; then
+              AUTH_B64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+              GIT_ARGS+=(-c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}")
+            fi
+            LS_REMOTE_OUT="$(git "${GIT_ARGS[@]}" ls-remote --tags "$REMOTE_URL" "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+            TAG_SHA=""
+            PEELED_SHA=""
+            while IFS=$'\t' read -r obj_sha ref_name; do
+              if [[ "$ref_name" == "refs/tags/${TAG_NAME}^{}" ]]; then
+                PEELED_SHA="$obj_sha"
+              elif [[ "$ref_name" == "refs/tags/${TAG_NAME}" ]]; then
+                TAG_SHA="$obj_sha"
+              fi
+            done <<< "$LS_REMOTE_OUT"
+            RESOLVED_SHA="${PEELED_SHA:-$TAG_SHA}"
+            if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::ref '${INPUT_REF}' is neither a full 40-character commit SHA nor an existing tag under refs/tags/."
+              exit 1
+            fi
+          fi
+          if [[ ! "$INPUT_RELEASE_TAG" =~ ^v[0-9] ]]; then
+            echo "::error::release_tag must start with 'v' followed by a version number (e.g. v0.2.0)."
+            exit 1
+          fi
+          if [[ -n "${DRAFT_RELEASE_ID:-}" && ! "$DRAFT_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::draft_release_id must be a positive numeric GitHub Release ID."
+            exit 1
+          fi
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            if [[ "$WASM_MANIFEST" == *".."* || ! "$WASM_MANIFEST" =~ ^scripts/[A-Za-z0-9._/-]+\.json$ ]]; then
+              echo "::error::wasm_manifest must be a repo-relative JSON path under scripts/ without '..' traversal."
+              exit 1
+            fi
+          fi
+          echo "resolved_sha=${RESOLVED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${INPUT_RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "draft_release_id=${DRAFT_RELEASE_ID:-}" >> "$GITHUB_OUTPUT"
+          echo "wasm_manifest=${WASM_MANIFEST:-}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.validate.outputs.resolved_sha }}
+          path: catmos
+          persist-credentials: false
+
+      - id: resolve
+        name: Verify checked-out immutable revision SHA
+        env:
+          RESOLVED_SHA: ${{ steps.validate.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git -C catmos rev-parse HEAD)"
+          if [[ "$ACTUAL_SHA" != "$RESOLVED_SHA" ]]; then
+            echo "::error::Checked-out commit (${ACTUAL_SHA}) does not match resolved SHA (${RESOLVED_SHA})."
+            exit 1
+          fi
+          echo "resolved_sha=${ACTUAL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "wasm_producer_platform=${WASM_PRODUCER_PLATFORM}" >> "$GITHUB_OUTPUT"
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install checksum-pinned pkl
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/pkl" \
+            "https://github.com/apple/pkl/releases/download/${PKL_VERSION}/pkl-linux-amd64"
+          echo "${PKL_LINUX_AMD64_SHA256}  $RUNNER_TEMP/pkl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/pkl"
+          mkdir -p "$RUNNER_TEMP/pkl-bin"
+          mv "$RUNNER_TEMP/pkl" "$RUNNER_TEMP/pkl-bin/pkl"
+          echo "$RUNNER_TEMP/pkl-bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add llvm-tools
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catbird-mls-web
+          shared-key: catmos-release-wasm
+
+      - name: Build catbird-mls-web WASM package
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          cargo install --locked --version "${WASM_PACK_VERSION}" wasm-pack
+          bash build.sh
+
+      - name: Verify qualified inputs
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ steps.validate.outputs.wasm_manifest }}
+          WASM_PRODUCER_PLATFORM: ${{ steps.resolve.outputs.wasm_producer_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
+
+      - name: Install npm dependencies and build frontend
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      - name: Upload verified frontend build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-frontend-build
+          path: catmos/build
+          retention-days: 2
+          if-no-files-found: error
+
+      - name: Upload verified WASM package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-wasm-pkg
+          path: catbird-mls-web/pkg
+          retention-days: 2
+          if-no-files-found: error
+
+  build-macos:
+    name: Build & sign macOS (${{ matrix.target }})
+    needs: build-frontend-and-wasm
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
+          path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-frontend-build
+          path: catmos/build
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-wasm-pkg
+          path: catbird-mls-web/pkg
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install Rust toolchain and macOS target
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catmos/src-tauri
+          shared-key: catmos-release-macos-${{ matrix.target }}
+
+      - name: Verify qualified inputs
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+          WASM_PRODUCER_PLATFORM: ${{ needs.build-frontend-and-wasm.outputs.wasm_producer_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
+
+      - name: Install npm dependencies
+        working-directory: catmos
+        run: npm ci
+
+      - name: Build, sign, and notarize macOS bundle
+        working-directory: catmos
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_API_KEY_BASE64:-}" ]]; then
+            echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          fi
+          printf '{"build":{"beforeBuildCommand":""}}\n' > "$RUNNER_TEMP/tauri-ci-override.json"
+          npx tauri build --ci --target "${{ matrix.target }}" --config "$RUNNER_TEMP/tauri-ci-override.json" -- --locked
+          mkdir -p "$RUNNER_TEMP/macos-assets"
+          find "src-tauri/target/${{ matrix.target }}/release/bundle" \
+            -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.sig' \) \
+            -exec cp {} "$RUNNER_TEMP/macos-assets/" \;
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.target }}
+          path: ${{ runner.temp }}/macos-assets
+          retention-days: 2
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: build-frontend-and-wasm
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install Linux Tauri build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl file git pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev \
+            libglib2.0-dev patchelf rpm
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
+          path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-frontend-build
+          path: catmos/build
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-wasm-pkg
+          path: catbird-mls-web/pkg
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install Rust toolchain
+        working-directory: catmos
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catmos/src-tauri
+          shared-key: catmos-release-linux
+
+      - name: Verify qualified inputs
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+          WASM_PRODUCER_PLATFORM: ${{ needs.build-frontend-and-wasm.outputs.wasm_producer_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
+
+      - name: Install npm dependencies
+        working-directory: catmos
+        run: npm ci
+
+      - name: Build Linux bundles
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          printf '{"build":{"beforeBuildCommand":""}}\n' > "$RUNNER_TEMP/tauri-ci-override.json"
+          npx tauri build --ci --config "$RUNNER_TEMP/tauri-ci-override.json" -- --locked
+          mkdir -p "$RUNNER_TEMP/linux-assets"
+          find src-tauri/target/release/bundle \
+            -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
+            -exec cp {} "$RUNNER_TEMP/linux-assets/" \;
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: ${{ runner.temp }}/linux-assets
+          retention-days: 2
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & sign Windows (x86_64)
+    needs: build-frontend-and-wasm
+    environment: release
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
+          path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-frontend-build
+          path: catmos/build
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-wasm-pkg
+          path: catbird-mls-web/pkg
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install Rust toolchain
+        shell: bash
+        working-directory: catmos
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catmos/src-tauri
+          shared-key: catmos-release-windows
+
+      - name: Verify qualified inputs
+        shell: bash
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+          WASM_PRODUCER_PLATFORM: ${{ needs.build-frontend-and-wasm.outputs.wasm_producer_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
+
+      - name: Install npm dependencies
+        shell: bash
+        working-directory: catmos
+        run: npm ci
+
+      - name: Build and sign Windows installers
+        shell: pwsh
+        working-directory: catmos
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $override = @{ build = @{ beforeBuildCommand = '' } }
+          if ($env:WINDOWS_CERTIFICATE_BASE64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'windows-signing.pfx'
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $securePwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePwd
+            $thumbprint = if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) { $env:WINDOWS_CERTIFICATE_THUMBPRINT } else { $cert.Thumbprint }
+            $tsUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+            $override.bundle = @{
+              windows = @{
+                certificateThumbprint = $thumbprint
+                digestAlgorithm = 'sha256'
+                timestampUrl = $tsUrl
+              }
+            }
+          }
+          $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-ci-override.json'
+          $override | ConvertTo-Json -Depth 5 | Set-Content -Path $overridePath -Encoding UTF8
+          npx tauri build --ci --config $overridePath -- --locked
+          $outDir = Join-Path $env:RUNNER_TEMP 'windows-assets'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Get-ChildItem -Path 'src-tauri/target/release/bundle' -Recurse -File |
+            Where-Object { $_.Extension -in @('.msi', '.exe') } |
+            Copy-Item -Destination $outDir
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x86_64
+          path: ${{ runner.temp }}/windows-assets
+          retention-days: 2
+          if-no-files-found: error
+
+  build-android:
+    name: Build & sign Android (.aab & .apk)
+    needs: build-frontend-and-wasm
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
+          path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-frontend-build
+          path: catmos/build
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stage-wasm-pkg
+          path: catbird-mls-web/pkg
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: catmos/.node-version
+          cache: npm
+          cache-dependency-path: catmos/package-lock.json
+
+      - name: Install Rust toolchain and Android targets
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catmos/src-tauri
+          shared-key: catmos-release-android
+
+      - name: Verify qualified inputs and Android Rust check
+        working-directory: catmos
+        env:
+          CATMOS_PRODUCTION_BUILD: '1'
+          WASM_MANIFEST: ${{ needs.build-frontend-and-wasm.outputs.wasm_manifest }}
+          WASM_PRODUCER_PLATFORM: ${{ needs.build-frontend-and-wasm.outputs.wasm_producer_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WASM_MANIFEST:-}" ]]; then
+            python3 scripts/verify-qualified-inputs.py \
+              --wasm-manifest "$WASM_MANIFEST" \
+              --wasm-manifest-target "$WASM_PRODUCER_PLATFORM"
+          else
+            python3 scripts/verify-qualified-inputs.py
+          fi
+          bash scripts/check-android.sh
+
+      - name: Install npm dependencies
+        working-directory: catmos
+        run: npm ci
+
+      - name: Build and sign Android .aab and .apk
+        working-directory: catmos
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)}}}"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_NDK_HOME="$NDK_DIR"
+          export NDK_HOME="$NDK_DIR"
+
+          printf '{"build":{"beforeBuildCommand":""}}\n' > "$RUNNER_TEMP/tauri-ci-override.json"
+          npx tauri android build --apk --aab --config "$RUNNER_TEMP/tauri-ci-override.json"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          OUT_DIR="$RUNNER_TEMP/android-assets"
+          mkdir -p "$OUT_DIR"
+
+          for apk in $(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk'); do
+            base="$(basename "$apk" .apk)"
+            aligned="$RUNNER_TEMP/${base}-aligned.apk"
+            signed="$OUT_DIR/${base}-signed.apk"
+            "$BUILD_TOOLS_DIR/zipalign" -f -v -p 4 "$apk" "$aligned" > /dev/null
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "$signed" \
+              "$aligned"
+            "$BUILD_TOOLS_DIR/apksigner" verify "$signed"
+          done
+
+          for aab in $(find src-tauri/gen/android/app/build/outputs/bundle -type f -name '*.aab'); do
+            base="$(basename "$aab" .aab)"
+            signed="$OUT_DIR/${base}-signed.aab"
+            cp "$aab" "$signed"
+            jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD \
+              -keypass:env ANDROID_KEY_PASSWORD \
+              "$signed" "$ANDROID_KEY_ALIAS" > /dev/null
+            jarsigner -verify "$signed"
+          done
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/android-assets
+          retention-days: 2
+          if-no-files-found: error
+
+  publish-release:
+    name: Attest and publish draft GitHub Release
+    needs:
+      - build-frontend-and-wasm
+      - build-macos
+      - build-linux
+      - build-windows
+      - build-android
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-frontend-and-wasm.outputs.release_tag }}
+          APPROVED_DRAFT_ID: ${{ needs.build-frontend-and-wasm.outputs.draft_release_id }}
+          RESOLVED_SHA: ${{ needs.build-frontend-and-wasm.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+
+          # If the git tag already exists, require it to resolve to the approved revision.
+          if TAG_REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>/dev/null)"; then
+            TAG_OBJ_TYPE="$(jq -r '.object.type' <<< "$TAG_REF_JSON")"
+            TAG_OBJ_SHA="$(jq -r '.object.sha' <<< "$TAG_REF_JSON")"
+            if [[ "$TAG_OBJ_TYPE" == "tag" ]]; then
+              TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" --jq '.object.sha')"
+            else
+              TAG_COMMIT_SHA="$TAG_OBJ_SHA"
+            fi
+            if [[ "$TAG_COMMIT_SHA" != "$RESOLVED_SHA" ]]; then
+              echo "::error::Existing git tag ${RELEASE_TAG} points to ${TAG_COMMIT_SHA}, which does not match approved revision ${RESOLVED_SHA}."
+              exit 1
+            fi
+          fi
+
+          # Inspect all releases (including drafts) matching RELEASE_TAG.
+          RELEASES_JSON="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -s --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]')"
+
+          PUBLISHED_COUNT="$(jq '[.[] | select(.draft == false)] | length' <<< "$RELEASES_JSON")"
+          if [[ "$PUBLISHED_COUNT" -gt 0 ]]; then
+            echo "::error::Refusing to replace assets on already-published release ${RELEASE_TAG}."
+            exit 1
+          fi
+
+          DRAFT_COUNT="$(jq '[.[] | select(.draft == true)] | length' <<< "$RELEASES_JSON")"
+          if [[ "$DRAFT_COUNT" -gt 1 ]]; then
+            echo "::error::Found ${DRAFT_COUNT} draft releases for ${RELEASE_TAG}; refusing ambiguous upload."
+            exit 1
+          fi
+
+          if [[ "$DRAFT_COUNT" -eq 1 ]]; then
+            EXISTING_DRAFT_ID="$(jq -r '.[0].id' <<< "$RELEASES_JSON")"
+            EXISTING_TARGET="$(jq -r '.[0].target_commitish' <<< "$RELEASES_JSON")"
+            if [[ -z "${APPROVED_DRAFT_ID:-}" ]]; then
+              echo "::error::Draft release ${EXISTING_DRAFT_ID} already exists for ${RELEASE_TAG}. Re-run with draft_release_id=${EXISTING_DRAFT_ID} to explicitly approve updating this draft."
+              exit 1
+            fi
+            if [[ "$APPROVED_DRAFT_ID" != "$EXISTING_DRAFT_ID" ]]; then
+              echo "::error::Existing draft release ID (${EXISTING_DRAFT_ID}) does not match approved draft_release_id (${APPROVED_DRAFT_ID})."
+              exit 1
+            fi
+            if [[ "$EXISTING_TARGET" != "$RESOLVED_SHA" ]]; then
+              echo "::error::Existing draft release ${EXISTING_DRAFT_ID} targets '${EXISTING_TARGET}', which does not match approved revision '${RESOLVED_SHA}'."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            if [[ -n "${APPROVED_DRAFT_ID:-}" ]]; then
+              echo "::error::Approved draft_release_id=${APPROVED_DRAFT_ID} was specified, but no draft release exists for ${RELEASE_TAG}."
+              exit 1
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "$RESOLVED_SHA" \
+              --title "Catbird Chat ${RELEASE_TAG}" \
+              --draft \
+              --generate-notes
+          fi

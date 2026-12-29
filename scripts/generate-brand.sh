@@ -13,10 +13,35 @@ fi
 TOKENS="${CATBIRD_BRAND_TOKENS:-$DEFAULT_TOKENS}"
 OUT="$PROJECT_ROOT/src/lib/brand/tokens.json"
 
-if ! command -v pkl > /dev/null 2>&1 || [[ ! -f "$TOKENS" ]]; then
-  echo "Warning: pkl or $TOKENS unavailable — using existing $OUT if present" >&2
+is_ci=false
+case "${CI:-}" in
+  true|1|yes) is_ci=true ;;
+esac
+if [[ "${CATMOS_STRICT_BRAND:-}" == "1" || "${CATMOS_PRODUCTION_BUILD:-}" == "1" ]]; then
+  is_ci=true
+fi
+
+if ! command -v pkl > /dev/null 2>&1; then
+  if [[ "$is_ci" == "true" ]]; then
+    echo "Error: pkl is required in CI/strict mode — refusing to reuse potentially stale $OUT" >&2
+    exit 1
+  fi
+  echo "Warning: pkl unavailable — using existing $OUT if present" >&2
   if [[ ! -s "$OUT" ]]; then
-    echo "Error: $OUT not present (or empty) and pkl/tokens unavailable" >&2
+    echo "Error: $OUT not present (or empty) and pkl unavailable" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ ! -f "$TOKENS" ]]; then
+  if [[ "${CATMOS_STRICT_BRAND:-}" == "1" ]]; then
+    echo "Error: $TOKENS unavailable in strict mode — refusing to reuse potentially stale $OUT" >&2
+    exit 1
+  fi
+  echo "Warning: $TOKENS unavailable — using existing $OUT if present" >&2
+  if [[ ! -s "$OUT" ]]; then
+    echo "Error: $OUT not present (or empty) and $TOKENS unavailable" >&2
     exit 1
   fi
   exit 0

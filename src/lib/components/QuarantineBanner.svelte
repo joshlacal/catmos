@@ -4,7 +4,7 @@
 	 * Shown above the message stream when a conversation is paused due to
 	 * unverified commits or framing failures.
 	 */
-	import { confirmManualReset, getRuntimeCapabilities, type QuarantineState } from '#lib/wasm.ts';
+	import { confirmManualReset, runtimeCapabilities, type QuarantineState } from '#lib/wasm.ts';
 	import { describeInspectorError } from '#lib/chat-errors.ts';
 	import {
 		buildQuarantineDiagnosticsText,
@@ -34,11 +34,24 @@
 	} = $props();
 
 	const quarantineState = $derived(stateProp ?? quarantineStateProp ?? null);
-	const capabilities = $derived(getRuntimeCapabilities());
+	const capabilities = $derived($runtimeCapabilities);
 
 	let resetDialog = $state<HTMLDialogElement | null>(null);
 	let resetting = $state(false);
 	let resetError = $state<string | null>(null);
+	let lastAnnouncedQuarantineKey = '';
+
+	$effect(() => {
+		if (!quarantineState) {
+			lastAnnouncedQuarantineKey = '';
+			return;
+		}
+		const key = `${conversationId}:${quarantineState.reasonTag}:${quarantineState.sinceMs}`;
+		if (key !== lastAnnouncedQuarantineKey) {
+			lastAnnouncedQuarantineKey = key;
+			announce('Conversation paused. Some messages could not be verified.');
+		}
+	});
 
 	$effect(() => {
 		if (quarantineState && quarantineState.suspectedDids.length > 0) {
@@ -115,6 +128,7 @@
 		const targetConvoId = conversationId;
 		resetting = true;
 		resetError = null;
+		announce('Resetting conversation...');
 		try {
 			await confirmManualReset(targetConvoId);
 			closeWithReset(resetDialog, 'confirmed');
@@ -238,12 +252,14 @@
 			Your previous messages stay in your local history.
 		</p>
 
-		{#if resetting}
-			<div class="dialog-busy">
-				<progress class="catmos-progress" aria-label="Resetting conversation"></progress>
-				<span>Resetting conversation...</span>
-			</div>
-		{/if}
+		<div class="dialog-busy-region" role="status" aria-live="polite" aria-atomic="true">
+			{#if resetting}
+				<div class="dialog-busy">
+					<progress class="catmos-progress" aria-label="Resetting conversation"></progress>
+					<span>Resetting conversation...</span>
+				</div>
+			{/if}
+		</div>
 
 		{#if resetError}
 			<div class="dialog-error" role="alert">
@@ -531,6 +547,10 @@
 		line-height: 1.5;
 		color: var(--text-secondary);
 		max-inline-size: 65ch;
+	}
+
+	.dialog-busy-region:empty {
+		display: contents;
 	}
 
 	.dialog-busy {

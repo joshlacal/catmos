@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { describeCreateConversationError } from '#lib/chat-errors.ts';
 	import { stripDidFragment } from '#lib/did.ts';
 	import {
@@ -12,8 +13,15 @@
 	import type { NewConversationInitialConfig } from '#lib/stores/ui.ts';
 	import type { InviteLinkInfo, SearchResult } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
-	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import {
+		announce,
+		announceStatus,
+		cancelStatusAnnouncement,
+		showToast
+	} from '#lib/utils/announcer.ts';
 	import { closeWithReset, useDialogLightDismiss } from '#lib/utils/dialog.ts';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
+	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 	import InviteQrDialog from './InviteQrDialog.svelte';
 	import UserSearch from './UserSearch.svelte';
@@ -56,6 +64,46 @@
 	let splitLoading = $state(false);
 	let splitPlan = $state<SmartSplitPlan<SearchResult> | null>(null);
 	let splitSeq = 0;
+
+	const smartSplitStatusMessage = $derived.by(() => {
+		if (!open || mode !== 'group' || selectedMembers.length === 0) return '';
+		if (splitLoading) return 'Checking invite eligibility…';
+		if (!splitPlan) return '';
+		const parts: string[] = [];
+		if (splitPlan.direct.length > 0) {
+			parts.push(
+				`${splitPlan.direct.length} direct invite${splitPlan.direct.length === 1 ? '' : 's'}`
+			);
+		}
+		if (splitPlan.scopedLink.length > 0) {
+			parts.push(
+				`${splitPlan.scopedLink.length} private invite link${splitPlan.scopedLink.length === 1 ? '' : 's'}`
+			);
+		}
+		if (splitPlan.excludedNotAccepting.length > 0) {
+			parts.push(`${splitPlan.excludedNotAccepting.length} not accepting invites`);
+		}
+		if (splitPlan.excludedBlocked.length > 0) {
+			parts.push(`${splitPlan.excludedBlocked.length} blocked`);
+		}
+		return parts.length > 0
+			? `Invite eligibility updated: ${parts.join(', ')}.`
+			: 'Invite eligibility updated.';
+	});
+
+	$effect(() => {
+		if (!smartSplitStatusMessage) {
+			cancelStatusAnnouncement('new-convo-smart-split');
+			return;
+		}
+		announceStatus('new-convo-smart-split', smartSplitStatusMessage, {
+			delayMs: splitLoading ? 150 : 120
+		});
+	});
+
+	onDestroy(() => {
+		cancelStatusAnnouncement('new-convo-smart-split');
+	});
 
 	// Post-creation handoff state for `allowedDids`-scoped invite links (`Spec §7.1`)
 	let handoff = $state<ScopedInviteHandoff | null>(null);
@@ -444,6 +492,7 @@
 					<button
 						type="button"
 						class="catmos-btn-primary"
+						use:useAutoFocus
 						onclick={copyHandoffLink}
 						data-testid="handoff-copy-link"
 					>
@@ -475,6 +524,7 @@
 			<button
 				type="button"
 				class="catmos-btn-primary"
+				use:useAutoFocus={!handoff.link.inviteUrl}
 				onclick={finishHandoff}
 				data-testid="handoff-open-group"
 			>
@@ -547,10 +597,10 @@
 							: 'Search by Bluesky name or handle...'}
 						excludeDids={excludedDids}
 						followsDid={$auth.user?.did ? stripDidFragment($auth.user.did) : null}
+						invalid={Boolean(membersError)}
+						describedBy={membersError ? 'new-convo-members-error' : undefined}
 					/>
-					{#if membersError}
-						<p class="field-error" role="alert">{membersError}</p>
-					{/if}
+					<FieldError id="new-convo-members-error" message={membersError} class="field-error" />
 				</div>
 
 				{#if mode === 'direct' && selectedMembers.length > 0 && !conversations.findDirectConversation(selectedMembers[0].did)}
@@ -672,6 +722,10 @@
 						<span>{submitError}</span>
 					</div>
 				{/if}
+
+				<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+					{smartSplitStatusMessage}
+				</div>
 			</div>
 
 			<footer class="dialog-footer">
@@ -798,7 +852,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);
@@ -817,7 +871,7 @@
 		color: var(--text-muted);
 	}
 
-	.field-error {
+	.field-group :global(.field-error) {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
 	}
