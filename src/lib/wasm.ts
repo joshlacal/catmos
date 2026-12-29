@@ -1997,6 +1997,35 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
+async function searchLoadedMessages(query: string): Promise<SearchHit[]> {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('#lib/stores/messages.ts');
+	const { conversations } = await import('#lib/stores/conversations.ts');
+	const state = get(messages);
+	const convoState = get(conversations);
+	const lowerQuery = query.toLowerCase();
+	const hits: SearchHit[] = [];
+
+	for (const [conversationId, msgs] of state.byConversation) {
+		const convo = convoState.items.find((c) => c.id === conversationId);
+		const conversationName = convo?.displayName ?? conversationId;
+		for (const msg of msgs) {
+			if (msg.content.toLowerCase().includes(lowerQuery)) {
+				hits.push({
+					messageId: msg.id,
+					conversationId,
+					conversationName,
+					senderDid: msg.senderDid,
+					content: msg.content,
+					timestamp: msg.timestamp
+				});
+			}
+		}
+	}
+
+	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
 export async function searchMessages(query: string): Promise<SearchHit[]> {
 	if (isTauri) {
 		return tauriInvoke('search_messages', { query });
@@ -2004,7 +2033,14 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	if (!query.trim()) {
 		return [];
 	}
-	return callWorker((w) => w.searchMessages(query)) as Promise<SearchHit[]>;
+	const workerHits = await callWorker((w) =>
+		typeof w.searchMessages === 'function' ? w.searchMessages(query) : null
+	);
+	if (workerHits !== null && workerHits !== undefined) {
+		return workerHits;
+	}
+	// Fallback for older WASM bundles where WasmMlsClient.searchMessages is unavailable.
+	return searchLoadedMessages(query);
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {

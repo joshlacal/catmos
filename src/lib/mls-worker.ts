@@ -1546,14 +1546,14 @@ const api = {
 		await wasmReady;
 		return plain(await wasm.catbird_mls_search_users(query));
 	},
-	searchMessages: async (query: string): Promise<SearchHit[]> => {
+	searchMessages: async (query: string): Promise<SearchHit[] | null> => {
 		await wasmReady;
 		if (!query.trim() || !unifiedClient) return [];
 		const dynamicClient = unifiedClient as unknown as {
 			searchMessages?: (query: string) => unknown[];
 		};
 		if (typeof dynamicClient.searchMessages !== 'function') {
-			return [];
+			return null;
 		}
 		const hits = (plain(dynamicClient.searchMessages(query)) as unknown[]) ?? [];
 		return hits.map(mapSearchHitToUi);

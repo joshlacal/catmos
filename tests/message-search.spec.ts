@@ -5,12 +5,26 @@ import type { Remote } from 'comlink';
 
 import { createDemoDataset, createDemoWorkerFactory, DEMO_CONVO_IDS } from '#lib/dev/fixtures.ts';
 import type { WorkerApi } from '#lib/mls-worker.ts';
+import { conversations } from '#lib/stores/conversations.ts';
 import { messages } from '#lib/stores/messages.ts';
-import type { SearchHit } from '#lib/tauri.ts';
+import type { Message } from '#lib/tauri.ts';
 import { __setWorkerFactoryForTests, searchMessages } from '#lib/wasm.ts';
 
-describe('OPFS web message search', () => {
-	it('bridges unifiedClient.searchMessages in mls-worker.ts and handles blank/signed-out/unsupported states', async (t) => {
+function loadedMessage(
+	overrides: Partial<Message> & Pick<Message, 'id' | 'conversationId' | 'content'>
+): Message {
+	return {
+		senderDid: 'did:plc:alice',
+		senderHandle: 'alice.test',
+		timestamp: '2026-12-20T12:00:00.000Z',
+		sequenceNumber: 1,
+		status: 'delivered',
+		...overrides
+	};
+}
+
+describe('web message search', () => {
+	it('bridges unifiedClient.searchMessages in mls-worker.ts and distinguishes unsupported bundles from zero hits', async (t) => {
 		let workerApi!: WorkerApi;
 		const recordedQueries: string[] = [];
 		let exposeSearchMethod = true;
@@ -64,7 +78,7 @@ describe('OPFS web message search', () => {
 
 		await import(`../src/lib/mls-worker.ts?search=${Date.now()}`);
 
-		// Signed-out / unopened client returns [] without throwing.
+		// Signed-out / unopened client returns [] (not null) without throwing.
 		assert.deepEqual(await workerApi.searchMessages('quasar'), []);
 		assert.equal(recordedQueries.length, 0);
 
@@ -126,47 +140,178 @@ describe('OPFS web message search', () => {
 			}
 		]);
 
-		// Capability check: older WASM bundle without searchMessages returns [] instead of throwing.
+		// Supported search with zero hits returns [] (distinct from null).
+		rawHits = [];
+		assert.deepEqual(await workerApi.searchMessages('no-such-term'), []);
+
+		// Capability check: older WASM bundle without searchMessages returns null so wasm.ts falls back.
 		exposeSearchMethod = false;
-		assert.deepEqual(await workerApi.searchMessages('quasar'), []);
+		assert.equal(await workerApi.searchMessages('quasar'), null);
 	});
 
-	it('routes web searchMessages in wasm.ts through the worker instead of in-memory messages store', async () => {
-		messages.reset();
+	it('falls back to loaded messages on older clients, handles blank-query and signed-out, and respects supported zero hits', async (t) => {
+		let workerApi!: WorkerApi;
+		let exposeSearchMethod = false;
+		let workerRawHits: unknown[] = [];
+		const recordedQueries: string[] = [];
 
-		const workerQueries: string[] = [];
-		const expectedHits: SearchHit[] = [
-			{
-				messageId: 'msg-opfs-77',
-				conversationId: 'convo-never-opened',
-				conversationName: 'Archive Room',
-				senderDid: 'did:plc:peer1',
-				content: 'Found deep in OPFS history',
-				timestamp: '2026-12-20T12:00:00.000Z'
+		const mockClient: Record<string, unknown> = {
+			accountDid: () => 'did:plc:fallbackuser',
+			accountDidHash: () => 'bb'.repeat(32),
+			setAuthToken: () => {},
+			bindPetrelAuth: () => {},
+			clearPetrelAuth: () => {},
+			close: () => {}
+		};
+		Object.defineProperty(mockClient, 'searchMessages', {
+			configurable: true,
+			get() {
+				if (!exposeSearchMethod) return undefined;
+				return (query: string) => {
+					recordedQueries.push(query);
+					return workerRawHits;
+				};
 			}
+		});
+
+		Object.assign(globalThis, {
+			catmosFallbackSearchBindings: {
+				capture: (w: WorkerApi) => {
+					workerApi = w;
+				},
+				client: mockClient
+			}
+		});
+
+		const modules: Record<string, string> = {
+			comlink: 'export const expose = globalThis.catmosFallbackSearchBindings.capture;',
+			'catbird-mls-web':
+				'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosFallbackSearchBindings.client };'
+		};
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				const source = modules[specifier];
+				return source
+					? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+					: nextResolve(specifier, context);
+			}
+		});
+
+		const loadedRoomMessages: Message[] = [
+			loadedMessage({
+				id: 'loaded-older',
+				conversationId: 'convo-loaded',
+				senderDid: 'did:plc:alice',
+				content: 'Earlier lantern note in loaded room',
+				timestamp: '2026-12-20T10:00:00.000Z',
+				sequenceNumber: 1
+			}),
+			loadedMessage({
+				id: 'loaded-newer',
+				conversationId: 'convo-loaded',
+				senderDid: 'did:plc:bob',
+				content: 'Latest LANTERN update in loaded room',
+				timestamp: '2026-12-20T14:00:00.000Z',
+				sequenceNumber: 2
+			})
 		];
+
+		t.after(() => {
+			__setWorkerFactoryForTests(null);
+			messages.reset();
+			conversations.reset();
+			hooks.deregister();
+			Reflect.deleteProperty(globalThis, 'catmosFallbackSearchBindings');
+		});
+
+		await import(`../src/lib/mls-worker.ts?fallback=${Date.now()}`);
 
 		__setWorkerFactoryForTests(() => ({
 			worker: {
-				searchMessages: async (query: string) => {
-					workerQueries.push(query);
-					return expectedHits;
-				}
+				...workerApi,
+				getMessages: async (cid: string) => (cid === 'convo-loaded' ? loadedRoomMessages : [])
 			} as unknown as Remote<WorkerApi>
 		}));
 
-		try {
-			// Blank query short-circuits without calling the worker.
-			assert.deepEqual(await searchMessages('   '), []);
-			assert.equal(workerQueries.length, 0);
+		// Load a real message window into the store and populate conversation metadata.
+		messages.reset();
+		conversations.reset();
+		messages.setAccount('did:plc:fallbackuser');
+		await messages.load('convo-loaded');
+		conversations.upsertAwaitingConversation('convo-loaded', 'Loaded Room');
 
-			// Returns OPFS worker hits even though messages.byConversation is completely empty.
-			const hits = await searchMessages('OPFS history');
-			assert.deepEqual(workerQueries, ['OPFS history']);
-			assert.deepEqual(hits, expectedHits);
-		} finally {
-			__setWorkerFactoryForTests(null);
-		}
+		// Signed-out state (unifiedClient not opened yet): returns [] even though messages are loaded.
+		assert.deepEqual(await searchMessages('lantern'), []);
+
+		// Open an older client that does NOT export WasmMlsClient.searchMessages.
+		await workerApi.openUnifiedClient({
+			accountDid: 'did:plc:fallbackuser',
+			deviceId: '00000000-0000-4000-8000-000000000002',
+			homeDsDid: 'did:web:chat.catbird.blue',
+			homeDsEndpoint: 'https://chat.catbird.blue',
+			pdsEndpoint: 'https://pds.test',
+			dbKeyHex: 'dd'.repeat(32),
+			authToken: 'token-fallback'
+		});
+
+		// Blank / whitespace query returns [] even when loaded messages exist.
+		assert.deepEqual(await searchMessages(''), []);
+		assert.deepEqual(await searchMessages('   \t\n '), []);
+
+		// Older client without searchMessages falls back to loaded messages, sorted newest first.
+		const fallbackHits = await searchMessages('lantern');
+		assert.deepEqual(fallbackHits, [
+			{
+				messageId: 'loaded-newer',
+				conversationId: 'convo-loaded',
+				conversationName: 'Loaded Room',
+				senderDid: 'did:plc:bob',
+				content: 'Latest LANTERN update in loaded room',
+				timestamp: '2026-12-20T14:00:00.000Z'
+			},
+			{
+				messageId: 'loaded-older',
+				conversationId: 'convo-loaded',
+				conversationName: 'Loaded Room',
+				senderDid: 'did:plc:alice',
+				content: 'Earlier lantern note in loaded room',
+				timestamp: '2026-12-20T10:00:00.000Z'
+			}
+		]);
+
+		// Supported client returning zero hits must NOT fall back to loaded messages.
+		exposeSearchMethod = true;
+		workerRawHits = [];
+		assert.deepEqual(await searchMessages('lantern'), []);
+		assert.deepEqual(recordedQueries, ['lantern']);
+
+		// Supported client returning hits uses worker results directly (including unopened rooms).
+		const hitTs = Date.UTC(2026, 11, 21, 9, 0, 0);
+		workerRawHits = [
+			{
+				messageId: 'msg-worker-77',
+				conversationId: 'convo-unopened',
+				conversationName: 'Archive Room',
+				senderDid: 'did:plc:peer1',
+				content: 'Worker hit from unopened room',
+				createdAtMs: hitTs
+			}
+		];
+		assert.deepEqual(await searchMessages('unopened'), [
+			{
+				messageId: 'msg-worker-77',
+				conversationId: 'convo-unopened',
+				conversationName: 'Archive Room',
+				senderDid: 'did:plc:peer1',
+				content: 'Worker hit from unopened room',
+				timestamp: new Date(hitTs).toISOString()
+			}
+		]);
+
+		// Signing out closes unifiedClient; search returns [] even with loaded messages still present.
+		exposeSearchMethod = false;
+		await workerApi.closeUnifiedClient();
+		assert.deepEqual(await searchMessages('lantern'), []);
 	});
 
 	it('supports case-insensitive, cross-room, beyond-50, newest-first, 100-hit-capped search in demo worker', async () => {
