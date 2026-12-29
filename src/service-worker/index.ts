@@ -11,12 +11,7 @@ const APP_SHELL = [...immutable, ...assets]
 	// $app/manifest paths have no leading slash (e.g. `auth/desktop-callback.html`).
 	.filter(({ path }) => {
 		const p = path.replace(/^\/+/, '');
-		return (
-			!p.startsWith('auth/') &&
-			!p.startsWith('oauth/') &&
-			p !== 'oauth-client-metadata.json' &&
-			p !== '_headers'
-		);
+		return !p.startsWith('auth/') && !p.startsWith('oauth/') && p !== '_headers';
 	})
 	.map(({ path }) => new URL(path, self.registration.scope).href);
 
@@ -71,7 +66,6 @@ self.addEventListener('fetch', (event) => {
 	if (
 		url.pathname.startsWith('/auth/') ||
 		url.pathname.startsWith('/oauth/') ||
-		url.pathname === '/oauth-client-metadata.json' ||
 		url.pathname === '/manifest.json'
 	) {
 		return;

@@ -151,6 +151,34 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	test('syncs backup history and flushes queue from Backup settings in offline demo', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=settings');
+
+		const settingsDialog = page.locator('dialog[open][aria-labelledby="settings-dialog-title"]');
+		await expect(settingsDialog).toBeVisible();
+
+		const backupTab = settingsDialog.getByRole('tab', { name: /Backup/i });
+		await backupTab.click();
+		await expect(backupTab).toHaveAttribute('aria-selected', 'true');
+
+		const syncButton = settingsDialog.getByRole('button', { name: 'Sync now', exact: true });
+		await expect(syncButton).toBeVisible();
+		await expect(syncButton).toBeEnabled();
+		await syncButton.click();
+
+		await expect(
+			settingsDialog.getByRole('status').filter({
+				hasText: 'History synced and backup queue flushed.'
+			})
+		).toBeVisible();
+		await expect(settingsDialog.getByRole('alert')).toHaveCount(0);
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
 	test('opens command palette, filters conversations, and jumps to selected chat', async ({
 		page
 	}) => {
