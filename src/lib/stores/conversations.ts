@@ -62,14 +62,53 @@ export function extractMessagePreview(content: string | undefined | null): strin
 	return trimmed;
 }
 
+const timestampCache = new Map<string, number>();
+
+export function parseConversationTimeMs(iso?: string): number {
+	if (!iso) return 0;
+	const cached = timestampCache.get(iso);
+	if (cached !== undefined) return cached;
+	const ms = Date.parse(iso);
+	const safe = Number.isFinite(ms) ? ms : 0;
+	if (timestampCache.size >= 4096) timestampCache.clear();
+	timestampCache.set(iso, safe);
+	return safe;
+}
+
 function sortByRecent(items: Conversation[]): Conversation[] {
-	return [...items].sort((a, b) => {
-		const ta = a.lastMessageAt ? Date.parse(a.lastMessageAt) : 0;
-		const tb = b.lastMessageAt ? Date.parse(b.lastMessageAt) : 0;
-		const safeA = Number.isFinite(ta) ? ta : 0;
-		const safeB = Number.isFinite(tb) ? tb : 0;
-		return safeB - safeA;
-	});
+	if (items.length <= 1) return [...items];
+	return [...items].sort(
+		(a, b) => parseConversationTimeMs(b.lastMessageAt) - parseConversationTimeMs(a.lastMessageAt)
+	);
+}
+
+/**
+ * Insert or reposition a single updated conversation into an already recency-sorted list
+ * in O(N) without re-sorting the whole array.
+ */
+function insertSortedByRecent(
+	items: Conversation[],
+	removeIndex: number,
+	updatedItem: Conversation
+): Conversation[] {
+	const nextTime = parseConversationTimeMs(updatedItem.lastMessageAt);
+	const result: Conversation[] = new Array(items.length);
+	let inserted = false;
+	let writeIdx = 0;
+
+	for (let i = 0; i < items.length; i += 1) {
+		if (i === removeIndex) continue;
+		const existing = items[i];
+		if (!inserted && nextTime >= parseConversationTimeMs(existing.lastMessageAt)) {
+			result[writeIdx++] = updatedItem;
+			inserted = true;
+		}
+		result[writeIdx++] = existing;
+	}
+	if (!inserted) {
+		result[writeIdx] = updatedItem;
+	}
+	return result;
 }
 
 function createConversationsStore() {
@@ -127,7 +166,7 @@ function createConversationsStore() {
 				});
 			}
 		}
-		return items;
+		return sortByRecent(items);
 	}
 
 	return {
@@ -204,7 +243,7 @@ function createConversationsStore() {
 			backgroundSyncRevision += 1;
 			update((s) => ({
 				...s,
-				items,
+				items: sortByRecent(items),
 				selectedId: selectedId === undefined ? s.selectedId : selectedId,
 				loading: false,
 				error: null
@@ -257,18 +296,16 @@ function createConversationsStore() {
 			update((s) => {
 				const idx = s.items.findIndex((c) => c.id === conversationId);
 				if (idx < 0) return s;
+				const current = s.items[idx];
 				const isSelected = activity.isSelected ?? s.selectedId === conversationId;
-				const updated = s.items.map((c) => {
-					if (c.id !== conversationId) return c;
-					const nextUnread = activity.isOwn || isSelected ? 0 : (c.unreadCount ?? 0) + 1;
-					return {
-						...c,
-						lastMessage: preview || c.lastMessage,
-						lastMessageAt: activity.timestamp || c.lastMessageAt,
-						unreadCount: nextUnread
-					};
-				});
-				return { ...s, items: sortByRecent(updated) };
+				const nextUnread = activity.isOwn || isSelected ? 0 : (current.unreadCount ?? 0) + 1;
+				const updatedItem: Conversation = {
+					...current,
+					lastMessage: preview || current.lastMessage,
+					lastMessageAt: activity.timestamp || current.lastMessageAt,
+					unreadCount: nextUnread
+				};
+				return { ...s, items: insertSortedByRecent(s.items, idx, updatedItem) };
 			});
 		},
 		markConversationRead(conversationId: string) {

@@ -288,7 +288,7 @@
 				</div>
 			{/if}
 			{#if repinError}
-				<p class="repin-error">{repinError}</p>
+				<p class="repin-error" role="alert">{repinError}</p>
 			{/if}
 		</div>
 	</div>
