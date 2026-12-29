@@ -28,6 +28,9 @@ export const DEFAULT_WORKSPACE_SEQUENCER_DID = 'did:web:chat.catbird.blue';
 export const WORKSPACE_SPACE_TYPE = 'blue.catbird.chat.workspace';
 export const WORKSPACE_CHANNELS_SPACE_TYPE = 'blue.catbird.chat.channels';
 export const DEFAULT_CHANNELS_SKEY = 'default';
+export const CHANNEL_MENTIONS_DEFAULT_THRESHOLD = 50;
+export const CHANNEL_ROSTER_PAGE_SIZE = 50;
+export const MAX_ROSTER_SNAPSHOT_RETRIES = 3;
 
 // ---------------------------------------------------------------------------
 // Wire / WASM DTOs (exact serde camelCase parity with `catbird-mls/src/workspaces/`)
@@ -37,6 +40,57 @@ export type ChannelHistoryPolicy = 'shared' | 'fromJoin';
 export type ChannelPostPolicy = 'allMembers' | 'moderatorsAndAdmins' | 'adminsOnly';
 export type WorkspaceMemberRole = 'admin' | 'moderator' | 'member';
 export type WorkspaceJoinPolicy = 'open' | 'approval' | 'invite';
+export type ChannelNotificationMode = 'all' | 'mentions' | 'muted';
+
+export interface ChannelRosterParticipant {
+	userDid: string;
+	role: string;
+	status: string;
+	leafCount: number;
+	invitationTransitionId?: string | null;
+	invitedByDid?: string | null;
+	invitedByDeviceId?: string | null;
+}
+
+export interface ChannelRosterLeaf {
+	userDid: string;
+	deviceId: string;
+	leafOrigin: string;
+	keyId: string;
+	deviceStatus: string;
+	isDormant: boolean;
+}
+
+export interface PaginatedRosterPage {
+	conversationId: string;
+	rosterVersion: number;
+	rosterHash: number[] | Uint8Array;
+	memberCount: number;
+	leafCount: number;
+	participants: ChannelRosterParticipant[];
+	leaves: ChannelRosterLeaf[];
+	nextCursor?: string | null;
+}
+
+export interface ChannelVerificationProgress {
+	conversationId: string;
+	totalLeaves: number;
+	verifiedLeaves: number;
+	pendingLeaves: number;
+	failedLeaves: number;
+	fullyVerified: boolean;
+	quarantinedLeafIdentities: string[];
+}
+
+export interface ChannelD1QuarantineRecord {
+	conversationId: string;
+	seq: number;
+	entryId: string;
+	claimedSenderDid: string;
+	claimedDeviceId: string;
+	reason: string;
+	recordedAtMs: number;
+}
 
 export interface WorkspaceBinding {
 	groupDid: string;
@@ -833,4 +887,117 @@ export function hasActionableDrift(report: WorkspaceDriftReport | null | undefin
 		report.roleUpdates.length > 0 ||
 		report.inviteLinkRotationNeeded
 	);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Scalable Channel Helpers (`Spec §6.4–§6.5`, `OQ-7`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Default per-channel notification mode (`Spec §6.5`, `OQ-7`):
+ * channels with more than 50 logical members default to `"mentions"`; smaller channels default to `"all"`.
+ */
+export function defaultChannelNotificationMode(memberCount: number): ChannelNotificationMode {
+	return memberCount > CHANNEL_MENTIONS_DEFAULT_THRESHOLD ? 'mentions' : 'all';
+}
+
+export function normalizeChannelNotificationMode(
+	raw: unknown,
+	fallbackMemberCount = 0
+): ChannelNotificationMode {
+	if (raw === 'all' || raw === 'mentions' || raw === 'muted') {
+		return raw;
+	}
+	return defaultChannelNotificationMode(fallbackMemberCount);
+}
+
+export function channelNotificationModeLabel(mode: ChannelNotificationMode): string {
+	if (mode === 'mentions') return 'Mentions only';
+	if (mode === 'muted') return 'Muted';
+	return 'All messages';
+}
+
+/** Detect HTTP 409 `SnapshotChanged` from `blue.catbird.chat.getConversationRoster`. */
+export function isSnapshotChangedError(err: unknown): boolean {
+	const msg =
+		err instanceof Error
+			? err.message
+			: typeof err === 'string'
+				? err
+				: err && typeof err === 'object' && 'message' in err
+					? String((err as { message?: unknown }).message ?? '')
+					: String(err ?? '');
+	return msg.includes('SnapshotChanged') || msg.includes('409');
+}
+
+/** Merge a paginated roster page into an existing deduplicated list while preserving server order. */
+export function mergePaginatedRosterPage(
+	existing: readonly ChannelRosterParticipant[],
+	page: PaginatedRosterPage
+): ChannelRosterParticipant[] {
+	const seen = new Set<string>();
+	const merged: ChannelRosterParticipant[] = [];
+	for (const p of existing) {
+		const key = stripDidFragment(p.userDid) || p.userDid;
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		merged.push(p);
+	}
+	for (const p of page.participants) {
+		const key = stripDidFragment(p.userDid) || p.userDid;
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		merged.push(p);
+	}
+	return merged;
+}
+
+/** Collect normalized account DIDs that have at least one 60-day dormant leaf in the roster page. */
+export function collectDormantAccountDids(leaves: readonly ChannelRosterLeaf[]): Set<string> {
+	const dormant = new Set<string>();
+	for (const leaf of leaves) {
+		if (leaf.isDormant || leaf.deviceStatus === 'dormant') {
+			const did = stripDidFragment(leaf.userDid) || leaf.userDid;
+			if (did) dormant.add(did);
+		}
+	}
+	return dormant;
+}
+
+export interface VerificationBadgePresentation {
+	tone: 'verified' | 'verifying' | 'warning';
+	label: string;
+	detail: string;
+}
+
+/** Format `ChannelVerificationProgress` (`D-1`) into a concise, non-blocking UI badge state. */
+export function formatVerificationProgressLabel(
+	progress: ChannelVerificationProgress | null | undefined
+): VerificationBadgePresentation {
+	if (!progress || progress.totalLeaves === 0) {
+		return {
+			tone: 'verified',
+			label: 'Verified',
+			detail: 'All active channel member keys are verified.'
+		};
+	}
+	if (progress.failedLeaves > 0) {
+		return {
+			tone: 'warning',
+			label: `${progress.failedLeaves} key ${progress.failedLeaves === 1 ? 'conflict' : 'conflicts'}`,
+			detail: `${progress.verifiedLeaves} of ${progress.totalLeaves} device keys verified; ${progress.failedLeaves} quarantined.`
+		};
+	}
+	if (progress.fullyVerified || progress.pendingLeaves === 0) {
+		return {
+			tone: 'verified',
+			label: 'Verified',
+			detail: `All ${progress.totalLeaves} channel device ${progress.totalLeaves === 1 ? 'key' : 'keys'} verified.`
+		};
+	}
+	return {
+		tone: 'verifying',
+		label: `Verifying ${progress.verifiedLeaves}/${progress.totalLeaves}`,
+		detail: `Verifying channel member keys in background (${progress.pendingLeaves} remaining).`
+	};
 }

@@ -8,9 +8,11 @@ import {
 	buildChannelsSpaceUri,
 	buildWorkspaceSpaceUri,
 	canPostInChannel,
+	channelNotificationModeLabel,
 	DEFAULT_GROUP_HOST_DID,
 	DEFAULT_GROUP_HOST_ORIGIN,
 	DEFAULT_WORKSPACE_SEQUENCER_DID,
+	defaultChannelNotificationMode,
 	deriveHostDidFromOrigin,
 	flattenOrderedChannels,
 	hasActionableDrift,
@@ -20,9 +22,11 @@ import {
 	resolveSessionMlsRoutingLocal,
 	type CategoryRecordDto,
 	type ChannelHistoryPolicy,
+	type ChannelNotificationMode,
 	type ChannelPostPolicy,
 	type ChannelReconciliationOutcome,
 	type ChannelRecordDto,
+	type ChannelVerificationProgress,
 	type JoinedGroupWithoutChannels,
 	type NormalizedBindingStatus,
 	type WorkspaceDriftReport,
@@ -60,6 +64,10 @@ export interface WorkspacesStoreState {
 	driftByConvo: Record<string, WorkspaceDriftReport | null>;
 	driftCheckingByConvo: Record<string, boolean>;
 	reconcilingByConvo: Record<string, boolean>;
+	notificationModeByConvo: Record<string, ChannelNotificationMode>;
+	notificationModeSavingByConvo: Record<string, boolean>;
+	verificationProgressByConvo: Record<string, ChannelVerificationProgress>;
+	verificationAdvancingByConvo: Record<string, boolean>;
 	joiningChannelConvoIds: string[];
 	collapsedCategoriesByGroup: Record<string, string[]>;
 	localBlockedDids: string[];
@@ -134,6 +142,10 @@ function createInitialState(): WorkspacesStoreState {
 		driftByConvo: {},
 		driftCheckingByConvo: {},
 		reconcilingByConvo: {},
+		notificationModeByConvo: {},
+		notificationModeSavingByConvo: {},
+		verificationProgressByConvo: {},
+		verificationAdvancingByConvo: {},
 		joiningChannelConvoIds: [],
 		collapsedCategoriesByGroup: {},
 		localBlockedDids: [],
@@ -490,6 +502,11 @@ function createWorkspacesStore() {
 				if (binding.kind === 'verified') {
 					void this.inspectChannelDrift(workspace.groupDid, channel);
 				}
+			}
+
+			if (workspace && (!state.activeGroupSession || state.activeGroupSession.memberAuthenticated)) {
+				void this.loadChannelNotificationMode(channel.conversationId, workspace.memberCount);
+				void this.refreshChannelVerificationProgress(channel.conversationId);
 			}
 		},
 
@@ -1137,6 +1154,167 @@ function createWorkspacesStore() {
 			}));
 		},
 
+		async loadChannelNotificationMode(
+			conversationId: string,
+			fallbackMemberCount = 0
+		): Promise<ChannelNotificationMode> {
+			const fallback = defaultChannelNotificationMode(fallbackMemberCount);
+			let resolved = fallback;
+			try {
+				resolved = await api.getChannelNotificationMode(conversationId, fallbackMemberCount);
+				update((s) => ({
+					...s,
+					notificationModeByConvo: {
+						...s.notificationModeByConvo,
+						[conversationId]: resolved
+					}
+				}));
+			} catch {
+				// Use fallback until worker/session is ready.
+			}
+			try {
+				const remote = await api.fetchChannelNotificationMode(conversationId, fallbackMemberCount);
+				resolved = remote;
+				update((s) => ({
+					...s,
+					notificationModeByConvo: {
+						...s.notificationModeByConvo,
+						[conversationId]: remote
+					}
+				}));
+			} catch {
+				// Best-effort network sync; local default/cached value remains active.
+			}
+			return resolved;
+		},
+
+		async setChannelNotificationMode(
+			conversationId: string,
+			mode: ChannelNotificationMode
+		): Promise<ChannelNotificationMode> {
+			assertPersonalMlsReady();
+			const previous = get(store).notificationModeByConvo[conversationId];
+			update((s) => ({
+				...s,
+				notificationModeByConvo: { ...s.notificationModeByConvo, [conversationId]: mode },
+				notificationModeSavingByConvo: {
+					...s.notificationModeSavingByConvo,
+					[conversationId]: true
+				}
+			}));
+			try {
+				const saved = await api.setChannelNotificationMode(conversationId, mode);
+				update((s) => ({
+					...s,
+					notificationModeByConvo: { ...s.notificationModeByConvo, [conversationId]: saved },
+					notificationModeSavingByConvo: {
+						...s.notificationModeSavingByConvo,
+						[conversationId]: false
+					}
+				}));
+				announce(`Channel notifications set to ${channelNotificationModeLabel(saved)}`);
+				return saved;
+			} catch (err) {
+				update((s) => {
+					const nextModes = { ...s.notificationModeByConvo };
+					if (previous) {
+						nextModes[conversationId] = previous;
+					} else {
+						delete nextModes[conversationId];
+					}
+					return {
+						...s,
+						notificationModeByConvo: nextModes,
+						notificationModeSavingByConvo: {
+							...s.notificationModeSavingByConvo,
+							[conversationId]: false
+						}
+					};
+				});
+				throw err;
+			}
+		},
+
+		async refreshChannelVerificationProgress(
+			conversationId: string
+		): Promise<ChannelVerificationProgress | null> {
+			try {
+				const progress = await api.getChannelVerificationProgress(conversationId);
+				if (progress) {
+					update((s) => ({
+						...s,
+						verificationProgressByConvo: {
+							...s.verificationProgressByConvo,
+							[conversationId]: progress
+						}
+					}));
+				}
+				return progress;
+			} catch {
+				return null;
+			}
+		},
+
+		async advanceChannelVerificationBacklog(
+			conversationId: string,
+			maxDids?: number | null
+		): Promise<ChannelVerificationProgress | null> {
+			update((s) => ({
+				...s,
+				verificationAdvancingByConvo: {
+					...s.verificationAdvancingByConvo,
+					[conversationId]: true
+				}
+			}));
+			try {
+				const progress = await api.advanceChannelD1VerificationBacklog(conversationId, maxDids);
+				if (progress) {
+					update((s) => ({
+						...s,
+						verificationProgressByConvo: {
+							...s.verificationProgressByConvo,
+							[conversationId]: progress
+						},
+						verificationAdvancingByConvo: {
+							...s.verificationAdvancingByConvo,
+							[conversationId]: false
+						}
+					}));
+				} else {
+					update((s) => ({
+						...s,
+						verificationAdvancingByConvo: {
+							...s.verificationAdvancingByConvo,
+							[conversationId]: false
+						}
+					}));
+				}
+				return progress;
+			} catch (err) {
+				update((s) => ({
+					...s,
+					verificationAdvancingByConvo: {
+						...s.verificationAdvancingByConvo,
+						[conversationId]: false
+					}
+				}));
+				throw err;
+			}
+		},
+
+		setChannelVerificationProgress(
+			conversationId: string,
+			progress: ChannelVerificationProgress
+		): void {
+			update((s) => ({
+				...s,
+				verificationProgressByConvo: {
+					...s.verificationProgressByConvo,
+					[conversationId]: progress
+				}
+			}));
+		},
+
 		/** Seed offline demo / test state without hitting the network. */
 		seedState(partial: Partial<WorkspacesStoreState>): void {
 			update((s) => {
@@ -1201,6 +1379,8 @@ export const activeChannelContext = derived(
 		drift: WorkspaceDriftReport | null;
 		hostStatus: WorkspaceHostStatus;
 		postPermission: { allowed: boolean; reason: string | null };
+		notificationMode: ChannelNotificationMode;
+		verificationProgress: ChannelVerificationProgress | null;
 	} | null => {
 		if (!$convoId) return null;
 		for (const ws of $w.workspaces) {
@@ -1217,13 +1397,18 @@ export const activeChannelContext = derived(
 					ch.archived,
 					ch.name
 				);
+				const notificationMode =
+					$w.notificationModeByConvo[$convoId] ?? defaultChannelNotificationMode(ws.memberCount);
+				const verificationProgress = $w.verificationProgressByConvo[$convoId] ?? null;
 				return {
 					workspace: ws,
 					channel: ch,
 					bindingStatus,
 					drift,
 					hostStatus,
-					postPermission
+					postPermission,
+					notificationMode,
+					verificationProgress
 				};
 			}
 		}

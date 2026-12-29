@@ -10,8 +10,10 @@
 	import { onMount } from 'svelte';
 	import {
 		addGroupMembers,
+		cleanupDormantChannelLeaves,
 		confirmManualReset,
 		demoteMember,
+		getConversationRosterPage,
 		getGroupMembers,
 		getRuntimeCapabilities,
 		listOwnBlocks,
@@ -20,6 +22,7 @@
 		reportSpam,
 		resetGroup,
 		updateGroupMetadata,
+		type ChannelNotificationMode,
 		type Conversation,
 		type GroupMember,
 		type QuarantineState,
@@ -49,10 +52,20 @@
 	import { preferences, toggleMute, togglePin } from '#lib/stores/preferences.ts';
 	import { activeChannelContext, workspaces } from '#lib/stores/workspaces.ts';
 	import {
+		CHANNEL_MENTIONS_DEFAULT_THRESHOLD,
+		CHANNEL_ROSTER_PAGE_SIZE,
+		MAX_ROSTER_SNAPSHOT_RETRIES,
+		channelNotificationModeLabel,
+		collectDormantAccountDids,
+		defaultChannelNotificationMode,
+		formatVerificationProgressLabel,
 		hasActionableDrift,
 		hostBadgeLabel,
 		isByoHost,
-		isChannelRoleGated
+		isChannelRoleGated,
+		isSnapshotChangedError,
+		mergePaginatedRosterPage,
+		type ChannelRosterParticipant
 	} from '#lib/workspaces.ts';
 	import {
 		closeWithReset,
@@ -113,6 +126,16 @@
 	let members = $state<GroupMember[]>([]);
 	let membersLoading = $state(false);
 	let membersError = $state<string | null>(null);
+	// Wave 2 paginated channel roster & dormant leaf state
+	let paginatedParticipants = $state<ChannelRosterParticipant[]>([]);
+	let rosterVersion = $state<number | null>(null);
+	let rosterNextCursor = $state<string | null>(null);
+	let rosterTotalMemberCount = $state<number | null>(null);
+	let rosterTotalLeafCount = $state<number | null>(null);
+	let rosterLoadingMore = $state(false);
+	let dormantAccountDids = $state<Set<string>>(new Set());
+	let dormantLeafCount = $state(0);
+	let cleaningDormant = $state(false);
 	let actionError = $state<string | null>(null);
 	let processingDid = $state<string | null>(null);
 	let blockedSet = $state<Set<string>>(new Set());
@@ -230,8 +253,32 @@
 	const channelCtx = $derived(
 		$activeChannelContext?.channel.conversationId === conversation.id ? $activeChannelContext : null
 	);
+	const isChannel = $derived(conversation.conversationKind === 'channel' || Boolean(channelCtx));
 	const channelReconciling = $derived(
 		channelCtx ? Boolean($workspaces.reconcilingByConvo[channelCtx.channel.conversationId]) : false
+	);
+	const channelNotificationMode = $derived.by((): ChannelNotificationMode => {
+		const saved = $workspaces.notificationModeByConvo[conversation.id];
+		if (saved) return saved;
+		const count =
+			rosterTotalMemberCount ??
+			channelCtx?.workspace.memberCount ??
+			dedupeAccountDids(conversation.members).length;
+		return defaultChannelNotificationMode(count);
+	});
+	const channelNotificationSaving = $derived(
+		Boolean($workspaces.notificationModeSavingByConvo[conversation.id])
+	);
+	const channelVerificationProgress = $derived(
+		$workspaces.verificationProgressByConvo[conversation.id] ??
+			channelCtx?.verificationProgress ??
+			null
+	);
+	const channelVerificationAdvancing = $derived(
+		Boolean($workspaces.verificationAdvancingByConvo[conversation.id])
+	);
+	const verificationPresentation = $derived(
+		formatVerificationProgressLabel(channelVerificationProgress)
 	);
 	const channelHasDrift = $derived(
 		Boolean(
@@ -315,6 +362,11 @@
 		if (!conversation.isGroup || !myDid || membersForConversation !== conversation.id) return false;
 		return members.some((m) => isSameAccountDid(m.did, myDid) && isAdminRole(m.role));
 	});
+	const canManageDormantLeaves = $derived(
+		isCurrentUserAdmin ||
+			channelCtx?.workspace.viewerMlsRole === 'admin' ||
+			channelCtx?.workspace.viewerMlsRole === 'moderator'
+	);
 
 	$effect(() => {
 		onInviteAdminChange?.(isCurrentUserAdmin ? conversation.id : null);
@@ -334,9 +386,14 @@
 		dedupeAccountDids(members.length > 0 ? members.map((m) => m.did) : conversation.members)
 	);
 	const effectiveMemberCount = $derived(
-		conversation.isGroup && members.length > 0
-			? members.length
-			: dedupeAccountDids(conversation.members).length || conversation.members.length
+		rosterTotalMemberCount !== null
+			? rosterTotalMemberCount
+			: conversation.isGroup && members.length > 0
+				? members.length
+				: dedupeAccountDids(conversation.members).length || conversation.members.length
+	);
+	const isLargeChannel = $derived(
+		isChannel && effectiveMemberCount > CHANNEL_MENTIONS_DEFAULT_THRESHOLD
 	);
 	const securityGroupId = $derived(conversation.groupId || conversation.id);
 
@@ -347,11 +404,82 @@
 		}
 	});
 
+	function mapRosterParticipantsToMembers(
+		list: readonly ChannelRosterParticipant[]
+	): GroupMember[] {
+		return list.map((p) => {
+			const normalizedRole = p.role.toLowerCase();
+			const role: GroupMember['role'] =
+				normalizedRole === 'admin'
+					? 'admin'
+					: normalizedRole === 'moderator'
+						? 'moderator'
+						: 'member';
+			return {
+				did: p.userDid,
+				handle: p.userDid,
+				role
+			};
+		});
+	}
+
+	function resetPaginatedRosterState() {
+		paginatedParticipants = [];
+		rosterVersion = null;
+		rosterNextCursor = null;
+		rosterTotalMemberCount = null;
+		rosterTotalLeafCount = null;
+		rosterLoadingMore = false;
+		dormantAccountDids = new Set();
+		dormantLeafCount = 0;
+	}
+
 	// Load group members with stale-conversation sequence guard.
+	// For channels, prefers snapshot-committed paginated `getConversationRosterPage` (`Spec §6.4 #1`)
+	// with graceful fallback to local `getGroupMembers`.
 	async function loadMembers(targetConvoId: string) {
 		const seq = ++loadMembersSeq;
 		membersLoading = true;
 		membersError = null;
+		resetPaginatedRosterState();
+
+		const usePaginated =
+			conversation.conversationKind === 'channel' ||
+			$activeChannelContext?.channel.conversationId === targetConvoId;
+
+		if (usePaginated) {
+			try {
+				const page = await getConversationRosterPage(targetConvoId, {
+					limit: CHANNEL_ROSTER_PAGE_SIZE
+				});
+				if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+				const merged = mergePaginatedRosterPage([], page);
+				paginatedParticipants = merged;
+				rosterVersion = page.rosterVersion;
+				rosterNextCursor = page.nextCursor ?? null;
+				rosterTotalMemberCount = page.memberCount;
+				rosterTotalLeafCount = page.leafCount;
+				const pageDormant = collectDormantAccountDids(page.leaves);
+				dormantAccountDids = pageDormant;
+				dormantLeafCount = page.leaves.filter(
+					(leaf) => leaf.isDormant || leaf.deviceStatus === 'dormant'
+				).length;
+				const mapped = foldGroupMembersByAccount(mapRosterParticipantsToMembers(merged));
+				members = mapped;
+				membersForConversation = targetConvoId;
+				const dids = mapped.map((m) => m.did).filter(Boolean);
+				if (dids.length > 0) {
+					profiles.resolveProfiles(dids);
+				}
+				membersLoading = false;
+				return;
+			} catch {
+				// Fall back to local MLS group members when offline or on legacy worker mocks.
+				if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+				resetPaginatedRosterState();
+			}
+		}
+
 		try {
 			const fetched = await getGroupMembers(targetConvoId);
 			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
@@ -371,6 +499,105 @@
 			if (seq === loadMembersSeq) {
 				membersLoading = false;
 			}
+		}
+	}
+
+	async function loadMoreMembers(snapshotRetry = 0) {
+		const targetConvoId = conversation.id;
+		const cursor = rosterNextCursor;
+		if (!targetConvoId || !cursor || rosterLoadingMore) return;
+		const seq = loadMembersSeq;
+		rosterLoadingMore = true;
+		membersError = null;
+		try {
+			const page = await getConversationRosterPage(targetConvoId, {
+				cursor,
+				limit: CHANNEL_ROSTER_PAGE_SIZE,
+				rosterVersion
+			});
+			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+			const merged = mergePaginatedRosterPage(paginatedParticipants, page);
+			paginatedParticipants = merged;
+			rosterVersion = page.rosterVersion;
+			rosterNextCursor = page.nextCursor ?? null;
+			rosterTotalMemberCount = page.memberCount;
+			rosterTotalLeafCount = page.leafCount;
+			const nextDormant = new Set(dormantAccountDids);
+			for (const did of collectDormantAccountDids(page.leaves)) {
+				nextDormant.add(did);
+			}
+			dormantAccountDids = nextDormant;
+			dormantLeafCount += page.leaves.filter(
+				(leaf) => leaf.isDormant || leaf.deviceStatus === 'dormant'
+			).length;
+			const mapped = foldGroupMembersByAccount(mapRosterParticipantsToMembers(merged));
+			members = mapped;
+			const newDids = page.participants.map((p) => p.userDid).filter(Boolean);
+			if (newDids.length > 0) {
+				profiles.resolveProfiles(newDids);
+			}
+		} catch (err) {
+			if (seq !== loadMembersSeq || conversation.id !== targetConvoId) return;
+			if (isSnapshotChangedError(err) && snapshotRetry < MAX_ROSTER_SNAPSHOT_RETRIES) {
+				rosterLoadingMore = false;
+				await loadMembers(targetConvoId);
+				return;
+			}
+			membersError = describeChatError(err, 'Could not load more members.').message;
+		} finally {
+			if (seq === loadMembersSeq) {
+				rosterLoadingMore = false;
+			}
+		}
+	}
+
+	async function handleSelectChannelNotificationMode(mode: ChannelNotificationMode) {
+		if (channelNotificationSaving || channelNotificationMode === mode) return;
+		actionError = null;
+		try {
+			const saved = await workspaces.setChannelNotificationMode(conversation.id, mode);
+			showToast({
+				message: `Notifications: ${channelNotificationModeLabel(saved)}.`,
+				tone: 'info'
+			});
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not update channel notification mode.').message;
+			announce(actionError, 'assertive');
+		}
+	}
+
+	async function handleAdvanceVerificationBacklog() {
+		if (channelVerificationAdvancing) return;
+		actionError = null;
+		try {
+			const progress = await workspaces.advanceChannelVerificationBacklog(conversation.id, 10);
+			if (progress?.fullyVerified) {
+				showToast({ message: 'All channel member keys verified.', tone: 'success' });
+			}
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not advance key verification right now.').message;
+		}
+	}
+
+	async function handleCleanupDormantLeaves() {
+		if (cleaningDormant || dormantLeafCount === 0) return;
+		cleaningDormant = true;
+		actionError = null;
+		try {
+			const removed = await cleanupDormantChannelLeaves(conversation.id, 30);
+			showToast({
+				message:
+					removed > 0
+						? `Removed ${removed} dormant ${removed === 1 ? 'device' : 'devices'}.`
+						: 'No dormant devices required removal.',
+				tone: 'success'
+			});
+			await loadMembers(conversation.id);
+		} catch (err) {
+			actionError = describeChatError(err, 'Could not clean up dormant devices.').message;
+			announce(actionError, 'assertive');
+		} finally {
+			cleaningDormant = false;
 		}
 	}
 
@@ -400,9 +627,17 @@
 
 		if (isGroup && convoId && !conversation.awaitingLeaf) {
 			void loadMembers(convoId);
+			if (open && (conversation.conversationKind === 'channel' || Boolean(channelCtx))) {
+				void workspaces.loadChannelNotificationMode(
+					convoId,
+					channelCtx?.workspace.memberCount ?? conversation.members.length
+				);
+				void workspaces.refreshChannelVerificationProgress(convoId);
+			}
 		} else {
 			loadMembersSeq += 1;
 			members = [];
+			resetPaginatedRosterState();
 			membersLoading = false;
 			membersError = null;
 		}
@@ -1086,21 +1321,63 @@
 					/>
 				</label>
 
-				<label class="pref-row" for="inspector-mute-switch">
-					<span class="pref-label">
-						<Icon name={isConvoMuted ? 'bell-off' : 'bell'} size={16} />
-						<span>Mute notifications</span>
-					</span>
-					<input
-						id="inspector-mute-switch"
-						type="checkbox"
-						role="switch"
-						class="catmos-switch"
-						use:applySwitchAttr
-						checked={isConvoMuted}
-						onchange={handleToggleMute}
-					/>
-				</label>
+				{#if isChannel}
+					<div
+						class="channel-notif-block"
+						role="radiogroup"
+						aria-label="Channel notification mode"
+						data-testid="inspector-channel-notification-picker"
+					>
+						<div class="channel-notif-header">
+							<span class="pref-label">
+								<Icon name={channelNotificationMode === 'muted' ? 'bell-off' : 'bell'} size={16} />
+								<span>Channel notifications</span>
+							</span>
+							{#if isLargeChannel}
+								<span class="channel-notif-hint" data-testid="channel-notif-large-hint">
+									Default: Mentions ({CHANNEL_MENTIONS_DEFAULT_THRESHOLD}+ members)
+								</span>
+							{/if}
+						</div>
+						<div class="channel-notif-segmented">
+							{#each [
+								{ value: 'all', label: 'All' },
+								{ value: 'mentions', label: 'Mentions' },
+								{ value: 'muted', label: 'Muted' }
+							] as opt (opt.value)}
+								<button
+									type="button"
+									role="radio"
+									aria-checked={channelNotificationMode === opt.value}
+									class="channel-notif-option"
+									class:is-active={channelNotificationMode === opt.value}
+									disabled={channelNotificationSaving}
+									data-testid={`channel-notif-opt-${opt.value}`}
+									onclick={() =>
+										handleSelectChannelNotificationMode(opt.value as ChannelNotificationMode)}
+								>
+									{opt.label}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{:else}
+					<label class="pref-row" for="inspector-mute-switch">
+						<span class="pref-label">
+							<Icon name={isConvoMuted ? 'bell-off' : 'bell'} size={16} />
+							<span>Mute notifications</span>
+						</span>
+						<input
+							id="inspector-mute-switch"
+							type="checkbox"
+							role="switch"
+							class="catmos-switch"
+							use:applySwitchAttr
+							checked={isConvoMuted}
+							onchange={handleToggleMute}
+						/>
+					</label>
+				{/if}
 
 				{#if !conversation.isGroup && otherDmDid && onStartGroupWith}
 					<button
@@ -1141,6 +1418,49 @@
 				</span>
 				<span>End-to-end encrypted with MLS</span>
 			</div>
+
+			{#if isChannel && channelVerificationProgress}
+				<div
+					class="d1-verification-card"
+					class:is-verifying={verificationPresentation.tone === 'verifying'}
+					class:is-warning={verificationPresentation.tone === 'warning'}
+					role="status"
+					data-testid="inspector-d1-verification-badge"
+				>
+					<div class="d1-verification-top">
+						<span class="d1-verification-pill">
+							<Icon
+								name={verificationPresentation.tone === 'warning'
+									? 'shield-alert'
+									: verificationPresentation.tone === 'verified'
+										? 'check'
+										: 'shield'}
+								size={13}
+							/>
+							<span>{verificationPresentation.label}</span>
+						</span>
+						{#if verificationPresentation.tone === 'verifying'}
+							<button
+								type="button"
+								class="d1-verify-step-btn"
+								disabled={channelVerificationAdvancing}
+								data-testid="inspector-d1-advance-btn"
+								onclick={handleAdvanceVerificationBacklog}
+							>
+								{channelVerificationAdvancing ? 'Verifying…' : 'Verify now'}
+							</button>
+						{/if}
+					</div>
+					<p class="d1-verification-detail">{verificationPresentation.detail}</p>
+					{#if channelVerificationProgress.quarantinedLeafIdentities.length > 0}
+						<ul class="d1-quarantined-list" role="list">
+							{#each channelVerificationProgress.quarantinedLeafIdentities as identity (identity)}
+								<li><code class="mono">{identity}</code></li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			{/if}
 
 			{#if activeQuarantine}
 				<div class="quarantine-note">
@@ -1270,22 +1590,46 @@
 		{#if conversation.isGroup}
 			<section class="inspector-section" aria-label="Group members">
 				<div class="section-header-row">
-					{#if isModal}
-						<h2 class="section-heading tabular-nums">
-							Members ({effectiveMemberCount})
-						</h2>
-					{:else}
-						<h3 class="section-heading tabular-nums">
-							Members ({effectiveMemberCount})
-						</h3>
-					{/if}
+					<div class="section-heading-stack">
+						{#if isModal}
+							<h2 class="section-heading tabular-nums">
+								Members ({effectiveMemberCount})
+							</h2>
+						{:else}
+							<h3 class="section-heading tabular-nums">
+								Members ({effectiveMemberCount})
+							</h3>
+						{/if}
+						{#if rosterTotalLeafCount !== null}
+							<span class="members-leaf-summary tabular-nums" data-testid="inspector-leaf-count">
+								{rosterTotalLeafCount} {rosterTotalLeafCount === 1 ? 'device' : 'devices'}
+							</span>
+						{/if}
+					</div>
 
-					{#if isCurrentUserAdmin}
-						<button type="button" class="add-members-btn" onclick={openAddMembersDialog}>
-							<Icon name="user-plus" size={15} />
-							<span>Add members</span>
-						</button>
-					{/if}
+					<div class="section-header-actions">
+						{#if isChannel && canManageDormantLeaves && dormantLeafCount > 0}
+							<button
+								type="button"
+								class="dormant-cleanup-btn"
+								disabled={cleaningDormant}
+								data-testid="inspector-cleanup-dormant-btn"
+								onclick={handleCleanupDormantLeaves}
+							>
+								<span>
+									{cleaningDormant
+										? 'Cleaning…'
+										: `Clean ${dormantLeafCount} dormant`}
+								</span>
+							</button>
+						{/if}
+						{#if isCurrentUserAdmin}
+							<button type="button" class="add-members-btn" onclick={openAddMembersDialog}>
+								<Icon name="user-plus" size={15} />
+								<span>Add members</span>
+							</button>
+						{/if}
+					</div>
 				</div>
 
 				{#if membersLoading && members.length === 0}
@@ -1325,7 +1669,18 @@
 									shape="circle"
 								/>
 								<div class="member-info">
-									<span class="member-name">{displayName}</span>
+									<div class="member-name-row">
+										<span class="member-name">{displayName}</span>
+										{#if dormantAccountDids.has(accountDid || member.did)}
+											<span
+												class="member-dormant-badge"
+												title="One or more devices inactive for 60+ days"
+												data-testid="member-dormant-badge"
+											>
+												Dormant
+											</span>
+										{/if}
+									</div>
 									<span class="member-subtitle">{subtitle}</span>
 								</div>
 
@@ -1439,6 +1794,19 @@
 							</li>
 						{/each}
 					</ul>
+					{#if rosterNextCursor}
+						<button
+							type="button"
+							class="catmos-btn-secondary btn-compact load-more-members-btn"
+							disabled={rosterLoadingMore}
+							data-testid="inspector-load-more-members-btn"
+							onclick={() => void loadMoreMembers()}
+						>
+							{rosterLoadingMore
+								? 'Loading more members…'
+								: `Load more members (${members.length} of ${effectiveMemberCount})`}
+						</button>
+					{/if}
 				{/if}
 			</section>
 		{/if}
@@ -2544,6 +2912,174 @@
 		justify-content: center;
 		gap: var(--space-2);
 		font-size: var(--text-xs);
+	}
+
+	/* Wave 2: Per-channel notification mode picker */
+	.channel-notif-block {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding-block: var(--space-1);
+	}
+
+	.channel-notif-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+	}
+
+	.channel-notif-hint {
+		font-size: 0.6875rem;
+		color: var(--text-muted);
+	}
+
+	.channel-notif-segmented {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 4px;
+		padding: 3px;
+		border-radius: var(--radius-sm);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+	}
+
+	.channel-notif-option {
+		min-block-size: max(2rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		border-radius: var(--radius-xs);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-secondary);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			color var(--dur-fast) var(--ease-out);
+	}
+
+	.channel-notif-option:hover:not(:disabled) {
+		color: var(--text-primary);
+		background: var(--bg-hover);
+	}
+
+	.channel-notif-option.is-active {
+		background: var(--bg-selected);
+		color: var(--text-link);
+	}
+
+	/* Wave 2: Non-blocking D-1 verification status card */
+	.d1-verification-card {
+		margin-block-start: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-sm);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+	}
+
+	.d1-verification-card.is-verifying {
+		border-color: var(--text-link);
+	}
+
+	.d1-verification-card.is-warning {
+		background: var(--danger-bg);
+		border-color: var(--danger-text);
+	}
+
+	.d1-verification-top {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+	}
+
+	.d1-verification-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: var(--text-xs);
+		font-weight: 650;
+		color: var(--text-primary);
+	}
+
+	.d1-verification-card.is-warning .d1-verification-pill {
+		color: var(--danger-text);
+	}
+
+	.d1-verify-step-btn {
+		padding: 2px 8px;
+		border-radius: var(--radius-full);
+		background: var(--badge-accent-bg);
+		color: var(--text-link);
+		font-size: 0.6875rem;
+		font-weight: 600;
+	}
+
+	.d1-verification-detail {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+		line-height: 1.4;
+		margin: 0;
+	}
+
+	.d1-quarantined-list {
+		margin: var(--space-1) 0 0;
+		padding-inline-start: var(--space-3);
+		font-size: 0.6875rem;
+		color: var(--danger-text);
+	}
+
+	/* Wave 2: Paginated roster header, dormant badge, load more */
+	.section-heading-stack {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+	}
+
+	.section-header-actions {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.members-leaf-summary {
+		font-size: 0.6875rem;
+		color: var(--text-muted);
+	}
+
+	.member-name-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1);
+		min-inline-size: 0;
+	}
+
+	.member-dormant-badge {
+		padding: 0 6px;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+		font-size: 0.625rem;
+		font-weight: 650;
+		flex-shrink: 0;
+	}
+
+	.dormant-cleanup-btn {
+		padding: 2px 8px;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-secondary);
+		font-size: 0.6875rem;
+		font-weight: 600;
+	}
+
+	.load-more-members-btn {
+		margin-block-start: var(--space-3);
+		inline-size: 100%;
 	}
 
 	@media (forced-colors: active) {

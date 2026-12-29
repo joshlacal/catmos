@@ -11,6 +11,7 @@
 	import type { SettingsTab } from '#lib/stores/ui.ts';
 	import { workspaces } from '#lib/stores/workspaces.ts';
 	import {
+		defaultChannelNotificationMode,
 		groupChannelsByCategory,
 		hostBadgeLabel,
 		isByoHost,
@@ -338,7 +339,11 @@
 								{@const convo = conversationsById.get(ch.conversationId)}
 								{@const unreadCount = convo?.unreadCount ?? 0}
 								{@const mentionCount = convo?.mentionCount ?? 0}
-								{@const isMuted = mutedSet.has(ch.conversationId)}
+								{@const notifMode =
+									$workspaces.notificationModeByConvo[ch.conversationId] ??
+									defaultChannelNotificationMode(workspace.memberCount)}
+								{@const isMuted = mutedSet.has(ch.conversationId) || notifMode === 'muted'}
+								{@const isMentionsOnly = !isMuted && notifMode === 'mentions'}
 								{@const isJoining = joiningSet.has(ch.conversationId)}
 								{@const binding =
 									$workspaces.channelBindingStatusByConvo[ch.conversationId] ??
@@ -379,6 +384,15 @@
 											{#if isMuted}
 												<span class="ch-muted-icon" title="Muted">
 													<Icon name="bell-off" size={12} />
+												</span>
+											{:else if isMentionsOnly}
+												<span
+													class="ch-mentions-pill"
+													title="Mentions only"
+													aria-label="Mentions only"
+													data-testid={`ch-mentions-only-${ch.name}`}
+												>
+													@
 												</span>
 											{/if}
 											{#if mentionCount > 0}
@@ -930,6 +944,13 @@
 	.ch-muted-icon {
 		color: var(--text-muted);
 		display: inline-flex;
+	}
+
+	.ch-mentions-pill {
+		color: var(--text-muted);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		line-height: 1;
 	}
 
 	.ch-unread-dot {

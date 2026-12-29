@@ -2711,6 +2711,152 @@ const api = {
 		}
 		await client.changeParticipantRole(conversationId, targetDid, role);
 	},
+	getConversationRosterPage: async (
+		conversationId: string,
+		cursor: string | null = null,
+		limit: number | null = null,
+		rosterVersion: number | null = null
+	) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			getConversationRosterPage?: (
+				conversationId: string,
+				cursor?: string | null,
+				limit?: number | null,
+				rosterVersion?: number | null
+			) => Promise<unknown>;
+		};
+		if (typeof client.getConversationRosterPage !== 'function') {
+			throw new Error('Paginated channel rosters are not supported by this browser MLS build.');
+		}
+		return plain(
+			await client.getConversationRosterPage(
+				conversationId,
+				cursor ?? undefined,
+				limit ?? undefined,
+				rosterVersion ?? undefined
+			)
+		);
+	},
+	fetchCompleteConversationRoster: async (conversationId: string) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			fetchCompleteConversationRoster?: (conversationId: string) => Promise<unknown>;
+		};
+		if (typeof client.fetchCompleteConversationRoster !== 'function') {
+			throw new Error('Paginated channel rosters are not supported by this browser MLS build.');
+		}
+		return plain(await client.fetchCompleteConversationRoster(conversationId));
+	},
+	getChannelVerificationProgress: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return null;
+		const client = unifiedClient as unknown as {
+			getChannelVerificationProgress?: (conversationId: string) => unknown;
+		};
+		if (typeof client.getChannelVerificationProgress !== 'function') return null;
+		return plain(client.getChannelVerificationProgress(conversationId));
+	},
+	advanceChannelD1VerificationBacklog: async (
+		conversationId: string,
+		maxDids: number | null = null
+	) => {
+		await wasmReady;
+		if (!unifiedClient) return null;
+		const client = unifiedClient as unknown as {
+			advanceChannelD1VerificationBacklog?: (
+				conversationId: string,
+				maxDids?: number | null
+			) => Promise<unknown>;
+		};
+		if (typeof client.advanceChannelD1VerificationBacklog !== 'function') return null;
+		return plain(
+			await client.advanceChannelD1VerificationBacklog(conversationId, maxDids ?? undefined)
+		);
+	},
+	listChannelD1QuarantinedEntries: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const client = unifiedClient as unknown as {
+			listChannelD1QuarantinedEntries?: (conversationId: string) => unknown;
+		};
+		if (typeof client.listChannelD1QuarantinedEntries !== 'function') return [];
+		return plain(client.listChannelD1QuarantinedEntries(conversationId));
+	},
+	getChannelNotificationMode: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return null;
+		const client = unifiedClient as unknown as {
+			getChannelNotificationMode?: (conversationId: string) => string;
+		};
+		if (typeof client.getChannelNotificationMode !== 'function') return null;
+		return client.getChannelNotificationMode(conversationId);
+	},
+	setChannelNotificationMode: async (conversationId: string, mode: string) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			setChannelNotificationMode?: (conversationId: string, mode: string) => Promise<string>;
+		};
+		if (typeof client.setChannelNotificationMode !== 'function') {
+			throw new Error('Channel notification modes are not supported by this browser MLS build.');
+		}
+		return await client.setChannelNotificationMode(conversationId, mode);
+	},
+	fetchChannelNotificationMode: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return null;
+		const client = unifiedClient as unknown as {
+			fetchChannelNotificationMode?: (conversationId: string) => Promise<string>;
+		};
+		if (typeof client.fetchChannelNotificationMode !== 'function') return null;
+		return await client.fetchChannelNotificationMode(conversationId);
+	},
+	listDormantChannelLeaves: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const client = unifiedClient as unknown as {
+			listDormantChannelLeaves?: (conversationId: string) => Promise<unknown>;
+		};
+		if (typeof client.listDormantChannelLeaves !== 'function') return [];
+		return plain(await client.listDormantChannelLeaves(conversationId));
+	},
+	cleanupDormantChannelLeaves: async (conversationId: string, maxRemovals: number) => {
+		await wasmReady;
+		const client = requireUnified() as unknown as {
+			cleanupDormantChannelLeaves?: (conversationId: string, maxRemovals: number) => Promise<number>;
+		};
+		if (typeof client.cleanupDormantChannelLeaves !== 'function') {
+			throw new Error('Dormant leaf cleanup is not supported by this browser MLS build.');
+		}
+		return await client.cleanupDormantChannelLeaves(conversationId, maxRemovals);
+	},
+	autoRotateChannelInviteLinksIfNeeded: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return [];
+		const client = unifiedClient as unknown as {
+			autoRotateChannelInviteLinksIfNeeded?: (conversationId: string) => Promise<unknown>;
+		};
+		if (typeof client.autoRotateChannelInviteLinksIfNeeded !== 'function') return [];
+		return plain(await client.autoRotateChannelInviteLinksIfNeeded(conversationId));
+	},
+	committerFulfillmentDelayMs: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return 0;
+		const client = unifiedClient as unknown as {
+			committerFulfillmentDelayMs?: (conversationId: string) => bigint | number;
+		};
+		if (typeof client.committerFulfillmentDelayMs !== 'function') return 0;
+		return Number(client.committerFulfillmentDelayMs(conversationId));
+	},
+	runChannelMaintenanceIfDue: async (conversationId: string) => {
+		await wasmReady;
+		if (!unifiedClient) return false;
+		const client = unifiedClient as unknown as {
+			runChannelMaintenanceIfDue?: (conversationId: string) => Promise<boolean>;
+		};
+		if (typeof client.runChannelMaintenanceIfDue !== 'function') return false;
+		return Boolean(await client.runChannelMaintenanceIfDue(conversationId));
+	},
 	closeUnifiedClient: () =>
 		clientLifecycle(async () => {
 			await wasmReady;

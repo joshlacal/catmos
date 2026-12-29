@@ -121,17 +121,24 @@ import {
 	type RuntimeCapabilities
 } from './capabilities.ts';
 import {
+	defaultChannelNotificationMode,
+	normalizeChannelNotificationMode,
 	requestAtgrpJoin as requestAtgrpJoinToken,
 	requestWorkspaceAdmissionToken,
 	type CategoryRecordDto,
+	type ChannelD1QuarantineRecord,
+	type ChannelNotificationMode,
 	type ChannelReconciliationOutcome,
 	type ChannelRecordDto,
+	type ChannelRosterLeaf,
+	type ChannelVerificationProgress,
 	type CreateChannelInput,
 	type CreateWorkspaceInput,
 	type EnableChannelsInput,
 	type JoinChannelInput,
 	type JoinedGroupWithoutChannels,
 	type MlsSessionRouting,
+	type PaginatedRosterPage,
 	type PostPolicyRejectionRecord,
 	type SessionIdentityContext,
 	type UpdateChannelCategoryInput,
@@ -147,12 +154,17 @@ import {
 
 export type {
 	CategoryRecordDto,
+	ChannelD1QuarantineRecord,
+	ChannelNotificationMode,
 	ChannelReconciliationOutcome,
 	ChannelRecordDto,
+	ChannelRosterLeaf,
+	ChannelVerificationProgress,
 	CreateChannelInput,
 	CreateWorkspaceInput,
 	EnableChannelsInput,
 	JoinChannelInput,
+	PaginatedRosterPage,
 	JoinedGroupWithoutChannels,
 	MlsSessionRouting,
 	PostPolicyRejectionRecord,
@@ -4823,4 +4835,195 @@ export async function changeChannelParticipantRole(
 	await callWorker((w) =>
 		requireWorkerMethod(w, 'changeParticipantRole')(conversationId, targetDid, role)
 	);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Scalable MLS Channels Bridge (`Spec §6.4–§6.5`, `OQ-7`)
+// ---------------------------------------------------------------------------
+
+export async function getConversationRosterPage(
+	conversationId: string,
+	options: {
+		cursor?: string | null;
+		limit?: number | null;
+		rosterVersion?: number | null;
+	} = {}
+): Promise<PaginatedRosterPage> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'getConversationRosterPage')(
+			conversationId,
+			options.cursor ?? null,
+			options.limit ?? null,
+			options.rosterVersion ?? null
+		)
+	)) as PaginatedRosterPage;
+}
+
+export async function fetchCompleteConversationRoster(
+	conversationId: string
+): Promise<PaginatedRosterPage> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'fetchCompleteConversationRoster')(conversationId)
+	)) as PaginatedRosterPage;
+}
+
+export async function getChannelVerificationProgress(
+	conversationId: string
+): Promise<ChannelVerificationProgress | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelVerificationProgress');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelVerificationProgress) : null;
+}
+
+export async function advanceChannelD1VerificationBacklog(
+	conversationId: string,
+	maxDids?: number | null
+): Promise<ChannelVerificationProgress | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'advanceChannelD1VerificationBacklog');
+			return fn ? fn(conversationId, maxDids ?? null) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelVerificationProgress) : null;
+}
+
+export async function listChannelD1QuarantinedEntries(
+	conversationId: string
+): Promise<ChannelD1QuarantineRecord[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listChannelD1QuarantinedEntries');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as ChannelD1QuarantineRecord[]) : [];
+}
+
+export async function getChannelNotificationMode(
+	conversationId: string,
+	fallbackMemberCount = 0
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		return defaultChannelNotificationMode(fallbackMemberCount);
+	}
+	const raw = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelNotificationMode');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return normalizeChannelNotificationMode(raw, fallbackMemberCount);
+}
+
+export async function setChannelNotificationMode(
+	conversationId: string,
+	mode: ChannelNotificationMode
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	const saved = await callWorker((w) =>
+		requireWorkerMethod(w, 'setChannelNotificationMode')(conversationId, mode)
+	);
+	return normalizeChannelNotificationMode(saved);
+}
+
+export async function fetchChannelNotificationMode(
+	conversationId: string,
+	fallbackMemberCount = 0
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		return defaultChannelNotificationMode(fallbackMemberCount);
+	}
+	const raw = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'fetchChannelNotificationMode');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return normalizeChannelNotificationMode(raw, fallbackMemberCount);
+}
+
+export async function listDormantChannelLeaves(
+	conversationId: string
+): Promise<ChannelRosterLeaf[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listDormantChannelLeaves');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as ChannelRosterLeaf[]) : [];
+}
+
+export async function cleanupDormantChannelLeaves(
+	conversationId: string,
+	maxRemovals = 30
+): Promise<number> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	const count = await callWorker((w) =>
+		requireWorkerMethod(w, 'cleanupDormantChannelLeaves')(conversationId, maxRemovals)
+	);
+	return Number(count ?? 0);
+}
+
+export async function autoRotateChannelInviteLinksIfNeeded(
+	conversationId: string
+): Promise<InviteLinkInfo[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'autoRotateChannelInviteLinksIfNeeded');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as InviteLinkInfo[]) : [];
+}
+
+export async function committerFulfillmentDelayMs(conversationId: string): Promise<number> {
+	if (isTauri) return 0;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'committerFulfillmentDelayMs');
+			return fn ? fn(conversationId) : 0;
+		},
+		{ mode: 'client' }
+	);
+	return Number(res ?? 0);
+}
+
+export async function runChannelMaintenanceIfDue(conversationId: string): Promise<boolean> {
+	if (isTauri) return false;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'runChannelMaintenanceIfDue');
+			return fn ? fn(conversationId) : false;
+		},
+		{ mode: 'client' }
+	);
+	return Boolean(res);
 }

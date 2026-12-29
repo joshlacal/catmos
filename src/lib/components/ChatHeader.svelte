@@ -4,7 +4,11 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { activeChannelContext } from '#lib/stores/workspaces.ts';
-	import { isChannelAnnouncement, isChannelRoleGated } from '#lib/workspaces.ts';
+	import {
+		formatVerificationProgressLabel,
+		isChannelAnnouncement,
+		isChannelRoleGated
+	} from '#lib/workspaces.ts';
 	import { useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
@@ -81,6 +85,11 @@
 	let channelCtx = $derived(
 		$activeChannelContext?.channel.conversationId === conversation.id ? $activeChannelContext : null
 	);
+	let d1Badge = $derived(
+		channelCtx?.verificationProgress
+			? formatVerificationProgressLabel(channelCtx.verificationProgress)
+			: null
+	);
 
 	let memberCountText = $derived.by(() => {
 		const count = dedupeAccountDids(conversation.members).length || conversation.members.length;
@@ -144,6 +153,19 @@
 					<span class="header-policy-pill" data-testid="header-post-policy-pill">Admins only</span>
 				{:else if channelCtx?.channel.postPolicy === 'moderatorsAndAdmins'}
 					<span class="header-policy-pill" data-testid="header-post-policy-pill">Mods & admins</span>
+				{/if}
+				{#if d1Badge && d1Badge.tone !== 'verified'}
+					<button
+						type="button"
+						class="header-verify-pill"
+						class:is-warning={d1Badge.tone === 'warning'}
+						title={d1Badge.detail}
+						data-testid="header-d1-verification-pill"
+						onclick={onToggleInspector}
+					>
+						<Icon name={d1Badge.tone === 'warning' ? 'shield-alert' : 'shield'} size={11} />
+						<span>{d1Badge.label}</span>
+					</button>
 				{/if}
 			</div>
 			<p class="chat-meta">
@@ -316,6 +338,27 @@
 		font-size: 0.6875rem;
 		font-weight: 600;
 		flex-shrink: 0;
+	}
+
+	.header-verify-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		padding: 1px 7px;
+		border-radius: var(--radius-full);
+		background: var(--badge-accent-bg);
+		border: 1px solid var(--border);
+		color: var(--text-link);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		flex-shrink: 0;
+		cursor: pointer;
+	}
+
+	.header-verify-pill.is-warning {
+		background: var(--danger-bg);
+		border-color: var(--danger-text);
+		color: var(--danger-text);
 	}
 
 	.chat-title {
