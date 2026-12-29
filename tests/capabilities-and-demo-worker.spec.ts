@@ -7,7 +7,15 @@ import { resolveRuntimeCapabilities } from '#lib/capabilities.ts';
 import { createDemoDataset, createDemoWorkerFactory } from '#lib/dev/fixtures.ts';
 import type { WorkerApi } from '#lib/mls-worker.ts';
 import * as wasmBridge from '#lib/wasm.ts';
-import { __setWorkerFactoryForTests, listInviteLinks } from '#lib/wasm.ts';
+import {
+	__setWorkerFactoryForTests,
+	clearBrowserAuth,
+	getMessages,
+	getRuntimeCapabilities,
+	listInviteLinks,
+	persistBrowserAuth,
+	runtimeCapabilities
+} from '#lib/wasm.ts';
 
 describe('runtime capability manifest', () => {
 	it('enables desktop-only actions on Tauri', () => {
@@ -21,7 +29,7 @@ describe('runtime capability manifest', () => {
 		});
 	});
 
-	it('hides unsupported desktop controls on browser builds and checks worker invite exports', () => {
+	it('hides unsupported desktop controls on browser builds and requires actual WASM role export', () => {
 		const defaultWeb = resolveRuntimeCapabilities({ isTauri: false });
 		assert.deepEqual(defaultWeb, {
 			roleManagement: false,
@@ -31,22 +39,44 @@ describe('runtime capability manifest', () => {
 			imageReplies: false
 		});
 
-		const missingInvites = resolveRuntimeCapabilities({
-			isTauri: false,
-			worker: { ping: () => 'pong' }
-		});
-		assert.equal(missingInvites.inviteLinks, false);
-
-		const withInvites = resolveRuntimeCapabilities({
+		const wrapperOnlyWeb = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: {
 				listInviteLinks: async () => [],
-				listJoinRequests: async () => []
+				listJoinRequests: async () => [],
+				promoteMember: async () => {},
+				demoteMember: async () => {}
+			}
+		});
+		assert.equal(wrapperOnlyWeb.inviteLinks, true);
+		assert.equal(
+			wrapperOnlyWeb.roleManagement,
+			false,
+			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
+		);
+
+		const missingInvitesAndRoles = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker: { ping: () => 'pong' },
+			hasRoleManagementExport: true
+		});
+		assert.equal(missingInvitesAndRoles.inviteLinks, false);
+		assert.equal(missingInvitesAndRoles.roleManagement, false);
+
+		const withWasmExports = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker: {
+				listInviteLinks: async () => [],
+				listJoinRequests: async () => [],
+				promoteMember: async () => {},
+				demoteMember: async () => {}
 			},
+			hasRoleManagementExport: true,
 			hasImageRepliesSupport: true
 		});
-		assert.equal(withInvites.inviteLinks, true);
-		assert.equal(withInvites.imageReplies, true);
+		assert.equal(withWasmExports.inviteLinks, true);
+		assert.equal(withWasmExports.roleManagement, true);
+		assert.equal(withWasmExports.imageReplies, true);
 	});
 
 	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {
@@ -97,6 +127,74 @@ describe('runtime capability manifest', () => {
 		}
 	});
 
+	it('notifies runtimeCapabilities subscribers on worker open, replacement, and termination', async () => {
+		const origSessionStorage = globalThis.sessionStorage;
+		const store = new Map<string, string>();
+		const mockStorage = {
+			getItem: (k: string) => store.get(k) ?? null,
+			setItem: (k: string, v: string) => void store.set(k, v),
+			removeItem: (k: string) => void store.delete(k),
+			clear: () => store.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage;
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: mockStorage,
+			configurable: true
+		});
+
+		const observed: boolean[] = [];
+		const unsubscribe = runtimeCapabilities.subscribe((caps) => {
+			observed.push(caps.roleManagement);
+		});
+
+		const makeWorker = (roleManagementSupported: boolean) => {
+			const dataset = createDemoDataset();
+			const base = createDemoWorkerFactory(dataset)();
+			const origOpen = base.worker.openUnifiedClient;
+			Object.assign(base.worker, {
+				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
+					...(await origOpen(...args)),
+					roleManagementSupported
+				})
+			});
+			return base;
+		};
+
+		try {
+			persistBrowserAuth('did:plc:alice-mercer-demo', 'demo-session', {
+				handle: 'alice.bsky.social',
+				pds: 'https://bsky.social'
+			});
+
+			__setWorkerFactoryForTests(() => makeWorker(true));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, true);
+
+			__setWorkerFactoryForTests(() => makeWorker(false));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, false);
+
+			__setWorkerFactoryForTests(() => makeWorker(true));
+			await getMessages('convo-design');
+			assert.equal(getRuntimeCapabilities().roleManagement, true);
+
+			// Terminating the worker resets capabilities back to false immediately.
+			__setWorkerFactoryForTests(null);
+			assert.equal(getRuntimeCapabilities().roleManagement, false);
+
+			assert.deepEqual(observed, [false, true, false, true, false]);
+		} finally {
+			unsubscribe();
+			clearBrowserAuth();
+			__setWorkerFactoryForTests(null);
+			Object.defineProperty(globalThis, 'sessionStorage', {
+				value: origSessionStorage,
+				configurable: true
+			});
+		}
+	});
+
 	it('omits removed dead voice transcoding wrappers from wasm.ts', () => {
 		const exportsMap = wasmBridge as Record<string, unknown>;
 		assert.equal('catbird_mls_prepare_voice' in exportsMap, false);
@@ -118,12 +216,28 @@ describe('demo fixture worker invite links & capabilities', () => {
 		assert.equal(plainWorker.republishMetadataAfterReset, undefined);
 		assert.equal(typeof plainWorker.sendVoice, 'function');
 
-		// Capabilities report inviteLinks supported for demo worker
-		const caps = resolveRuntimeCapabilities({ isTauri: false, worker });
-		assert.equal(caps.inviteLinks, true);
-		assert.equal(caps.roleManagement, false);
-		assert.equal(caps.encryptionReset, false);
-		assert.equal(caps.manualQuarantineReset, false);
+		// Wrapper alone keeps roleManagement false until openUnifiedClient confirms runtime support
+		const beforeOpenCaps = resolveRuntimeCapabilities({ isTauri: false, worker });
+		assert.equal(beforeOpenCaps.inviteLinks, true);
+		assert.equal(beforeOpenCaps.roleManagement, false);
+		assert.equal(beforeOpenCaps.encryptionReset, false);
+		assert.equal(beforeOpenCaps.manualQuarantineReset, false);
+
+		const openResult = await worker.openUnifiedClient({
+			accountDid: dataset.user.did,
+			deviceId: 'demo-device',
+			homeDsDid: 'did:web:ds.example',
+			homeDsEndpoint: 'https://ds.example',
+			pdsEndpoint: 'https://pds.example',
+			dbKeyHex: '00'.repeat(32)
+		});
+		assert.equal(openResult.roleManagementSupported, true);
+		const afterOpenCaps = resolveRuntimeCapabilities({
+			isTauri: false,
+			worker,
+			hasRoleManagementExport: openResult.roleManagementSupported
+		});
+		assert.equal(afterOpenCaps.roleManagement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');

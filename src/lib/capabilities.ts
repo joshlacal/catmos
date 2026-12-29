@@ -29,6 +29,13 @@ export interface RuntimeCapabilityContext {
 	 */
 	worker?: unknown;
 	/**
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `promoteMember` and `demoteMember`. Defaults to `false` so role
+	 * controls remain unavailable unless the loaded WASM build (or demo harness)
+	 * actually supports role transitions.
+	 */
+	hasRoleManagementExport?: boolean;
+	/**
 	 * Explicit indicator for whether the active browser WASM client supports
 	 * image replies (`WasmMlsClient.prototype.sendMediaAttachmentMessage.length >= 11`).
 	 * Defaults to `false`.
@@ -37,6 +44,7 @@ export interface RuntimeCapabilityContext {
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
+const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -67,6 +75,12 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		};
 	}
 
+	const roleManagement =
+		Boolean(ctx.hasRoleManagementExport) &&
+		(ctx.worker
+			? REQUIRED_ROLE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
+
 	const inviteLinks = ctx.worker
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
@@ -74,7 +88,7 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
 
 	return {
-		roleManagement: false,
+		roleManagement,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
