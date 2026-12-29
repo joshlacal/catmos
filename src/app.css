@@ -51,7 +51,7 @@
 	--transition-slow: 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
 	/* Workspace geometry */
-	--sidebar-width: 308px;
+	--sidebar-width: clamp(260px, 19.25rem, 35vw);
 	--sidebar-collapsed-width: 0px;
 	--inspector-width: 296px;
 	--member-list-width: 296px;
@@ -760,9 +760,7 @@
 
 html,
 body {
-	height: 100%;
 	min-height: 100dvh;
-	overflow: hidden;
 	font-family: var(--font-sans);
 	font-feature-settings:
 		'liga' 1,
@@ -871,13 +869,13 @@ aside[tabindex='-1']:focus:not(:focus-visible) {
 /* Responsive shell tokens */
 @media (max-width: 1023px) {
 	:root {
-		--sidebar-width: 280px;
+		--sidebar-width: clamp(240px, 17.5rem, 36vw);
 	}
 }
 
 @media (max-width: 767px) {
 	:root {
-		--sidebar-width: 100vw;
+		--sidebar-width: 100%;
 		--inspector-width: min(90vw, 340px);
 		--member-list-width: min(90vw, 340px);
 	}
@@ -1204,19 +1202,23 @@ dialog::backdrop {
 
 /* Segmented radio group control */
 .catmos-segmented {
-	display: inline-grid;
-	grid-auto-flow: column;
-	grid-auto-columns: 1fr;
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: stretch;
 	gap: 2px;
+	max-inline-size: 100%;
 	padding: 3px;
 	border: 1px solid var(--border);
-	border-radius: var(--radius-full);
+	border-radius: var(--radius-lg);
 	background: var(--bg-surface);
 	user-select: none;
 }
 
 .catmos-segmented label {
 	position: relative;
+	flex: 1 0 auto;
+	min-inline-size: 0;
+	max-inline-size: 100%;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -1230,6 +1232,7 @@ dialog::backdrop {
 	color: var(--text-secondary);
 	cursor: pointer;
 	text-align: center;
+	overflow-wrap: break-word;
 	transition:
 		background-color var(--dur-fast) var(--ease-out),
 		color var(--dur-fast) var(--ease-out),
