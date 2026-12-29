@@ -15,6 +15,7 @@ import { createSerialQueue } from './wasm-recovery.ts';
 import {
 	captureRoomSnapshots,
 	diffChangedRooms,
+	roomsHaveComparableMetadata,
 	type RawConversationRow,
 	type RoomSnapshot
 } from './worker-room-snapshot.ts';
@@ -76,7 +77,7 @@ const subscriptions = new Map<
 	string,
 	{
 		client: wasm.WasmMlsClient;
-		storageChanged(conversationId?: string): void;
+		storageChanged(changedIds?: string[]): void;
 		isWsOpen(): boolean;
 		close(): void;
 	}
@@ -422,12 +423,17 @@ const plain = normalizeWasmValue;
 const lastAdvancedReadSeq = new Map<string, number>();
 const inFlightReadSeq = new Map<string, number>();
 const roomHighWaterSeq = new Map<string, number>();
+const roomLastMessageId = new Map<string, string>();
+const MAX_WORKER_MESSAGE_WINDOW_LIMIT = 500;
 
-function recordRoomHighWaterSeq(convoId: string, seq: number) {
+function recordRoomHighWaterSeq(convoId: string, seq: number, lastId?: string) {
 	if (!convoId || !Number.isFinite(seq) || seq < 0) return;
 	const prev = roomHighWaterSeq.get(convoId) ?? -1;
 	if (seq > prev) {
 		roomHighWaterSeq.set(convoId, seq);
+		if (lastId) roomLastMessageId.set(convoId, lastId);
+	} else if (seq === prev && lastId && !roomLastMessageId.has(convoId)) {
+		roomLastMessageId.set(convoId, lastId);
 	}
 }
 
@@ -435,6 +441,59 @@ function resetReadStateWatermarks() {
 	lastAdvancedReadSeq.clear();
 	inFlightReadSeq.clear();
 	roomHighWaterSeq.clear();
+	roomLastMessageId.clear();
+}
+
+function clampMessageLimit(limit?: number): number {
+	const parsed = typeof limit === 'number' && Number.isFinite(limit) ? Math.trunc(limit) : 50;
+	return Math.max(1, Math.min(MAX_WORKER_MESSAGE_WINDOW_LIMIT, parsed));
+}
+
+interface RoomWatermark {
+	seq: number;
+	lastId: string;
+}
+
+function captureRoomWatermarks(
+	client: wasm.WasmMlsClient,
+	extraRoomId?: string
+): Map<string, RoomWatermark> {
+	const roomIds = new Set<string>();
+	if (extraRoomId && extraRoomId !== '*') roomIds.add(extraRoomId);
+	for (const cid of roomHighWaterSeq.keys()) {
+		if (cid && cid !== '*') roomIds.add(cid);
+	}
+	for (const subId of subscriptions.keys()) {
+		if (subId && subId !== '*') roomIds.add(subId);
+	}
+	try {
+		const rooms =
+			(plain(client.listConversations(null, 100)) as { conversation_id?: string }[]) ?? [];
+		for (const room of rooms) {
+			if (room?.conversation_id) roomIds.add(String(room.conversation_id));
+		}
+	} catch {
+		// Ignore local listing errors during watermark capture
+	}
+
+	const watermarks = new Map<string, RoomWatermark>();
+	for (const cid of roomIds) {
+		try {
+			const latestRows = (plain(client.listMessages(cid, null, 1)) as unknown[]) ?? [];
+			if (latestRows.length > 0) {
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				const latest = latestRows[0] as any;
+				const seq = Math.max(0, Number(latest?.seq ?? 0));
+				const lastId = String(latest?.message_id ?? '');
+				watermarks.set(cid, { seq, lastId });
+			} else {
+				watermarks.set(cid, { seq: 0, lastId: '' });
+			}
+		} catch {
+			// Ignore per-room read errors
+		}
+	}
+	return watermarks;
 }
 
 function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
@@ -610,12 +669,20 @@ function requireUnified(): wasm.WasmMlsClient {
 	return unifiedClient;
 }
 
-function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: string) {
+function notifyStorageChanges(client: wasm.WasmMlsClient, changed?: string | string[]) {
 	if (unifiedClient !== client) return;
+	const normalized =
+		typeof changed === 'string'
+			? changed
+				? [changed]
+				: undefined
+			: Array.isArray(changed) && changed.length > 0
+				? changed
+				: undefined;
 	for (const sub of subscriptions.values()) {
 		if (sub.client !== client) continue;
 		try {
-			sub.storageChanged(conversationId);
+			sub.storageChanged(normalized);
 		} catch (error) {
 			console.warn('[catmos] subscription storage read warning:', error);
 		}
@@ -625,8 +692,27 @@ function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: strin
 const syncAccount = createInventoryPoll();
 
 async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
-	let applied: number | undefined;
 	const targeted = Boolean(conversationId && typeof client.syncConversation === 'function');
+	// Only fall back to per-room `listMessages(cid, null, 1)` watermark diffing for untargeted
+	// syncs when `listConversations` rows lack comparable metadata (e.g. minimal rows without
+	// `updated_at_ms`/`unread_count`/`last_seq`/`epoch`). When metadata is present, wildcard
+	// `storageChanged(undefined)` diffs `roomSnapshots` in a single `listConversations` call
+	// with zero per-room `listMessages` scans.
+	let beforeWatermarks: Map<string, RoomWatermark> | null = null;
+	if (!targeted) {
+		try {
+			const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+			if (!roomsHaveComparableMetadata(rooms)) {
+				beforeWatermarks = captureRoomWatermarks(client, conversationId);
+				for (const [cid, wm] of beforeWatermarks) {
+					recordRoomHighWaterSeq(cid, wm.seq, wm.lastId || undefined);
+				}
+			}
+		} catch {
+			// Fall back to unscoped snapshot diffing on listing errors
+		}
+	}
+	let applied: number | undefined;
 	try {
 		applied = targeted
 			? await client.syncConversation(conversationId!)
@@ -638,7 +724,36 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 		// targeted `syncConversation` ran. When a targeted sync succeeds with applied entries,
 		// preserve `conversationId` so listeners scan only that room.
 		if (applied === undefined || applied > 0) {
-			notifyStorageChanges(client, targeted && applied !== undefined ? conversationId : undefined);
+			if (targeted && applied !== undefined) {
+				notifyStorageChanges(client, conversationId);
+			} else if (beforeWatermarks) {
+				const afterWatermarks = captureRoomWatermarks(client, conversationId);
+				const changedIds: string[] = [];
+				for (const [cid, after] of afterWatermarks) {
+					const prev = beforeWatermarks.get(cid);
+					if (!prev || after.seq !== prev.seq || after.lastId !== prev.lastId) {
+						changedIds.push(cid);
+					}
+				}
+				for (const cid of beforeWatermarks.keys()) {
+					if (!afterWatermarks.has(cid)) {
+						changedIds.push(cid);
+					}
+				}
+				if (changedIds.length > 0) {
+					notifyStorageChanges(client, changedIds);
+				} else if (conversationId) {
+					notifyStorageChanges(client, [conversationId]);
+				} else {
+					// Out-of-order lower-seq arrival or mid-history deletion when applied > 0 / error.
+					notifyStorageChanges(client);
+				}
+				for (const [cid, after] of afterWatermarks) {
+					recordRoomHighWaterSeq(cid, after.seq, after.lastId || undefined);
+				}
+			} else {
+				notifyStorageChanges(client);
+			}
 		}
 	}
 }
@@ -1027,15 +1142,18 @@ const api = {
 		client.flushLabyrinthQueue().catch(() => {});
 		return mapMessageRowToUi(row);
 	},
-	getMessages: async (convoId: string, before?: string, markRead = true) => {
+	getMessages: async (convoId: string, before?: string, markRead = true, limit = 50) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		const beforeSeq = before && /^\d+$/.test(before) ? BigInt(before) : null;
-		const rows = (plain(unifiedClient.listMessages(convoId, beforeSeq, 50)) as unknown[]) ?? [];
+		const boundedLimit = clampMessageLimit(limit);
+		const rows =
+			(plain(unifiedClient.listMessages(convoId, beforeSeq, boundedLimit)) as unknown[]) ?? [];
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
-		if (!before) recordRoomHighWaterSeq(convoId, maxSeq);
+		const latestMsg = mapped.length > 0 ? mapped[mapped.length - 1] : null;
+		const maxSeq = latestMsg ? latestMsg.sequenceNumber : 0;
+		if (!before) recordRoomHighWaterSeq(convoId, maxSeq, latestMsg?.id);
 		if (markRead && !before) bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -1070,7 +1188,7 @@ const api = {
 		const mime = sanitizeRasterImageMime(contentType);
 		return `data:${mime};base64,${encodeBase64Bytes(bytes)}`;
 	},
-	fetchNewMessages: async (convoId: string) => {
+	fetchNewMessages: async (convoId: string, limit = 50) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
@@ -1078,11 +1196,14 @@ const api = {
 		} catch (e) {
 			console.warn('[catmos] fetchNewMessages sync warning:', e);
 		}
-		const rows = (plain(unifiedClient.listMessages(convoId, null, 50)) as unknown[]) ?? [];
+		const boundedLimit = clampMessageLimit(limit);
+		const rows =
+			(plain(unifiedClient.listMessages(convoId, null, boundedLimit)) as unknown[]) ?? [];
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
-		recordRoomHighWaterSeq(convoId, maxSeq);
+		const latestMsg = mapped.length > 0 ? mapped[mapped.length - 1] : null;
+		const maxSeq = latestMsg ? latestMsg.sequenceNumber : 0;
+		recordRoomHighWaterSeq(convoId, maxSeq, latestMsg?.id);
 		bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -1342,23 +1463,30 @@ const api = {
 			}
 		};
 
-		const storageChanged = (changedId?: string) => {
+		const storageChanged = (changedIds?: string[]) => {
+			if (changedIds && changedIds.length > 0) {
+				const relevant =
+					convoId !== '*' ? (changedIds.includes(convoId) ? [convoId] : []) : changedIds;
+				if (relevant.length === 0) return;
+				try {
+					emitUnseenMessages(relevant);
+				} finally {
+					for (const cid of relevant) {
+						onEvent({ type: 'messagesChanged', conversationId: cid });
+					}
+				}
+				return;
+			}
 			try {
 				if (convoId !== '*') {
-					if (!changedId || changedId === convoId) emitUnseenMessages([convoId]);
-				} else if (changedId) {
-					emitUnseenMessages([changedId]);
+					emitUnseenMessages([convoId]);
 				} else {
 					const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
 					const changedIds = diffChangedRooms(rooms, roomSnapshots);
 					if (changedIds.length > 0) emitUnseenMessages(changedIds);
 				}
 			} finally {
-				onEvent(
-					changedId
-						? { type: 'messagesChanged', conversationId: changedId }
-						: { type: 'messagesChanged' }
-				);
+				onEvent({ type: 'messagesChanged' });
 			}
 		};
 

@@ -28,13 +28,21 @@ export function snapshotConversationRow(row: RawConversationRow): RoomSnapshot {
 	};
 }
 
-function hasComparableMetadata(snapshot: RoomSnapshot): boolean {
+export function hasComparableMetadata(snapshot: RoomSnapshot): boolean {
 	return (
 		snapshot.updatedAtMs !== null ||
 		snapshot.unreadCount !== null ||
 		snapshot.lastSeq !== null ||
 		snapshot.epoch !== null
 	);
+}
+
+/**
+ * Returns true when every conversation row carries at least one comparable metadata field
+ * (or there are no rows), allowing wildcard snapshot diffing without per-room `listMessages` scans.
+ */
+export function roomsHaveComparableMetadata(rows: RawConversationRow[]): boolean {
+	return rows.every((row) => hasComparableMetadata(snapshotConversationRow(row)));
 }
 
 export function hasRoomSnapshotChanged(
