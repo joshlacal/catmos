@@ -143,6 +143,15 @@ export function synthesizeDemoWavBytes(durationMs = 2400, sampleRate = 8000): Ui
 	return new Uint8Array(buffer);
 }
 
+/**
+ * Tiny 2-second 64x48 VP9 WebM clip (650 bytes) for offline demo and Playwright
+ * browser verification under the strict `media-src 'self' blob: data:` CSP.
+ */
+export const DEMO_GIF_WEBM_BASE64 =
+	'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAJaEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEnTbuMU6uEHFO7a1OsggJE7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuMS4xMDBXQYxMYXZmNjEuMS4xMDBEiYhAn0AAAAAAABZUrmvMrgEAAAAAAABD14EBc8WI5PPjsS24hLmcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QdzWUA4JSwgUC6gTCagQJVsIhVt4ECVbiBAhJUw2f+c3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2MS4xLjEwMHNz2WPAi2PFiOTz47EtuIS5Z8ikRaOHRU5DT0RFUkSHl0xhdmM2MS4zLjEwMCBsaWJ2cHgtdnA5Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMi4wMDAwMDAwMDAAH0O2dUCU54EAo66BAACAgkmDQgAD8AL2ADgkHBhCAAAwYAAAE7//91VQACP////tYEP////7yYAAo6SBAfQAhgBAkvABJQAADGAAAAEz/myAAR////6wgf////s/IACjk4ED6ACGAECSnABKwAADIAAAYzCjpIEF3ACGAECSnABJwAADYAAAATP9/4ABH////peR////+uOgABxTu2uRu4+zgQC3iveBAfGCAarwgQM=';
+
+export const DEMO_GIF_WEBM_DATA_URL = `data:video/webm;base64,${DEMO_GIF_WEBM_BASE64}`;
+
 // ---------------------------------------------------------------------------
 // Actors, Sessions & Profiles
 // ---------------------------------------------------------------------------
@@ -386,6 +395,7 @@ const DEMO_ADMIN_DIDS: Record<string, string[]> = {
 export function createDemoDataset(options?: {
 	empty?: boolean;
 	quarantineEng?: boolean;
+	gifUrl?: string;
 }): DemoFixtureDataset {
 	const profilesMap = new Map<string, ProfileView>();
 	for (const p of DEMO_PROFILES) {
@@ -719,13 +729,34 @@ export function createDemoDataset(options?: {
 			}
 		},
 		{
+			id: 'msg-eng-205c',
+			conversationId: DEMO_CONVO_IDS.eng,
+			senderDid: 'did:plc:maya0002',
+			senderHandle: 'maya.catbird.blue',
+			content: '',
+			timestamp: t0918,
+			sequenceNumber: 20,
+			status: 'delivered',
+			isOwn: false,
+			messageType: 'text',
+			embed: {
+				type: 'gif',
+				data: {
+					mp4_url: options?.gifUrl ?? DEMO_GIF_WEBM_DATA_URL,
+					title: 'Epoch sync celebration',
+					width: 320,
+					height: 240
+				}
+			}
+		},
+		{
 			id: 'msg-eng-206',
 			conversationId: DEMO_CONVO_IDS.eng,
 			senderDid: 'did:plc:devon0005',
 			senderHandle: 'devon.studio',
 			content: 'Everything in that flow matches the mobile inspector spec. Ready to sign off.',
 			timestamp: t0919,
-			sequenceNumber: 20,
+			sequenceNumber: 21,
 			status: 'delivered',
 			isOwn: false,
 			messageType: 'text'
@@ -1067,11 +1098,13 @@ export function createDemoWorkerFactory(
 
 		openUnifiedClient: async (params: { accountDid: string }) => ({
 			accountDid: params.accountDid,
-			accountDidHash: 'demo-did-hash'
+			accountDidHash: 'demo-did-hash',
+			roleManagementSupported: true
 		}),
 		closeUnifiedClient: async () => {},
 		currentDeviceId: async () => DEMO_DEVICE_ID,
 		syncUnified: async () => 0,
+		flushLabyrinthQueue: async () => 0,
 		evaluateSpacesEligibility: async () => ({ eligible: true, missing_scopes: [] }),
 		enrollUnifiedDevice: async () => buildLabyrinthStatus(),
 		labyrinthStatus: async () => buildLabyrinthStatus(),
@@ -1132,6 +1165,15 @@ export function createDemoWorkerFactory(
 			hold_remaining_ms: 0
 		}),
 		repinPeer: async () => {},
+		setPlatformChangeObserver: async () => ({ supported: false, attached: false }),
+		setWitnessEndpoint: async () => false,
+		crossCheckWitness: async () => ({
+			witness_available: false,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		}),
 		signSiblingLeafApproval: async () => '{}',
 		issuedSiblingLeafApproval: async () => null,
 		storeOwnAdmissionProof: async () => {},
@@ -1219,6 +1261,19 @@ export function createDemoWorkerFactory(
 		},
 
 		leaveConversation: async (conversationId: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo?.isGroup) {
+				const list = dataset.membersByConvo.get(conversationId) ?? [];
+				const activeAdmins = list.filter(
+					(m) => m.status?.toLowerCase() !== 'pending' && m.role.toLowerCase().includes('admin')
+				);
+				const otherMembers = list.filter((m) => !isSameAccountDid(m.did, dataset.user.did));
+				const isSelfSoleAdmin =
+					activeAdmins.length === 1 && isSameAccountDid(activeAdmins[0].did, dataset.user.did);
+				if (isSelfSoleAdmin && otherMembers.length > 0) {
+					throw new Error('LastAdminCannotLeave');
+				}
+			}
 			dataset.conversations = dataset.conversations.filter((c) => c.id !== conversationId);
 			dataset.messagesByConvo.delete(conversationId);
 			dataset.failedMessagesByConvo.delete(conversationId);
@@ -1426,7 +1481,26 @@ export function createDemoWorkerFactory(
 		},
 
 		promoteMember: async (conversationId: string, targetDid: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo && !convo.isGroup) {
+				throw new Error('Role changes are only supported in group conversations');
+			}
 			const list = dataset.membersByConvo.get(conversationId) ?? [];
+			const caller = list.find((m) => isSameAccountDid(m.did, dataset.user.did));
+			if (
+				!caller ||
+				caller.status?.toLowerCase() === 'pending' ||
+				!caller.role.toLowerCase().includes('admin')
+			) {
+				throw new Error('NotAdmin');
+			}
+			const target = list.find((m) => isSameAccountDid(m.did, targetDid));
+			if (!target) {
+				throw new Error('NotParticipant');
+			}
+			if (target.status?.toLowerCase() === 'pending') {
+				throw new Error('PendingParticipantRoleChangeForbidden');
+			}
 			dataset.membersByConvo.set(
 				conversationId,
 				list.map((m) => (isSameAccountDid(m.did, targetDid) ? { ...m, role: 'admin' } : m))
@@ -1434,7 +1508,35 @@ export function createDemoWorkerFactory(
 		},
 
 		demoteMember: async (conversationId: string, targetDid: string) => {
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo && !convo.isGroup) {
+				throw new Error('Role changes are only supported in group conversations');
+			}
 			const list = dataset.membersByConvo.get(conversationId) ?? [];
+			const caller = list.find((m) => isSameAccountDid(m.did, dataset.user.did));
+			if (
+				!caller ||
+				caller.status?.toLowerCase() === 'pending' ||
+				!caller.role.toLowerCase().includes('admin')
+			) {
+				throw new Error('NotAdmin');
+			}
+			const target = list.find((m) => isSameAccountDid(m.did, targetDid));
+			if (!target) {
+				throw new Error('NotParticipant');
+			}
+			if (target.status?.toLowerCase() === 'pending') {
+				throw new Error('PendingParticipantRoleChangeForbidden');
+			}
+			const remainingActiveAdmins = list.filter(
+				(m) =>
+					!isSameAccountDid(m.did, targetDid) &&
+					m.status?.toLowerCase() !== 'pending' &&
+					m.role.toLowerCase().includes('admin')
+			);
+			if (remainingActiveAdmins.length === 0) {
+				throw new Error('LastAdminRequired');
+			}
 			dataset.membersByConvo.set(
 				conversationId,
 				list.map((m) => (isSameAccountDid(m.did, targetDid) ? { ...m, role: 'member' } : m))

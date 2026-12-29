@@ -66,8 +66,130 @@ const DISPLAY_EMBED_KINDS = new Set(['post', 'link', 'gif']);
 export const MAX_WAVEFORM_READ_SAMPLES = 128;
 export const MAX_WAVEFORM_SEND_SAMPLES = 256;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+export const MAX_GIF_EMBED_BYTES = 25 * 1024 * 1024;
 
 const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const DATA_VIDEO_URL_RE = /^data:video\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*(?:;base64)?,/i;
+
+/**
+ * Verify a fetched GIF/video response MIME type is safe to wrap in a `blob:` URL
+ * for `<video>` playback (rejecting HTML, SVG, JSON, or scriptable responses).
+ */
+export function isAllowedGifMediaMime(contentType: string | null | undefined): boolean {
+	const normalized = String(contentType ?? '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	if (!normalized) return true;
+	return normalized.startsWith('video/') || normalized === 'application/octet-stream';
+}
+
+export type GifMediaSourceKind = 'direct' | 'fetch-blob' | 'unsupported';
+
+export interface NormalizedGifEmbed {
+	rawUrl: string;
+	sourceKind: GifMediaSourceKind;
+	/** Approved `media-src` URL (`'self'`, `blob:`, or `data:video/...`) when `sourceKind === 'direct'`. */
+	directSrc: string | null;
+	title: string;
+	width: number;
+	height: number;
+}
+
+/**
+ * Normalize a GIF embed payload and classify its media URL against the strict
+ * `media-src 'self' blob: data:` Content Security Policy.
+ *
+ * - `'direct'`: Same-origin path/URL, `blob:`, or `data:video/...` URLs can be assigned
+ *   directly to `<video src>`.
+ * - `'fetch-blob'`: Cross-origin `https:` URLs (without embedded credentials) must be
+ *   fetched and converted into an owned `blob:` URL so `<video>` never violates `media-src`.
+ * - `'unsupported'`: Missing, malformed, or disallowed schemes render the unavailable fallback.
+ */
+export function normalizeGifEmbed(
+	rawData: Record<string, unknown> | null | undefined,
+	currentOrigin?: string | null
+): NormalizedGifEmbed | null {
+	if (!rawData) return null;
+	const rawCandidate = rawData.mp4_url ?? rawData.mp4URL;
+	const rawUrl = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+	const title =
+		typeof rawData.title === 'string' && rawData.title.trim() ? rawData.title.trim() : 'GIF';
+	const widthNum = Number(rawData.width ?? 0);
+	const heightNum = Number(rawData.height ?? 0);
+	const width = Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 1;
+	const height = Number.isFinite(heightNum) && heightNum > 0 ? heightNum : 1;
+
+	if (!rawUrl) {
+		return { rawUrl: '', sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (DATA_VIDEO_URL_RE.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	if (/^blob:/i.test(rawUrl)) {
+		try {
+			const parsedBlob = new URL(rawUrl);
+			if (parsedBlob.protocol === 'blob:') {
+				return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+			}
+		} catch {
+			return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+		}
+	}
+
+	// Relative same-origin path (e.g. `/media/demo.webm`), excluding protocol-relative `//host/...`
+	if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !/\s/.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (parsed.username || parsed.password || !parsed.hostname) {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	const resolvedOrigin =
+		currentOrigin !== undefined
+			? currentOrigin
+			: typeof window !== 'undefined'
+				? window.location.origin
+				: null;
+
+	if (
+		resolvedOrigin &&
+		parsed.origin === resolvedOrigin &&
+		(parsed.protocol === 'https:' || parsed.protocol === 'http:')
+	) {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'direct',
+			directSrc: parsed.href,
+			title,
+			width,
+			height
+		};
+	}
+
+	if (parsed.protocol === 'https:') {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'fetch-blob',
+			directSrc: null,
+			title,
+			width,
+			height
+		};
+	}
+
+	return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+}
 
 /**
  * Restrict rendered attachment blobs to safe non-scriptable raster image MIME types (`acf_3fc0c29d`).

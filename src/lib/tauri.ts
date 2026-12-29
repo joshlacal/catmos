@@ -149,6 +149,7 @@ export interface GroupMember {
 	handle: string;
 	displayName?: string;
 	role: 'admin' | 'member';
+	status?: 'active' | 'pending';
 }
 
 export interface ProfileView {
