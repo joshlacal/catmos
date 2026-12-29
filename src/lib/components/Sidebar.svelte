@@ -690,6 +690,7 @@
 	.sidebar-header {
 		min-block-size: var(--header-height);
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-2);
@@ -722,7 +723,6 @@
 		letter-spacing: -0.02em;
 		color: var(--text-primary);
 		line-height: 1;
-		white-space: nowrap;
 	}
 
 	.sidebar-banner {
@@ -833,7 +833,7 @@
 		display: flex;
 		align-items: center;
 		background: var(--bg-surface);
-		border: 1px solid transparent;
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-full);
 		transition:
 			border-color var(--dur-fast) var(--ease-out),
@@ -892,12 +892,18 @@
 	}
 
 	.filter-segmented {
-		width: 100%;
+		display: flex;
+		flex-wrap: wrap;
+		inline-size: 100%;
+		max-inline-size: 100%;
 		border-color: transparent;
+		border-radius: var(--radius-lg);
 	}
 
 	.filter-segmented label {
-		padding-inline: var(--space-2);
+		flex: 1 0 auto;
+		min-inline-size: 0;
+		padding-inline: 0.375rem;
 		font-size: var(--text-xs);
 		min-block-size: max(1.75rem, var(--touch-min));
 	}

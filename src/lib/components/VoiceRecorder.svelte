@@ -12,6 +12,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { announce } from '#lib/utils/announcer.ts';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
 
@@ -306,6 +307,7 @@
 		<button
 			type="button"
 			class="recorder-btn cancel-btn"
+			use:useAutoFocus
 			onclick={() => cancelRecording(false)}
 			aria-label="Close voice recorder"
 		>
@@ -315,6 +317,7 @@
 		<button
 			type="button"
 			class="recorder-btn cancel-btn"
+			use:useAutoFocus
 			onclick={() => cancelRecording(false)}
 			aria-label="Cancel recording"
 			title="Cancel recording"

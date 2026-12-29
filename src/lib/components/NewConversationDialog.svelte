@@ -20,6 +20,7 @@
 		showToast
 	} from '#lib/utils/announcer.ts';
 	import { closeWithReset, useDialogLightDismiss } from '#lib/utils/dialog.ts';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 	import InviteQrDialog from './InviteQrDialog.svelte';
@@ -491,6 +492,7 @@
 					<button
 						type="button"
 						class="catmos-btn-primary"
+						use:useAutoFocus
 						onclick={copyHandoffLink}
 						data-testid="handoff-copy-link"
 					>
@@ -522,6 +524,7 @@
 			<button
 				type="button"
 				class="catmos-btn-primary"
+				use:useAutoFocus={!handoff.link.inviteUrl}
 				onclick={finishHandoff}
 				data-testid="handoff-open-group"
 			>
@@ -849,7 +852,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);

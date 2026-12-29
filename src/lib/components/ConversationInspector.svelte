@@ -60,6 +60,7 @@
 		useDialogLightDismiss,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { positionPopoverFallback, useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
@@ -411,17 +412,21 @@
 	}
 
 	// Group metadata edit handlers
+	let editToggleBtn = $state<HTMLButtonElement | null>(null);
+
 	function startEditMetadata() {
 		editName = conversation.displayName;
 		editDescription = conversation.description ?? '';
 		metadataError = null;
 		editingMetadata = true;
+		void focusAfterTick(() => editNameInput);
 	}
 
 	function cancelEditMetadata() {
 		if (savingMetadata) return;
 		editingMetadata = false;
 		metadataError = null;
+		void focusAfterTick(() => editToggleBtn);
 	}
 
 	async function handleSaveMetadata(event: SubmitEvent) {
@@ -448,6 +453,7 @@
 			});
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
+			void focusAfterTick(() => editToggleBtn);
 		} catch (err) {
 			console.warn('[catmos] Failed to update group details:', err);
 			metadataError = describeChatError(err, 'Could not update group details.').message;
@@ -1062,7 +1068,12 @@
 					</div>
 
 					{#if conversation.isGroup && isCurrentUserAdmin}
-						<button type="button" class="edit-toggle-btn" onclick={startEditMetadata}>
+						<button
+							bind:this={editToggleBtn}
+							type="button"
+							class="edit-toggle-btn"
+							onclick={startEditMetadata}
+						>
 							<Icon name="edit" size={15} />
 							<span>Edit</span>
 						</button>

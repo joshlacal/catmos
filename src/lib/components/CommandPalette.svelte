@@ -716,7 +716,24 @@
 		min-block-size: max(2.25rem, var(--touch-min));
 		font-size: var(--text-body);
 		color: var(--text-primary);
+		border-radius: var(--radius-sm);
+	}
+
+	.palette-input:focus:not(:focus-visible) {
 		outline: none;
+	}
+
+	.palette-input:focus-visible {
+		outline: 2px solid var(--focus-ring);
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.palette-input:focus,
+		.palette-input:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	.palette-input::placeholder {
