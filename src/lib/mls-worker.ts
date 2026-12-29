@@ -4,9 +4,11 @@ import init, * as wasm from 'catbird-mls-web';
 import {
 	decodeBase64Bytes,
 	extractMessageDetails,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
@@ -1137,6 +1139,9 @@ const api = {
 		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (!isSafeAttachmentBlobId(blobId)) {
+			throw new Error('Invalid attachment locator');
+		}
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 			throw new Error(
 				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
@@ -1867,7 +1872,7 @@ const api = {
 			);
 		}
 		const client = requireUnified();
-		const mime = contentType || 'audio/webm;codecs=opus';
+		const mime = sanitizeAudioMime(contentType);
 		const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 		const uploaded = await client.uploadConversationAttachment(convoId, audioData, mime);
 		const msgId = crypto.randomUUID().toLowerCase();
@@ -1894,6 +1899,9 @@ const api = {
 		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (!isSafeAttachmentBlobId(blobId)) {
+			throw new Error('Invalid attachment locator');
+		}
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 			throw new Error(
 				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`

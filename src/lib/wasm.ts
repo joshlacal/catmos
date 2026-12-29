@@ -101,6 +101,7 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	decodeBase64Bytes,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
@@ -2120,6 +2121,9 @@ export async function getImageAttachment(
 	image: import('./tauri').ImageAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
+	if (!isSafeAttachmentBlobId(image.blobId)) {
+		throw new Error('Invalid image attachment locator');
+	}
 	const declaredSize = Number(image.size ?? 0);
 	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 		throw new Error(
@@ -2662,6 +2666,9 @@ export async function fetchAndDecryptBlob(
 	sha256: string,
 	declaredSize?: number
 ): Promise<Uint8Array> {
+	if (!isSafeAttachmentBlobId(blobId)) {
+		throw new Error('Invalid attachment locator');
+	}
 	const normalizedDeclared =
 		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
 			? Math.trunc(declaredSize)
