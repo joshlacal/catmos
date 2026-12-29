@@ -107,9 +107,11 @@ import {
 import {
 	decodeBase64Bytes,
 	encodeBase64Bytes,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import {
@@ -2162,6 +2164,9 @@ export async function getImageAttachment(
 	image: ImageAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
+	if (!isSafeAttachmentBlobId(image.blobId)) {
+		throw new Error('Invalid image attachment locator');
+	}
 	const declaredSize = Number(image.size ?? 0);
 	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 		throw new Error(
@@ -2220,6 +2225,9 @@ export async function getAudioAttachment(
 	audio: AudioAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
+	if (!isSafeAttachmentBlobId(audio.blobId)) {
+		throw new Error('Invalid audio attachment locator');
+	}
 	const declaredSize = Number(audio.size ?? 0);
 	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 		throw new Error(
@@ -2242,8 +2250,8 @@ export async function getAudioAttachment(
 				if (loadSignal.aborted) {
 					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
 				}
-				const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
-				const blob = new Blob([bytes as BlobPart], { type: mime });
+				const safeMime = sanitizeAudioMime(audio.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
 				return {
 					url: URL.createObjectURL(blob),
 					byteLength: bytes.byteLength
@@ -2769,6 +2777,9 @@ export async function fetchAndDecryptBlob(
 	sha256: string,
 	declaredSize?: number
 ): Promise<Uint8Array> {
+	if (!isSafeAttachmentBlobId(blobId)) {
+		throw new Error('Invalid attachment locator');
+	}
 	const normalizedDeclared =
 		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
 			? Math.trunc(declaredSize)

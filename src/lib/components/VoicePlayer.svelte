@@ -2,6 +2,11 @@
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
 	import { getAudioAttachment } from '#lib/wasm.ts';
+	import {
+		isSafeAttachmentBlobId,
+		MAX_WAVEFORM_READ_SAMPLES,
+		normalizeWaveform
+	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
 
@@ -21,8 +26,7 @@
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
-
-	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
+	let fetchAbortController: AbortController | null = null;
 
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
@@ -36,18 +40,19 @@
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {
-		if (audio.localUrl) {
+		if (typeof audio.localUrl === 'string' && audio.localUrl.length > 0) {
 			return audio.localUrl;
-		}
-		if (audio.blobId && (audio.blobId.startsWith('data:') || audio.blobId.startsWith('blob:'))) {
-			return audio.blobId;
 		}
 		return null;
 	});
 
-	let canPlay = $derived(Boolean(directUrl || audio.blobId));
+	let canPlay = $derived(Boolean(directUrl || isSafeAttachmentBlobId(audio.blobId)));
 
 	function teardownAudio() {
+		if (fetchAbortController) {
+			fetchAbortController.abort();
+			fetchAbortController = null;
+		}
 		if (audioElement) {
 			audioElement.pause();
 			audioElement.ontimeupdate = null;
@@ -80,7 +85,23 @@
 
 		let srcUrl = directUrl;
 		if (!srcUrl) {
-			srcUrl = await getAudioAttachment(audio);
+			if (!isSafeAttachmentBlobId(audio.blobId)) {
+				throw new Error('Invalid audio attachment locator');
+			}
+			const controller = new AbortController();
+			fetchAbortController = controller;
+			try {
+				srcUrl = await getAudioAttachment(audio, controller.signal);
+				if (controller.signal.aborted) {
+					throw (
+						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
+					);
+				}
+			} finally {
+				if (fetchAbortController === controller) {
+					fetchAbortController = null;
+				}
+			}
 		}
 
 		const el = new Audio(srcUrl);
