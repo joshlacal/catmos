@@ -1,6 +1,30 @@
 import type { ChatEnrollment } from '#lib/stores/enrollment.ts';
 import type { LabyrinthDeviceEntryView } from '#lib/labyrinth-ui.ts';
-import type { LabyrinthBackupStatusView } from '#lib/wasm.ts';
+import { plainBackupMessage } from '#lib/backup-actions.ts';
+import type { LabyrinthBackfillSyncResult, LabyrinthBackupStatusView } from '#lib/wasm.ts';
+
+export interface BackfillSyncBannerState {
+	statusBanner: string | null;
+	errorBanner: string | null;
+}
+
+export function deriveWebBackfillSyncBanners(
+	result: LabyrinthBackfillSyncResult
+): BackfillSyncBannerState {
+	if (result.queueFlushed) {
+		return {
+			statusBanner: 'History synced and backup queue flushed.',
+			errorBanner: null
+		};
+	}
+	const detail = result.flushError ? plainBackupMessage(result.flushError, '') : '';
+	return {
+		statusBanner: null,
+		errorBanner: detail
+			? `History synced, but your backup is still pending. ${detail}`
+			: 'History synced, but your backup is still pending. Try syncing again in a moment.'
+	};
+}
 
 export interface BackupEnrollmentFlags {
 	needsAttention: boolean;
