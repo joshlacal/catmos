@@ -62,12 +62,16 @@
 				qrCheckCode = res.checkCode;
 				qrStatusNote = 'Confirm this 2-digit security code on your existing device to continue.';
 			} else if (res.stage === 'oauth_required' || res.stage === 'completed') {
+				const requestedJkt = qrStart?.jkt ?? null;
 				stopQrPolling();
 				qrMode = false;
 				qrStatusNote = null;
 				if (res.did) {
 					identifier = res.did;
-					await auth.startLogin(res.did);
+					await auth.startLogin(res.did, {
+						qrHandoff: res.appHandoff ?? null,
+						qrRequestedJkt: requestedJkt
+					});
 				}
 			} else if (res.stage === 'expired') {
 				stopQrPolling();
@@ -476,7 +480,7 @@
 		min-block-size: 2.75rem;
 		padding: var(--space-2) var(--space-3);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);

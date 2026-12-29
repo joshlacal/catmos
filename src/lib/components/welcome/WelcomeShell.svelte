@@ -146,7 +146,7 @@
 		inline-size: 0.375rem;
 		block-size: 0.375rem;
 		border-radius: var(--radius-full);
-		background: var(--border-strong);
+		background: var(--track-inactive);
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
 			inline-size var(--dur-fast) var(--ease-out);
@@ -159,6 +159,19 @@
 	.wl-dot[aria-current='step'] {
 		inline-size: 1.25rem;
 		background: var(--accent-fill);
+	}
+
+	@media (forced-colors: active) {
+		.wl-dot {
+			border: 1px solid ButtonBorder;
+		}
+
+		.wl-dot.done,
+		.wl-dot[aria-current='step'] {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
 	}
 
 	@media (max-width: 480px) {

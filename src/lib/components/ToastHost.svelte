@@ -1,10 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import Icon, { type IconName } from './Icon.svelte';
-	import { dismissToast, toasts, type ToastItem, type ToastTone } from '#lib/utils/announcer.ts';
+	import {
+		dismissToast,
+		pauseToast,
+		resumeToast,
+		toasts,
+		type ToastItem,
+		type ToastTone
+	} from '#lib/utils/announcer.ts';
 
 	let hostEl = $state<HTMLDivElement | null>(null);
 	let hasOpenModal = $state(false);
+	const hoveredToasts = new Set<string>();
+	const focusedToasts = new Set<string>();
 
 	function checkModalOpen(): boolean {
 		if (typeof document === 'undefined') return false;
@@ -40,6 +49,45 @@
 			dismissToast(toast.id);
 		}
 	}
+
+	function handleToastMouseEnter(id: string) {
+		hoveredToasts.add(id);
+		pauseToast(id);
+	}
+
+	function handleToastMouseLeave(id: string) {
+		hoveredToasts.delete(id);
+		if (!focusedToasts.has(id)) {
+			resumeToast(id);
+		}
+	}
+
+	function handleToastFocusIn(id: string) {
+		focusedToasts.add(id);
+		pauseToast(id);
+	}
+
+	function handleToastFocusOut(id: string, event: FocusEvent) {
+		const currentTarget = event.currentTarget as HTMLElement | null;
+		const relatedTarget = event.relatedTarget as Node | null;
+		if (currentTarget && relatedTarget && currentTarget.contains(relatedTarget)) {
+			return;
+		}
+		focusedToasts.delete(id);
+		if (!hoveredToasts.has(id)) {
+			resumeToast(id);
+		}
+	}
+
+	$effect(() => {
+		const activeIds = new Set($toasts.map((t) => t.id));
+		for (const id of hoveredToasts) {
+			if (!activeIds.has(id)) hoveredToasts.delete(id);
+		}
+		for (const id of focusedToasts) {
+			if (!activeIds.has(id)) focusedToasts.delete(id);
+		}
+	});
 
 	onMount(() => {
 		syncModalState();
@@ -94,7 +142,14 @@
 	aria-label="Notifications"
 >
 	{#each $toasts as toast (toast.id)}
-		<div class={`toast-card toast-card--${toast.tone}`}>
+		<div
+			class={`toast-card toast-card--${toast.tone}`}
+			role="group"
+			onmouseenter={() => handleToastMouseEnter(toast.id)}
+			onmouseleave={() => handleToastMouseLeave(toast.id)}
+			onfocusin={() => handleToastFocusIn(toast.id)}
+			onfocusout={(event) => handleToastFocusOut(toast.id, event)}
+		>
 			<span class="toast-icon" aria-hidden="true">
 				<Icon name={iconForTone(toast.tone)} size={16} />
 			</span>

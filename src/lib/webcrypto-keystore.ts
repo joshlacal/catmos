@@ -20,6 +20,9 @@ export const WEBCRYPTO_STORE_NAME = 'keystore';
 export const OAUTH_IDB_NAME = 'catmos-oauth-v1';
 export const OAUTH_SECRETS_STORE = 'secrets';
 export const OAUTH_DPOP_KEYS_STORE = 'dpop_keys';
+export const QR_HANDOFF_KEK_KEY = 'qr-handoff:kek';
+export const QR_HANDOFF_ENVELOPE_KEY = 'qr-handoff:envelope';
+const LEGACY_QR_HANDOFF_STORAGE_KEY = 'catmos_pending_qr_handoff_v1';
 const LEGACY_KEYRING_DB_NAME = 'catbird_mls_keyring';
 const LEGACY_KEYRING_STORE_NAME = 'keys';
 const LEGACY_CREDENTIALS_DB_NAME = 'catbird-mls-credentials';
@@ -27,6 +30,14 @@ const LEGACY_CREDENTIALS_DB_NAME = 'catbird-mls-credentials';
 export interface WrappedSecretEnvelope {
 	iv: Uint8Array;
 	ciphertext: Uint8Array;
+}
+
+export interface WrappedQrHandoffEnvelope {
+	v: 1;
+	didHash: string;
+	iv: Uint8Array;
+	ciphertext: Uint8Array;
+	expiresAtMs: number;
 }
 
 /**
@@ -78,7 +89,8 @@ function purgeLegacyWebStorageKeys(): void {
 				key &&
 				(/mls_db_key/i.test(key) ||
 					/content_root_key/i.test(key) ||
-					key.startsWith('mls.content.root.'))
+					key.startsWith('mls.content.root.') ||
+					key === LEGACY_QR_HANDOFF_STORAGE_KEY)
 			) {
 				keysToRemove.push(key);
 			}
@@ -540,4 +552,325 @@ export async function accountDidHashHex(did: string): Promise<string> {
 	return Array.from(new Uint8Array(digest))
 		.map((b) => b.toString(16).padStart(2, '0'))
 		.join('');
+}
+
+function purgeLegacyQrHandoffWebStorage(): void {
+	const scrub = (storage: Storage | undefined) => {
+		if (!storage) return;
+		try {
+			storage.removeItem(LEGACY_QR_HANDOFF_STORAGE_KEY);
+		} catch {
+			// Ignore storage errors
+		}
+	};
+	if (typeof sessionStorage !== 'undefined') scrub(sessionStorage);
+	if (typeof localStorage !== 'undefined') scrub(localStorage);
+}
+
+function parseWrappedQrHandoffEnvelope(raw: unknown): WrappedQrHandoffEnvelope | null {
+	if (!raw || typeof raw !== 'object') return null;
+	const rec = raw as Record<string, unknown>;
+	if (rec.v !== 1) return null;
+	if (typeof rec.didHash !== 'string' || !/^[0-9a-f]{64}$/.test(rec.didHash)) return null;
+	if (typeof rec.expiresAtMs !== 'number' || !Number.isFinite(rec.expiresAtMs)) return null;
+	const iv = toUint8Array(rec.iv);
+	const ciphertext = toUint8Array(rec.ciphertext);
+	if (!iv || iv.byteLength !== 12) return null;
+	if (!ciphertext || ciphertext.byteLength < 16) return null;
+	return {
+		v: 1,
+		didHash: rec.didHash,
+		iv: new Uint8Array(iv),
+		ciphertext: new Uint8Array(ciphertext),
+		expiresAtMs: rec.expiresAtMs
+	};
+}
+
+async function deleteQrHandoffEntriesLocked(): Promise<void> {
+	purgeLegacyQrHandoffWebStorage();
+	memoryKeyStoreFallback.delete(QR_HANDOFF_KEK_KEY);
+	memoryKeyStoreFallback.delete(QR_HANDOFF_ENVELOPE_KEY);
+	const db = await openKeyStoreDb().catch(() => null);
+	if (!db) return;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const tx = db.transaction(WEBCRYPTO_STORE_NAME, 'readwrite');
+			const store = tx.objectStore(WEBCRYPTO_STORE_NAME);
+			store.delete(QR_HANDOFF_KEK_KEY);
+			store.delete(QR_HANDOFF_ENVELOPE_KEY);
+			tx.oncomplete = () => resolve();
+			tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
+			tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+		});
+	} catch {
+		// Best-effort cleanup
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Seals a short-lived QR backup handoff JSON payload in IndexedDB (`catbird_mls_webcrypto_v2`)
+ * under a fresh ephemeral 256-bit non-extractable `AES-GCM` `CryptoKey` with a 12-byte random IV
+ * and DID-bound domain-separated AAD. Never writes to `sessionStorage` or `localStorage`.
+ *
+ * Returns `false` (failing closed) if WebCrypto or protected IndexedDB storage is unavailable.
+ */
+export async function storeEncryptedQrHandoffPayload(
+	did: string,
+	plaintextJson: string,
+	expiresAtMs: number
+): Promise<boolean> {
+	purgeLegacyQrHandoffWebStorage();
+	if (
+		typeof crypto === 'undefined' ||
+		!crypto.subtle ||
+		typeof crypto.subtle.generateKey !== 'function' ||
+		typeof crypto.subtle.encrypt !== 'function'
+	) {
+		await clearEncryptedQrHandoffPayload();
+		return false;
+	}
+	if (!Number.isFinite(expiresAtMs)) {
+		await clearEncryptedQrHandoffPayload();
+		return false;
+	}
+	let didHash: string;
+	try {
+		didHash = await accountDidHashHex(did);
+	} catch {
+		await clearEncryptedQrHandoffPayload();
+		return false;
+	}
+
+	return withAccountKeyStoreLock('qr-handoff', async () => {
+		await deleteQrHandoffEntriesLocked();
+		const pt = new TextEncoder().encode(plaintextJson);
+		try {
+			const kek = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+				'encrypt',
+				'decrypt'
+			]);
+			if (!isNonExtractableAesGcmKey(kek)) {
+				return false;
+			}
+			const iv = crypto.getRandomValues(new Uint8Array(12));
+			const aad = new TextEncoder().encode(`catmos-qr-handoff-v1:${didHash}`);
+			const ctBuf = await crypto.subtle.encrypt(
+				{
+					name: 'AES-GCM',
+					iv: iv as BufferSource,
+					additionalData: aad as BufferSource
+				},
+				kek,
+				pt as BufferSource
+			);
+			const envelope: WrappedQrHandoffEnvelope = {
+				v: 1,
+				didHash,
+				iv,
+				ciphertext: new Uint8Array(ctBuf),
+				expiresAtMs
+			};
+			const db = await openKeyStoreDb();
+			if (!db) {
+				memoryKeyStoreFallback.set(QR_HANDOFF_KEK_KEY, kek);
+				memoryKeyStoreFallback.set(QR_HANDOFF_ENVELOPE_KEY, envelope);
+				return true;
+			}
+			try {
+				await new Promise<void>((resolve, reject) => {
+					const tx = db.transaction(WEBCRYPTO_STORE_NAME, 'readwrite');
+					const store = tx.objectStore(WEBCRYPTO_STORE_NAME);
+					store.put(kek, QR_HANDOFF_KEK_KEY);
+					store.put(envelope, QR_HANDOFF_ENVELOPE_KEY);
+					tx.oncomplete = () => resolve();
+					tx.onabort = () => reject(tx.error ?? new Error('IndexedDB QR handoff write aborted'));
+					tx.onerror = () => reject(tx.error ?? new Error('IndexedDB QR handoff write failed'));
+				});
+				return true;
+			} finally {
+				db.close();
+			}
+		} catch {
+			await deleteQrHandoffEntriesLocked();
+			return false;
+		} finally {
+			pt.fill(0);
+		}
+	});
+}
+
+/**
+ * Atomically deletes both the encrypted QR handoff envelope and its ephemeral non-extractable
+ * wrapping key from IndexedDB (and defensively removes any legacy DOM storage key).
+ */
+export async function clearEncryptedQrHandoffPayload(): Promise<void> {
+	await withAccountKeyStoreLock('qr-handoff', async () => {
+		await deleteQrHandoffEntriesLocked();
+	});
+}
+
+/**
+ * Peeks at and decrypts the stored QR handoff payload without consuming it, automatically
+ * shredding expired or malformed entries.
+ */
+export async function peekEncryptedQrHandoffPayload(
+	nowMs?: number
+): Promise<{ plaintextJson: string; didHash: string; expiresAtMs: number } | null> {
+	return withAccountKeyStoreLock('qr-handoff', async () => {
+		purgeLegacyQrHandoffWebStorage();
+		let rawKek: unknown;
+		let rawEnvelope: unknown;
+		try {
+			rawKek = await storeGet<unknown>(QR_HANDOFF_KEK_KEY);
+			rawEnvelope = await storeGet<unknown>(QR_HANDOFF_ENVELOPE_KEY);
+		} catch {
+			await deleteQrHandoffEntriesLocked();
+			return null;
+		}
+		const envelope = parseWrappedQrHandoffEnvelope(rawEnvelope);
+		if (!envelope || !isNonExtractableAesGcmKey(rawKek)) {
+			if (rawKek !== undefined || rawEnvelope !== undefined) {
+				await deleteQrHandoffEntriesLocked();
+			}
+			return null;
+		}
+		const now = nowMs ?? Date.now();
+		if (now >= envelope.expiresAtMs) {
+			await deleteQrHandoffEntriesLocked();
+			return null;
+		}
+		try {
+			const aad = new TextEncoder().encode(`catmos-qr-handoff-v1:${envelope.didHash}`);
+			const ptBuf = await crypto.subtle.decrypt(
+				{
+					name: 'AES-GCM',
+					iv: envelope.iv as BufferSource,
+					additionalData: aad as BufferSource
+				},
+				rawKek,
+				envelope.ciphertext as BufferSource
+			);
+			const pt = new Uint8Array(ptBuf);
+			try {
+				return {
+					plaintextJson: new TextDecoder().decode(pt),
+					didHash: envelope.didHash,
+					expiresAtMs: envelope.expiresAtMs
+				};
+			} finally {
+				pt.fill(0);
+			}
+		} catch {
+			await deleteQrHandoffEntriesLocked();
+			return null;
+		}
+	});
+}
+
+export type TakeEncryptedQrHandoffResult =
+	{ status: 'matched'; plaintextJson: string } | { status: 'none' | 'expired' | 'did_mismatch' };
+
+/**
+ * Atomically reads and shreds the encrypted QR handoff envelope and ephemeral non-extractable
+ * wrapping key, verifying expiry and exact DID hash + AES-GCM AAD match before returning the
+ * decrypted payload.
+ */
+export async function takeEncryptedQrHandoffPayloadForDid(
+	signedInDid: string,
+	nowMs?: number
+): Promise<TakeEncryptedQrHandoffResult> {
+	return withAccountKeyStoreLock('qr-handoff', async () => {
+		purgeLegacyQrHandoffWebStorage();
+		let rawKek: unknown;
+		let rawEnvelope: unknown;
+		try {
+			const db = await openKeyStoreDb();
+			if (!db) {
+				rawKek = memoryKeyStoreFallback.get(QR_HANDOFF_KEK_KEY);
+				rawEnvelope = memoryKeyStoreFallback.get(QR_HANDOFF_ENVELOPE_KEY);
+				memoryKeyStoreFallback.delete(QR_HANDOFF_KEK_KEY);
+				memoryKeyStoreFallback.delete(QR_HANDOFF_ENVELOPE_KEY);
+			} else {
+				try {
+					await new Promise<void>((resolve, reject) => {
+						const tx = db.transaction(WEBCRYPTO_STORE_NAME, 'readwrite');
+						const store = tx.objectStore(WEBCRYPTO_STORE_NAME);
+						const kekReq = store.get(QR_HANDOFF_KEK_KEY);
+						const envReq = store.get(QR_HANDOFF_ENVELOPE_KEY);
+						kekReq.onsuccess = () => {
+							rawKek = kekReq.result;
+							store.delete(QR_HANDOFF_KEK_KEY);
+						};
+						envReq.onsuccess = () => {
+							rawEnvelope = envReq.result;
+							store.delete(QR_HANDOFF_ENVELOPE_KEY);
+						};
+						kekReq.onerror = () => reject(kekReq.error ?? new Error('Failed to read QR KEK'));
+						envReq.onerror = () => reject(envReq.error ?? new Error('Failed to read QR envelope'));
+						tx.oncomplete = () => resolve();
+						tx.onabort = () => reject(tx.error ?? new Error('QR handoff take aborted'));
+						tx.onerror = () => reject(tx.error ?? new Error('QR handoff take failed'));
+					});
+				} finally {
+					db.close();
+				}
+			}
+		} catch {
+			await deleteQrHandoffEntriesLocked();
+			return { status: 'none' };
+		}
+
+		const envelope = parseWrappedQrHandoffEnvelope(rawEnvelope);
+		if (!envelope || !isNonExtractableAesGcmKey(rawKek)) {
+			return { status: 'none' };
+		}
+		const now = nowMs ?? Date.now();
+		if (now >= envelope.expiresAtMs) {
+			return { status: 'expired' };
+		}
+		let signedInDidHash: string;
+		try {
+			signedInDidHash = await accountDidHashHex(signedInDid);
+		} catch {
+			return { status: 'did_mismatch' };
+		}
+		if (signedInDidHash !== envelope.didHash) {
+			return { status: 'did_mismatch' };
+		}
+		try {
+			const aad = new TextEncoder().encode(`catmos-qr-handoff-v1:${signedInDidHash}`);
+			const ptBuf = await crypto.subtle.decrypt(
+				{
+					name: 'AES-GCM',
+					iv: envelope.iv as BufferSource,
+					additionalData: aad as BufferSource
+				},
+				rawKek,
+				envelope.ciphertext as BufferSource
+			);
+			const pt = new Uint8Array(ptBuf);
+			try {
+				return {
+					status: 'matched',
+					plaintextJson: new TextDecoder().decode(pt)
+				};
+			} finally {
+				pt.fill(0);
+			}
+		} catch {
+			return { status: 'none' };
+		}
+	});
+}
+
+/** Read-only test helper to verify the QR handoff wrapping key is non-extractable or shredded. */
+export async function inspectQrHandoffWrappingKey(): Promise<CryptoKey | undefined> {
+	return storeGet<CryptoKey>(QR_HANDOFF_KEK_KEY);
+}
+
+/** Read-only test helper to verify the stored QR handoff envelope contains only ciphertext. */
+export async function inspectQrHandoffEnvelope(): Promise<WrappedQrHandoffEnvelope | undefined> {
+	return storeGet<WrappedQrHandoffEnvelope>(QR_HANDOFF_ENVELOPE_KEY);
 }

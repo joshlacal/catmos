@@ -811,7 +811,7 @@
 		display: flex;
 		align-items: center;
 		background: var(--bg-surface);
-		border: 1px solid transparent;
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-full);
 		transition:
 			border-color var(--dur-fast) var(--ease-out),
