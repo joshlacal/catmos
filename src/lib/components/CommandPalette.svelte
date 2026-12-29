@@ -7,6 +7,7 @@
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
+	import { announceStatus, cancelStatusAnnouncement } from '#lib/utils/announcer.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
@@ -85,6 +86,7 @@
 			debounceTimer = null;
 		}
 		searchSeq += 1;
+		cancelStatusAnnouncement('command-palette');
 		query = '';
 		messageHits = [];
 		loadingMessages = false;
@@ -266,6 +268,32 @@
 
 	const allItems = $derived<PaletteItem[]>([...conversationItems, ...messageItems, ...actionItems]);
 
+	const liveStatusMessage = $derived.by(() => {
+		if (!open || !trimmedQuery) return '';
+		if (loadingMessages) return 'Searching encrypted messages...';
+		if (searchError) return '';
+		if (searchedMessages && allItems.length === 0) {
+			return `No conversations, messages, or actions match "${trimmedQuery}".`;
+		}
+		if (searchedMessages && messageItems.length === 0) {
+			return `No messages match "${trimmedQuery}".`;
+		}
+		if (searchedMessages) {
+			return `${allItems.length} result${allItems.length === 1 ? '' : 's'} found for "${trimmedQuery}".`;
+		}
+		return '';
+	});
+
+	$effect(() => {
+		if (!liveStatusMessage) {
+			cancelStatusAnnouncement('command-palette');
+			return;
+		}
+		announceStatus('command-palette', liveStatusMessage, {
+			delayMs: loadingMessages ? 220 : 150
+		});
+	});
+
 	// Keep activeIndex in bounds as results update
 	$effect(() => {
 		if (allItems.length === 0) {
@@ -440,6 +468,7 @@
 			clearTimeout(debounceTimer);
 			debounceTimer = null;
 		}
+		cancelStatusAnnouncement('command-palette');
 		searchSeq += 1;
 	});
 </script>
@@ -660,6 +689,10 @@
 				<p>No conversations, messages, or actions match "{trimmedQuery}".</p>
 			</div>
 		{/if}
+	</div>
+
+	<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+		{liveStatusMessage}
 	</div>
 
 	<footer class="palette-footer" aria-hidden="true">
