@@ -8,8 +8,8 @@
     "PetrelCatbird": "619743d72809d85a1a95cb99f984430582d9da20"
   },
   "sha256": {
-    "src-tauri/Cargo.lock": "cbe6daed3d3e7350894dc04f693fcc77ea1dce4f761a0edf5fc036bbcf4ffffa",
-    "package-lock.json": "9a1b2072d70f2662097fe501187baff6ce4ac0537ad431b91badb31d22435177",
+    "src-tauri/Cargo.lock": "c9be2445bcc1d4b22191eefc87f61bcdcd774d7e44e9d53d2363dc49e181713d",
+    "package-lock.json": "4529e48487a4b446f97f248e3fc7d17a80cf20093bd5088f9d4ffeb5f50cc0f9",
     "../catbird-mls-web/pkg/catbird_mls_web.d.ts": "aa76e20f763141c01fdba2ea3ef26809051fc5ce3bcd7c96df797c7a3809a9e3",
     "../catbird-mls-web/pkg/catbird_mls_web.js": "f4d776a9ae361b51478275aaadf54ea1e445b2f10e07c0a16bca289b5211924f",
     "../catbird-mls-web/pkg/catbird_mls_web_bg.wasm": "f046908c475f5e52ef4bf5868ffd85e1525ab3c9bf2374cdbb65c4f09f6ffa57",
