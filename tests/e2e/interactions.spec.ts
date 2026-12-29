@@ -350,7 +350,7 @@ test.describe('/welcome onboarding flows', () => {
 		const expectations: Array<{ scenario: string; heading: RegExp }> = [
 			{
 				scenario: 'welcome-restore',
-				heading: /Hi, Alice Mercer|Approve this device|Unlock your chats/i
+				heading: /Welcome back, Alice Mercer|Approve this device|Unlock your chats/i
 			},
 			{
 				scenario: 'welcome-blocked',
