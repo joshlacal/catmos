@@ -11,15 +11,17 @@
 	 * - A check-code mismatch aborts immediately and deletes the rendezvous relay channel.
 	 */
 	import {
-		buildQrPartridgeHandoff,
 		getLabyrinthStatus,
 		isLabyrinthDevicePendingApproval,
+		listRegisteredLabyrinthDevices,
 		qrRendezvousAbortResponder,
 		qrRendezvousConfirmHandoff,
+		type LabyrinthDeviceMetadataView,
+		type QrApprovalTargetDevice,
 		type QrRendezvousConfirmView,
 		type QrRendezvousScannedView
 	} from '#lib/wasm.ts';
-	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
+	import { isBackupUnlockedForHandoff, normalizePublicKeyBytes } from '#lib/qr-handoff.ts';
 	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 
@@ -27,12 +29,14 @@
 		did,
 		scanned,
 		backupUnlocked = null,
+		targetDevice = null,
 		onApproved,
 		onCancel
 	}: {
 		did: string;
 		scanned: QrRendezvousScannedView;
 		backupUnlocked?: boolean | null;
+		targetDevice?: QrApprovalTargetDevice | null;
 		onApproved: (result: QrRendezvousConfirmView) => void;
 		onCancel: () => void;
 	} = $props();
@@ -42,27 +46,64 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let probedBackupUnlocked = $state<boolean | null>(null);
+	let pendingDevices = $state<LabyrinthDeviceMetadataView[]>([]);
+	let selectedPendingDeviceId = $state<string>('');
 
 	const backupReady = $derived(backupUnlocked !== null ? backupUnlocked : probedBackupUnlocked);
 
+	const selectedTargetDevice = $derived.by((): QrApprovalTargetDevice | null => {
+		if (backupReady === false) return null;
+		if (targetDevice) return targetDevice;
+		if (!selectedPendingDeviceId) return null;
+		const match = pendingDevices.find((d) => d.device_id === selectedPendingDeviceId);
+		if (!match) return null;
+		const pk = normalizePublicKeyBytes(match.signature_public_key);
+		if (!pk || typeof match.auth_generation !== 'number' || match.auth_generation < 1) {
+			return null;
+		}
+		return {
+			deviceId: match.device_id,
+			signaturePublicKey: pk,
+			authGeneration: match.auth_generation
+		};
+	});
+
 	$effect(() => {
+		let cancelled = false;
 		if (backupUnlocked !== null) {
 			probedBackupUnlocked = backupUnlocked;
-			return;
+		} else {
+			probedBackupUnlocked = null;
 		}
-		let cancelled = false;
-		probedBackupUnlocked = null;
+		pendingDevices = [];
+		selectedPendingDeviceId = '';
 		void (async () => {
 			try {
-				const [status, pendingApproval] = await Promise.all([
-					getLabyrinthStatus(did).catch(() => null),
-					isLabyrinthDevicePendingApproval(did).catch(() => false)
+				const [status, pendingApproval, registered] = await Promise.all([
+					backupUnlocked !== null
+						? Promise.resolve(null)
+						: getLabyrinthStatus(did).catch(() => null),
+					backupUnlocked !== null
+						? Promise.resolve(false)
+						: isLabyrinthDevicePendingApproval(did).catch(() => false),
+					listRegisteredLabyrinthDevices(did).catch(() => [] as LabyrinthDeviceMetadataView[])
 				]);
 				if (!cancelled) {
-					probedBackupUnlocked = isBackupUnlockedForHandoff(status, pendingApproval);
+					if (backupUnlocked === null) {
+						probedBackupUnlocked = isBackupUnlockedForHandoff(status, pendingApproval);
+					}
+					pendingDevices = registered.filter(
+						(d) =>
+							!d.is_current &&
+							!d.is_current_device &&
+							(d.status === 'pending_approval' || d.pending_approval === true) &&
+							normalizePublicKeyBytes(d.signature_public_key) !== null &&
+							typeof d.auth_generation === 'number' &&
+							d.auth_generation >= 1
+					);
 				}
 			} catch {
-				if (!cancelled) {
+				if (!cancelled && backupUnlocked === null) {
 					probedBackupUnlocked = false;
 				}
 			}
@@ -87,11 +128,13 @@
 		busy = true;
 		error = null;
 		try {
-			const handoff =
-				backupReady === false
-					? null
-					: await buildQrPartridgeHandoff(did, scanned.requestedJkt).catch(() => null);
-			const res = await qrRendezvousConfirmHandoff(did, cleaned, handoff ?? undefined);
+			// Verify the 2-digit check code FIRST inside qrRendezvousConfirmHandoff before any
+			// device approval or signing occurs.
+			const res = await qrRendezvousConfirmHandoff(
+				did,
+				cleaned,
+				selectedTargetDevice ? { targetDevice: selectedTargetDevice } : undefined
+			);
 			onApproved(res);
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
@@ -123,10 +166,22 @@
 		<h3 id="qr-approval-heading" class="approval-title">
 			Approve {scanned.deviceLabel || 'new device'}?
 		</h3>
-		{#if backupReady === true}
+		{#if backupReady === true && selectedTargetDevice}
 			<div class="readiness-pill readiness-pill--ready" data-testid="qr-backup-ready-pill">
 				<Icon name="shield-filled" size={15} />
 				<span>Encrypted backup ready to hand off after Bluesky sign-in.</span>
+			</div>
+		{:else if backupReady === true}
+			<div
+				class="readiness-pill readiness-pill--checking"
+				role="status"
+				data-testid="qr-signin-only-pill"
+			>
+				<Icon name="shield" size={15} />
+				<span>
+					Confirming will approve Bluesky sign-in only. Approve the device or restore backup after
+					enrollment.
+				</span>
 			</div>
 		{:else if backupReady === false}
 			<div
@@ -148,6 +203,26 @@
 	</div>
 
 	<form class="approval-form" onsubmit={handleConfirm}>
+		{#if backupReady === true && !targetDevice && pendingDevices.length > 0}
+			<div class="approval-target-field">
+				<label for="qr-target-device-select" class="approval-target-label">
+					Optional: approve an enrolled pending device
+				</label>
+				<select
+					id="qr-target-device-select"
+					bind:value={selectedPendingDeviceId}
+					disabled={busy}
+					data-testid="qr-target-device-select"
+				>
+					<option value="">Bluesky sign-in only (approve device after enrollment)</option>
+					{#each pendingDevices as dev (dev.device_id)}
+						<option value={dev.device_id}>
+							{dev.device_name || dev.device_id} ({dev.device_id.slice(0, 8)}…)
+						</option>
+					{/each}
+				</select>
+			</div>
+		{/if}
 		<div class="approval-field">
 			<label for="qr-check-code-input" class="visually-hidden">
 				2-digit security check code shown on the new device
@@ -277,6 +352,28 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
+	}
+
+	.approval-target-field {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.approval-target-label {
+		font-size: var(--text-xs);
+		font-weight: 500;
+		color: var(--text-secondary);
+	}
+
+	.approval-target-field select {
+		width: 100%;
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-input);
+		border-radius: var(--radius-md);
+		background: var(--bg-input);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
 	}
 
 	.approval-field {

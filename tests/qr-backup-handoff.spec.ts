@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { setMlsOptedInForDid } from '../src/lib/labyrinth-ui.ts';
 import {
 	buildPartridgeEpochRoot,
+	buildSiblingLeafApprovalTranscript,
 	clearPendingQrHandoff,
 	consumePendingQrHandoffForDid,
 	deriveProvisionalDeviceIdentity,
@@ -22,7 +23,6 @@ import {
 import {
 	__setWorkerFactoryForTests,
 	applyPendingQrHandoff,
-	buildQrPartridgeHandoff,
 	cancelLogin,
 	qrRendezvousCancelLogin,
 	qrRendezvousConfirmHandoff,
@@ -300,50 +300,209 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 	});
 });
 
+async function makeSignedSiblingCert(params: {
+	accountDid: string;
+	approverDeviceId: string;
+	requesterDeviceId: string;
+	requesterSigningPublicKey: Uint8Array;
+	requesterAuthGeneration: number;
+	issuedAt?: string;
+}): Promise<string> {
+	const keyPair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+		'sign',
+		'verify'
+	])) as CryptoKeyPair;
+	const approverPk = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+	const approverKeyIdHash = new Uint8Array(await crypto.subtle.digest('SHA-256', approverPk));
+	const toB64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+	const toB64Url = (bytes: Uint8Array) =>
+		Buffer.from(bytes)
+			.toString('base64')
+			.replace(/\+/g, '-')
+			.replace(/\//g, '_')
+			.replace(/=+$/, '');
+	const issuedAt = params.issuedAt ?? '2026-12-29T12:00:00.000Z';
+	const transcript = buildSiblingLeafApprovalTranscript({
+		requesterDid: params.accountDid,
+		requesterDeviceId: params.requesterDeviceId,
+		requesterSigningPublicKey: params.requesterSigningPublicKey,
+		requesterAuthGeneration: params.requesterAuthGeneration,
+		approverDeviceId: params.approverDeviceId,
+		issuedAt
+	});
+	const sig = new Uint8Array(
+		await crypto.subtle.sign('Ed25519', keyPair.privateKey, new Uint8Array(transcript))
+	);
+	return JSON.stringify({
+		$type: 'blue.catbird.chat.defs#siblingLeafApproval',
+		approverDeviceId: params.approverDeviceId,
+		approverKeyId: toB64Url(approverKeyIdHash),
+		approverSigningPublicKey: { $bytes: toB64(approverPk) },
+		requesterDeviceId: params.requesterDeviceId,
+		requesterSigningPublicKey: { $bytes: toB64(params.requesterSigningPublicKey) },
+		requesterAuthGeneration: params.requesterAuthGeneration,
+		issuedAt,
+		signature: { $bytes: toB64(sig) }
+	});
+}
+
 describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', () => {
-	it('builds real PartridgeAppHandoff when backup is unlocked, seals it, and reports handoffSent accurately', async () => {
+	it('verifies 2-digit check code first and performs zero listDevices, approveDevice, or signing calls on mismatch', async () => {
 		const session = createTrackingStorage();
 		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
 
 		const alice = 'did:plc:alice0000000000000000001';
+		const targetDeviceId = '22222222-2222-4222-8222-222222222222';
+		const targetPk = new Uint8Array(32).fill(0x5a);
 		setMlsOptedInForDid(alice, true);
 
-		const sealedBundles: Array<Record<string, unknown>> = [];
-		let signedTargetDeviceId: string | null = null;
-		let backupUnlocked = true;
+		const fetchCalls: Array<{ url: string; method: string }> = [];
+		let listDevicesCalls = 0;
+		let approveDeviceCalls = 0;
+		let signSiblingCalls = 0;
+		let issuedCertCalls = 0;
+		let sealCalls = 0;
 
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
 				labyrinthStatus: async () => ({
 					backup_enabled: true,
-					archive_established: backupUnlocked,
+					archive_established: true,
 					mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
 					has_recovery_code: true,
 					has_passkey_prf: false,
 					epoch_seq: 7,
-					active_device_ids: ['approver-dev-1'],
-					current_device_id: 'approver-dev-1'
+					active_device_ids: ['11111111-1111-4111-8111-111111111111'],
+					current_device_id: '11111111-1111-4111-8111-111111111111'
 				}),
 				isDevicePendingApproval: async () => false,
-				signSiblingLeafApproval: async (
-					targetDeviceId: string,
-					targetPubKey: Uint8Array,
-					targetAuthGen: number
-				) => {
-					signedTargetDeviceId = targetDeviceId;
-					assert.equal(targetPubKey.length, 32);
-					assert.equal(targetAuthGen, 7);
-					return JSON.stringify({
-						$type: 'blue.catbird.chat.defs#siblingLeafApproval',
-						actorDid: alice,
-						targetDeviceId,
-						targetAuthGeneration: targetAuthGen,
-						signature: { $bytes: 'cmVhbC1zaWJsaW5nLXNpZw' }
-					});
+				listRegisteredDevices: async () => {
+					listDevicesCalls += 1;
+					return [];
 				},
+				approveSiblingDevice: async () => {
+					approveDeviceCalls += 1;
+					return {};
+				},
+				signSiblingLeafApproval: async () => {
+					signSiblingCalls += 1;
+					return '';
+				},
+				issuedSiblingLeafApproval: async () => {
+					issuedCertCalls += 1;
+					return null;
+				},
+				parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
+				qrRendezvousScanOffer: async () => ({
+					kemAcceptBytes: new Uint8Array([1, 2, 3]),
+					checkCode: '47',
+					requestedJkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+					deviceLabel: 'Catbird Chat Web (macOS)'
+				}),
+				qrRendezvousSealHandoff: async () => {
+					sealCalls += 1;
+					return new Uint8Array([9, 9, 9]);
+				},
+				qrRendezvousCancelResponder: async () => {}
+			} as never,
+			rawWorker: { terminate() {} }
+		}));
+
+		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+			fetchCalls.push({ url: String(url), method: init?.method ?? 'GET' });
+			return new Response(new Uint8Array([1, 2]), { status: 200 });
+		}) as typeof fetch;
+
+		const qrPayload = JSON.stringify({
+			v: 1,
+			r: 'https://chat.catbird.blue/rendezvous/chan-mismatch',
+			k: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+		});
+
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '99', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/did not match/
+		);
+
+		assert.equal(listDevicesCalls, 0, 'mismatch must not call listRegisteredDevices');
+		assert.equal(approveDeviceCalls, 0, 'mismatch must not call approveSiblingDevice');
+		assert.equal(signSiblingCalls, 0, 'mismatch must not call signSiblingLeafApproval');
+		assert.equal(issuedCertCalls, 0, 'mismatch must not call issuedSiblingLeafApproval');
+		assert.equal(sealCalls, 0, 'mismatch must not seal handoff bundle');
+		assert.ok(
+			fetchCalls.some(
+				(c) =>
+					c.method === 'DELETE' && c.url === 'https://chat.catbird.blue/rendezvous/chan-mismatch'
+			),
+			'mismatch must immediately DELETE the relay channel'
+		);
+	});
+
+	it('gates live QR sibling approval on listDevices + approveDevice + verified issuedSiblingLeafApproval and omits provisional trust for pre-OAuth offers', async () => {
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
+		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+
+		const alice = 'did:plc:alice0000000000000000001';
+		const approverDeviceId = '11111111-1111-4111-8111-111111111111';
+		const targetDeviceId = '22222222-2222-4222-8222-222222222222';
+		const targetPk = new Uint8Array(32).fill(0x3b);
+		const rotatedPk = new Uint8Array(32).fill(0x7c);
+		setMlsOptedInForDid(alice, true);
+
+		const validCert = await makeSignedSiblingCert({
+			accountDid: alice,
+			approverDeviceId,
+			requesterDeviceId: targetDeviceId,
+			requesterSigningPublicKey: targetPk,
+			requesterAuthGeneration: 2
+		});
+
+		const sealedBundles: Array<Record<string, unknown>> = [];
+		const approvedTargets: string[] = [];
+		const deletedUrls: string[] = [];
+		let signSiblingCalls = 0;
+		let liveDevices: Array<Record<string, unknown>> = [];
+		let approveError: Error | null = null;
+		let issuedCert: string | null = validCert;
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
+				labyrinthStatus: async () => ({
+					backup_enabled: true,
+					archive_established: true,
+					mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
+					has_recovery_code: true,
+					has_passkey_prf: false,
+					epoch_seq: 7,
+					active_device_ids: [approverDeviceId],
+					current_device_id: approverDeviceId
+				}),
+				isDevicePendingApproval: async () => false,
+				listRegisteredDevices: async () => liveDevices,
+				approveSiblingDevice: async (id: string) => {
+					if (approveError) throw approveError;
+					approvedTargets.push(id);
+					return { backup_enabled: true, archive_established: true };
+				},
+				signSiblingLeafApproval: async () => {
+					signSiblingCalls += 1;
+					return '';
+				},
+				issuedSiblingLeafApproval: async () => issuedCert,
 				parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
 				qrRendezvousScanOffer: async () => ({
 					kemAcceptBytes: new Uint8Array([1, 2, 3]),
@@ -360,8 +519,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			rawWorker: { terminate() {} }
 		}));
 
-		globalThis.fetch = (async () =>
-			new Response(new Uint8Array([1, 2]), { status: 200 })) as typeof fetch;
+		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+			if (init?.method === 'DELETE') {
+				deletedUrls.push(String(url));
+			}
+			return new Response(new Uint8Array([1, 2]), { status: 200 });
+		}) as typeof fetch;
 
 		const qrPayload = JSON.stringify({
 			v: 1,
@@ -369,30 +532,135 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			k: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 		});
 
-		// Case 1: Unlocked backup builds non-null handoff and returns handoffSent: true
-		const scanned = await qrRendezvousScanOffer(qrPayload);
-		const handoff = await buildQrPartridgeHandoff(alice, scanned.requestedJkt);
-		assert.ok(handoff, 'unlocked backup must produce a complete PartridgeAppHandoff');
-		assert.ok(signedTargetDeviceId, 'sibling leaf approval must be signed for provisional device');
-		assert.equal(handoff.sibling_approve_sig, 'cmVhbC1zaWJsaW5nLXNpZw');
+		// Case 1: Pre-OAuth QR offer (no targetDevice) delivers Bluesky sign-in only without approving or signing.
+		await qrRendezvousScanOffer(qrPayload);
+		const preOauth = await qrRendezvousConfirmHandoff(alice, '47');
+		assert.equal(preOauth.handoffSent, false);
+		assert.equal(sealedBundles[0]?.app_handoff, null);
+		assert.equal(approvedTargets.length, 0);
+		assert.equal(signSiblingCalls, 0);
 
-		const confirmed = await qrRendezvousConfirmHandoff(alice, '47', handoff);
-		assert.equal(confirmed.handoffSent, true);
-		assert.ok(sealedBundles[0]?.app_handoff, 'sealed bundle must include non-null app_handoff');
-
-		// Case 2: Locked backup returns null handoff and handoffSent: false
-		backupUnlocked = false;
-		const scanned2 = await qrRendezvousScanOffer(qrPayload);
-		const lockedHandoff = await buildQrPartridgeHandoff(alice, scanned2.requestedJkt);
-		assert.equal(lockedHandoff, null);
-
-		const confirmedLocked = await qrRendezvousConfirmHandoff(
-			alice,
-			'47',
-			lockedHandoff ?? undefined
+		// Case 2: Live pending device approval succeeds when live key + auth_generation + PDS/DS + cert signature match.
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(targetPk),
+				auth_generation: 2,
+				status: 'pending_approval'
+			}
+		];
+		await qrRendezvousScanOffer(qrPayload);
+		const liveRes = await qrRendezvousConfirmHandoff(alice, '47', {
+			targetDevice: {
+				deviceId: targetDeviceId,
+				signaturePublicKey: targetPk,
+				authGeneration: 2
+			}
+		});
+		assert.equal(liveRes.handoffSent, true);
+		assert.ok(sealedBundles[1]?.app_handoff, 'sealed bundle must carry verified app_handoff');
+		assert.deepEqual(approvedTargets, [targetDeviceId]);
+		assert.equal(
+			signSiblingCalls,
+			0,
+			'live QR approval must use approveDevice, never signSiblingLeafApproval'
 		);
-		assert.equal(confirmedLocked.handoffSent, false);
-		assert.equal(sealedBundles[1]?.app_handoff, null);
+
+		// Case 3: Fails closed when live target signing key changes before approveDevice.
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(rotatedPk),
+				auth_generation: 2,
+				status: 'pending_approval'
+			}
+		];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/signing public key changed/
+		);
+		assert.equal(approvedTargets.length, 1, 'must not call approveDevice when live key changed');
+
+		// Case 4: Fails closed when live auth_generation changes before approveDevice.
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(targetPk),
+				auth_generation: 3,
+				status: 'pending_approval'
+			}
+		];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/authGeneration/
+		);
+		assert.equal(
+			approvedTargets.length,
+			1,
+			'must not call approveDevice when auth_generation changed'
+		);
+
+		// Case 5: Fails closed when approveDevice / PDS verification returns an error.
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(targetPk),
+				auth_generation: 2,
+				status: 'pending_approval'
+			}
+		];
+		approveError = new Error('PDS blue.catbird.chat.device verification failed');
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/PDS/
+		);
+		approveError = null;
+
+		// Case 6: Fails closed when issuedSiblingLeafApproval has a tampered Ed25519 signature.
+		const tamperedObj = JSON.parse(validCert) as Record<string, unknown>;
+		const sigBytes = Buffer.from((tamperedObj.signature as { $bytes: string }).$bytes, 'base64');
+		sigBytes[0] ^= 0xff;
+		tamperedObj.signature = { $bytes: sigBytes.toString('base64') };
+		issuedCert = JSON.stringify(tamperedObj);
+
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/Ed25519 signature/
+		);
+		assert.ok(deletedUrls.length >= 4, 'every fail-closed rejection must delete the relay channel');
+		assert.equal(signSiblingCalls, 0);
 	});
 
 	it('regression: covers cancellation, account mismatch, and successful handoff without plaintext browser persistence', async () => {
@@ -513,12 +781,19 @@ describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
 			path.join(CATMOS_ROOT, 'src/lib/components/QrApprovalSheet.svelte'),
 			'utf8'
 		);
-		assert.ok(approvalSheet.includes('buildQrPartridgeHandoff'));
 		assert.ok(
-			approvalSheet.includes('qrRendezvousConfirmHandoff(did, cleaned, handoff ?? undefined)')
+			!approvalSheet.includes('buildQrPartridgeHandoff'),
+			'QrApprovalSheet must not call buildQrPartridgeHandoff before check-code verification'
 		);
+		assert.ok(approvalSheet.includes('qrRendezvousConfirmHandoff('));
 		assert.ok(approvalSheet.includes('Encrypted backup ready to hand off after Bluesky sign-in.'));
 		assert.ok(approvalSheet.includes('approve Bluesky sign-in'));
+
+		const wasmSrc = fs.readFileSync(path.join(CATMOS_ROOT, 'src/lib/wasm.ts'), 'utf8');
+		assert.ok(
+			!wasmSrc.includes('deriveProvisionalDeviceIdentity'),
+			'wasm.ts must never derive trusted sibling identities from unverified requestedJkt'
+		);
 
 		const linkingPanel = fs.readFileSync(
 			path.join(CATMOS_ROOT, 'src/lib/components/settings/DeviceLinkingPanel.svelte'),
@@ -541,6 +816,7 @@ describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
 		const commandsRs = fs.readFileSync(path.join(CATMOS_ROOT, 'src-tauri/src/commands.rs'), 'utf8');
 		assert.ok(commandsRs.includes('pub handoff_sent: bool'));
 		assert.ok(commandsRs.includes('pub async fn sign_sibling_leaf_approval'));
+		assert.ok(commandsRs.includes('pub async fn issued_sibling_leaf_approval'));
 		assert.ok(commandsRs.includes('let handoff_sent = app_handoff.is_some();'));
 	});
 });
