@@ -577,10 +577,16 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 		};
 		assert.equal(pkg.scripts?.['verify:inputs'], 'python3 scripts/verify-qualified-inputs.py');
 
-		const deployScript = fs.readFileSync(path.join(CATMOS_ROOT, 'deploy-web.sh'), 'utf8');
-		assert.equal(deployScript.includes('linux-build-smoke'), false);
-		assert.equal(deployScript.includes('--allow-rebuilt-wasm'), false);
-		assert.equal(deployScript.includes('--no-wasm-hashes'), false);
+		for (const relPath of [
+			'deploy-web.sh',
+			'.github/workflows/web-deploy-production.yml',
+			'.github/workflows/tauri-release.yml'
+		]) {
+			const content = fs.readFileSync(path.join(CATMOS_ROOT, relPath), 'utf8');
+			assert.equal(content.includes('linux-build-smoke'), false, `${relPath} must stay strict`);
+			assert.equal(content.includes('--allow-rebuilt-wasm'), false, `${relPath} must stay strict`);
+			assert.equal(content.includes('--no-wasm-hashes'), false, `${relPath} must stay strict`);
+		}
 
 		assert.throws(
 			() =>
@@ -652,5 +658,12 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 		);
 		assert.ok(desktopAuth.includes("if: matrix.siblings == 'pinned'"));
 		assert.ok(desktopAuth.includes('cargo-audit audit --file Cargo.lock'));
+
+		const webCd = fs.readFileSync(path.join(CATMOS_ROOT, '.github/workflows/web-cd.yml'), 'utf8');
+		assert.ok(
+			webCd.includes('python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke')
+		);
+		assert.equal(webCd.includes('--allow-rebuilt-wasm'), false);
+		assert.equal(webCd.includes('--no-wasm-hashes'), false);
 	});
 });
