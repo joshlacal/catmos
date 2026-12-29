@@ -17,11 +17,15 @@
 	let {
 		conversation,
 		highlightMessageId = null,
-		onReply
+		onReply,
+		onEdit,
+		onDelete
 	}: {
 		conversation: Conversation;
 		highlightMessageId?: string | null;
 		onReply: (message: Message) => void;
+		onEdit?: (message: Message) => void;
+		onDelete?: (message: Message) => void;
 	} = $props();
 
 	let scrollContainer: HTMLDivElement | undefined = $state();
@@ -443,6 +447,8 @@
 							isGroup={conversation.isGroup}
 							highlighted={activeHighlightId === row.message.id}
 							{onReply}
+							{onEdit}
+							{onDelete}
 							onJumpToMessage={(id) => void scrollToMessageById(id)}
 						/>
 					</div>

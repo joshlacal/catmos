@@ -1,5 +1,6 @@
 import type { Message } from './tauri.ts';
-import { applyReactionToMap, foldReactionsByAccount } from './did.ts';
+import { applyReactionToMap, foldReactionsByAccount, isSameAccountDid } from './did.ts';
+import { parseReplyReference } from './message-embed.ts';
 
 type ReadPage = (before: string) => Promise<Message[]>;
 
@@ -65,6 +66,9 @@ function isMessageEquivalent(
 		prev.senderHandle === next.senderHandle &&
 		prev.isOwn === next.isOwn &&
 		prev.messageType === next.messageType &&
+		Boolean(prev.edited) === Boolean(next.edited) &&
+		prev.editedAt === next.editedAt &&
+		Boolean(prev.deleted) === Boolean(next.deleted) &&
 		shallowAttachmentEqual(prev.image, next.image) &&
 		shallowAttachmentEqual(prev.audio, next.audio) &&
 		shallowAttachmentEqual(prev.embed, next.embed) &&
@@ -105,7 +109,15 @@ export async function readMessageWindow(
 
 /** A row that carries nothing a person can read or see: control payloads and empty text. */
 export function isHiddenRow(row: Message): boolean {
-	if (row.messageType === 'reaction' || row.messageType === 'control') return true;
+	if (
+		row.messageType === 'reaction' ||
+		row.messageType === 'control' ||
+		row.messageType === 'edit' ||
+		row.messageType === 'tombstone'
+	) {
+		return true;
+	}
+	if (row.deleted) return false;
 	return (
 		(row.messageType === undefined || row.messageType === 'text') &&
 		!row.content.trim() &&
@@ -117,37 +129,124 @@ export function isHiddenRow(row: Message): boolean {
 	);
 }
 
+function matchesMutationTarget(mutationRow: Message, target: Message, targetSeq?: number): boolean {
+	if (!isSameAccountDid(mutationRow.senderDid, target.senderDid)) return false;
+	if (
+		targetSeq !== undefined &&
+		target.sequenceNumber !== undefined &&
+		target.sequenceNumber > 0 &&
+		target.sequenceNumber !== targetSeq
+	) {
+		return false;
+	}
+	return true;
+}
+
 /**
- * Apply reaction rows to the messages they target and drop every hidden row.
+ * Apply tombstone, edit, and reaction rows to the messages they target and drop every hidden row.
  *
- * Reactions apply in sequence order, per sender and emoji (add/remove). A reaction whose target
- * is not in `rows` is ignored here and never rendered; it folds in on a later read once the
- * target is loaded.
+ * - Tombstones permanently dominate both earlier and later edits and reactions (author bare-DID only).
+ * - Edits are author-only (bare DID), greatest conversation `sequenceNumber` wins, and never alter
+ *   binary attachments.
+ * - Reactions apply in sequence order, per sender and emoji (add/remove), skipping tombstoned targets.
  */
 export function foldReactionRows(rows: Message[]): Message[] {
+	const tombstoneRows = rows.filter((r) => r.messageType === 'tombstone' && r.tombstone);
+	const editRows = rows.filter((r) => r.messageType === 'edit' && r.edit);
 	const reactionRows = rows.filter((r) => r.messageType === 'reaction' && r.reaction);
 	const visible = rows.filter((r) => !isHiddenRow(r));
-	if (reactionRows.length === 0) return visible.length === rows.length ? rows : visible;
+	if (tombstoneRows.length === 0 && editRows.length === 0 && reactionRows.length === 0) {
+		return visible.length === rows.length ? rows : visible;
+	}
+
+	const byId = new Map<string, Message>();
+	for (const row of visible) byId.set(row.id.toLowerCase(), row);
+
+	// Pass 1: Tombstones (permanent dominance regardless of arrival order)
+	const tombstonedIds = new Set<string>();
+	for (const row of visible) {
+		if (row.deleted) tombstonedIds.add(row.id);
+	}
+	for (const t of tombstoneRows) {
+		const target = byId.get(t.tombstone!.messageId.toLowerCase());
+		if (!target) continue;
+		if (!matchesMutationTarget(t, target, t.tombstone!.targetSeq)) continue;
+		tombstonedIds.add(target.id);
+	}
+
+	// Pass 2: Edits (author-only, greatest conversation seq wins, skipped if tombstoned)
+	const winningEdits = new Map<string, Message>();
+	for (const e of editRows) {
+		const target = byId.get(e.edit!.messageId.toLowerCase());
+		if (!target || tombstonedIds.has(target.id)) continue;
+		if (!matchesMutationTarget(e, target, e.edit!.targetSeq)) continue;
+		const prevEdit = winningEdits.get(target.id);
+		const eSeq = e.sequenceNumber ?? 0;
+		const prevSeq = prevEdit?.sequenceNumber ?? -1;
+		if (!prevEdit || eSeq > prevSeq || (eSeq === prevSeq && e.id.localeCompare(prevEdit.id) > 0)) {
+			winningEdits.set(target.id, e);
+		}
+	}
+
+	// Pass 3: Reactions (in sequence order, skipped if tombstoned)
 	reactionRows.sort(
 		(a, b) => (a.sequenceNumber ?? 0) - (b.sequenceNumber ?? 0) || a.id.localeCompare(b.id)
 	);
-	const byId = new Map<string, Message>();
-	for (const row of visible) byId.set(row.id.toLowerCase(), row);
 	const folded = new Map<string, Record<string, string[]>>();
 	for (const r of reactionRows) {
 		const target = byId.get(r.reaction!.messageId.toLowerCase());
-		if (!target) continue;
+		if (!target || tombstonedIds.has(target.id)) continue;
 		const base = folded.get(target.id) ?? foldReactionsByAccount(target.reactions);
 		folded.set(
 			target.id,
 			applyReactionToMap(base, r.senderDid, r.reaction!.emoji, r.reaction!.action)
 		);
 	}
+
 	return visible.map((row) => {
+		if (tombstonedIds.has(row.id)) {
+			return {
+				...row,
+				content: '',
+				deleted: true,
+				edited: false,
+				editedAt: undefined,
+				image: undefined,
+				audio: undefined,
+				audioAttachment: undefined,
+				embed: undefined,
+				reply: undefined,
+				reactions: undefined
+			};
+		}
+		const edit = winningEdits.get(row.id);
 		const reactions = folded.get(row.id);
-		return reactions ? { ...row, reactions } : row;
+		if (!edit && !reactions) return row;
+		const next: Message = { ...row };
+		if (edit?.edit) {
+			if (!next.reply && row.content.trim().startsWith('{')) {
+				try {
+					const parsed = JSON.parse(row.content) as { reply?: unknown };
+					const parsedReply = parseReplyReference(parsed.reply);
+					if (parsedReply) {
+						next.reply = parsedReply;
+					}
+				} catch {
+					// Plain text starting with '{'
+				}
+			}
+			next.content = edit.edit.replacementText;
+			next.edited = true;
+			next.editedAt = edit.timestamp;
+		}
+		if (reactions) {
+			next.reactions = reactions;
+		}
+		return next;
 	});
 }
+
+export const foldMessageMutations = foldReactionRows;
 
 export function reconcileMessages(current: Message[], storedRows: Message[]): Message[] {
 	const stored = foldReactionRows(storedRows);
@@ -159,7 +258,7 @@ export function reconcileMessages(current: Message[], storedRows: Message[]): Me
 	for (let i = 0; i < stored.length; i += 1) {
 		const row = stored[i];
 		const prev = previous.get(row.id);
-		const rawReactions = row.reactions ?? prev?.reactions;
+		const rawReactions = row.deleted ? undefined : (row.reactions ?? prev?.reactions);
 		const folded = rawReactions ? foldReactionsByAccount(rawReactions) : undefined;
 		if (prev && isMessageEquivalent(prev, row, folded)) {
 			result[i] = prev;

@@ -88,6 +88,90 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	test('edits a sent message, preserves unsent draft on cancel, deletes for everyone, and deletes for me', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const composerRegion = page.getByRole('region', { name: 'Message composer' });
+		const input = composerRegion.locator('textarea');
+		const sendButton = composerRegion.getByRole('button', { name: 'Send message' });
+
+		// Send two own messages so we can exercise edit, delete for everyone, and delete for me
+		const originalText = 'Original message before editing';
+		await input.fill(originalText);
+		await sendButton.click();
+		await expect(page.locator('#main-thread')).toContainText(originalText);
+
+		const secondText = 'Second message for local delete';
+		await input.fill(secondText);
+		await sendButton.click();
+		await expect(page.locator('#main-thread')).toContainText(secondText);
+
+		// Type an unsent draft before entering edit mode
+		const unsentDraft = 'My unsent draft text';
+		await input.fill(unsentDraft);
+
+		// Open More actions on the first sent message and click Edit
+		const firstRow = page.locator('article.message-row', { hasText: originalText }).first();
+		await firstRow.hover();
+		await firstRow.getByRole('button', { name: 'More message actions' }).click();
+		await firstRow.getByRole('menuitem', { name: 'Edit' }).click();
+
+		// Editing banner appears and composer is pre-filled with original text
+		const editBanner = composerRegion.getByRole('region', { name: 'Editing message' });
+		await expect(editBanner).toBeVisible();
+		await expect(input).toHaveValue(originalText);
+
+		// Pressing Escape cancels editing and restores the unsent draft
+		await input.press('Escape');
+		await expect(editBanner).toHaveCount(0);
+		await expect(input).toHaveValue(unsentDraft);
+
+		// Re-enter edit mode, save updated text, verify (edited) indicator and draft restoration
+		await firstRow.hover();
+		await firstRow.getByRole('button', { name: 'More message actions' }).click();
+		await firstRow.getByRole('menuitem', { name: 'Edit' }).click();
+		await expect(editBanner).toBeVisible();
+
+		const editedText = 'Updated message after editing';
+		await input.fill(editedText);
+		await composerRegion.getByRole('button', { name: 'Save edited message' }).click();
+
+		await expect(editBanner).toHaveCount(0);
+		await expect(input).toHaveValue(unsentDraft);
+		const editedRow = page.locator('article.message-row', { hasText: editedText }).first();
+		await expect(editedRow).toBeVisible();
+		await expect(editedRow).toContainText('(edited)');
+
+		// Delete for everyone via confirmation dialog -> replaced with deleted placeholder
+		await editedRow.hover();
+		await editedRow.getByRole('button', { name: 'More message actions' }).click();
+		await editedRow.getByRole('menuitem', { name: 'Delete' }).click();
+
+		const deleteDialog = page.locator(
+			'dialog[open][aria-labelledby="delete-message-dialog-title"]'
+		);
+		await expect(deleteDialog).toBeVisible();
+		await deleteDialog.getByRole('button', { name: 'Delete for everyone' }).click();
+		await expect(deleteDialog).toHaveCount(0);
+		await expect(page.locator('#main-thread')).toContainText('This message was deleted');
+		await expect(page.locator('#main-thread')).not.toContainText(editedText);
+
+		// Delete for me on the second message -> removed from timeline
+		const secondRow = page.locator('article.message-row', { hasText: secondText }).first();
+		await secondRow.hover();
+		await secondRow.getByRole('button', { name: 'More message actions' }).click();
+		await secondRow.getByRole('menuitem', { name: 'Delete' }).click();
+		await expect(deleteDialog).toBeVisible();
+		await deleteDialog.getByRole('button', { name: 'Delete for me' }).click();
+		await expect(deleteDialog).toHaveCount(0);
+		await expect(page.locator('#main-thread')).not.toContainText(secondText);
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
 	test('toggles the conversation inspector panel open and closed', async ({ page }) => {
 		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
 

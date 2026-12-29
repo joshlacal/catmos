@@ -8,7 +8,13 @@
  * camelCase embed, so every field read falls back to that shape too.
  */
 
-import { classifyPayload, controlPayloadPreview, type ReactionPayload } from './chat-payload.ts';
+import {
+	classifyPayload,
+	controlPayloadPreview,
+	type EditPayload,
+	type ReactionPayload,
+	type TombstonePayload
+} from './chat-payload.ts';
 
 export interface ImagePayload {
 	blobId: string;
@@ -54,6 +60,10 @@ export interface MessageDetails {
 	content: string;
 	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: ReactionPayload;
+	/** Present on `messageType: 'edit'` rows; folded into the target message, never rendered. */
+	edit?: EditPayload;
+	/** Present on `messageType: 'tombstone'` rows; folded into the target message, never rendered. */
+	tombstone?: TombstonePayload;
 	/** Optional top-level reply reference carried on structured image/media/text envelopes. */
 	reply?: ReplyReference;
 	image?: ImagePayload;
@@ -345,10 +355,10 @@ export function parseReplyReference(raw: unknown): ReplyReference | undefined {
 }
 
 /**
- * Recover historical double-wrapped reaction strings that older web builds sent through
- * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ * Recover double-wrapped control payloads (`reaction`, `edit`, `tombstone`) that older or
+ * fallback builds sent through `client.sendMessage` (`{"text":"{\"messageType\":\"...\",...}"}`).
  */
-function extractDoubleWrappedReaction(text: string): MessageDetails | null {
+function extractDoubleWrappedMutation(text: string): MessageDetails | null {
 	const trimmed = text.trim();
 	if (!trimmed.startsWith('{')) return null;
 	let inner: Record<string, unknown> | null;
@@ -359,13 +369,29 @@ function extractDoubleWrappedReaction(text: string): MessageDetails | null {
 	}
 	if (!inner) return null;
 	const innerKind = classifyPayload(inner);
-	if (innerKind.kind !== 'reaction' || !innerKind.reaction) return null;
-	const preview = controlPayloadPreview(trimmed);
-	return {
-		messageType: 'reaction',
-		content: preview ?? '',
-		reaction: innerKind.reaction
-	};
+	if (innerKind.kind === 'reaction' && innerKind.reaction) {
+		const preview = controlPayloadPreview(trimmed);
+		return {
+			messageType: 'reaction',
+			content: preview ?? '',
+			reaction: innerKind.reaction
+		};
+	}
+	if (innerKind.kind === 'edit' && innerKind.edit) {
+		return {
+			messageType: 'edit',
+			content: '',
+			edit: innerKind.edit
+		};
+	}
+	if (innerKind.kind === 'tombstone' && innerKind.tombstone) {
+		return {
+			messageType: 'tombstone',
+			content: '',
+			tombstone: innerKind.tombstone
+		};
+	}
+	return null;
 }
 
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
@@ -388,11 +414,25 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 				...(kind.reaction ? { reaction: kind.reaction } : {})
 			};
 		}
+		if (kind.kind === 'edit') {
+			return {
+				messageType: 'edit',
+				content: '',
+				...(kind.edit ? { edit: kind.edit } : {})
+			};
+		}
+		if (kind.kind === 'tombstone') {
+			return {
+				messageType: 'tombstone',
+				content: '',
+				...(kind.tombstone ? { tombstone: kind.tombstone } : {})
+			};
+		}
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
 		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
 		if (!embed && typeof parsed.text === 'string') {
-			const recovered = extractDoubleWrappedReaction(parsed.text);
+			const recovered = extractDoubleWrappedMutation(parsed.text);
 			if (recovered) return recovered;
 		}
 		const reply = parseReplyReference(parsed.reply);

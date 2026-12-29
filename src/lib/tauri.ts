@@ -45,9 +45,20 @@ export interface Message {
 	/** Plain-language failure reason shown next to Retry / Remove when `status === 'failed'`. */
 	errorReason?: string;
 	isOwn?: boolean;
-	messageType?: 'text' | 'image' | 'voice' | 'event' | 'reaction' | 'control';
+	messageType?:
+		'text' | 'image' | 'voice' | 'event' | 'reaction' | 'edit' | 'tombstone' | 'control';
 	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: { messageId: string; emoji: string; action: 'add' | 'remove' };
+	/** Set on `messageType: 'edit'` rows; folded into the target message, never rendered. */
+	edit?: { messageId: string; targetSeq?: number; replacementText: string };
+	/** Set on `messageType: 'tombstone'` rows; folded into the target message, never rendered. */
+	tombstone?: { messageId: string; targetSeq?: number };
+	/** True when a valid author edit has been applied to this message. */
+	edited?: boolean;
+	/** Timestamp of the winning edit frame. */
+	editedAt?: string;
+	/** True when a valid author tombstone has permanently deleted this message for everyone. */
+	deleted?: boolean;
 	/** Optional reply target attached to image/media or structured messages. */
 	reply?: ReplyReference;
 	image?: ImageAttachment;

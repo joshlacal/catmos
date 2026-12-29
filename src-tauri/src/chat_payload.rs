@@ -8,7 +8,10 @@
 
 use catbird_mls::client::chat_wire;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_EDIT_REPLACEMENT_BYTES: usize = 16_384;
 
 /// A reaction add/remove aimed at another message. Serialized as the TS `Message.reaction`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,13 +23,34 @@ pub struct ReactionRef {
     pub action: String,
 }
 
+/// An edit aimed at another message. Serialized as the TS `Message.edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditRef {
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_seq: Option<u64>,
+    pub replacement_text: String,
+}
+
+/// A tombstone ("delete for everyone") aimed at another message. Serialized as the TS `Message.tombstone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TombstoneRef {
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_seq: Option<u64>,
+}
+
 /// How a control payload shows up: its UI message type, the one line a person reads (empty when
-/// there is nothing to say) and, for reactions, the reaction to fold onto its target.
+/// there is nothing to say) and, for reactions/edits/tombstones, the mutation to fold onto its target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlDisplay {
     pub message_type: &'static str,
     pub content: String,
     pub reaction: Option<ReactionRef>,
+    pub edit: Option<EditRef>,
+    pub tombstone: Option<TombstoneRef>,
 }
 
 pub const GROUP_SETTINGS_PREVIEW: &str = "Group settings updated";
@@ -93,7 +117,137 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
     })
 }
 
-fn extract_double_wrapped_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
+fn parse_positive_seq(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64).filter(|s| *s >= 1)
+}
+
+fn parse_target_ref(obj: &Map<String, Value>) -> Option<(String, Option<u64>)> {
+    if let Some(target) = obj.get("target").and_then(Value::as_object) {
+        if let Some(mid) = non_empty_str(
+            target
+                .get("targetMessageId")
+                .or_else(|| target.get("target_message_id"))
+                .or_else(|| target.get("messageId"))
+                .or_else(|| target.get("message_id")),
+        ) {
+            let seq = parse_positive_seq(
+                target
+                    .get("targetSeq")
+                    .or_else(|| target.get("target_seq"))
+                    .or_else(|| target.get("seq")),
+            );
+            return Some((mid.to_lowercase(), seq));
+        }
+    }
+    let mid = non_empty_str(
+        obj.get("targetMessageId")
+            .or_else(|| obj.get("target_message_id"))
+            .or_else(|| obj.get("messageId"))
+            .or_else(|| obj.get("message_id")),
+    )?;
+    let seq = parse_positive_seq(obj.get("targetSeq").or_else(|| obj.get("target_seq")));
+    Some((mid.to_lowercase(), seq))
+}
+
+fn parse_edit(payload: &Map<String, Value>) -> Option<EditRef> {
+    let edit = payload.get("edit")?.as_object()?;
+    let (message_id, target_seq) = parse_target_ref(edit)?;
+    let replacement = edit
+        .get("replacementText")
+        .or_else(|| edit.get("replacement_text"))
+        .or_else(|| edit.get("text"))
+        .and_then(Value::as_str)?;
+    if replacement.trim().is_empty() || replacement.len() > MAX_EDIT_REPLACEMENT_BYTES {
+        return None;
+    }
+    Some(EditRef {
+        message_id,
+        target_seq,
+        replacement_text: replacement.to_string(),
+    })
+}
+
+fn parse_tombstone(payload: &Map<String, Value>) -> Option<TombstoneRef> {
+    let tombstone = payload
+        .get("tombstone")
+        .or_else(|| payload.get("delete"))?
+        .as_object()?;
+    let (message_id, target_seq) = parse_target_ref(tombstone)?;
+    Some(TombstoneRef {
+        message_id,
+        target_seq,
+    })
+}
+
+/// Build a canonical `blue.catbird.chat.defs#editFrameBody`-backed payload JSON string.
+pub fn canonical_edit_payload_json(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+    replacement_text: &str,
+) -> Result<String, String> {
+    let trimmed_target = target_message_id.trim();
+    if trimmed_target.is_empty() {
+        return Err("targetMessageId must not be empty".to_string());
+    }
+    if replacement_text.trim().is_empty() {
+        return Err("replacementText must not be empty".to_string());
+    }
+    if replacement_text.len() > MAX_EDIT_REPLACEMENT_BYTES {
+        return Err(format!(
+            "replacementText exceeds maximum length of {MAX_EDIT_REPLACEMENT_BYTES} bytes"
+        ));
+    }
+    let mut target = Map::new();
+    target.insert(
+        "targetMessageId".to_string(),
+        Value::String(trimmed_target.to_string()),
+    );
+    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
+        target.insert("targetSeq".to_string(), Value::from(seq));
+    }
+    let payload = json!({
+        "version": 1,
+        "messageType": "edit",
+        "edit": {
+            "$type": "blue.catbird.chat.defs#editFrameBody",
+            "target": Value::Object(target),
+            "messageId": trimmed_target,
+            "replacementText": replacement_text,
+        }
+    });
+    serde_json::to_string(&payload).map_err(|e| format!("serialize edit payload: {e}"))
+}
+
+/// Build a canonical `blue.catbird.chat.defs#tombstoneFrameBody`-backed payload JSON string.
+pub fn canonical_tombstone_payload_json(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+) -> Result<String, String> {
+    let trimmed_target = target_message_id.trim();
+    if trimmed_target.is_empty() {
+        return Err("targetMessageId must not be empty".to_string());
+    }
+    let mut target = Map::new();
+    target.insert(
+        "targetMessageId".to_string(),
+        Value::String(trimmed_target.to_string()),
+    );
+    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
+        target.insert("targetSeq".to_string(), Value::from(seq));
+    }
+    let payload = json!({
+        "version": 1,
+        "messageType": "tombstone",
+        "tombstone": {
+            "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
+            "target": Value::Object(target),
+            "messageId": trimmed_target,
+        }
+    });
+    serde_json::to_string(&payload).map_err(|e| format!("serialize tombstone payload: {e}"))
+}
+
+fn extract_double_wrapped_control(payload: &Map<String, Value>) -> Option<ControlDisplay> {
     if payload.get("embed").is_some_and(Value::is_object) {
         return None;
     }
@@ -107,10 +261,44 @@ fn extract_double_wrapped_reaction(payload: &Map<String, Value>) -> Option<React
         .get("messageType")
         .or_else(|| inner_obj.get("type"))
         .and_then(Value::as_str);
-    if inner_type != Some("reaction") {
-        return None;
+    match inner_type {
+        Some("reaction") => {
+            let reaction = parse_reaction(inner_obj)?;
+            let content = if reaction.action == "add" {
+                reacted_preview(&reaction.emoji)
+            } else {
+                String::new()
+            };
+            Some(ControlDisplay {
+                message_type: "reaction",
+                content,
+                reaction: Some(reaction),
+                edit: None,
+                tombstone: None,
+            })
+        }
+        Some("edit") => {
+            let edit = parse_edit(inner_obj)?;
+            Some(ControlDisplay {
+                message_type: "edit",
+                content: String::new(),
+                reaction: None,
+                edit: Some(edit),
+                tombstone: None,
+            })
+        }
+        Some("tombstone") | Some("delete") => {
+            let tombstone = parse_tombstone(inner_obj)?;
+            Some(ControlDisplay {
+                message_type: "tombstone",
+                content: String::new(),
+                reaction: None,
+                edit: None,
+                tombstone: Some(tombstone),
+            })
+        }
+        _ => None,
     }
-    parse_reaction(inner_obj)
 }
 
 /// Classify a decrypted payload. `None` means ordinary content (text, attachment, embed): the
@@ -139,20 +327,31 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
             message_type: "reaction",
             content,
             reaction,
+            edit: None,
+            tombstone: None,
+        });
+    }
+    if message_type == "edit" {
+        return Some(ControlDisplay {
+            message_type: "edit",
+            content: String::new(),
+            reaction: None,
+            edit: parse_edit(payload),
+            tombstone: None,
+        });
+    }
+    if message_type == "tombstone" || message_type == "delete" {
+        return Some(ControlDisplay {
+            message_type: "tombstone",
+            content: String::new(),
+            reaction: None,
+            edit: None,
+            tombstone: parse_tombstone(payload),
         });
     }
     if message_type == "text" {
-        if let Some(reaction) = extract_double_wrapped_reaction(payload) {
-            let content = if reaction.action == "add" {
-                reacted_preview(&reaction.emoji)
-            } else {
-                String::new()
-            };
-            return Some(ControlDisplay {
-                message_type: "reaction",
-                content,
-                reaction: Some(reaction),
-            });
+        if let Some(recovered) = extract_double_wrapped_control(payload) {
+            return Some(recovered);
         }
     }
     if message_type == "adminRoster" || message_type == "adminAction" {
@@ -160,6 +359,8 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
             message_type: "event",
             content: GROUP_SETTINGS_PREVIEW.to_string(),
             reaction: None,
+            edit: None,
+            tombstone: None,
         });
     }
     if message_type == "system" {
@@ -168,6 +369,8 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
                 message_type: "event",
                 content: line.to_string(),
                 reaction: None,
+                edit: None,
+                tombstone: None,
             });
         }
     }
@@ -181,7 +384,153 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
         message_type: "control",
         content: String::new(),
         reaction: None,
+        edit: None,
+        tombstone: None,
     })
+}
+
+fn bare_account_did(did: &str) -> &str {
+    let trimmed = did.trim();
+    trimmed.split('#').next().unwrap_or(trimmed).trim()
+}
+
+/// Resolved message state produced by applying edit, tombstone, and reaction payloads
+/// according to `blue.catbird.chat.defs` rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMessage {
+    pub id: String,
+    pub seq: u64,
+    pub sender_did: String,
+    pub content: String,
+    pub edited: bool,
+    pub deleted: bool,
+    pub reactions: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Fold raw `(id, seq, sender_did, plaintext_json)` rows into resolved message states, enforcing:
+/// - author-only DID verification for edits and tombstones,
+/// - greatest-seq-wins ordering for edits,
+/// - permanent tombstone dominance over earlier/later edits and reactions regardless of arrival order.
+pub fn resolve_payload_rows(rows: &[(String, u64, String, String)]) -> Vec<ResolvedMessage> {
+    let mut originals: BTreeMap<String, ResolvedMessage> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut edits: Vec<(String, u64, String, EditRef)> = Vec::new();
+    let mut tombstones: Vec<(String, TombstoneRef)> = Vec::new();
+    let mut reactions: Vec<(String, u64, String, ReactionRef)> = Vec::new();
+
+    for (id, seq, sender_did, plaintext) in rows {
+        if let Some(control) = classify_control_payload(plaintext) {
+            if let Some(t) = control.tombstone {
+                tombstones.push((sender_did.clone(), t));
+            } else if let Some(e) = control.edit {
+                edits.push((id.clone(), *seq, sender_did.clone(), e));
+            } else if let Some(r) = control.reaction {
+                reactions.push((id.clone(), *seq, sender_did.clone(), r));
+            }
+            continue;
+        }
+        let key = id.to_ascii_lowercase();
+        let text = serde_json::from_str::<Value>(plaintext)
+            .ok()
+            .and_then(|v| {
+                v.get("text")
+                    .or_else(|| v.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| plaintext.clone());
+        if !originals.contains_key(&key) {
+            order.push(key.clone());
+        }
+        originals.insert(
+            key,
+            ResolvedMessage {
+                id: id.clone(),
+                seq: *seq,
+                sender_did: sender_did.clone(),
+                content: text,
+                edited: false,
+                deleted: false,
+                reactions: BTreeMap::new(),
+            },
+        );
+    }
+
+    // Pass 1: tombstones dominate permanently (author-only).
+    for (sender_did, tombstone) in tombstones {
+        if let Some(target) = originals.get_mut(&tombstone.message_id) {
+            let seq_ok = tombstone
+                .target_seq
+                .is_none_or(|s| target.seq == 0 || s == target.seq);
+            if seq_ok && bare_account_did(&sender_did) == bare_account_did(&target.sender_did) {
+                target.deleted = true;
+                target.edited = false;
+                target.content.clear();
+                target.reactions.clear();
+            }
+        }
+    }
+
+    // Pass 2: greatest-seq-wins edits for non-tombstoned targets (author-only).
+    let mut winning: BTreeMap<String, (u64, String, String)> = BTreeMap::new();
+    for (id, seq, sender_did, edit) in edits {
+        let Some(target) = originals.get(&edit.message_id) else {
+            continue;
+        };
+        if target.deleted {
+            continue;
+        }
+        let seq_ok = edit
+            .target_seq
+            .is_none_or(|s| target.seq == 0 || s == target.seq);
+        if !seq_ok || bare_account_did(&sender_did) != bare_account_did(&target.sender_did) {
+            continue;
+        }
+        let replace = match winning.get(&edit.message_id) {
+            None => true,
+            Some((best_seq, best_id, _)) => seq > *best_seq || (seq == *best_seq && id > *best_id),
+        };
+        if replace {
+            winning.insert(edit.message_id, (seq, id, edit.replacement_text));
+        }
+    }
+    for (key, (_, _, replacement_text)) in winning {
+        if let Some(target) = originals.get_mut(&key) {
+            if !target.deleted {
+                target.content = replacement_text;
+                target.edited = true;
+            }
+        }
+    }
+
+    // Pass 3: reactions in seq order, suppressed on tombstoned targets.
+    reactions.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (_, _, sender_did, reaction) in reactions {
+        let Some(target) = originals.get_mut(&reaction.message_id) else {
+            continue;
+        };
+        if target.deleted {
+            continue;
+        }
+        let actor = bare_account_did(&sender_did).to_string();
+        if reaction.action == "add" {
+            target
+                .reactions
+                .entry(reaction.emoji)
+                .or_default()
+                .insert(actor);
+        } else if let Some(senders) = target.reactions.get_mut(&reaction.emoji) {
+            senders.remove(&actor);
+            if senders.is_empty() {
+                target.reactions.remove(&reaction.emoji);
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| originals.remove(&k))
+        .collect()
 }
 
 #[cfg(test)]
@@ -229,13 +578,126 @@ mod tests {
         assert_eq!(roster.content, GROUP_SETTINGS_PREVIEW);
         for raw in [
             r#"{"messageType":"readReceipt","readReceipt":{"messageId":"m"}}"#,
-            r#"{"messageType":"edit","edit":{"messageId":"m","text":"x"}}"#,
             r#"{"messageType":"typing"}"#,
         ] {
             let c = classify_control_payload(raw).unwrap();
             assert_eq!(c.message_type, "control", "{raw}");
             assert!(c.content.is_empty());
         }
+    }
+
+    #[test]
+    fn edit_and_tombstone_payloads_classify_with_targets() {
+        let shorthand = classify_control_payload(
+            r#"{"messageType":"edit","edit":{"messageId":"M-1","text":"fixed"}}"#,
+        )
+        .unwrap();
+        assert_eq!(shorthand.message_type, "edit");
+        assert!(shorthand.content.is_empty());
+        assert_eq!(
+            shorthand.edit,
+            Some(EditRef {
+                message_id: "m-1".to_string(),
+                target_seq: None,
+                replacement_text: "fixed".to_string(),
+            })
+        );
+
+        let canonical_edit = canonical_edit_payload_json("MSG-2", Some(9), "updated").unwrap();
+        let parsed_edit = classify_control_payload(&canonical_edit).unwrap();
+        assert_eq!(parsed_edit.message_type, "edit");
+        assert_eq!(
+            parsed_edit.edit,
+            Some(EditRef {
+                message_id: "msg-2".to_string(),
+                target_seq: Some(9),
+                replacement_text: "updated".to_string(),
+            })
+        );
+
+        let canonical_tombstone = canonical_tombstone_payload_json("MSG-2", Some(9)).unwrap();
+        let parsed_tombstone = classify_control_payload(&canonical_tombstone).unwrap();
+        assert_eq!(parsed_tombstone.message_type, "tombstone");
+        assert!(parsed_tombstone.content.is_empty());
+        assert_eq!(
+            parsed_tombstone.tombstone,
+            Some(TombstoneRef {
+                message_id: "msg-2".to_string(),
+                target_seq: Some(9),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_payload_rows_enforces_author_greatest_seq_and_tombstone_dominance() {
+        let rows = vec![
+            (
+                "m1".to_string(),
+                1,
+                "did:plc:alice#dev1".to_string(),
+                r#"{"messageType":"text","text":"initial"}"#.to_string(),
+            ),
+            (
+                "e-spoof".to_string(),
+                50,
+                "did:plc:mallory#dev1".to_string(),
+                canonical_edit_payload_json("m1", Some(1), "spoofed").unwrap(),
+            ),
+            (
+                "e-newer".to_string(),
+                5,
+                "did:plc:alice#dev2".to_string(),
+                canonical_edit_payload_json("m1", Some(1), "newer edit").unwrap(),
+            ),
+            (
+                "e-older".to_string(),
+                3,
+                "did:plc:alice#dev1".to_string(),
+                canonical_edit_payload_json("m1", Some(1), "older edit").unwrap(),
+            ),
+        ];
+        let resolved = resolve_payload_rows(&rows);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].content, "newer edit");
+        assert!(resolved[0].edited);
+        assert!(!resolved[0].deleted);
+
+        // Non-author tombstone is ignored; author tombstone dominates earlier & later edits/reactions.
+        let mut with_tombstones = rows;
+        with_tombstones.push((
+            "t-spoof".to_string(),
+            6,
+            "did:plc:mallory#dev1".to_string(),
+            canonical_tombstone_payload_json("m1", Some(1)).unwrap(),
+        ));
+        let still_alive = resolve_payload_rows(&with_tombstones);
+        assert!(!still_alive[0].deleted);
+        assert_eq!(still_alive[0].content, "newer edit");
+
+        with_tombstones.push((
+            "r1".to_string(),
+            7,
+            "did:plc:bob#dev1".to_string(),
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"❤️","action":"add"}}"#
+                .to_string(),
+        ));
+        with_tombstones.push((
+            "t-author".to_string(),
+            8,
+            "did:plc:alice#dev1".to_string(),
+            canonical_tombstone_payload_json("m1", Some(1)).unwrap(),
+        ));
+        with_tombstones.push((
+            "e-after".to_string(),
+            9,
+            "did:plc:alice#dev1".to_string(),
+            canonical_edit_payload_json("m1", Some(1), "resurrect").unwrap(),
+        ));
+        let tombstoned = resolve_payload_rows(&with_tombstones);
+        assert!(tombstoned[0].deleted);
+        assert!(!tombstoned[0].edited);
+        assert!(tombstoned[0].content.is_empty());
+        assert!(tombstoned[0].reactions.is_empty());
     }
 
     #[test]

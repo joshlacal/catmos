@@ -1450,7 +1450,7 @@ export function createDemoWorkerFactory(
 			const list = dataset.messagesByConvo.get(conversationId) ?? [];
 			const normalizedAction: 'add' | 'remove' = action === 'remove' ? 'remove' : 'add';
 			for (const msg of list) {
-				if (msg.id !== messageId) continue;
+				if (msg.id !== messageId || msg.deleted) continue;
 				msg.reactions = applyReactionToMap(
 					msg.reactions,
 					dataset.user.did,
@@ -1458,6 +1458,70 @@ export function createDemoWorkerFactory(
 					normalizedAction
 				);
 			}
+		},
+
+		editMessage: async (
+			conversationId: string,
+			targetMessageId: string,
+			replacementText: string,
+			targetSeq?: number
+		) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
+			const nowIso = new Date().toISOString();
+			list.push({
+				id: `demo-edit-${crypto.randomUUID().slice(0, 8)}`,
+				conversationId,
+				senderDid: dataset.user.did,
+				senderHandle: dataset.user.handle,
+				content: '',
+				timestamp: nowIso,
+				sequenceNumber: maxSeq + 1,
+				status: 'sent',
+				isOwn: true,
+				messageType: 'edit',
+				edit: {
+					messageId: targetMessageId,
+					replacementText,
+					...(targetSeq !== undefined ? { targetSeq } : {})
+				}
+			});
+			dataset.messagesByConvo.set(conversationId, list);
+		},
+
+		deleteMessageForEveryone: async (
+			conversationId: string,
+			targetMessageId: string,
+			targetSeq?: number
+		) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
+			const nowIso = new Date().toISOString();
+			list.push({
+				id: `demo-tombstone-${crypto.randomUUID().slice(0, 8)}`,
+				conversationId,
+				senderDid: dataset.user.did,
+				senderHandle: dataset.user.handle,
+				content: '',
+				timestamp: nowIso,
+				sequenceNumber: maxSeq + 1,
+				status: 'sent',
+				isOwn: true,
+				messageType: 'tombstone',
+				tombstone: {
+					messageId: targetMessageId,
+					...(targetSeq !== undefined ? { targetSeq } : {})
+				}
+			});
+			dataset.messagesByConvo.set(conversationId, list);
+		},
+
+		deleteMessageLocally: async (conversationId: string, messageId: string) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			dataset.messagesByConvo.set(
+				conversationId,
+				list.filter((m) => m.id !== messageId)
+			);
 		},
 
 		sendTyping: async () => {},

@@ -476,6 +476,59 @@ function createMessagesStore() {
 			retryPayloads.delete(messageId);
 			updateRoom(conversationId, (rows) => rows.filter((r) => r.id !== messageId));
 		},
+		async editMessage(
+			conversationId: string,
+			targetMessageId: string,
+			replacementText: string,
+			targetSeq?: number
+		) {
+			const trimmed = replacementText.trim();
+			if (!trimmed) {
+				throw new Error('Edited message cannot be empty');
+			}
+			const nowIso = new Date().toISOString();
+			await api.editMessage(conversationId, targetMessageId, replacementText, targetSeq);
+			updateRoom(conversationId, (rows) =>
+				rows.map((m) =>
+					m.id === targetMessageId && !m.deleted
+						? { ...m, content: replacementText, edited: true, editedAt: nowIso }
+						: m
+				)
+			);
+			await refresh(conversationId, 'local', true);
+		},
+		async deleteMessageForEveryone(
+			conversationId: string,
+			targetMessageId: string,
+			targetSeq?: number
+		) {
+			await api.deleteMessageForEveryone(conversationId, targetMessageId, targetSeq);
+			updateRoom(conversationId, (rows) =>
+				rows.map((m) =>
+					m.id === targetMessageId
+						? {
+								...m,
+								content: '',
+								deleted: true,
+								edited: false,
+								editedAt: undefined,
+								image: undefined,
+								audio: undefined,
+								audioAttachment: undefined,
+								embed: undefined,
+								reply: undefined,
+								reactions: undefined
+							}
+						: m
+				)
+			);
+			await refresh(conversationId, 'local', true);
+		},
+		async deleteMessageLocally(conversationId: string, messageId: string) {
+			await api.deleteMessageLocally(conversationId, messageId);
+			updateRoom(conversationId, (rows) => rows.filter((r) => r.id !== messageId));
+			await refresh(conversationId, 'local', true);
+		},
 		applyReaction(event: ReactionEvent) {
 			update((s) => {
 				const byConversation = new Map(s.byConversation);
@@ -485,7 +538,7 @@ function createMessagesStore() {
 				byConversation.set(
 					event.conversationId,
 					existing.map((m) => {
-						if (m.id !== event.messageId) return m;
+						if (m.id !== event.messageId || m.deleted) return m;
 						const reactions = applyReactionToMap(
 							m.reactions,
 							event.senderDid,

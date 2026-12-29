@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
-import { controlPayloadPreview, isSilentIncoming } from '../src/lib/chat-payload.ts';
+import {
+	buildEditPayloadJson,
+	buildTombstonePayloadJson,
+	controlPayloadPreview,
+	isSilentIncoming,
+	MAX_EDIT_REPLACEMENT_BYTES
+} from '../src/lib/chat-payload.ts';
 import { extractMessageDetails } from '../src/lib/message-embed.ts';
-import { foldReactionRows, reconcileMessages } from '../src/lib/message-window.ts';
+import {
+	foldMessageMutations,
+	foldReactionRows,
+	reconcileMessages
+} from '../src/lib/message-window.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { extractMessagePreview } from '../src/lib/stores/conversations.ts';
 import type { Message } from '../src/lib/tauri.ts';
@@ -490,4 +500,126 @@ test('legacy fallback reaction rows (with text: "") fold and clear after reload 
 		);
 		assert.deepEqual(afterRemove[0].reactions, {});
 	}
+});
+
+test('edit and tombstone payloads parse, validate byte limits, recover from double-wrapping, and stay silent', () => {
+	const editJson = buildEditPayloadJson(target, 'updated text', 7);
+	const editDetails = extractMessageDetails(editJson);
+	assert.equal(editDetails.messageType, 'edit');
+	assert.deepEqual(editDetails.edit, {
+		messageId: target,
+		replacementText: 'updated text',
+		targetSeq: 7
+	});
+	assert.equal(editDetails.content, '');
+	assert.equal(isSilentIncoming(editDetails), true);
+	assert.equal(controlPayloadPreview(editJson), null);
+
+	// Double-wrapped edit frame inside `text` recovers cleanly
+	const doubleWrappedEdit = JSON.stringify({ version: 1, messageType: 'text', text: editJson });
+	const recoveredEdit = extractMessageDetails(doubleWrappedEdit);
+	assert.equal(recoveredEdit.messageType, 'edit');
+	assert.equal(recoveredEdit.edit?.replacementText, 'updated text');
+
+	// Empty or oversized replacementText fails validation
+	assert.throws(() => buildEditPayloadJson(target, '   '));
+	assert.throws(() => buildEditPayloadJson(target, 'a'.repeat(MAX_EDIT_REPLACEMENT_BYTES + 1)));
+
+	const tombstoneJson = buildTombstonePayloadJson(target, 7);
+	const tombstoneDetails = extractMessageDetails(tombstoneJson);
+	assert.equal(tombstoneDetails.messageType, 'tombstone');
+	assert.deepEqual(tombstoneDetails.tombstone, { messageId: target, targetSeq: 7 });
+	assert.equal(tombstoneDetails.content, '');
+	assert.equal(isSilentIncoming(tombstoneDetails), true);
+	assert.equal(controlPayloadPreview(tombstoneJson), null);
+
+	// Double-wrapped tombstone frame recovers cleanly
+	const doubleWrappedTombstone = JSON.stringify({
+		version: 1,
+		messageType: 'text',
+		text: tombstoneJson
+	});
+	const recoveredTombstone = extractMessageDetails(doubleWrappedTombstone);
+	assert.equal(recoveredTombstone.messageType, 'tombstone');
+	assert.equal(recoveredTombstone.tombstone?.messageId, target);
+});
+
+test('edits enforce author-only bare DID matching, greatest seq wins, and preserve replies and attachments', () => {
+	const original = msg(target, 10, {
+		senderDid: 'did:plc:alice#device-1',
+		content: JSON.stringify({
+			text: 'original text',
+			reply: { messageId: 'quoted-1', senderDid: 'did:plc:bob', preview: 'hello' }
+		}),
+		image: {
+			blobId: 'blob-1',
+			keyB64: 'k',
+			ivB64: 'i',
+			sha256: 's',
+			contentType: 'image/png',
+			size: 123,
+			width: 100,
+			height: 100
+		}
+	});
+	const spoofedEdit = msg('e-spoof', 25, {
+		senderDid: 'did:plc:bob#device-1',
+		...extractMessageDetails(buildEditPayloadJson(target, 'hijacked', 10))
+	} as Partial<Message>);
+	const newerEdit = msg('e-2', 20, {
+		senderDid: 'did:plc:alice#device-2',
+		...extractMessageDetails(buildEditPayloadJson(target, 'second edit wins', 10))
+	} as Partial<Message>);
+	const olderEdit = msg('e-1', 15, {
+		senderDid: 'did:plc:alice#device-1',
+		...extractMessageDetails(buildEditPayloadJson(target, 'first edit', 10))
+	} as Partial<Message>);
+
+	// Out-of-order arrival: newerEdit arrives before olderEdit
+	const resolved = foldMessageMutations([original, spoofedEdit, newerEdit, olderEdit]);
+	assert.equal(resolved.length, 1);
+	assert.equal(resolved[0].content, 'second edit wins');
+	assert.equal(resolved[0].edited, true);
+	assert.equal(resolved[0].editedAt, newerEdit.timestamp);
+	assert.equal(resolved[0].reply?.messageId, 'quoted-1');
+	assert.equal(resolved[0].image?.blobId, 'blob-1');
+});
+
+test('tombstones permanently dominate earlier and later edits and reactions regardless of arrival order', () => {
+	const original = msg(target, 10, {
+		senderDid: 'did:plc:alice#device-1',
+		content: 'secret message'
+	});
+	const spoofedTombstone = msg('t-spoof', 12, {
+		senderDid: 'did:plc:bob',
+		...extractMessageDetails(buildTombstonePayloadJson(target, 10))
+	} as Partial<Message>);
+
+	// Non-author tombstone is ignored
+	const afterSpoof = foldMessageMutations([original, spoofedTombstone]);
+	assert.equal(afterSpoof.length, 1);
+	assert.equal(afterSpoof[0].deleted, undefined);
+	assert.equal(afterSpoof[0].content, 'secret message');
+
+	const authorTombstone = msg('t-1', 14, {
+		senderDid: 'did:plc:alice#device-2',
+		...extractMessageDetails(buildTombstonePayloadJson(target, 10))
+	} as Partial<Message>);
+	const laterEdit = msg('e-late', 30, {
+		senderDid: 'did:plc:alice#device-1',
+		...extractMessageDetails(buildEditPayloadJson(target, 'cannot resurrect', 10))
+	} as Partial<Message>);
+	const reaction = reactionRow('r-1', 35, 'did:plc:bob', 'add', target);
+
+	const afterTombstone = reconcileMessages(afterSpoof, [
+		laterEdit,
+		original,
+		reaction,
+		authorTombstone
+	]);
+	assert.equal(afterTombstone.length, 1);
+	assert.equal(afterTombstone[0].deleted, true);
+	assert.equal(afterTombstone[0].edited, false);
+	assert.equal(afterTombstone[0].content, '');
+	assert.equal(afterTombstone[0].reactions, undefined);
 });

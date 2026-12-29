@@ -2149,6 +2149,54 @@ export async function sendReaction(
 	) as Promise<void>;
 }
 
+export async function editMessage(
+	conversationId: string,
+	targetMessageId: string,
+	replacementText: string,
+	targetSeq?: number
+): Promise<void> {
+	_lastWarmSendAuthMs = 0;
+	if (isTauri) {
+		return tauriInvoke('edit_message', {
+			conversationId,
+			targetMessageId,
+			replacementText,
+			targetSeq
+		});
+	}
+	return callWorker((w) =>
+		w.editMessage(conversationId, targetMessageId, replacementText, targetSeq)
+	) as Promise<void>;
+}
+
+export async function deleteMessageForEveryone(
+	conversationId: string,
+	targetMessageId: string,
+	targetSeq?: number
+): Promise<void> {
+	_lastWarmSendAuthMs = 0;
+	if (isTauri) {
+		return tauriInvoke('delete_message_for_everyone', {
+			conversationId,
+			targetMessageId,
+			targetSeq
+		});
+	}
+	return callWorker((w) =>
+		w.deleteMessageForEveryone(conversationId, targetMessageId, targetSeq)
+	) as Promise<void>;
+}
+
+export async function deleteMessageLocally(
+	conversationId: string,
+	messageId: string
+): Promise<void> {
+	if (isTauri) {
+		return tauriInvoke('delete_message_locally', { conversationId, messageId });
+	}
+	return callWorker((w) => w.deleteMessageLocally(conversationId, messageId)) as Promise<void>;
+}
+
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('send_typing', { conversationId, isTyping });

@@ -79,6 +79,8 @@
 		isGroup = false,
 		highlighted = false,
 		onReply,
+		onEdit,
+		onDelete,
 		onJumpToMessage
 	}: {
 		message: Message;
@@ -86,6 +88,8 @@
 		isGroup?: boolean;
 		highlighted?: boolean;
 		onReply?: (message: Message) => void;
+		onEdit?: (message: Message) => void;
+		onDelete?: (message: Message) => void;
 		onJumpToMessage?: (messageId: string) => void;
 	} = $props();
 
@@ -239,6 +243,8 @@
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
+	let isDeleted = $derived(Boolean(message.deleted));
+	let isEdited = $derived(!isDeleted && Boolean(message.edited));
 	let isOwn = $derived(
 		Boolean(message.isOwn) || isSameAccountDid(message.senderDid, $auth.user?.did)
 	);
@@ -408,7 +414,22 @@
 	let hasReactions = $derived(Object.keys(foldedReactions).length > 0);
 
 	let copyableText = $derived(
-		(rawContent || voiceAudio?.transcript || linkEmbed?.url || '').trim()
+		isDeleted ? '' : (rawContent || voiceAudio?.transcript || linkEmbed?.url || '').trim()
+	);
+
+	let canEdit = $derived(
+		Boolean(onEdit) &&
+			isOwn &&
+			!isDeleted &&
+			message.status !== 'sending' &&
+			message.status !== 'failed' &&
+			!message.image &&
+			!voiceAudio &&
+			Boolean(rawContent.trim())
+	);
+
+	let canDelete = $derived(
+		Boolean(onDelete) && message.status !== 'sending' && message.status !== 'failed'
 	);
 
 	function hasReacted(emoji: string): boolean {
@@ -534,6 +555,16 @@
 		onReply?.(message);
 	}
 
+	function handleEditClick() {
+		hidePopoverSafe(morePopoverEl);
+		onEdit?.(message);
+	}
+
+	function handleDeleteClick() {
+		hidePopoverSafe(morePopoverEl);
+		onDelete?.(message);
+	}
+
 	async function handleCopyText() {
 		hidePopoverSafe(morePopoverEl);
 		if (!copyableText) return;
@@ -617,128 +648,151 @@
 				<div
 					class="bubble"
 					class:own={isOwn}
-					class:has-image={Boolean(message.image)}
+					class:deleted={isDeleted}
+					class:has-image={!isDeleted && Boolean(message.image)}
 					class:failed={message.status === 'failed'}
 					data-cluster={clusterPosition}
 					use:attachContextMenu
 				>
-					{#if replyRef}
-						<button
-							type="button"
-							class="reply-quote"
-							onclick={() => jumpToMessage(replyRef.messageId)}
-						>
-							<span class="reply-quote-sender">{replySenderName}</span>
-							<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
-							<span class="visually-hidden"> — Jump to quoted message</span>
-						</button>
-					{/if}
-
-					{#if message.image}
-						<MessageImage image={message.image} fallbackAlt={rawContent || undefined} />
-					{/if}
-
-					{#if voiceAudio}
-						<VoicePlayer audio={voiceAudio} isOwnMessage={isOwn} />
-					{/if}
-
-					{#if textSegments.length > 0}
-						<div class="bubble-text">
-							{#each textSegments as seg, idx (idx)}
-								{#if seg.kind === 'link'}
-									<a href={seg.href} target="_blank" rel="noopener noreferrer" class="bubble-link">
-										{seg.label}
-									</a>
-								{:else}
-									{seg.value}
-								{/if}
-							{/each}
+					{#if isDeleted}
+						<div class="deleted-placeholder">
+							<Icon name="ban" size={14} />
+							<span>This message was deleted</span>
 						</div>
-					{/if}
+					{:else}
+						{#if replyRef}
+							<button
+								type="button"
+								class="reply-quote"
+								onclick={() => jumpToMessage(replyRef.messageId)}
+							>
+								<span class="reply-quote-sender">{replySenderName}</span>
+								<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
+								<span class="visually-hidden"> — Jump to quoted message</span>
+							</button>
+						{/if}
 
-					{#if blueskyUrl}
-						<BlueskyEmbed url={blueskyUrl} inOwnBubble={isOwn} />
-					{/if}
+						{#if message.image}
+							<MessageImage image={message.image} fallbackAlt={rawContent || undefined} />
+						{/if}
 
-					{#if linkEmbed}
-						<a class="link-card" href={linkEmbed.url} target="_blank" rel="noopener noreferrer">
-							{#if linkEmbed.title}
-								<span class="link-card-title">{linkEmbed.title}</span>
-							{/if}
-							{#if linkEmbed.description}
-								<span class="link-card-desc">{linkEmbed.description}</span>
-							{/if}
-							<span class="link-card-footer">
-								<span class="link-card-domain">{linkEmbed.domain}</span>
-								<Icon name="external-link" size={14} />
-							</span>
-						</a>
-					{/if}
+						{#if voiceAudio}
+							<VoicePlayer audio={voiceAudio} isOwnMessage={isOwn} />
+						{/if}
 
-					{#if gifEmbed}
-						<div class="gif-embed-wrap">
-							{#if gifResolvedSrc && !gifError}
-								<video
-									bind:this={gifVideoEl}
-									class="gif-embed"
-									src={gifResolvedSrc}
-									title={gifEmbed.title}
-									aria-label={gifEmbed.title}
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-									autoplay={!prefersReducedMotion}
-									controls={prefersReducedMotion}
-									loop
-									muted
-									playsinline
-									onplay={() => {
-										gifPaused = false;
-									}}
-									onpause={() => {
-										gifPaused = true;
-									}}
-									onerror={handleGifError}
-								></video>
-								<button
-									type="button"
-									class="gif-toggle"
-									aria-pressed={gifPaused}
-									aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
-									title={gifPaused ? 'Play GIF' : 'Pause GIF'}
-									onclick={toggleGifPlayback}
-								>
-									<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
-								</button>
-							{:else if gifLoading}
-								<div
-									class="gif-placeholder"
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-								>
-									<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
-									></progress>
-								</div>
-							{:else}
-								<div
-									class="gif-fallback"
-									role="group"
-									aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-								>
-									<Icon name="alert-triangle" size={20} />
-									<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
-									{#if gifEmbed.title !== 'GIF'}
-										<span class="gif-fallback-title">{gifEmbed.title}</span>
+						{#if textSegments.length > 0}
+							<div class="bubble-text">
+								{#each textSegments as seg, idx (idx)}
+									{#if seg.kind === 'link'}
+										<a
+											href={seg.href}
+											target="_blank"
+											rel="noopener noreferrer"
+											class="bubble-link"
+										>
+											{seg.label}
+										</a>
+									{:else}
+										{seg.value}
 									{/if}
-								</div>
-							{/if}
-						</div>
+								{/each}
+							</div>
+						{/if}
+
+						{#if blueskyUrl}
+							<BlueskyEmbed url={blueskyUrl} inOwnBubble={isOwn} />
+						{/if}
+
+						{#if linkEmbed}
+							<a class="link-card" href={linkEmbed.url} target="_blank" rel="noopener noreferrer">
+								{#if linkEmbed.title}
+									<span class="link-card-title">{linkEmbed.title}</span>
+								{/if}
+								{#if linkEmbed.description}
+									<span class="link-card-desc">{linkEmbed.description}</span>
+								{/if}
+								<span class="link-card-footer">
+									<span class="link-card-domain">{linkEmbed.domain}</span>
+									<Icon name="external-link" size={14} />
+								</span>
+							</a>
+						{/if}
+
+						{#if gifEmbed}
+							<div class="gif-embed-wrap">
+								{#if gifResolvedSrc && !gifError}
+									<video
+										bind:this={gifVideoEl}
+										class="gif-embed"
+										src={gifResolvedSrc}
+										title={gifEmbed.title}
+										aria-label={gifEmbed.title}
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+										autoplay={!prefersReducedMotion}
+										controls={prefersReducedMotion}
+										loop
+										muted
+										playsinline
+										onplay={() => {
+											gifPaused = false;
+										}}
+										onpause={() => {
+											gifPaused = true;
+										}}
+										onerror={handleGifError}
+									></video>
+									<button
+										type="button"
+										class="gif-toggle"
+										aria-pressed={gifPaused}
+										aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
+										title={gifPaused ? 'Play GIF' : 'Pause GIF'}
+										onclick={toggleGifPlayback}
+									>
+										<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
+									</button>
+								{:else if gifLoading}
+									<div
+										class="gif-placeholder"
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									>
+										<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
+										></progress>
+									</div>
+								{:else}
+									<div
+										class="gif-fallback"
+										role="group"
+										aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									>
+										<Icon name="alert-triangle" size={20} />
+										<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
+										{#if gifEmbed.title !== 'GIF'}
+											<span class="gif-fallback-title">{gifEmbed.title}</span>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
 					{/if}
 
 					<div class="bubble-meta">
+						{#if isEdited}
+							<span
+								class="bubble-edited"
+								title={message.editedAt
+									? `Edited at ${formatClockTime(message.editedAt)}`
+									: 'Edited'}
+							>
+								(edited)
+							</span>
+						{/if}
 						<time class="bubble-time tabular-nums" datetime={message.timestamp}>
 							{formatClockTime(message.timestamp)}
 						</time>
 
-						{#if isOwn}
+						{#if isOwn && !isDeleted}
 							{#if message.status === 'sending'}
 								<span class="delivery-sending">
 									<span class="sending-dot" aria-hidden="true"></span>
@@ -762,7 +816,7 @@
 				</div>
 
 				<div class="message-actions" role="group" aria-label="Message actions">
-					{#if onReply}
+					{#if onReply && !isDeleted}
 						<button
 							type="button"
 							class="action-btn action-btn--secondary"
@@ -774,42 +828,44 @@
 						</button>
 					{/if}
 
-					<button
-						bind:this={reactTriggerEl}
-						type="button"
-						class="action-btn action-btn--secondary"
-						popovertarget={reactPopoverId}
-						style={`anchor-name: ${reactAnchorName};`}
-						aria-label="Add reaction"
-						title="Add reaction"
-					>
-						<Icon name="smile" size={15} />
-					</button>
-					<div
-						bind:this={reactPopoverEl}
-						id={reactPopoverId}
-						popover="auto"
-						class="catmos-popover quick-react-popover"
-						aria-label="Quick reactions"
-						data-anchored="true"
-						data-placement={reactPlacement}
-						style={`position-anchor: ${reactAnchorName};`}
-						ontoggle={handleReactToggle}
-						use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
-					>
-						{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-							{@const reacted = hasReacted(emoji)}
-							<button
-								type="button"
-								class="quick-emoji-btn"
-								aria-pressed={reacted}
-								onclick={() => toggleQuickReaction(emoji)}
-								aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-							>
-								{emoji}
-							</button>
-						{/each}
-					</div>
+					{#if !isDeleted}
+						<button
+							bind:this={reactTriggerEl}
+							type="button"
+							class="action-btn action-btn--secondary"
+							popovertarget={reactPopoverId}
+							style={`anchor-name: ${reactAnchorName};`}
+							aria-label="Add reaction"
+							title="Add reaction"
+						>
+							<Icon name="smile" size={15} />
+						</button>
+						<div
+							bind:this={reactPopoverEl}
+							id={reactPopoverId}
+							popover="auto"
+							class="catmos-popover quick-react-popover"
+							aria-label="Quick reactions"
+							data-anchored="true"
+							data-placement={reactPlacement}
+							style={`position-anchor: ${reactAnchorName};`}
+							ontoggle={handleReactToggle}
+							use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
+						>
+							{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
+								{@const reacted = hasReacted(emoji)}
+								<button
+									type="button"
+									class="quick-emoji-btn"
+									aria-pressed={reacted}
+									onclick={() => toggleQuickReaction(emoji)}
+									aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+								>
+									{emoji}
+								</button>
+							{/each}
+						</div>
+					{/if}
 
 					<button
 						bind:this={moreTriggerEl}
@@ -839,42 +895,51 @@
 							horizontalGroupSelector: '.more-quick-react'
 						}}
 					>
-						<div
-							class="more-quick-react"
-							role="group"
-							aria-label="Quick reactions"
-							data-roving-orientation="horizontal"
-						>
-							{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-								{@const reacted = hasReacted(emoji)}
-								<button
-									type="button"
-									role="menuitemcheckbox"
-									class="more-emoji-btn"
-									aria-checked={reacted}
-									onclick={() => toggleQuickReaction(emoji)}
-									aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-								>
-									{emoji}
-								</button>
-							{/each}
-						</div>
+						{#if !isDeleted}
+							<div
+								class="more-quick-react"
+								role="group"
+								aria-label="Quick reactions"
+								data-roving-orientation="horizontal"
+							>
+								{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
+									{@const reacted = hasReacted(emoji)}
+									<button
+										type="button"
+										role="menuitemcheckbox"
+										class="more-emoji-btn"
+										aria-checked={reacted}
+										onclick={() => toggleQuickReaction(emoji)}
+										aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+									>
+										{emoji}
+									</button>
+								{/each}
+							</div>
+						{/if}
 
-						{#if onReply}
+						{#if onReply && !isDeleted}
 							<button type="button" class="popover-menu-btn" onclick={handleReplyClick}>
 								<Icon name="reply" size={15} />
 								<span>Reply</span>
 							</button>
 						{/if}
 
-						{#if copyableText}
+						{#if canEdit}
+							<button type="button" class="popover-menu-btn" onclick={handleEditClick}>
+								<Icon name="edit" size={15} />
+								<span>Edit</span>
+							</button>
+						{/if}
+
+						{#if copyableText && !isDeleted}
 							<button type="button" class="popover-menu-btn" onclick={handleCopyText}>
 								<Icon name="copy" size={15} />
 								<span>Copy text</span>
 							</button>
 						{/if}
 
-						{#if replyRef}
+						{#if replyRef && !isDeleted}
 							<button
 								type="button"
 								class="popover-menu-btn"
@@ -882,6 +947,13 @@
 							>
 								<Icon name="arrow-down" size={15} />
 								<span>Jump to quoted message</span>
+							</button>
+						{/if}
+
+						{#if canDelete}
+							<button type="button" class="popover-menu-btn danger" onclick={handleDeleteClick}>
+								<Icon name="trash" size={15} />
+								<span>Delete</span>
 							</button>
 						{/if}
 
@@ -912,7 +984,7 @@
 				</div>
 			{/if}
 
-			{#if hasReactions}
+			{#if hasReactions && !isDeleted}
 				<Reactions
 					reactions={foldedReactions}
 					conversationId={message.conversationId}
@@ -1065,6 +1137,36 @@
 
 	.bubble.failed {
 		opacity: 0.84;
+	}
+
+	.bubble.deleted,
+	.bubble.own.deleted {
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+		box-shadow: none;
+	}
+
+	.bubble.deleted .bubble-time,
+	.bubble.own.deleted .bubble-time {
+		color: var(--text-muted);
+	}
+
+	.deleted-placeholder {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		font-size: var(--text-sm);
+		font-style: italic;
+		color: var(--text-muted);
+		line-height: 1.4;
+	}
+
+	.bubble-edited {
+		font-size: 0.6875rem;
+		line-height: 1;
+		color: inherit;
+		opacity: 0.85;
 	}
 
 	:global(html[data-contrast='more']) .bubble.failed {

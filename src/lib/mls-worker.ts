@@ -9,6 +9,7 @@ import {
 	normalizeWaveform,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
+import { buildEditPayloadJson, buildTombstonePayloadJson } from './chat-payload.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
@@ -462,9 +463,8 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed, reaction, reply } = extractMessageDetails(
-		String(row.plaintext_json ?? '')
-	);
+	const { messageType, content, image, audio, embed, reaction, reply, edit, tombstone } =
+		extractMessageDetails(String(row.plaintext_json ?? ''));
 	const createdMs = Number(row.created_at_ms ?? Date.now());
 	const isOwn = Boolean(row.is_own);
 	return {
@@ -479,6 +479,8 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false) {
 		isOwn,
 		messageType,
 		...(reaction ? { reaction } : {}),
+		...(edit ? { edit } : {}),
+		...(tombstone ? { tombstone } : {}),
 		...(reply ? { reply } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
@@ -1112,6 +1114,76 @@ const api = {
 			.warmSendServiceAuth?.()
 			.catch(() => {});
 		client.flushLabyrinthQueue().catch(() => {});
+	},
+	editMessage: async (
+		convoId: string,
+		targetMessageId: string,
+		replacementText: string,
+		targetSeq?: number
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		const editMsgId = crypto.randomUUID().toLowerCase();
+		const typedClient = client as unknown as {
+			sendEdit?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				replacementText: string,
+				targetSeq?: bigint | null
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendEdit === 'function') {
+			const seqBigInt =
+				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
+			await typedClient.sendEdit(convoId, editMsgId, targetMessageId, replacementText, seqBigInt);
+		} else {
+			const payload = buildEditPayloadJson(targetMessageId, replacementText, targetSeq);
+			await client.sendMessage(convoId, editMsgId, payload);
+		}
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
+		client.flushLabyrinthQueue().catch(() => {});
+	},
+	deleteMessageForEveryone: async (
+		convoId: string,
+		targetMessageId: string,
+		targetSeq?: number
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		const tombstoneMsgId = crypto.randomUUID().toLowerCase();
+		const typedClient = client as unknown as {
+			sendTombstone?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				targetSeq?: bigint | null
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendTombstone === 'function') {
+			const seqBigInt =
+				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
+			await typedClient.sendTombstone(convoId, tombstoneMsgId, targetMessageId, seqBigInt);
+		} else {
+			const payload = buildTombstonePayloadJson(targetMessageId, targetSeq);
+			await client.sendMessage(convoId, tombstoneMsgId, payload);
+		}
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
+		client.flushLabyrinthQueue().catch(() => {});
+	},
+	deleteMessageLocally: async (convoId: string, messageId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		const typedClient = client as unknown as {
+			deleteLocalMessage?: (convoId: string, messageId: string) => void;
+		};
+		if (typeof typedClient.deleteLocalMessage === 'function') {
+			typedClient.deleteLocalMessage(convoId, messageId);
+		}
 	},
 	updateCursor: async (convoId: string, cursor: string) => {
 		await wasmReady;

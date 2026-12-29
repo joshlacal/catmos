@@ -10,7 +10,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
-use crate::chat_payload::{classify_control_payload, ReactionRef};
+use crate::chat_payload::{
+    canonical_edit_payload_json, canonical_tombstone_payload_json, classify_control_payload,
+    EditRef, ReactionRef, TombstoneRef,
+};
 use crate::recovery::actionable_error;
 use crate::{AppState, WsHandle};
 
@@ -339,6 +342,8 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
             content: control.content,
             message_type: control.message_type.to_string(),
             reaction: control.reaction,
+            edit: control.edit,
+            tombstone: control.tombstone,
             ..ui_message_shell(row)
         };
     }
@@ -418,6 +423,8 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio_attachment,
         embed: display_embed,
         reaction: None,
+        edit: None,
+        tombstone: None,
         reply,
     }
 }
@@ -444,6 +451,8 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
         audio_attachment: None,
         embed: None,
         reaction: None,
+        edit: None,
+        tombstone: None,
         reply: None,
     }
 }
@@ -577,6 +586,12 @@ pub struct Message {
     /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionRef>,
+    /// Set on `messageType: "edit"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditRef>,
+    /// Set on `messageType: "tombstone"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone: Option<TombstoneRef>,
     /// Optional top-level reply reference (used by image replies and other rich envelopes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ReplyReference>,
@@ -1806,6 +1821,75 @@ pub async fn send_reaction(
         .map_err(|e| format!("task join error: {e}"))?
         .map(|_| ())
         .map_err(actionable_error)
+}
+
+#[tauri::command]
+pub async fn edit_message(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_message_id: String,
+    replacement_text: String,
+    target_seq: Option<u64>,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before editing messages",
+        ));
+    }
+    let payload_json =
+        canonical_edit_payload_json(&target_message_id, target_seq, &replacement_text)
+            .map_err(actionable_error)?;
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.send_message(&did, &conversation_id, &payload_json))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map(|_| ())
+        .map_err(actionable_error)
+}
+
+#[tauri::command]
+pub async fn delete_message_for_everyone(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_message_id: String,
+    target_seq: Option<u64>,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before deleting messages",
+        ));
+    }
+    let payload_json = canonical_tombstone_payload_json(&target_message_id, target_seq)
+        .map_err(actionable_error)?;
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.send_message(&did, &conversation_id, &payload_json))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map(|_| ())
+        .map_err(actionable_error)
+}
+
+#[tauri::command]
+pub async fn delete_message_locally(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before removing local messages",
+        ));
+    }
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        mgr.delete_local_message(&did, &conversation_id, &message_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(actionable_error)
 }
 
 #[tauri::command]

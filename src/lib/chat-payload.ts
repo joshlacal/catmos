@@ -6,16 +6,37 @@
  * Pure module: no store or DOM imports, so tests and the worker can share it.
  */
 
+export const MAX_EDIT_REPLACEMENT_BYTES = 16_384;
+
 export interface ReactionPayload {
 	messageId: string;
 	emoji: string;
 	action: 'add' | 'remove';
 }
 
+export interface EditPayload {
+	messageId: string;
+	targetSeq?: number;
+	replacementText: string;
+}
+
+export interface TombstonePayload {
+	messageId: string;
+	targetSeq?: number;
+}
+
 /** Control payload kinds that never render as a bubble. */
 const REACTION_TYPE = 'reaction';
+const EDIT_TYPE = 'edit';
+const TOMBSTONE_TYPES = new Set(['tombstone', 'delete']);
 const GROUP_SETTINGS_TYPES = new Set(['adminRoster', 'adminAction']);
 const MESSAGE_TYPES = new Set(['text', 'image', 'voice', 'system', 'event']);
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+	return utf8Encoder.encode(value).byteLength;
+}
 
 function asObject(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === 'object' && !Array.isArray(value)
@@ -27,6 +48,32 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
+function positiveSeq(value: unknown): number | undefined {
+	const n = typeof value === 'number' ? value : Number.NaN;
+	return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+}
+
+function parseTargetRef(
+	obj: Record<string, unknown>
+): { messageId: string; targetSeq?: number } | null {
+	const nested = asObject(obj.target);
+	if (nested) {
+		const mid = nonEmptyString(
+			nested.targetMessageId ?? nested.target_message_id ?? nested.messageId ?? nested.message_id
+		)?.trim();
+		if (mid) {
+			const targetSeq = positiveSeq(nested.targetSeq ?? nested.target_seq ?? nested.seq);
+			return { messageId: mid.toLowerCase(), ...(targetSeq ? { targetSeq } : {}) };
+		}
+	}
+	const mid = nonEmptyString(
+		obj.targetMessageId ?? obj.target_message_id ?? obj.messageId ?? obj.message_id
+	)?.trim();
+	if (!mid) return null;
+	const targetSeq = positiveSeq(obj.targetSeq ?? obj.target_seq);
+	return { messageId: mid.toLowerCase(), ...(targetSeq ? { targetSeq } : {}) };
+}
+
 /** Parse the `reaction` object of a reaction payload; `null` when malformed. */
 export function parseReactionPayload(payload: Record<string, unknown>): ReactionPayload | null {
 	const reaction = asObject(payload.reaction);
@@ -36,6 +83,83 @@ export function parseReactionPayload(payload: Record<string, unknown>): Reaction
 	if (!messageId || !emoji) return null;
 	const action = String(reaction.action ?? 'add').toLowerCase() === 'remove' ? 'remove' : 'add';
 	return { messageId: messageId.toLowerCase(), emoji, action };
+}
+
+/** Parse the `edit` object of an edit payload (`editFrameBody` or legacy shorthand); `null` when malformed. */
+export function parseEditPayload(payload: Record<string, unknown>): EditPayload | null {
+	const edit = asObject(payload.edit);
+	if (!edit) return null;
+	const target = parseTargetRef(edit);
+	if (!target) return null;
+	const rawReplacement = edit.replacementText ?? edit.replacement_text ?? edit.text;
+	if (typeof rawReplacement !== 'string' || !rawReplacement.trim()) return null;
+	if (utf8ByteLength(rawReplacement) > MAX_EDIT_REPLACEMENT_BYTES) return null;
+	return {
+		messageId: target.messageId,
+		...(target.targetSeq ? { targetSeq: target.targetSeq } : {}),
+		replacementText: rawReplacement
+	};
+}
+
+/** Parse the `tombstone` object of a tombstone payload (`tombstoneFrameBody`); `null` when malformed. */
+export function parseTombstonePayload(payload: Record<string, unknown>): TombstonePayload | null {
+	const tombstone = asObject(payload.tombstone ?? payload.delete);
+	if (!tombstone) return null;
+	const target = parseTargetRef(tombstone);
+	if (!target) return null;
+	return {
+		messageId: target.messageId,
+		...(target.targetSeq ? { targetSeq: target.targetSeq } : {})
+	};
+}
+
+/** Build a canonical `editFrameBody`-backed payload JSON string. */
+export function buildEditPayloadJson(
+	targetMessageId: string,
+	replacementText: string,
+	targetSeq?: number
+): string {
+	const trimmedTarget = targetMessageId.trim();
+	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
+	if (!replacementText.trim()) throw new Error('replacementText must not be empty');
+	if (utf8ByteLength(replacementText) > MAX_EDIT_REPLACEMENT_BYTES) {
+		throw new Error(
+			`replacementText exceeds maximum length of ${MAX_EDIT_REPLACEMENT_BYTES} bytes`
+		);
+	}
+	const target: Record<string, unknown> = { targetMessageId: trimmedTarget };
+	if (targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1) {
+		target.targetSeq = targetSeq;
+	}
+	return JSON.stringify({
+		version: 1,
+		messageType: 'edit',
+		edit: {
+			$type: 'blue.catbird.chat.defs#editFrameBody',
+			target,
+			messageId: trimmedTarget,
+			replacementText
+		}
+	});
+}
+
+/** Build a canonical `tombstoneFrameBody`-backed payload JSON string. */
+export function buildTombstonePayloadJson(targetMessageId: string, targetSeq?: number): string {
+	const trimmedTarget = targetMessageId.trim();
+	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
+	const target: Record<string, unknown> = { targetMessageId: trimmedTarget };
+	if (targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1) {
+		target.targetSeq = targetSeq;
+	}
+	return JSON.stringify({
+		version: 1,
+		messageType: 'tombstone',
+		tombstone: {
+			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+			target,
+			messageId: trimmedTarget
+		}
+	});
 }
 
 /** Stand-in rows the engine writes at the place of a message this device cannot show. */
@@ -67,6 +191,8 @@ export type PayloadKind =
 	/** Ordinary content (text, attachment, embed). */
 	| { kind: 'content' }
 	| { kind: 'reaction'; reaction: ReactionPayload | null }
+	| { kind: 'edit'; edit: EditPayload | null }
+	| { kind: 'tombstone'; tombstone: TombstonePayload | null }
 	/** A control or unknown payload with no text: hidden from the timeline. */
 	| { kind: 'control' }
 	/** Something that happened, in fixed wording: shown as a short line that names the sender. */
@@ -86,6 +212,12 @@ export function classifyPayload(payload: Record<string, unknown>): PayloadKind {
 	if (messageType === REACTION_TYPE) {
 		return { kind: 'reaction', reaction: parseReactionPayload(payload) };
 	}
+	if (messageType === EDIT_TYPE) {
+		return { kind: 'edit', edit: parseEditPayload(payload) };
+	}
+	if (TOMBSTONE_TYPES.has(messageType)) {
+		return { kind: 'tombstone', tombstone: parseTombstonePayload(payload) };
+	}
 	if (GROUP_SETTINGS_TYPES.has(messageType)) return { kind: 'event', line: GROUP_SETTINGS_PREVIEW };
 	const statusLine = messageType === 'system' ? systemStatusLine(payload) : undefined;
 	if (statusLine) return { kind: 'event', line: statusLine };
@@ -104,8 +236,8 @@ export const GROUP_SETTINGS_PREVIEW = 'Group settings updated';
 
 /**
  * One line a person should read for a payload JSON string, or `null` when the payload is a
- * control message to skip (removed reaction, edit, receipt, unknown type). Returns `undefined`
- * when the string is not a control payload at all (caller keeps its normal handling).
+ * control message to skip (removed reaction, edit, tombstone, receipt, unknown type). Returns
+ * `undefined` when the string is not a control payload at all (caller keeps its normal handling).
  */
 export function controlPayloadPreview(plaintextJson: string): string | null | undefined {
 	const trimmed = plaintextJson.trim();
@@ -121,6 +253,9 @@ export function controlPayloadPreview(plaintextJson: string): string | null | un
 	switch (kind.kind) {
 		case 'reaction':
 			return kind.reaction?.action === 'add' ? REACTED_PREVIEW(kind.reaction.emoji) : null;
+		case 'edit':
+		case 'tombstone':
+			return null;
 		case 'event':
 			return kind.line;
 		case 'control':
@@ -131,9 +266,15 @@ export function controlPayloadPreview(plaintextJson: string): string | null | un
 }
 
 /**
- * True when an incoming row has no words to announce: a removed reaction, edit, receipt or
- * unknown payload. Web (worker rows) and desktop (Tauri `mls-incoming-message`) both use it.
+ * True when an incoming row has no words to announce: a removed reaction, edit, tombstone, receipt
+ * or unknown payload. Web (worker rows) and desktop (Tauri `mls-incoming-message`) both use it.
  */
 export function isSilentIncoming(row: { messageType?: string; content?: string | null }): boolean {
-	return (row.messageType === 'reaction' || row.messageType === 'control') && !row.content?.trim();
+	return (
+		(row.messageType === 'reaction' ||
+			row.messageType === 'edit' ||
+			row.messageType === 'tombstone' ||
+			row.messageType === 'control') &&
+		!row.content?.trim()
+	);
 }

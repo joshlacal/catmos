@@ -2738,8 +2738,55 @@ impl TauriMlsManager {
         limit: u32,
     ) -> Result<Vec<catbird_mls::storage::MessageRow>, String> {
         let client = self.open_or_get_client(did)?;
-        client
+        let rows = client
             .list_messages(conversation_id, before_seq, limit)
+            .map_err(|e| e.to_string())?;
+        let prefix = Self::local_deleted_message_prefix(conversation_id);
+        let deleted_keys = client
+            .db()
+            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
+            .unwrap_or_default();
+        if deleted_keys.is_empty() {
+            return Ok(rows);
+        }
+        let deleted_ids: std::collections::HashSet<String> = deleted_keys
+            .into_iter()
+            .filter_map(|(key, _)| key.strip_prefix(&prefix).map(str::to_ascii_lowercase))
+            .collect();
+        Ok(rows
+            .into_iter()
+            .filter(|row| !deleted_ids.contains(&row.message_id.to_ascii_lowercase()))
+            .collect())
+    }
+
+    fn local_deleted_message_prefix(conversation_id: &str) -> String {
+        format!(
+            "local_deleted_message:{}:",
+            conversation_id.trim().to_ascii_lowercase()
+        )
+    }
+
+    pub fn delete_local_message(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let trimmed_cid = conversation_id.trim();
+        let trimmed_mid = message_id.trim();
+        if trimmed_cid.is_empty() || trimmed_mid.is_empty() {
+            return Err("conversationId and messageId must not be empty".to_string());
+        }
+        let client = self.open_or_get_client(did)?;
+        let key = format!(
+            "{}{}",
+            Self::local_deleted_message_prefix(trimmed_cid),
+            trimmed_mid.to_ascii_lowercase()
+        );
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        client
+            .db()
+            .write_tx(|tx| tx.put_account_meta(&key, "1", now_ms))
             .map_err(|e| e.to_string())
     }
 
