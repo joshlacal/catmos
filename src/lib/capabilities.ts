@@ -15,8 +15,6 @@ export interface RuntimeCapabilities {
 	manualQuarantineReset: boolean;
 	/** Manage group invite links and join requests. */
 	inviteLinks: boolean;
-	/** Legacy browser `wasm_bootstrap_group_metadata` export availability. */
-	metadataBootstrap: boolean;
 	/** Send an image attachment with an attached reply reference. */
 	imageReplies: boolean;
 }
@@ -31,10 +29,12 @@ export interface RuntimeCapabilityContext {
 	 */
 	worker?: unknown;
 	/**
-	 * Explicit indicator for whether the browser WASM module exports legacy
-	 * `wasm_bootstrap_group_metadata`. Defaults to `false`.
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `promoteMember` and `demoteMember`. Defaults to `false` so role
+	 * controls remain unavailable unless the loaded WASM build (or demo harness)
+	 * actually supports role transitions.
 	 */
-	hasMetadataBootstrapExport?: boolean;
+	hasRoleManagementExport?: boolean;
 	/**
 	 * Explicit indicator for whether the active browser WASM client supports
 	 * image replies (`WasmMlsClient.prototype.sendMediaAttachmentMessage.length >= 11`).
@@ -44,6 +44,7 @@ export interface RuntimeCapabilityContext {
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
+const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -70,25 +71,27 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			// Tauri desktop bootstraps group metadata natively in Rust.
-			metadataBootstrap: false,
 			imageReplies: true
 		};
 	}
+
+	const roleManagement =
+		Boolean(ctx.hasRoleManagementExport) &&
+		(ctx.worker
+			? REQUIRED_ROLE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
 
 	const inviteLinks = ctx.worker
 		? REQUIRED_INVITE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 		: true;
 
-	const metadataBootstrap = Boolean(ctx.hasMetadataBootstrapExport);
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
 
 	return {
-		roleManagement: false,
+		roleManagement,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
-		metadataBootstrap,
 		imageReplies
 	};
 }

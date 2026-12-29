@@ -9,6 +9,7 @@
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { profiles } from '#lib/stores/profiles.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import {
 		applyMentionSelection,
 		buildLocalMentionCandidates,
@@ -73,6 +74,8 @@
 
 	let formEl: HTMLFormElement | undefined = $state();
 	let inputEl: HTMLTextAreaElement | undefined = $state();
+	let voiceTriggerEl: HTMLButtonElement | undefined = $state();
+	let pendingVoiceSendBtn: HTMLButtonElement | undefined = $state();
 	let fileInputEl: HTMLInputElement | undefined = $state();
 	let mentionListEl: HTMLDivElement | undefined = $state();
 
@@ -223,7 +226,7 @@
 	function removeVoice() {
 		clearPendingVoice();
 		announce('Voice recording discarded');
-		inputEl?.focus();
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	function removeReply() {
@@ -868,6 +871,7 @@
 			audio
 		};
 		announce('Voice message ready to review. Play, discard, or send.');
+		void focusAfterTick(() => pendingVoiceSendBtn ?? inputEl);
 	}
 
 	async function sendPendingVoice() {
@@ -904,6 +908,12 @@
 		isRecordingVoice = false;
 		uploadError = message;
 		showToast({ message, tone: 'error' });
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
+	}
+
+	function handleVoiceCancel() {
+		isRecordingVoice = false;
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	onDestroy(() => {
@@ -987,9 +997,7 @@
 				autoStart={true}
 				maxDurationMs={MAX_VOICE_DURATION_MS}
 				onRecorded={handleVoiceRecorded}
-				onCancel={() => {
-					isRecordingVoice = false;
-				}}
+				onCancel={handleVoiceCancel}
 				onError={handleVoiceError}
 			/>
 		{:else}
@@ -1029,6 +1037,7 @@
 								<Icon name="trash" size={16} />
 							</button>
 							<button
+								bind:this={pendingVoiceSendBtn}
 								type="button"
 								class="composer-btn send-btn pending-voice-send-btn"
 								onclick={sendPendingVoice}
@@ -1115,6 +1124,7 @@
 					</button>
 
 					<button
+						bind:this={voiceTriggerEl}
 						type="button"
 						class="composer-btn icon-action"
 						onclick={handleStartVoice}
@@ -1197,7 +1207,7 @@
 
 	.composer-dock {
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: 1.5rem;
 		box-shadow: var(--shadow-sm);
 		overflow: hidden;

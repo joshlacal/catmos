@@ -82,4 +82,18 @@ describe('ConversationRow action button flex-flow accessibility (WCAG 2.2 SC 1.4
 			);
 		}
 	});
+
+	it('delegates to the shared lazy conversation menu without per-row popover markup or CSS', () => {
+		assert.match(source, /\bonOpenMenu\b/, 'ConversationRow must delegate to the shared menu');
+		assert.doesNotMatch(
+			source,
+			/\bpopover\s*=/,
+			'ConversationRow must not mount per-row [popover] subtrees'
+		);
+		assert.doesNotMatch(
+			style,
+			/\.convo-menu\b/,
+			'ConversationRow must not restore removed per-row .convo-menu popover CSS'
+		);
+	});
 });

@@ -110,6 +110,10 @@ export function chatErrorCode(err: unknown): string | null {
 		'JoinRequestNotFound',
 		'DirectParticipantMutationForbidden',
 		'LastAdminCannotLeave',
+		'LastAdminRequired',
+		'PendingParticipantRoleChangeForbidden',
+		'NotParticipant',
+		'StaleCoordinates',
 		'RateLimited',
 		'CapacityUnavailable',
 		'RelationshipPolicyUnavailable',
@@ -157,6 +161,14 @@ function generalMessageForCode(code: string): string | null {
 			return 'This group has reached its maximum size of 100 members.';
 		case 'LastAdminCannotLeave':
 			return 'Promote another member to admin before leaving this group.';
+		case 'LastAdminRequired':
+			return 'At least one active admin must remain in this group. Promote another active member before demoting the last admin.';
+		case 'PendingParticipantRoleChangeForbidden':
+			return 'Pending members must accept their invitation before their role can be changed.';
+		case 'NotParticipant':
+			return 'This person is not a participant in this group.';
+		case 'StaleCoordinates':
+			return 'The group state changed while updating. Try again in a moment.';
 		case 'DevicePendingApproval':
 			return 'Approve this device from another device or unlock your encrypted backup first.';
 		case 'DirectParticipantMutationForbidden':

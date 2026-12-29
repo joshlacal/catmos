@@ -1,5 +1,8 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import StatusBannerRegion, {
+		type StatusBannerItem
+	} from '#lib/components/StatusBannerRegion.svelte';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
@@ -27,6 +30,7 @@
 		normalizeLabyrinthDeviceList,
 		setMlsOptedInForDid
 	} from '#lib/labyrinth-ui.ts';
+	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
 
@@ -57,6 +61,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const backupUnlocked = $derived(
+		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
+	);
 	const needsRebind = $derived(
 		$connection.category === 'rebind' ||
 			$chatEnrollment.state === 'needs_restore' ||
@@ -64,6 +71,27 @@
 			devicePendingApproval ||
 			currentDeviceEntry?.status === 'pending_approval'
 	);
+	const bannerItems = $derived.by<StatusBannerItem[]>(() => {
+		const items: StatusBannerItem[] = [];
+		if (busy && busyLabel) {
+			items.push({ id: 'busy', tone: 'info', message: busyLabel });
+		}
+		if (devicePendingApproval || currentDeviceEntry?.status === 'pending_approval') {
+			items.push({ id: 'pending-approval', tone: 'warn', message: DEVICE_AWAITING_APPROVAL_COPY });
+		}
+		if (statusBanner) {
+			items.push({
+				id: 'status',
+				tone: 'ok',
+				message: statusBanner,
+				testId: 'devices-status-banner'
+			});
+		}
+		if (errorBanner) {
+			items.push({ id: 'error', tone: 'err', message: errorBanner });
+		}
+		return items;
+	});
 
 	function requireAuthenticatedDid(): string {
 		if (!activeDid) {
@@ -245,22 +273,7 @@
 </script>
 
 <div class="panel-stack">
-	{#if (busy && busyLabel) || devicePendingApproval || currentDeviceEntry?.status === 'pending_approval' || statusBanner || errorBanner}
-		<div class="banner-stack">
-			{#if busy && busyLabel}
-				<p class="banner info" role="status">{busyLabel}</p>
-			{/if}
-			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
-				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
-			{/if}
-			{#if statusBanner}
-				<p class="banner ok" role="status">{statusBanner}</p>
-			{/if}
-			{#if errorBanner}
-				<p class="banner err" role="alert">{errorBanner}</p>
-			{/if}
-		</div>
-	{/if}
+	<StatusBannerRegion items={bannerItems} />
 
 	<section
 		class="settings-card reconnect-card"
@@ -298,6 +311,7 @@
 	<DeviceLinkingPanel
 		did={activeDid}
 		{optedIn}
+		{backupUnlocked}
 		{devicePendingApproval}
 		{pendingOtcSessions}
 		bind:busy
@@ -337,45 +351,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
-	}
-
-	.banner-stack {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
-	}
-
-	.banner {
-		padding: var(--space-3) var(--space-4);
-		border-radius: var(--radius-md);
-		font-size: var(--text-sm);
-		line-height: 1.45;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-	}
-
-	.banner.info {
-		background: var(--bg-selected);
-		border: 1px solid color-mix(in oklab, var(--accent-fill) 32%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.ok {
-		background: color-mix(in oklab, var(--shield) 12%, var(--bg-surface));
-		border: 1px solid color-mix(in oklab, var(--shield) 35%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.warn {
-		background: var(--warning-bg);
-		border: 1px solid color-mix(in oklab, var(--warning-border) 40%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.err {
-		background: var(--danger-bg);
-		border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
-		color: var(--danger-text);
 	}
 
 	.settings-card {

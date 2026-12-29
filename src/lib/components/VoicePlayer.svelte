@@ -208,7 +208,7 @@
 
 	function handleSeek(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
-		const ratio = Math.min(1, Math.max(0, Number(input.value) / 1000));
+		const ratio = Math.min(1, Math.max(0, Number(input.value) / 100));
 		progress = ratio;
 		currentTimeMs = Math.round(totalDurationMs * ratio);
 		if (audioElement && Number.isFinite(audioElement.duration) && audioElement.duration > 0) {
@@ -256,9 +256,9 @@
 				type="range"
 				class="seek-input"
 				min="0"
-				max="1000"
-				step="1"
-				value={Math.round(progress * 1000)}
+				max="100"
+				step="5"
+				value={Math.round(progress * 100)}
 				oninput={handleSeek}
 				disabled={!canPlay}
 				aria-label="Seek voice message"
@@ -364,7 +364,7 @@
 		flex: 1;
 		min-inline-size: 2px;
 		border-radius: var(--radius-full);
-		background: var(--border-strong);
+		background: var(--track-inactive);
 		transition: background-color var(--dur-fast) var(--ease-out);
 	}
 
@@ -378,6 +378,19 @@
 
 	.own .bar.active {
 		background: var(--text-on-bubble-own);
+	}
+
+	@media (forced-colors: active) {
+		.bar {
+			border: 1px solid CanvasText;
+		}
+
+		.bar.active,
+		.own .bar.active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
 	}
 
 	.seek-input {
