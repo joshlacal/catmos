@@ -9,8 +9,9 @@
 	 * or clipboard permission can copy it via keyboard shortcuts without manual
 	 * transcription (WCAG 2.2 SC 3.3.8 & SC 4.1.3).
 	 */
+	import { onDestroy } from 'svelte';
 	import { announce } from '#lib/utils/announcer.ts';
-	import { copyPayloadToClipboard } from './copyable-payload.ts';
+	import { createCopyPayloadController, type CopyPayloadResult } from './copyable-payload.ts';
 
 	let {
 		value,
@@ -35,15 +36,37 @@
 	let statusMessage = $state('');
 	let statusTone = $state<'idle' | 'success' | 'error'>('idle');
 	let copied = $state(false);
-	let lastValue = $state<string | null>(null);
+
+	function applyCopyResult(result: CopyPayloadResult) {
+		statusMessage = result.message;
+		statusTone = result.tone;
+		copied = result.ok;
+		if (result.ok) {
+			announce(result.message, 'polite');
+		} else {
+			selectInputText(true);
+			announce(result.message, 'assertive');
+		}
+	}
+
+	const copyController = createCopyPayloadController({
+		getValue: () => value,
+		onSettled: applyCopyResult
+	});
 
 	$effect(() => {
-		if (lastValue !== value) {
-			lastValue = value;
-			statusMessage = '';
-			statusTone = 'idle';
-			copied = false;
-		}
+		void value;
+		copyController.invalidate();
+		statusMessage = '';
+		statusTone = 'idle';
+		copied = false;
+		return () => {
+			copyController.invalidate();
+		};
+	});
+
+	onDestroy(() => {
+		copyController.dispose();
 	});
 
 	function selectInputText(shouldFocus: boolean) {
@@ -60,17 +83,7 @@
 	}
 
 	async function handleCopy() {
-		if (!value.trim()) return;
-		const result = await copyPayloadToClipboard(value, subjectLabel);
-		statusMessage = result.message;
-		statusTone = result.tone;
-		copied = result.ok;
-		if (result.ok) {
-			announce(result.message, 'polite');
-		} else {
-			selectInputText(true);
-			announce(result.message, 'assertive');
-		}
+		await copyController.copy(subjectLabel);
 	}
 </script>
 

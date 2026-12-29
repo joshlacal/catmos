@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
-import { copyPayloadToClipboard } from '../src/lib/components/copyable-payload.ts';
+import {
+	copyPayloadToClipboard,
+	createCopyPayloadController,
+	type CopyPayloadResult
+} from '../src/lib/components/copyable-payload.ts';
 import {
 	formatPendingSessionPrefix,
 	getPendingSessionButtonLabel,
@@ -75,6 +79,194 @@ describe('Shared CopyablePayloadBar clipboard helper (WCAG 2.2 SC 3.3.8 & SC 4.1
 	});
 });
 
+interface Deferred<T> {
+	promise: Promise<T>;
+	resolve: (value: T) => void;
+	reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+	let resolve!: (value: T) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+describe('CopyablePayloadBar async copy guard (value change, overlapping attempts, unmount)', () => {
+	it('ignores a late clipboard success after the pairing link value changes', async () => {
+		let currentValue = 'catbird-pair://v1?s=old1111111111111&c=111111';
+		const settled: CopyPayloadResult[] = [];
+		const writes: string[] = [];
+		const pendingWrite = createDeferred<void>();
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: (text: string) => {
+					writes.push(text);
+					return pendingWrite.promise;
+				}
+			}
+		});
+
+		const copyPromise = controller.copy('Pairing link');
+		assert.deepEqual(writes, ['catbird-pair://v1?s=old1111111111111&c=111111']);
+
+		// Replace the pairing URI and invalidate pending attempts as the component $effect does.
+		currentValue = 'catbird-pair://v1?s=new2222222222222&c=222222';
+		controller.invalidate();
+
+		// Resolve the stale clipboard write for the old URI.
+		pendingWrite.resolve();
+		const applied = await copyPromise;
+
+		assert.equal(applied, false);
+		assert.deepEqual(settled, []);
+	});
+
+	it('ignores a late clipboard success even if the value changes before invalidate() runs', async () => {
+		let currentValue = 'catbird-pair://v1?s=old1111111111111&c=111111';
+		const settled: CopyPayloadResult[] = [];
+		const pendingWrite = createDeferred<void>();
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: () => pendingWrite.promise
+			}
+		});
+
+		const copyPromise = controller.copy('Pairing link');
+		currentValue = 'catbird-pair://v1?s=new2222222222222&c=222222';
+		pendingWrite.resolve();
+
+		const applied = await copyPromise;
+		assert.equal(applied, false);
+		assert.deepEqual(settled, []);
+	});
+
+	it('ignores a late clipboard rejection after the pairing link value changes', async () => {
+		let currentValue = 'catbird-pair://v1?s=old1111111111111&c=111111';
+		const settled: CopyPayloadResult[] = [];
+		const pendingWrite = createDeferred<void>();
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: () => pendingWrite.promise
+			}
+		});
+
+		const copyPromise = controller.copy('Pairing link');
+
+		// Replace the pairing URI and invalidate pending attempts before the old write rejects.
+		currentValue = 'catbird-pair://v1?s=new2222222222222&c=222222';
+		controller.invalidate();
+
+		pendingWrite.reject(new Error('NotAllowedError: Clipboard permission denied'));
+		const applied = await copyPromise;
+
+		assert.equal(applied, false);
+		assert.deepEqual(settled, []);
+	});
+
+	it('invalidates stale attempts even if the value changes away and back to the original URI', async () => {
+		let currentValue = 'catbird-pair://v1?s=old1111111111111&c=111111';
+		const settled: CopyPayloadResult[] = [];
+		const pendingWrite = createDeferred<void>();
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: () => pendingWrite.promise
+			}
+		});
+
+		const copyPromise = controller.copy('Pairing link');
+		currentValue = 'catbird-pair://v1?s=new2222222222222&c=222222';
+		controller.invalidate();
+		currentValue = 'catbird-pair://v1?s=old1111111111111&c=111111';
+		controller.invalidate();
+
+		pendingWrite.resolve();
+		const applied = await copyPromise;
+
+		assert.equal(applied, false);
+		assert.deepEqual(settled, []);
+	});
+
+	it('ensures only the latest overlapping copy attempt can settle status or trigger fallback', async () => {
+		const currentValue = 'catbird-pair://v1?s=same333333333333&c=333333';
+		const settled: CopyPayloadResult[] = [];
+		const firstWrite = createDeferred<void>();
+		const secondWrite = createDeferred<void>();
+		let callCount = 0;
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: () => {
+					callCount += 1;
+					return callCount === 1 ? firstWrite.promise : secondWrite.promise;
+				}
+			}
+		});
+
+		const firstCopy = controller.copy('Pairing link');
+		const secondCopy = controller.copy('Pairing link');
+
+		// Latest attempt succeeds first.
+		secondWrite.resolve();
+		assert.equal(await secondCopy, true);
+		assert.equal(settled.length, 1);
+		assert.equal(settled[0]?.ok, true);
+
+		// Earlier attempt later rejects — must not overwrite status, focus/select, or announce.
+		firstWrite.reject(new Error('stale rejection'));
+		assert.equal(await firstCopy, false);
+		assert.equal(settled.length, 1);
+	});
+
+	it('ignores both late success and late rejection after dispose() on component unmount', async () => {
+		const currentValue = 'catbird-pair://v1?s=unmount444444444&c=444444';
+		const settled: CopyPayloadResult[] = [];
+		const pendingSuccess = createDeferred<void>();
+		const pendingRejection = createDeferred<void>();
+		let callCount = 0;
+
+		const controller = createCopyPayloadController({
+			getValue: () => currentValue,
+			onSettled: (result) => settled.push(result),
+			clipboard: {
+				writeText: () => {
+					callCount += 1;
+					return callCount === 1 ? pendingSuccess.promise : pendingRejection.promise;
+				}
+			}
+		});
+
+		const firstCopy = controller.copy('Pairing link');
+		const secondCopy = controller.copy('Pairing link');
+
+		controller.dispose();
+
+		pendingSuccess.resolve();
+		pendingRejection.reject(new Error('unmounted rejection'));
+
+		assert.equal(await firstCopy, false);
+		assert.equal(await secondCopy, false);
+		assert.deepEqual(settled, []);
+	});
+});
+
 describe('Pending device button accessible labels and selection announcements (WCAG 2.2 SC 4.1.2 / 2.4.4 / 4.1.3)', () => {
 	it('produces distinct accessible names containing the truncated session prefix for multiple pending devices', () => {
 		const sessionA = 'a94f3c8e12b07d449988776655443322';
@@ -125,6 +317,9 @@ describe('Accessible QR payload, scanner, and device-linking component wiring', 
 			false,
 			'CopyablePayloadBar must not auto-dismiss clipboard error messages'
 		);
+		assert.match(bar, /createCopyPayloadController\(/);
+		assert.match(bar, /copyController\.invalidate\(\)/);
+		assert.match(bar, /onDestroy\(\(\)\s*=>\s*\{[\s\S]*?copyController\.dispose\(\)/);
 		assert.match(bar, /--touch-min/);
 	});
 
