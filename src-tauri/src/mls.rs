@@ -11,7 +11,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -1223,6 +1225,7 @@ impl PlatformTransport for TauriTransport {
 
 pub struct TauriChangeObserver {
     app_handle: RwLock<Option<AppHandle>>,
+    cache_epoch: Arc<AtomicU64>,
 }
 
 impl Default for TauriChangeObserver {
@@ -1233,8 +1236,13 @@ impl Default for TauriChangeObserver {
 
 impl TauriChangeObserver {
     pub fn new() -> Self {
+        Self::with_cache_epoch(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_cache_epoch(cache_epoch: Arc<AtomicU64>) -> Self {
         Self {
             app_handle: RwLock::new(None),
+            cache_epoch,
         }
     }
 
@@ -1247,6 +1255,9 @@ impl TauriChangeObserver {
 
 impl PlatformChangeObserver for TauriChangeObserver {
     fn on_change(&self, event: PlatformChangeEvent) {
+        // Invalidate the in-memory conversation summary cache before emitting the UI event
+        // so listeners immediately observe fresh SQLCipher state on reload.
+        self.cache_epoch.fetch_add(1, Ordering::Release);
         if let Ok(guard) = self.app_handle.read() {
             if let Some(ref app) = *guard {
                 let _ = app.emit("mls://platform-change", &event);
@@ -1254,6 +1265,56 @@ impl PlatformChangeObserver for TauriChangeObserver {
         }
     }
 }
+
+/// Short per-account cooldown after a successful remote sync so bursty startup
+/// and navigation triggers coalesce without redundant network round-trips.
+const DEFAULT_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct AccountSyncState {
+    in_flight: bool,
+    last_completed_at: Option<Instant>,
+    last_result: Option<Result<u32, String>>,
+    generation: u64,
+}
+
+type AccountSyncSlot = Arc<(Mutex<AccountSyncState>, Condvar)>;
+
+struct SyncFlightGuard {
+    slot: AccountSyncSlot,
+    completed: bool,
+}
+
+impl Drop for SyncFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut state) = self.slot.0.lock() {
+                state.in_flight = false;
+                state.generation = state.generation.wrapping_add(1);
+                state.last_result = Some(Err("sync aborted".to_string()));
+                self.slot.1.notify_all();
+            }
+        }
+    }
+}
+
+/// Cached projection of a conversation row, its members, group metadata, and latest message.
+#[derive(Debug, Clone)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub group_id: Vec<u8>,
+    pub title: Option<String>,
+    pub unread_count: u32,
+    pub members: Vec<String>,
+    pub meta_title: Option<String>,
+    pub meta_description: Option<String>,
+    pub has_meta: bool,
+    pub last_message_plaintext_json: Option<String>,
+    pub last_message_created_at_ms: Option<i64>,
+    pub last_message_seq: Option<u64>,
+}
+
+type SummaryCacheMap = HashMap<(String, u32), (u64, Vec<ConversationSummary>)>;
 
 #[cfg(test)]
 type LiveTestTransportOverride = (Arc<dyn PlatformTransport>, String, String, String);
@@ -1304,6 +1365,10 @@ pub struct TauriMlsManager {
     active_session_did: RwLock<Option<String>>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    sync_states: Mutex<HashMap<String, AccountSyncSlot>>,
+    sync_cooldown: Duration,
+    summary_cache_epoch: Arc<AtomicU64>,
+    summary_cache: Mutex<SummaryCacheMap>,
     #[cfg(test)]
     enforce_session_did_binding: bool,
     #[cfg(test)]
@@ -1473,14 +1538,22 @@ impl TauriMlsManager {
         let transport = Arc::new(TauriTransport::new(None));
         #[cfg(not(test))]
         let transport = Arc::new(TauriTransport::new());
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_os_keyring()),
             transport,
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
             active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             enforce_session_did_binding: true,
             #[cfg(test)]
@@ -1490,14 +1563,22 @@ impl TauriMlsManager {
 
     #[cfg(test)]
     pub fn new_for_testing(data_dir: PathBuf, pds_supports_spaces: bool) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
             active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
             enforce_session_did_binding: false,
             live_test_transport: None,
         }
@@ -1522,14 +1603,22 @@ impl TauriMlsManager {
         home_ds_endpoint: impl Into<String>,
         home_ds_did: impl Into<String>,
     ) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(None)),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
             active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
             enforce_session_did_binding: false,
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
@@ -1560,6 +1649,13 @@ impl TauriMlsManager {
                 }
                 if let Ok(mut wm) = self.read_state_watermarks.lock() {
                     wm.clear();
+                }
+                if let Ok(mut states) = self.sync_states.lock() {
+                    states.clear();
+                }
+                self.invalidate_conversation_summary_cache();
+                if let Ok(mut cache) = self.summary_cache.lock() {
+                    cache.clear();
                 }
             }
         }
@@ -1859,6 +1955,13 @@ impl TauriMlsManager {
             .lock()
             .map_err(|_| "MLS client map mutex poisoned".to_string())?
             .remove(&did_hash);
+        if let Ok(mut states) = self.sync_states.lock() {
+            states.remove(&did_hash);
+        }
+        self.invalidate_conversation_summary_cache();
+        if let Ok(mut cache) = self.summary_cache.lock() {
+            cache.retain(|(cached_did_hash, _), _| cached_did_hash != &did_hash);
+        }
         if let Some(client) = removed {
             client.sign_out_and_wipe().map_err(|e| e.to_string())?;
         }
@@ -1905,14 +2008,88 @@ impl TauriMlsManager {
         client.is_device_pending_approval().unwrap_or(false)
     }
 
-    pub fn sync(&self, did: &str) -> Result<u32, String> {
-        let client = self.open_or_get_client(did)?;
-        if self.refresh_pending_device_approval_if_needed(&client) {
-            return Ok(0);
+    fn sync_slot_for_did(&self, did: &str) -> Result<AccountSyncSlot, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let mut states = self
+            .sync_states
+            .lock()
+            .map_err(|_| "MLS sync state map mutex poisoned".to_string())?;
+        Ok(Arc::clone(states.entry(did_hash).or_insert_with(|| {
+            Arc::new((Mutex::new(AccountSyncState::default()), Condvar::new()))
+        })))
+    }
+
+    fn run_single_flight_sync<F>(&self, did: &str, work: F) -> Result<u32, String>
+    where
+        F: FnOnce() -> Result<u32, String>,
+    {
+        let slot = self.sync_slot_for_did(did)?;
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            if state.in_flight {
+                let target_gen = state.generation;
+                while state.in_flight && state.generation == target_gen {
+                    state = slot
+                        .1
+                        .wait(state)
+                        .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+                }
+                return state.last_result.clone().unwrap_or(Ok(0));
+            }
+            if state
+                .last_completed_at
+                .is_some_and(|completed| completed.elapsed() < self.sync_cooldown)
+            {
+                return Ok(0);
+            }
+            state.in_flight = true;
         }
-        let applied = client.sync().map_err(|e| e.to_string())?;
-        let _ = client.fulfill_pending_group_leaves();
-        Ok(applied)
+
+        let mut guard = SyncFlightGuard {
+            slot: Arc::clone(&slot),
+            completed: false,
+        };
+        let result = work();
+        if matches!(result, Ok(applied) if applied > 0) {
+            self.invalidate_conversation_summary_cache();
+        }
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            if result.is_ok() {
+                state.last_completed_at = Some(Instant::now());
+            }
+            state.last_result = Some(result.clone());
+            guard.completed = true;
+            slot.1.notify_all();
+        }
+        result
+    }
+
+    pub fn sync(&self, did: &str) -> Result<u32, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        self.run_single_flight_sync(&normalized, || {
+            let client = self.open_or_get_client(&normalized)?;
+            if self.refresh_pending_device_approval_if_needed(&client) {
+                return Ok(0);
+            }
+            let applied = client.sync().map_err(|e| e.to_string())?;
+            let _ = client.fulfill_pending_group_leaves();
+            Ok(applied)
+        })
+    }
+
+    pub fn invalidate_conversation_summary_cache(&self) {
+        self.summary_cache_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn current_device_id(&self, did: &str) -> Result<Option<String>, String> {
@@ -2284,6 +2461,7 @@ impl TauriMlsManager {
                 client
                     .decline_direct_request(&pending.request_id)
                     .map_err(|e| e.to_string())?;
+                self.invalidate_conversation_summary_cache();
                 return Ok(LeaveConversationOutcome {
                     left_immediately: true,
                     leave_request_id: None,
@@ -2291,9 +2469,11 @@ impl TauriMlsManager {
                 });
             }
         }
-        client
+        let outcome = client
             .leave_conversation(conversation_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(outcome)
     }
 
     pub fn upload_conversation_attachment(
@@ -2622,6 +2802,7 @@ impl TauriMlsManager {
         if let Ok(mut wm) = self.read_state_watermarks.lock() {
             wm.insert(wm_key, out.clone());
         }
+        self.invalidate_conversation_summary_cache();
         Ok(out)
     }
 
@@ -2666,16 +2847,53 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    /// Resolves a conversation's display name lazily (metadata title -> row
-    /// title -> member DIDs -> sender DIDs from already-loaded messages ->
-    /// conversation_id). Intended to be called only when a conversation has at
-    /// least one search hit.
+    /// Lightweight listing of conversation IDs (single SQLCipher query without N+1 member,
+    /// metadata, or message lookups).
+    pub fn list_conversation_ids(&self, did: &str, limit: u32) -> Result<Vec<String>, String> {
+        let rows = self.list_conversations_lean(did, limit)?;
+        Ok(rows.into_iter().map(|row| row.conversation_id).collect())
+    }
+
+    /// Resolves a conversation's display name lazily (summary cache -> metadata
+    /// title -> row title -> member DIDs -> sender DIDs from already-loaded
+    /// messages -> conversation_id). Intended to be called only when a
+    /// conversation has at least one search hit.
     pub fn resolve_conversation_name(
         &self,
         did: &str,
         row: &catbird_mls::storage::ConversationRow,
         fallback_msgs: &[catbird_mls::storage::MessageRow],
     ) -> String {
+        if let Ok(normalized) = normalize_account_did(did) {
+            if let Ok(did_hash) = account_did_hash_hex(&normalized) {
+                let epoch = self.summary_cache_epoch.load(Ordering::Acquire);
+                if let Ok(cache) = self.summary_cache.lock() {
+                    for ((cached_did, _), (cached_epoch, summaries)) in cache.iter() {
+                        if cached_did == &did_hash && *cached_epoch == epoch {
+                            if let Some(summary) = summaries
+                                .iter()
+                                .find(|s| s.conversation_id == row.conversation_id)
+                            {
+                                return summary
+                                    .meta_title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        summary.title.clone().filter(|t| !t.trim().is_empty())
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if summary.members.is_empty() {
+                                            summary.conversation_id.clone()
+                                        } else {
+                                            summary.members.join(", ")
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(client) = self.open_or_get_client(did) {
             if let Some(title) = client
                 .get_group_metadata(&row.conversation_id)
@@ -2712,6 +2930,64 @@ impl TauriMlsManager {
             return title.to_string();
         }
         row.conversation_id.clone()
+    }
+
+    /// Cached conversation summaries invalidated automatically by `TauriChangeObserver` events.
+    pub fn list_conversation_summaries(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let cache_key = (did_hash, limit);
+        let epoch_before = self.summary_cache_epoch.load(Ordering::Acquire);
+
+        if let Ok(cache) = self.summary_cache.lock() {
+            if let Some((cached_epoch, summaries)) = cache.get(&cache_key) {
+                if *cached_epoch == epoch_before {
+                    return Ok(summaries.clone());
+                }
+            }
+        }
+
+        let detailed = self.list_conversations_detailed(did, limit)?;
+        let summaries: Vec<ConversationSummary> = detailed
+            .into_iter()
+            .map(|(row, members, meta, last_msg)| {
+                let (last_message_plaintext_json, last_message_created_at_ms, last_message_seq) =
+                    match last_msg {
+                        Some(m) => (
+                            Some(m.plaintext_json),
+                            Some(m.created_at_ms),
+                            Some(m.seq.max(0) as u64),
+                        ),
+                        None => (None, None, None),
+                    };
+                ConversationSummary {
+                    conversation_id: row.conversation_id,
+                    group_id: row.group_id,
+                    title: row.title,
+                    unread_count: row.unread_count.max(0) as u32,
+                    members,
+                    meta_title: meta.as_ref().and_then(|m| m.title.clone()),
+                    meta_description: meta.as_ref().and_then(|m| m.description.clone()),
+                    has_meta: meta.is_some(),
+                    last_message_plaintext_json,
+                    last_message_created_at_ms,
+                    last_message_seq,
+                }
+            })
+            .collect();
+
+        let epoch_after = self.summary_cache_epoch.load(Ordering::Acquire);
+        if epoch_after == epoch_before {
+            if let Ok(mut cache) = self.summary_cache.lock() {
+                cache.insert(cache_key, (epoch_before, summaries.clone()));
+            }
+        }
+        Ok(summaries)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2805,6 +3081,7 @@ impl TauriMlsManager {
             .get_group_metadata(&row.conversation_id)
             .ok()
             .flatten();
+        self.invalidate_conversation_summary_cache();
         Ok((row, members, meta))
     }
 
@@ -2828,6 +3105,7 @@ impl TauriMlsManager {
         std::thread::spawn(move || {
             let _ = client.flush_labyrinth_queue();
         });
+        self.invalidate_conversation_summary_cache();
         Ok(row)
     }
 
@@ -3275,9 +3553,11 @@ impl TauriMlsManager {
         description: String,
     ) -> Result<catbird_mls::storage::GroupMetadataRow, String> {
         let client = self.open_or_get_client(did)?;
-        client
+        let out = client
             .update_group_metadata(conversation_id, title, description, None)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(out)
     }
 
     pub fn list_requests(
@@ -3295,14 +3575,18 @@ impl TauriMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .accept_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn decline_direct_request(&self, did: &str, request_id: &str) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
         client
             .decline_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn acknowledge_entries_up_to(
@@ -4694,6 +4978,10 @@ pub(crate) fn split_attachment_locator(locator: &str) -> Option<(&str, &str, &st
 #[cfg(test)]
 mod attachment_locator_tests {
     use super::split_attachment_locator;
+    use catbird_mls::{PlatformChangeEvent, PlatformChangeObserver};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     const SPACE: &str =
         "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
@@ -4813,6 +5101,96 @@ mod attachment_locator_tests {
                 (carol.to_string(), "member".to_string()),
             ],
             "active admin must be reported as admin; active member and pending admin must fail closed to member"
+        );
+    }
+
+    #[test]
+    fn single_flight_sync_coalesces_concurrent_callers_and_enforces_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(super::TauriMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        let did = "did:plc:singleflightsync000001";
+        let executions = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mgr_a = Arc::clone(&mgr);
+        let exec_a = Arc::clone(&executions);
+        let started_a = Arc::clone(&started);
+        let release_a = Arc::clone(&release);
+        let t1 = std::thread::spawn(move || {
+            mgr_a.run_single_flight_sync(did, move || {
+                exec_a.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut s = started_a.0.lock().unwrap();
+                    *s = true;
+                    started_a.1.notify_all();
+                }
+                let mut r = release_a.0.lock().unwrap();
+                while !*r {
+                    r = release_a.1.wait(r).unwrap();
+                }
+                Ok(7)
+            })
+        });
+
+        {
+            let mut s = started.0.lock().unwrap();
+            while !*s {
+                s = started.1.wait(s).unwrap();
+            }
+        }
+
+        let mgr_b = Arc::clone(&mgr);
+        let exec_b = Arc::clone(&executions);
+        let t2 = std::thread::spawn(move || {
+            mgr_b.run_single_flight_sync(did, move || {
+                exec_b.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+        });
+
+        // Give waiter thread a moment to enter the condvar wait before releasing the leader.
+        std::thread::sleep(Duration::from_millis(25));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        assert_eq!(t1.join().unwrap(), Ok(7));
+        assert_eq!(t2.join().unwrap(), Ok(7));
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            1,
+            "concurrent sync calls for the same DID must share one remote sync"
+        );
+
+        // Immediate follow-up call within cooldown returns Ok(0) without executing work.
+        let exec_c = Arc::clone(&executions);
+        let cooldown_res = mgr.run_single_flight_sync(did, move || {
+            exec_c.fetch_add(1, Ordering::SeqCst);
+            Ok(42)
+        });
+        assert_eq!(cooldown_res, Ok(0));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn change_observer_invalidates_conversation_summary_cache_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let before = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        mgr.observer
+            .on_change(PlatformChangeEvent::ConversationsUpdated);
+        let after = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        assert!(
+            after > before,
+            "TauriChangeObserver::on_change must bump summary_cache_epoch"
         );
     }
 
