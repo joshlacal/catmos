@@ -12,7 +12,13 @@ import {
 	showToast,
 	toasts
 } from '../src/lib/utils/announcer.ts';
-import { isAllowedGifMediaMime, normalizeGifEmbed } from '../src/lib/message-embed.ts';
+import {
+	ALLOWED_GIF_CDN_HOSTS,
+	isAllowedGifHost,
+	isAllowedGifMediaMime,
+	isPrivateOrInvalidGifHostname,
+	normalizeGifEmbed
+} from '../src/lib/message-embed.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../src');
@@ -199,11 +205,18 @@ describe('ToastHost and MessageBubble accessibility markup (WCAG 2.2 SC 2.2.1 / 
 			/await video\.play\(\)[\s\S]*?catch\s*\{[\s\S]*?gifPaused = video\.paused/,
 			'MessageBubble must catch rejected video.play() promises and sync gifPaused to video.paused'
 		);
+		assert.match(source, /redirect:\s*'error'/);
+		assert.match(source, /response\.redirected/);
+		assert.match(source, /IntersectionObserver/);
+		assert.match(source, /requireClickToLoadGifs/);
+		assert.match(source, /class="gif-click-to-load"/);
+		assert.match(source, /class="gif-load-btn"/);
+		assert.match(source, /gifEmbed\.hostname/);
 	});
 });
 
 describe('GIF media source classification under media-src self blob: data:', () => {
-	it('classifies direct approved sources, cross-origin HTTPS fetch-blob sources, and unsupported URLs', () => {
+	it('classifies direct approved sources, allowlisted HTTPS fetch-blob sources, click-to-load public hosts, and unsupported URLs', () => {
 		const dataGif = normalizeGifEmbed(
 			{ mp4_url: 'data:video/webm;base64,AAAA', title: 'Wave', width: 320, height: 240 },
 			'http://localhost:1420'
@@ -238,13 +251,33 @@ describe('GIF media source classification under media-src self blob: data:', () 
 		assert.equal(sameOriginGif?.sourceKind, 'direct');
 		assert.equal(sameOriginGif?.directSrc, 'http://localhost:1420/media/loop.mp4');
 
-		const remoteHttpsGif = normalizeGifEmbed(
-			{ mp4_url: 'https://media.tenor.com/x.mp4', title: 'Cat' },
+		for (const host of ALLOWED_GIF_CDN_HOSTS) {
+			assert.equal(isAllowedGifHost(host), true);
+			const allowlistedGif = normalizeGifEmbed(
+				{ mp4_url: `https://${host}/x.mp4`, title: 'Cat' },
+				'http://localhost:1420'
+			);
+			assert.equal(allowlistedGif?.sourceKind, 'fetch-blob', `expected fetch-blob for ${host}`);
+			assert.equal(allowlistedGif?.directSrc, null);
+			assert.equal(allowlistedGif?.hostname, host);
+			assert.equal(allowlistedGif?.rawUrl, `https://${host}/x.mp4`);
+		}
+
+		const nonDefaultPortAllowlisted = normalizeGifEmbed(
+			{ mp4_url: 'https://media.tenor.com:8443/x.mp4', title: 'Custom Port' },
 			'http://localhost:1420'
 		);
-		assert.equal(remoteHttpsGif?.sourceKind, 'fetch-blob');
-		assert.equal(remoteHttpsGif?.directSrc, null);
-		assert.equal(remoteHttpsGif?.rawUrl, 'https://media.tenor.com/x.mp4');
+		assert.equal(nonDefaultPortAllowlisted?.sourceKind, 'click-to-load');
+		assert.equal(nonDefaultPortAllowlisted?.hostname, 'media.tenor.com');
+
+		const unknownPublicHost = normalizeGifEmbed(
+			{ mp4_url: 'https://cdn.example.com/clip.mp4', title: 'External' },
+			'http://localhost:1420'
+		);
+		assert.equal(unknownPublicHost?.sourceKind, 'click-to-load');
+		assert.equal(unknownPublicHost?.directSrc, null);
+		assert.equal(unknownPublicHost?.hostname, 'cdn.example.com');
+		assert.equal(unknownPublicHost?.rawUrl, 'https://cdn.example.com/clip.mp4');
 
 		for (const badUrl of [
 			'',
@@ -252,19 +285,50 @@ describe('GIF media source classification under media-src self blob: data:', () 
 			'//media.tenor.com/x.mp4',
 			'javascript:alert(1)',
 			'data:text/html,<script>alert(1)</script>',
-			'https://user:pass@media.tenor.com/x.mp4'
+			'https://user:pass@media.tenor.com/x.mp4',
+			'https://localhost/x.mp4',
+			'https://localhost./x.mp4',
+			'https://sub.localhost/x.mp4',
+			'https://printer.local/x.mp4',
+			'https://printer.local./x.mp4',
+			'https://metadata.internal/x.mp4',
+			'https://router.home.arpa/x.mp4',
+			'https://intranet/x.mp4',
+			'https://127.0.0.1/x.mp4',
+			'https://10.0.0.1/x.mp4',
+			'https://172.16.0.1/x.mp4',
+			'https://192.168.1.10/x.mp4',
+			'https://169.254.169.254/latest/meta-data/',
+			'https://8.8.8.8/x.mp4',
+			'https://2130706433/x.mp4',
+			'https://[::1]/x.mp4',
+			'https://[fe80::1]/x.mp4',
+			'https://[2001:db8::1]/x.mp4'
 		]) {
 			const result = normalizeGifEmbed({ mp4_url: badUrl }, 'http://localhost:1420');
 			assert.equal(result?.sourceKind, 'unsupported', `expected unsupported for ${badUrl}`);
 			assert.equal(result?.directSrc, null);
 		}
+
+		assert.equal(isPrivateOrInvalidGifHostname('127.0.0.1'), true);
+		assert.equal(isPrivateOrInvalidGifHostname('[::1]'), true);
+		assert.equal(isPrivateOrInvalidGifHostname('localhost'), true);
+		assert.equal(isPrivateOrInvalidGifHostname('app.local'), true);
+		assert.equal(isPrivateOrInvalidGifHostname('service.internal'), true);
+		assert.equal(isPrivateOrInvalidGifHostname('media.tenor.com'), false);
+		assert.equal(isPrivateOrInvalidGifHostname('cdn.example.com'), false);
 	});
 
-	it('validates fetched GIF media MIME types safely', () => {
+	it('validates fetched GIF media MIME types strictly', () => {
 		assert.equal(isAllowedGifMediaMime('video/mp4'), true);
+		assert.equal(isAllowedGifMediaMime('video/mp4; codecs="avc1.42E01E"'), true);
+		assert.equal(isAllowedGifMediaMime('video/webm'), true);
 		assert.equal(isAllowedGifMediaMime('video/webm; codecs="vp9"'), true);
-		assert.equal(isAllowedGifMediaMime('application/octet-stream'), true);
-		assert.equal(isAllowedGifMediaMime(null), true);
+		assert.equal(isAllowedGifMediaMime('application/octet-stream'), false);
+		assert.equal(isAllowedGifMediaMime(null), false);
+		assert.equal(isAllowedGifMediaMime(undefined), false);
+		assert.equal(isAllowedGifMediaMime(''), false);
+		assert.equal(isAllowedGifMediaMime('   '), false);
 		assert.equal(isAllowedGifMediaMime('text/html; charset=utf-8'), false);
 		assert.equal(isAllowedGifMediaMime('image/svg+xml'), false);
 		assert.equal(isAllowedGifMediaMime('application/json'), false);

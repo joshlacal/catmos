@@ -47,6 +47,7 @@
 	} from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
+	import { preferences } from '#lib/stores/preferences.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
 	import {
@@ -100,10 +101,13 @@
 	let moreTriggerEl: HTMLButtonElement | undefined = $state();
 	let morePopoverEl: HTMLDivElement | undefined = $state();
 	let gifVideoEl: HTMLVideoElement | undefined = $state();
+	let gifPlaceholderEl: HTMLDivElement | undefined = $state();
 	let gifPaused = $state(false);
 	let gifResolvedSrc = $state('');
 	let gifLoading = $state(false);
 	let gifError = $state<string | null>(null);
+	let gifVisibleUrl = $state<string | null>(null);
+	let gifApprovedUrl = $state<string | null>(null);
 	let ownedGifObjectUrl: string | null = null;
 	let anyPopoverOpen = $state(false);
 	let moreOpenedAtPoint = false;
@@ -124,7 +128,43 @@
 	});
 
 	$effect(() => {
+		const target = gifPlaceholderEl;
 		const currentGif = gifEmbed;
+		const needsClick = gifNeedsClickToLoad;
+		if (!currentGif || currentGif.sourceKind !== 'fetch-blob' || needsClick) {
+			return;
+		}
+		if (gifVisibleUrl === currentGif.rawUrl) {
+			return;
+		}
+		if (typeof IntersectionObserver === 'undefined') {
+			gifVisibleUrl = currentGif.rawUrl;
+			return;
+		}
+		if (!target) return;
+		const observedUrl = currentGif.rawUrl;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					gifVisibleUrl = observedUrl;
+					observer.disconnect();
+				}
+			},
+			{ rootMargin: '300px 0px' }
+		);
+		observer.observe(target);
+		return () => {
+			observer.disconnect();
+		};
+	});
+
+	$effect(() => {
+		const currentGif = gifEmbed;
+		const needsClick = gifNeedsClickToLoad;
+		const approvedByUser = Boolean(currentGif && gifApprovedUrl === currentGif.rawUrl);
+		const visible =
+			typeof IntersectionObserver === 'undefined' ||
+			(currentGif !== null && gifVisibleUrl === currentGif.rawUrl);
 		revokeGifObjectUrl();
 		gifError = null;
 
@@ -140,10 +180,28 @@
 			return;
 		}
 
-		if (currentGif.sourceKind !== 'fetch-blob') {
+		if (currentGif.sourceKind === 'unsupported') {
 			gifResolvedSrc = '';
 			gifLoading = false;
 			gifError = 'GIF unavailable';
+			return;
+		}
+
+		if (needsClick) {
+			gifResolvedSrc = '';
+			gifLoading = false;
+			return;
+		}
+
+		if (currentGif.sourceKind === 'fetch-blob' && !approvedByUser && !visible) {
+			gifResolvedSrc = '';
+			gifLoading = true;
+			return;
+		}
+
+		if (currentGif.sourceKind !== 'fetch-blob' && !approvedByUser) {
+			gifResolvedSrc = '';
+			gifLoading = false;
 			return;
 		}
 
@@ -157,12 +215,14 @@
 				const response = await fetch(currentGif.rawUrl, {
 					mode: 'cors',
 					credentials: 'omit',
+					redirect: 'error',
 					signal: abortController.signal
 				});
-				if (!response.ok) {
+				if (!response.ok || response.redirected) {
 					throw new Error(`HTTP ${response.status}`);
 				}
-				if (!isAllowedGifMediaMime(response.headers.get('content-type'))) {
+				const responseMime = response.headers.get('content-type');
+				if (!isAllowedGifMediaMime(responseMime)) {
 					throw new Error('Unsupported media content type');
 				}
 				const contentLengthHeader = response.headers.get('content-length');
@@ -175,6 +235,10 @@
 				const blob = await response.blob();
 				if (blob.size === 0 || blob.size > MAX_GIF_EMBED_BYTES) {
 					throw new Error('Invalid media payload size');
+				}
+				const finalMime = blob.type || responseMime;
+				if (!isAllowedGifMediaMime(finalMime)) {
+					throw new Error('Unsupported media content type');
 				}
 				const objectUrl = URL.createObjectURL(blob);
 				if (!active) {
@@ -212,6 +276,12 @@
 			gifPaused = false;
 		}
 	});
+
+	function handleLoadExternalGif() {
+		if (!gifEmbed) return;
+		gifVisibleUrl = gifEmbed.rawUrl;
+		gifApprovedUrl = gifEmbed.rawUrl;
+	}
 
 	function handleGifError() {
 		revokeGifObjectUrl();
@@ -329,6 +399,17 @@
 	let gifEmbed = $derived.by(() => {
 		if (embed?.type !== 'gif') return null;
 		return normalizeGifEmbed(embed.data);
+	});
+
+	let gifNeedsClickToLoad = $derived.by(() => {
+		if (!gifEmbed) return false;
+		if (gifEmbed.sourceKind === 'click-to-load') {
+			return gifApprovedUrl !== gifEmbed.rawUrl;
+		}
+		if (gifEmbed.sourceKind === 'fetch-blob' && $preferences.requireClickToLoadGifs) {
+			return gifApprovedUrl !== gifEmbed.rawUrl;
+		}
+		return false;
 	});
 
 	let blueskyUrl = $derived.by(() => {
@@ -708,8 +789,35 @@
 								>
 									<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
 								</button>
+							{:else if gifNeedsClickToLoad}
+								<div
+									class="gif-click-to-load"
+									role="group"
+									aria-label={`External GIF from ${gifEmbed.hostname ?? 'external host'}`}
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								>
+									<Icon name="shield" size={20} />
+									<span class="gif-click-to-load-label">External GIF</span>
+									{#if gifEmbed.hostname}
+										<span class="gif-click-to-load-host">{gifEmbed.hostname}</span>
+									{/if}
+									{#if gifEmbed.title !== 'GIF'}
+										<span class="gif-fallback-title">{gifEmbed.title}</span>
+									{/if}
+									<button
+										type="button"
+										class="gif-load-btn"
+										aria-label={gifEmbed.hostname
+											? `Load GIF from ${gifEmbed.hostname}`
+											: `Load ${gifEmbed.title}`}
+										onclick={handleLoadExternalGif}
+									>
+										Load GIF
+									</button>
+								</div>
 							{:else if gifLoading}
 								<div
+									bind:this={gifPlaceholderEl}
 									class="gif-placeholder"
 									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
 								>
@@ -1205,6 +1313,7 @@
 	}
 
 	.gif-placeholder,
+	.gif-click-to-load,
 	.gif-fallback {
 		display: flex;
 		flex-direction: column;
@@ -1221,6 +1330,45 @@
 		color: var(--text-secondary);
 		font-size: var(--text-sm);
 		text-align: center;
+	}
+
+	.gif-click-to-load-label {
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.gif-click-to-load-host {
+		font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.gif-load-btn {
+		margin-block-start: var(--space-2);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-block-size: max(2rem, var(--touch-min));
+		padding-block: var(--space-1);
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border);
+		background: var(--bg-elevated);
+		color: var(--text-primary);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		cursor: pointer;
+		transition: background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.gif-load-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.gif-load-btn:focus-visible {
+		outline: 2px solid var(--focus-ring, var(--accent-fill));
+		outline-offset: 2px;
 	}
 
 	.gif-fallback {

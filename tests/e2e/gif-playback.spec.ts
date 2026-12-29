@@ -239,4 +239,191 @@ test.describe('GIF embed CSP-compliant playback, keyboard toggle, and fallback',
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);
 	});
+
+	test('blocks automatic fetch for unrecognized public HTTPS hosts and loads only after clicking Load GIF', async ({
+		page
+	}) => {
+		const externalUrl = 'https://cdn.example.com/catmos-external-fixture.webm';
+		let fetchCount = 0;
+
+		const { pageErrors, consoleErrors } = await bootOfflineInbox(
+			page,
+			`/?demo=inbox&gifUrl=${encodeURIComponent(externalUrl)}`,
+			(url) => {
+				if (url === externalUrl) {
+					fetchCount += 1;
+					return {
+						status: 200,
+						headers: {
+							'Content-Type': 'video/webm',
+							'Access-Control-Allow-Origin': '*'
+						},
+						body: TINY_WEBM_BYTES
+					};
+				}
+				return null;
+			}
+		);
+
+		const card = page.locator('.gif-click-to-load').first();
+		const loadBtn = page.locator('button.gif-load-btn').first();
+
+		await expect(card).toBeVisible();
+		await expect(card).toContainText('cdn.example.com');
+		await expect(loadBtn).toBeVisible();
+		await expect(page.locator('video.gif-embed')).toHaveCount(0);
+		expect(fetchCount).toBe(0);
+
+		await loadBtn.click();
+
+		const video = page.locator('video.gif-embed').first();
+		await expect(video).toBeVisible();
+		await page.waitForFunction(() => {
+			const el = document.querySelector<HTMLVideoElement>('video.gif-embed');
+			return Boolean(el && el.src.startsWith('blob:') && !el.paused && el.readyState >= 2);
+		});
+		expect(fetchCount).toBe(1);
+
+		expect(await getCspViolations(page)).toEqual([]);
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('rejects private/loopback HTTPS GIF URLs with zero requests and no load button', async ({
+		page
+	}) => {
+		const loopbackUrl = 'https://127.0.0.1/probe.mp4';
+		let fetchCount = 0;
+
+		const { pageErrors, consoleErrors } = await bootOfflineInbox(
+			page,
+			`/?demo=inbox&gifUrl=${encodeURIComponent(loopbackUrl)}`,
+			(url) => {
+				if (url === loopbackUrl) {
+					fetchCount += 1;
+				}
+				return null;
+			}
+		);
+
+		const fallback = page.locator('.gif-fallback').first();
+		await expect(fallback).toBeVisible();
+		await expect(fallback).toContainText('GIF unavailable');
+		await expect(page.locator('.gif-click-to-load')).toHaveCount(0);
+		await expect(page.locator('button.gif-load-btn')).toHaveCount(0);
+		await expect(page.locator('video.gif-embed')).toHaveCount(0);
+		expect(fetchCount).toBe(0);
+
+		expect(await getCspViolations(page)).toEqual([]);
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('fails closed on HTTP 3xx redirects and non-video MIME responses', async ({ page }) => {
+		const redirectUrl = 'https://media.tenor.com/redirect-fixture.webm';
+		const { pageErrors: redirectPageErrors } = await bootOfflineInbox(
+			page,
+			`/?demo=inbox&gifUrl=${encodeURIComponent(redirectUrl)}`,
+			(url) => {
+				if (url === redirectUrl) {
+					return {
+						status: 302,
+						headers: {
+							Location: 'https://cdn.example.com/final.webm',
+							'Access-Control-Allow-Origin': '*'
+						},
+						body: ''
+					};
+				}
+				return null;
+			}
+		);
+
+		await expect(page.locator('.gif-fallback').first()).toBeVisible();
+		await expect(page.locator('video.gif-embed')).toHaveCount(0);
+		expect(redirectPageErrors).toEqual([]);
+
+		const octetUrl = 'https://media.tenor.com/octet-fixture.webm';
+		const { pageErrors: mimePageErrors } = await bootOfflineInbox(
+			page,
+			`/?demo=inbox&gifUrl=${encodeURIComponent(octetUrl)}`,
+			(url) => {
+				if (url === octetUrl) {
+					return {
+						status: 200,
+						headers: {
+							'Content-Type': 'application/octet-stream',
+							'Access-Control-Allow-Origin': '*'
+						},
+						body: TINY_WEBM_BYTES
+					};
+				}
+				return null;
+			}
+		);
+
+		await expect(page.locator('.gif-fallback').first()).toBeVisible();
+		await expect(page.locator('video.gif-embed')).toHaveCount(0);
+		expect(mimePageErrors).toEqual([]);
+	});
+
+	test('honors requireClickToLoadGifs preference even for allowlisted GIF CDN hosts', async ({
+		page
+	}) => {
+		const tenorUrl = 'https://media.tenor.com/pref-click-to-load.webm';
+		let fetchCount = 0;
+
+		await page.addInitScript(() => {
+			localStorage.setItem(
+				'catmos-prefs',
+				JSON.stringify({
+					scheme: 'system',
+					accent: 'catbird',
+					contrast: 'system',
+					density: 'comfortable',
+					pinnedByDid: {},
+					mutedByDid: {},
+					notificationsEnabled: true,
+					notificationPreviews: true,
+					requireClickToLoadGifs: true
+				})
+			);
+		});
+
+		const { pageErrors, consoleErrors } = await bootOfflineInbox(
+			page,
+			`/?demo=inbox&gifUrl=${encodeURIComponent(tenorUrl)}`,
+			(url) => {
+				if (url === tenorUrl) {
+					fetchCount += 1;
+					return {
+						status: 200,
+						headers: {
+							'Content-Type': 'video/webm',
+							'Access-Control-Allow-Origin': '*'
+						},
+						body: TINY_WEBM_BYTES
+					};
+				}
+				return null;
+			}
+		);
+
+		const card = page.locator('.gif-click-to-load').first();
+		const loadBtn = page.locator('button.gif-load-btn').first();
+		await expect(card).toBeVisible();
+		await expect(card).toContainText('media.tenor.com');
+		expect(fetchCount).toBe(0);
+
+		await loadBtn.click();
+		await page.waitForFunction(() => {
+			const el = document.querySelector<HTMLVideoElement>('video.gif-embed');
+			return Boolean(el && el.src.startsWith('blob:') && !el.paused && el.readyState >= 2);
+		});
+		expect(fetchCount).toBe(1);
+
+		expect(await getCspViolations(page)).toEqual([]);
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
 });
