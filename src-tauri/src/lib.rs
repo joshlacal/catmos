@@ -237,6 +237,7 @@ pub fn run() {
             commands::set_witness_endpoint,
             commands::cross_check_witness,
             commands::store_own_admission_proof,
+            commands::sign_sibling_leaf_approval,
             commands::qr_rendezvous_start_login,
             commands::qr_rendezvous_poll_login,
             commands::qr_rendezvous_cancel_login,
