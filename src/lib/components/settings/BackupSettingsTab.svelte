@@ -36,6 +36,7 @@
 		restoreLabyrinthConversationHistory,
 		restoreWithLabyrinthPasskeyPrf,
 		restoreWithLabyrinthRecoveryCode,
+		runtimeCapabilities,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
 		supportsLabyrinthArchiveRestore,
@@ -64,7 +65,8 @@
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
 	import {
 		deriveBackupEnrollmentFlags,
-		deriveWebBackfillSyncBanners
+		deriveWebBackfillSyncBanners,
+		executeRecoveryAttentionAcknowledgement
 	} from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
@@ -107,6 +109,9 @@
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
 	const healthSummary = $derived(deriveBackupHealthSummary(status));
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const preferPasskey = $derived(
 		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
 	);
@@ -375,26 +380,41 @@
 	}
 
 	async function handleAcknowledgeRecoveryAttention() {
+		if (busy) return;
 		const session = accountSession;
-		displayedCode = null;
 		busy = true;
 		errorBanner = null;
+		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			const nextStatus = await acknowledgeRecoveryAttention(did);
+			const outcome = await executeRecoveryAttentionAcknowledgement({
+				did,
+				canAcknowledge: canAcknowledgeRecoveryAttention,
+				acknowledge: acknowledgeRecoveryAttention
+			});
 			if (activeDid !== did || session !== accountSession) return;
-			if (nextStatus) {
-				await applyAccountStatus(did, session, nextStatus);
-			} else {
-				await refreshDeviceIdentityAndStatus(did);
+			if (!outcome.ok) {
+				errorBanner = outcome.errorBanner;
+				return;
 			}
-			statusBanner = 'Recovery code confirmed.';
+			const applied = await applyAccountStatus(did, session, outcome.nextStatus);
+			if (!applied) return;
+			displayedCode = null;
+			statusBanner = outcome.statusBanner;
 		} catch (err) {
 			if (session !== accountSession) return;
 			errorBanner = plainBackupMessage(err);
 		} finally {
 			busy = false;
 		}
+	}
+
+	function handleDismissRecoveryCode() {
+		if (canAcknowledgeRecoveryAttention) {
+			void handleAcknowledgeRecoveryAttention();
+			return;
+		}
+		displayedCode = null;
 	}
 
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
@@ -649,7 +669,9 @@
 		onRetryEnroll={handleRetryEnroll}
 		onCreateRecoveryCode={handleGenerateRecoveryCode}
 		onAddPasskey={handleRegisterPasskeyPrf}
-		onAcknowledgeRecoveryAttention={handleAcknowledgeRecoveryAttention}
+		onAcknowledgeRecoveryAttention={canAcknowledgeRecoveryAttention
+			? handleAcknowledgeRecoveryAttention
+			: undefined}
 	/>
 
 	<BackupProtectionSection
@@ -667,7 +689,7 @@
 		bind:restoreCodeInput
 		onRegisterPasskey={handleRegisterPasskeyPrf}
 		onGenerateRecoveryCode={handleGenerateRecoveryCode}
-		onDismissRecoveryCode={handleAcknowledgeRecoveryAttention}
+		onDismissRecoveryCode={handleDismissRecoveryCode}
 		onRestorePasskey={handleRestorePasskeyPrf}
 		onRestoreRecoveryCode={handleRestoreRecoveryCode}
 	/>

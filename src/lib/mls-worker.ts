@@ -597,6 +597,14 @@ function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolea
 	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
 }
 
+function hasWasmRecoveryAttentionAcknowledgementSupport(
+	client: wasm.WasmMlsClient | null
+): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ acknowledgeRecoveryAttention?: unknown } | undefined;
+	return typeof target?.acknowledgeRecoveryAttention === 'function';
+}
+
 function requireUnified(): wasm.WasmMlsClient {
 	if (!unifiedClient) {
 		throw new Error('WasmMlsClient is not open');
@@ -1842,6 +1850,7 @@ const api = {
 		localStateWasReset?: boolean;
 		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
+		supportsRecoveryAttentionAcknowledgement?: boolean;
 	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
@@ -1867,7 +1876,9 @@ const api = {
 					accountDidHash: unifiedClient.accountDidHash(),
 					localStateWasReset: false,
 					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+					supportsRecoveryAttentionAcknowledgement:
+						hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -1909,7 +1920,9 @@ const api = {
 				accountDidHash: unifiedClient.accountDidHash(),
 				localStateWasReset,
 				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+				supportsRecoveryAttentionAcknowledgement:
+					hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>
@@ -1990,6 +2003,9 @@ const api = {
 	acknowledgeRecoveryAttention: async () => {
 		await wasmReady;
 		const client = requireUnified();
+		if (typeof client.acknowledgeRecoveryAttention !== 'function') {
+			throw new Error('Confirming a saved recovery code is not supported on this build yet.');
+		}
 		return plain(client.acknowledgeRecoveryAttention());
 	},
 	restoreWithRecoveryCode: async (recoveryCodeInput: string) => {

@@ -152,6 +152,7 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 let _workerRoleManagementSupported = false;
 let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerRecoveryAttentionAcknowledgementSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
@@ -159,7 +160,8 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
 		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
+		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
 }
 
@@ -170,7 +172,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
 		a.metadataBootstrap === b.metadataBootstrap &&
-		a.imageReplies === b.imageReplies
+		a.imageReplies === b.imageReplies &&
+		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
 }
 
@@ -179,7 +182,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
 	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
-	hasImageRepliesSupport: _workerImageRepliesSupported
+	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -281,6 +285,7 @@ function terminateWorkerInstance(): void {
 	_workerRoleManagementSupported = false;
 	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -2905,6 +2910,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
 				);
+				_workerRecoveryAttentionAcknowledgementSupported = Boolean(
+					(openResult as { supportsRecoveryAttentionAcknowledgement?: boolean } | null | undefined)
+						?.supportsRecoveryAttentionAcknowledgement
+				);
 				syncRuntimeCapabilities();
 			}
 			if (!_lastClientOpenResetLocalState && _worker === w) {
@@ -3606,15 +3615,33 @@ export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 	return callWorker((w) => w.setupRecoveryCode(), { did });
 }
 
+export const RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE =
+	'Confirming a saved recovery code is not supported on this build yet.';
+
 export async function acknowledgeRecoveryAttention(
 	did: string
-): Promise<LabyrinthBackupStatusView | null> {
+): Promise<LabyrinthBackupStatusView> {
 	if (isTauri) {
-		return getLabyrinthStatus(did);
+		throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
 	}
-	return (await callWorker((w) => w.acknowledgeRecoveryAttention(), {
-		did
-	})) as LabyrinthBackupStatusView;
+	const nextStatus = (await callWorker(
+		(w) => {
+			if (!getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+				throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+			}
+			return requireWorkerMethod(
+				w,
+				'acknowledgeRecoveryAttention'
+			)() as Promise<LabyrinthBackupStatusView>;
+		},
+		{ did }
+	)) as LabyrinthBackupStatusView | null | undefined;
+	if (!nextStatus || nextStatus.recovery_needs_attention) {
+		throw new Error(
+			'Your backup status still needs recovery code confirmation. Save your code and try again.'
+		);
+	}
+	return nextStatus;
 }
 
 export async function restoreWithLabyrinthRecoveryCode(

@@ -3,6 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { Remote } from 'comlink';
+
+import { executeRecoveryAttentionAcknowledgement } from '../src/lib/components/settings/backup-settings-helpers.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import {
+	__setWorkerFactoryForTests,
+	acknowledgeRecoveryAttention,
+	getRuntimeCapabilities,
+	RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE,
+	type LabyrinthBackupStatusView
+} from '../src/lib/wasm.ts';
 
 import {
 	assertCanRevokeLabyrinthDevice,
@@ -690,5 +701,303 @@ describe('Labyrinth Svelte settings UI, Spaces gate (I15), enrolled-on-this-devi
 				passkeyRestoreFn.includes('RESTORED_BUT_AWAITING_APPROVAL_COPY'),
 			'handleRestorePasskeyPrf must set errorBanner to RESTORED_BUT_AWAITING_APPROVAL_COPY when devicePendingApproval is true'
 		);
+
+		assert.ok(
+			backupTab.includes('$runtimeCapabilities.recoveryAttentionAcknowledgement') &&
+				backupTab.includes('executeRecoveryAttentionAcknowledgement'),
+			'BackupSettingsTab.svelte must gate recovery confirmation on runtimeCapabilities.recoveryAttentionAcknowledgement'
+		);
+		const ackHandler = backupTab.slice(
+			backupTab.indexOf('async function handleAcknowledgeRecoveryAttention'),
+			backupTab.indexOf('function handleDismissRecoveryCode')
+		);
+		assert.ok(
+			ackHandler.indexOf('displayedCode = null') >
+				ackHandler.indexOf('executeRecoveryAttentionAcknowledgement'),
+			'BackupSettingsTab.svelte must only clear displayedCode after recovery acknowledgement succeeds'
+		);
+	});
+});
+
+describe('recovery attention acknowledgement capability and failure handling', () => {
+	const TEST_DID = 'did:plc:alice0001';
+
+	function makeBackupStatus(
+		overrides: Partial<LabyrinthBackupStatusView> = {}
+	): LabyrinthBackupStatusView {
+		return {
+			backup_enabled: true,
+			mailbox_space_uri: `at://${TEST_DID}/blue.catbird.partridge.mailbox/self`,
+			epoch_seq: 7,
+			current_device_id: 'device-1',
+			active_device_ids: ['device-1'],
+			pending_device_ids: [],
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			archive_established: true,
+			recovery_needs_attention: true,
+			recovery_method_stale: false,
+			rotation_exclusions: [],
+			pending_directory_epoch: null,
+			directory_publication_stalled: false,
+			directory_publication_retry_count: 0,
+			directory_publication_error: null,
+			...overrides
+		};
+	}
+
+	function withMockBrowserStorage(fn: () => Promise<void>): Promise<void> {
+		const origSession = globalThis.sessionStorage;
+		const origLocal = globalThis.localStorage;
+		const sessionMap = new Map<string, string>();
+		const localMap = new Map<string, string>();
+		const makeStorage = (map: Map<string, string>) =>
+			({
+				getItem: (k: string) => map.get(k) ?? null,
+				setItem: (k: string, v: string) => void map.set(k, v),
+				removeItem: (k: string) => void map.delete(k),
+				clear: () => map.clear(),
+				key: (i: number) => Array.from(map.keys())[i] ?? null,
+				get length() {
+					return map.size;
+				}
+			}) as unknown as Storage;
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: makeStorage(sessionMap),
+			configurable: true
+		});
+		Object.defineProperty(globalThis, 'localStorage', {
+			value: makeStorage(localMap),
+			configurable: true
+		});
+		return fn().finally(() => {
+			Object.defineProperty(globalThis, 'sessionStorage', {
+				value: origSession,
+				configurable: true
+			});
+			Object.defineProperty(globalThis, 'localStorage', {
+				value: origLocal,
+				configurable: true
+			});
+		});
+	}
+
+	it('keeps read-only Tauri bridge honest: never treats labyrinth_status as acknowledgement and gates UI', async () => {
+		const origWindow = globalThis.window;
+		const invokedCommands: string[] = [];
+		const statusWithAttention = makeBackupStatus({ recovery_needs_attention: true });
+
+		Object.defineProperty(globalThis, 'window', {
+			value: {
+				__TAURI_INTERNALS__: {
+					invoke: async (cmd: string) => {
+						invokedCommands.push(cmd);
+						if (cmd === 'labyrinth_status') {
+							return statusWithAttention;
+						}
+						throw new Error(`unexpected tauri command: ${cmd}`);
+					}
+				}
+			},
+			configurable: true
+		});
+
+		try {
+			const tauriModuleUrl = new URL(
+				'../src/lib/wasm.ts?tauri-readonly-recovery-ack-test',
+				import.meta.url
+			).href;
+			const tauriBridge = (await import(tauriModuleUrl)) as typeof import('../src/lib/wasm.ts');
+
+			assert.equal(tauriBridge.isTauri, true);
+			assert.equal(
+				tauriBridge.getRuntimeCapabilities().recoveryAttentionAcknowledgement,
+				false,
+				'Tauri desktop builds without a native ack command must report capability false'
+			);
+
+			const readStatus = await tauriBridge.getLabyrinthStatus(TEST_DID);
+			assert.equal(readStatus?.recovery_needs_attention, true);
+			assert.deepEqual(invokedCommands, ['labyrinth_status']);
+
+			invokedCommands.length = 0;
+			await assert.rejects(
+				() => tauriBridge.acknowledgeRecoveryAttention(TEST_DID),
+				new RegExp(
+					RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+				)
+			);
+			assert.deepEqual(
+				invokedCommands,
+				[],
+				'acknowledgeRecoveryAttention must not invoke labyrinth_status on read-only Tauri builds'
+			);
+
+			let displayedCode: string | null = 'ABCD-EFGH-JKLM-NPQR';
+			const outcome = await executeRecoveryAttentionAcknowledgement({
+				did: TEST_DID,
+				canAcknowledge: tauriBridge.getRuntimeCapabilities().recoveryAttentionAcknowledgement,
+				acknowledge: tauriBridge.acknowledgeRecoveryAttention
+			});
+			assert.equal(outcome.ok, false);
+			assert.equal(outcome.clearDisplayedCode, false);
+			assert.equal(outcome.statusBanner, null);
+			if (outcome.clearDisplayedCode) {
+				displayedCode = null;
+			}
+			assert.equal(displayedCode, 'ABCD-EFGH-JKLM-NPQR');
+		} finally {
+			Object.defineProperty(globalThis, 'window', {
+				value: origWindow,
+				configurable: true
+			});
+		}
+	});
+
+	it('preserves displayed recovery code and allows retry when acknowledgement fails or leaves attention uncleared', async () => {
+		await withMockBrowserStorage(async () => {
+			let attempt = 0;
+			let statusReadCalls = 0;
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({
+						accountDid: TEST_DID,
+						accountDidHash: 'hash-alice',
+						supportsRecoveryAttentionAcknowledgement: true
+					}),
+					labyrinthStatus: async () => {
+						statusReadCalls += 1;
+						return makeBackupStatus({ recovery_needs_attention: true });
+					},
+					acknowledgeRecoveryAttention: async () => {
+						attempt += 1;
+						if (attempt === 1) {
+							throw new Error('temporary storage write failure');
+						}
+						if (attempt === 2) {
+							// Unchanged status still requiring attention must never count as confirmed.
+							return makeBackupStatus({ recovery_needs_attention: true });
+						}
+						return makeBackupStatus({ recovery_needs_attention: false });
+					}
+				} as unknown as Remote<WorkerApi>
+			}));
+
+			try {
+				let displayedCode: string | null = 'WXYZ-1234-5678-9ABC';
+
+				// Attempt 1: worker throws an error.
+				const first = await executeRecoveryAttentionAcknowledgement({
+					did: TEST_DID,
+					canAcknowledge: true,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				assert.equal(first.ok, false);
+				assert.equal(first.clearDisplayedCode, false);
+				assert.equal(first.statusBanner, null);
+				assert.match(first.errorBanner, /temporary storage write failure/i);
+				if (first.clearDisplayedCode) displayedCode = null;
+				assert.equal(
+					displayedCode,
+					'WXYZ-1234-5678-9ABC',
+					'failed confirmation must not lose the displayed recovery code'
+				);
+
+				// Attempt 2: worker returns unchanged recovery_needs_attention=true.
+				const second = await executeRecoveryAttentionAcknowledgement({
+					did: TEST_DID,
+					canAcknowledge: true,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				assert.equal(second.ok, false);
+				assert.equal(second.clearDisplayedCode, false);
+				assert.equal(second.statusBanner, null);
+				assert.match(second.errorBanner, /still needs recovery code confirmation/i);
+				if (second.clearDisplayedCode) displayedCode = null;
+				assert.equal(
+					displayedCode,
+					'WXYZ-1234-5678-9ABC',
+					'unchanged recovery_needs_attention=true must not clear the displayed code'
+				);
+
+				// Attempt 3: retry succeeds and clears attention.
+				const third = await executeRecoveryAttentionAcknowledgement({
+					did: TEST_DID,
+					canAcknowledge: true,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				assert.equal(third.ok, true);
+				assert.equal(third.clearDisplayedCode, true);
+				assert.equal(third.statusBanner, 'Recovery code confirmed.');
+				assert.equal(third.nextStatus.recovery_needs_attention, false);
+				if (third.clearDisplayedCode) displayedCode = null;
+				assert.equal(displayedCode, null);
+				assert.equal(statusReadCalls, 0);
+			} finally {
+				__setWorkerFactoryForTests(null);
+			}
+		});
+	});
+
+	it('succeeds on a supported web worker and rejects on an unsupported web worker without calling labyrinthStatus', async () => {
+		await withMockBrowserStorage(async () => {
+			let ackCalls = 0;
+			let statusCalls = 0;
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({
+						accountDid: TEST_DID,
+						accountDidHash: 'hash-alice',
+						supportsRecoveryAttentionAcknowledgement: true
+					}),
+					labyrinthStatus: async () => {
+						statusCalls += 1;
+						return makeBackupStatus({ recovery_needs_attention: true });
+					},
+					acknowledgeRecoveryAttention: async () => {
+						ackCalls += 1;
+						return makeBackupStatus({ recovery_needs_attention: false });
+					}
+				} as unknown as Remote<WorkerApi>
+			}));
+
+			try {
+				const confirmed = await acknowledgeRecoveryAttention(TEST_DID);
+				assert.equal(getRuntimeCapabilities().recoveryAttentionAcknowledgement, true);
+				assert.equal(confirmed.recovery_needs_attention, false);
+				assert.equal(ackCalls, 1);
+				assert.equal(statusCalls, 0);
+			} finally {
+				__setWorkerFactoryForTests(null);
+			}
+
+			let unsupportedStatusCalls = 0;
+			__setWorkerFactoryForTests(() => ({
+				worker: {
+					openUnifiedClient: async () => ({
+						accountDid: TEST_DID,
+						accountDidHash: 'hash-alice',
+						supportsRecoveryAttentionAcknowledgement: false
+					}),
+					labyrinthStatus: async () => {
+						unsupportedStatusCalls += 1;
+						return makeBackupStatus({ recovery_needs_attention: true });
+					}
+				} as unknown as Remote<WorkerApi>
+			}));
+
+			try {
+				await assert.rejects(
+					() => acknowledgeRecoveryAttention(TEST_DID),
+					new RegExp(
+						RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+					)
+				);
+				assert.equal(getRuntimeCapabilities().recoveryAttentionAcknowledgement, false);
+				assert.equal(unsupportedStatusCalls, 0);
+			} finally {
+				__setWorkerFactoryForTests(null);
+			}
+		});
 	});
 });

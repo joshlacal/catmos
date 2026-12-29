@@ -19,6 +19,7 @@
 		listPendingOtcSessions,
 		listRegisteredLabyrinthDevices,
 		revokeRegisteredLabyrinthDeviceLive,
+		runtimeCapabilities,
 		type LabyrinthBackupStatusView,
 		type PendingOtcSessionView
 	} from '#lib/wasm.ts';
@@ -31,6 +32,7 @@
 	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
+	import { executeRecoveryAttentionAcknowledgement } from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -59,6 +61,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const backupUnlocked = $derived(
 		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
 	);
@@ -336,13 +341,32 @@
 		onApproveDevice={handleApproveSiblingDevice}
 		onConfirmRevokeDevice={handleConfirmRevokeDevice}
 		onDismissRecoveryCode={async () => {
-			rekeyedCode = null;
-			if (!activeDid) return;
+			if (!canAcknowledgeRecoveryAttention || !activeDid) {
+				rekeyedCode = null;
+				return;
+			}
+			if (busy) return;
+			const session = accountSession;
+			const did = normalizeAccountDid(activeDid);
+			busy = true;
+			errorBanner = null;
+			statusBanner = null;
 			try {
-				const nextStatus = await acknowledgeRecoveryAttention(normalizeAccountDid(activeDid));
-				if (nextStatus) status = nextStatus;
-			} catch (err) {
-				errorBanner = plainBackupMessage(err);
+				const outcome = await executeRecoveryAttentionAcknowledgement({
+					did,
+					canAcknowledge: canAcknowledgeRecoveryAttention,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				if (activeDid !== did || session !== accountSession) return;
+				if (!outcome.ok) {
+					errorBanner = outcome.errorBanner;
+					return;
+				}
+				status = outcome.nextStatus;
+				rekeyedCode = null;
+				statusBanner = outcome.statusBanner;
+			} finally {
+				busy = false;
 			}
 		}}
 	/>

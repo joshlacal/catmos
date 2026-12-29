@@ -6,7 +6,7 @@
 		plainBackupMessage,
 		registerBackupPasskey
 	} from '#lib/backup-actions.ts';
-	import { acknowledgeRecoveryAttention } from '#lib/wasm.ts';
+	import { acknowledgeRecoveryAttention, getRuntimeCapabilities } from '#lib/wasm.ts';
 
 	let {
 		did,
@@ -60,10 +60,12 @@
 		}
 	}
 	async function confirmSavedCode() {
-		try {
-			await acknowledgeRecoveryAttention(did);
-		} catch {
-			// Best-effort clear; Backup settings also lets the user confirm later.
+		if (getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+			try {
+				await acknowledgeRecoveryAttention(did);
+			} catch {
+				// Best-effort clear; Backup settings also lets the user confirm later.
+			}
 		}
 		onNext();
 	}
