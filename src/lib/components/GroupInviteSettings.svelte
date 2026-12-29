@@ -843,7 +843,11 @@
 		<!-- Private invite links list (`allowedDids`) -->
 		{#if scopedLinks.length > 0}
 			<div class="scoped-block" data-testid="scoped-invites-list">
-				<h4 class="subsection-heading">Private invite links ({scopedLinks.length})</h4>
+				{#if isModal}
+					<h3 class="subsection-heading">Private invite links ({scopedLinks.length})</h3>
+				{:else}
+					<h4 class="subsection-heading">Private invite links ({scopedLinks.length})</h4>
+				{/if}
 				<ul class="scoped-list" role="list">
 					{#each scopedLinks as scoped (scoped.inviteLinkId)}
 						<li class="scoped-row">
