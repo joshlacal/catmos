@@ -1815,9 +1815,9 @@ interface DirectRequestRow {
 	payload_json: string;
 }
 
-export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+export async function listDirectRequests(sync = false): Promise<DirectRequestRow[]> {
 	return isTauri
-		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
+		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests', { sync })
 		: ((await callWorker((w) => w.listDirectRequests())) as DirectRequestRow[]);
 }
 
@@ -1894,9 +1894,9 @@ export async function resolveDirectRequest(requestId: string, accept: boolean): 
 export async function getConversations(sync = true): Promise<Conversation[]> {
 	const [items, requests] = await Promise.all([
 		isTauri
-			? tauriInvoke<Conversation[]>('get_conversations')
+			? tauriInvoke<Conversation[]>('get_conversations', { sync })
 			: (callWorker((w) => w.listConversations(sync)) as Promise<Conversation[]>),
-		listDirectRequests()
+		listDirectRequests(false)
 	]);
 	return projectDirectRequests(items, requests);
 }
