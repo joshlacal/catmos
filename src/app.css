@@ -145,7 +145,9 @@
 	--danger-fill: #d92d20;
 	--danger-hover: #b42318;
 	--danger-text: #ff6b63;
+	--danger-text-hover: #ff8a84;
 	--danger-bg: rgba(255, 69, 58, 0.14);
+	--danger-bg-hover: rgba(255, 69, 58, 0.2);
 	--warning: #ff9f0a;
 	--warning-bg: rgba(255, 159, 10, 0.11);
 	--warning-border: #d98200;
@@ -205,7 +207,9 @@
 		--danger-fill: #d92d20;
 		--danger-hover: #b42318;
 		--danger-text: #c81e1e;
+		--danger-text-hover: #a51414;
 		--danger-bg: rgba(255, 59, 48, 0.09);
+		--danger-bg-hover: rgba(255, 59, 48, 0.15);
 		--warning: #ff9f0a;
 		--warning-bg: rgba(255, 159, 10, 0.1);
 		--warning-border: #c97a00;
@@ -265,7 +269,9 @@
 	--danger-fill: #d92d20;
 	--danger-hover: #b42318;
 	--danger-text: #c81e1e;
+	--danger-text-hover: #a51414;
 	--danger-bg: rgba(255, 59, 48, 0.09);
+	--danger-bg-hover: rgba(255, 59, 48, 0.15);
 	--warning: #ff9f0a;
 	--warning-bg: rgba(255, 159, 10, 0.1);
 	--warning-border: #c97a00;
@@ -324,7 +330,9 @@
 	--danger-fill: #d92d20;
 	--danger-hover: #b42318;
 	--danger-text: #ff6b63;
+	--danger-text-hover: #ff8a84;
 	--danger-bg: rgba(255, 69, 58, 0.18);
+	--danger-bg-hover: rgba(255, 69, 58, 0.24);
 	--warning: #ff9f0a;
 	--warning-bg: #1c1509;
 	--warning-border: #d98200;
@@ -596,6 +604,8 @@
 	--text-on-accent: #ffffff;
 	--text-link: #0038b8;
 	--focus-ring: #0038b8;
+	--danger-text-hover: #8f0f0f;
+	--danger-bg-hover: rgba(255, 59, 48, 0.18);
 }
 
 [data-contrast='more'][data-theme='dim'],
@@ -611,6 +621,8 @@
 	--text-muted: #d8d8e0;
 	--text-tertiary: #d8d8e0;
 	--focus-ring: #a9c9ff;
+	--danger-text-hover: #ffa6a1;
+	--danger-bg-hover: rgba(255, 69, 58, 0.24);
 }
 
 /* High contrast via OS preference */
@@ -646,6 +658,8 @@
 		--text-on-accent: #ffffff;
 		--text-link: #0038b8;
 		--focus-ring: #0038b8;
+		--danger-text-hover: #8f0f0f;
+		--danger-bg-hover: rgba(255, 59, 48, 0.18);
 	}
 
 	[data-theme='dim'],
@@ -661,6 +675,8 @@
 		--text-muted: #d8d8e0;
 		--text-tertiary: #d8d8e0;
 		--focus-ring: #a9c9ff;
+		--danger-text-hover: #ffa6a1;
+		--danger-bg-hover: rgba(255, 69, 58, 0.24);
 	}
 }
 
@@ -725,6 +741,9 @@
 		--danger: Mark;
 		--danger-fill: ButtonFace;
 		--danger-text: CanvasText;
+		--danger-text-hover: HighlightText;
+		--danger-bg: Canvas;
+		--danger-bg-hover: Highlight;
 		--warning-bg: Canvas;
 		--warning-border: CanvasText;
 		--warning-text: CanvasText;
@@ -741,6 +760,7 @@
 	.catmos-btn-primary,
 	.catmos-btn-secondary,
 	.catmos-btn-danger,
+	.catmos-btn-danger-soft,
 	.catmos-switch {
 		border: 1px solid CanvasText;
 	}
@@ -1161,7 +1181,8 @@ dialog::backdrop {
 }
 
 .catmos-btn-danger-soft:hover:not(:disabled):not([aria-disabled='true']) {
-	background: color-mix(in oklab, var(--danger) 22%, transparent);
+	background: var(--danger-bg-hover);
+	color: var(--danger-text-hover);
 	text-decoration: none;
 }
 

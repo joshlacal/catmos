@@ -84,6 +84,11 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		}
 	});
 
+	test('passes axe-core WCAG 2.2 AA on settings view (light theme)', async ({ page }) => {
+		await bootDemo(page, '/?demo=settings&theme=light');
+		await expectNoAxeViolations(page, '?demo=settings&theme=light');
+	});
+
 	test('skip-link is keyboard focusable and moves focus to #main-thread landmark', async ({
 		page
 	}) => {
