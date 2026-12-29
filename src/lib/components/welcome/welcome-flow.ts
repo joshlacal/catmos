@@ -79,9 +79,9 @@ export function nextStep(plan: readonly WelcomeStep[], current: WelcomeStep): We
 	return plan[Math.min(plan.length - 1, i + 1)];
 }
 
-/** Letters and digits only, so pasted codes with spaces or dashes compare cleanly. */
+/** Letters and digits only, stripping legacy "Group N:" labels, spaces, and dashes. */
 export function cleanRecoveryCode(code: string): string {
-	return code.replace(/[^A-Za-z0-9]/g, '');
+	return code.replace(/\bGroup\s+\d+\s*:/gi, '').replace(/[^A-Za-z0-9]/g, '');
 }
 
 /** The 40-character code as 10 groups of 4. */
