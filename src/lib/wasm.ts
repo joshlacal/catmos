@@ -75,6 +75,7 @@ import type {
 } from './tauri.ts';
 
 import { wrap, proxy, type Remote } from 'comlink';
+import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
 import { normalizeAccountDid, stripDidFragment } from './did.ts';
 import {
@@ -143,20 +144,67 @@ declare global {
  */
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+let _workerRoleManagementSupported = false;
 let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
+
+function computeRuntimeCapabilities(): RuntimeCapabilities {
+	return resolveRuntimeCapabilities({
+		isTauri,
+		worker: _worker,
+		hasRoleManagementExport: _workerRoleManagementSupported,
+		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+		hasImageRepliesSupport: _workerImageRepliesSupported
+	});
+}
+
+function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities): boolean {
+	return (
+		a.roleManagement === b.roleManagement &&
+		a.encryptionReset === b.encryptionReset &&
+		a.manualQuarantineReset === b.manualQuarantineReset &&
+		a.inviteLinks === b.inviteLinks &&
+		a.metadataBootstrap === b.metadataBootstrap &&
+		a.imageReplies === b.imageReplies
+	);
+}
+
+let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabilities({
+	isTauri,
+	worker: null,
+	hasRoleManagementExport: _workerRoleManagementSupported,
+	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
+	hasImageRepliesSupport: _workerImageRepliesSupported
+});
+const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
+
+/**
+ * Reactive store of runtime capabilities. Updates whenever the browser worker
+ * is created, opened, replaced, or terminated.
+ */
+export const runtimeCapabilities: Readable<RuntimeCapabilities> = {
+	subscribe: _runtimeCapabilitiesStore.subscribe
+};
+
+function syncRuntimeCapabilities(): void {
+	const next = computeRuntimeCapabilities();
+	if (!runtimeCapabilitiesEqual(_runtimeCapabilitiesSnapshot, next)) {
+		_runtimeCapabilitiesSnapshot = next;
+		_runtimeCapabilitiesStore.set(next);
+	}
+}
 
 /**
  * Return the typed runtime capability manifest for the active environment
  * (Tauri desktop vs. browser WASM / mock worker).
  */
 export function getRuntimeCapabilities(): RuntimeCapabilities {
-	return resolveRuntimeCapabilities({
-		isTauri,
-		worker: _worker,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
-	});
+	const next = computeRuntimeCapabilities();
+	if (!runtimeCapabilitiesEqual(_runtimeCapabilitiesSnapshot, next)) {
+		_runtimeCapabilitiesSnapshot = next;
+		_runtimeCapabilitiesStore.set(next);
+	}
+	return next;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,8 +273,10 @@ function terminateWorkerInstance(): void {
 	_worker = null;
 	_workerDid = null;
 	_wasmReady = null;
+	_workerRoleManagementSupported = false;
 	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
+	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
 
@@ -529,6 +579,7 @@ function getWorker(): Remote<WorkerApi> {
 			_rawWorker = raw;
 			_worker = wrap<WorkerApi>(raw);
 		}
+		syncRuntimeCapabilities();
 	}
 	return _worker;
 }
@@ -2132,14 +2183,20 @@ export async function promoteMember(conversationId: string, targetDid: string): 
 	if (isTauri) {
 		return tauriInvoke('promote_member', { conversationId, targetDid });
 	}
-	return callWorker((w) => w.promoteMember(conversationId, targetDid)) as Promise<void>;
+	return callWorker((w) => {
+		const fn = requireWorkerMethod(w, 'promoteMember');
+		return fn(conversationId, targetDid);
+	}) as Promise<void>;
 }
 
 export async function demoteMember(conversationId: string, targetDid: string): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('demote_member', { conversationId, targetDid });
 	}
-	return callWorker((w) => w.demoteMember(conversationId, targetDid)) as Promise<void>;
+	return callWorker((w) => {
+		const fn = requireWorkerMethod(w, 'demoteMember');
+		return fn(conversationId, targetDid);
+	}) as Promise<void>;
 }
 
 export async function removeGroupMember(conversationId: string, targetDid: string): Promise<void> {
@@ -2828,9 +2885,17 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
 			);
-			_workerImageRepliesSupported = Boolean(
-				(openResult as { supportsImageReplies?: boolean } | null | undefined)?.supportsImageReplies
-			);
+			if (_worker === w) {
+				_workerRoleManagementSupported = Boolean(
+					(openResult as { roleManagementSupported?: boolean } | null | undefined)
+						?.roleManagementSupported
+				);
+				_workerImageRepliesSupported = Boolean(
+					(openResult as { supportsImageReplies?: boolean } | null | undefined)
+						?.supportsImageReplies
+				);
+				syncRuntimeCapabilities();
+			}
 			if (!_lastClientOpenResetLocalState && _worker === w) {
 				_openUnifiedClientDid = accountDid;
 				_openUnifiedClientWorker = w;

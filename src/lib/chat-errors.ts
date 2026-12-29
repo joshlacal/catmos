@@ -35,6 +35,10 @@ const KNOWN_DIRECT_CODES = [
 	'JoinRequestNotFound',
 	'DirectParticipantMutationForbidden',
 	'LastAdminCannotLeave',
+	'LastAdminRequired',
+	'PendingParticipantRoleChangeForbidden',
+	'NotParticipant',
+	'StaleCoordinates',
 	'RateLimited',
 	'CapacityUnavailable',
 	'RelationshipPolicyUnavailable',
@@ -157,6 +161,10 @@ export function describeCreateConversationError(
 
 const INSPECTOR_CODES = new Set([
 	'LastAdminCannotLeave',
+	'LastAdminRequired',
+	'PendingParticipantRoleChangeForbidden',
+	'NotParticipant',
+	'StaleCoordinates',
 	'GroupFull',
 	'BlockedRelationship',
 	'NotFollowedByRecipient',

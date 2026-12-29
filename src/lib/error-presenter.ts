@@ -144,6 +144,12 @@ const CODE_CATALOG: Record<string, string> = {
 	ConversationNotFound: 'This conversation could not be found.',
 	GroupFull: 'This group has reached its maximum size of 100 members.',
 	LastAdminCannotLeave: 'Promote another member to admin before leaving this group.',
+	LastAdminRequired:
+		'At least one active admin must remain in this group. Promote another active member before demoting the last admin.',
+	PendingParticipantRoleChangeForbidden:
+		'Pending members must accept their invitation before their role can be changed.',
+	NotParticipant: 'This person is not a participant in this group.',
+	StaleCoordinates: 'The group state changed while updating. Try again in a moment.',
 	DirectParticipantMutationForbidden: 'This action is only available for group conversations.',
 	MessageTooLarge: 'This message is too large to send.',
 	EpochMismatch: 'The group encryption state is updating. Try again in a moment.',
@@ -255,6 +261,10 @@ const KNOWN_PROTOCOL_CODES = [
 	'JoinRequestNotFound',
 	'DirectParticipantMutationForbidden',
 	'LastAdminCannotLeave',
+	'LastAdminRequired',
+	'PendingParticipantRoleChangeForbidden',
+	'NotParticipant',
+	'StaleCoordinates',
 	'RateLimited',
 	'CapacityUnavailable',
 	'RelationshipPolicyUnavailable',
