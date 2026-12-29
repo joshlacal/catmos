@@ -181,12 +181,11 @@
 				{/if}
 
 				{#if hasUnread}
-					<span
-						class="unread-badge tabular-nums"
-						class:unread-badge--muted={muted}
-						aria-label={`${conversation.unreadCount} unread`}
-					>
-						{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+					<span class="unread-badge tabular-nums" class:unread-badge--muted={muted}>
+						<span aria-hidden="true">
+							{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+						</span>
+						<span class="visually-hidden"> {conversation.unreadCount} unread</span>
 					</span>
 				{/if}
 			</span>
@@ -287,7 +286,7 @@
 		align-items: center;
 		gap: 0.625rem;
 		padding-block: var(--density-row-py);
-		padding-inline: 0.625rem;
+		padding-inline: 0.625rem 2px;
 		border-radius: var(--radius-md);
 		text-align: start;
 	}
@@ -345,7 +344,6 @@
 		color: var(--text-muted);
 		flex-shrink: 0;
 		line-height: 1.3;
-		transition: opacity var(--dur-fast) var(--ease-out);
 	}
 
 	.convo-row.selected .convo-time {
@@ -419,8 +417,10 @@
 		justify-content: center;
 		min-inline-size: max(1.75rem, var(--touch-min));
 		min-block-size: max(1.75rem, var(--touch-min));
+		margin-inline-end: 4px;
 		border-radius: var(--radius-full);
 		color: var(--text-secondary);
+		opacity: 0.78;
 		flex-shrink: 0;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
@@ -428,46 +428,15 @@
 			opacity var(--dur-fast) var(--ease-out);
 	}
 
-	@media (hover: hover) and (pointer: fine) {
-		.convo-more-btn {
-			position: absolute;
-			inset-inline-end: 0.5rem;
-			inset-block-start: 50%;
-			transform: translateY(-50%);
-			background: var(--bg-elevated);
-			border: 1px solid var(--border);
-			box-shadow: var(--shadow-sm);
-			opacity: 0;
-			pointer-events: none;
-		}
-
-		.convo-row:hover .convo-more-btn,
-		.convo-row:focus-within .convo-more-btn,
-		.convo-row.menu-open .convo-more-btn {
-			opacity: 1;
-			pointer-events: auto;
-		}
-
-		.convo-row:hover .convo-time,
-		.convo-row.menu-open .convo-time {
-			opacity: 0;
-		}
+	.convo-row:hover .convo-more-btn,
+	.convo-row:focus-within .convo-more-btn,
+	.convo-row.menu-open .convo-more-btn {
+		opacity: 1;
 	}
 
 	.convo-more-btn:hover {
 		background: var(--bg-active);
 		color: var(--text-primary);
-	}
-
-	@media (pointer: coarse), (hover: none) {
-		.convo-main-btn {
-			padding-inline-end: 2px;
-		}
-
-		.convo-more-btn {
-			opacity: 0.78;
-			margin-inline-end: 4px;
-		}
 	}
 
 	.convo-menu:popover-open {

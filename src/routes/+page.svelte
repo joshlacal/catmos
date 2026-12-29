@@ -961,11 +961,11 @@
 								type="button"
 								class="catmos-btn-ghost expand-sidebar-btn"
 								onclick={toggleSidebar}
-								aria-label="Show sidebar"
 								title={`Show sidebar (${formatShortcut('B')})`}
 							>
 								<Icon name="sidebar" size={18} />
 								<span>Conversations</span>
+								<span class="visually-hidden"> sidebar</span>
 							</button>
 						</div>
 					{/if}
@@ -1077,7 +1077,7 @@
 	.app-shell {
 		display: flex;
 		block-size: 100dvh;
-		inline-size: 100vw;
+		inline-size: 100%;
 		overflow: hidden;
 		background: var(--bg-app);
 	}

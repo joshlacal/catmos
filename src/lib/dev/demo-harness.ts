@@ -278,11 +278,13 @@ async function seedAuthenticatedWorkspace(options: {
 	selectedConvoId?: string | null;
 	quarantineEng?: boolean;
 	connectionMode?: 'connected' | 'reconnecting' | 'offline' | 'reauth';
+	gifUrl?: string;
 }): Promise<void> {
 	const optedIn = options.optedIn ?? true;
 	const dataset = createDemoDataset({
 		empty: options.empty || !optedIn,
-		quarantineEng: options.quarantineEng
+		quarantineEng: options.quarantineEng,
+		gifUrl: options.gifUrl
 	});
 
 	installDemoFetchInterceptor(dataset);
@@ -396,6 +398,7 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 
 	demoModeActive = true;
 	const scenario = rawScenario === '1' || rawScenario === 'true' ? 'inbox' : rawScenario;
+	const gifUrl = params.get('gifUrl') ?? undefined;
 
 	switch (scenario) {
 		case 'tab-blocked': {
@@ -571,7 +574,7 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 
 		case 'inbox':
 		default: {
-			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng });
+			await seedAuthenticatedWorkspace({ selectedConvoId: DEMO_CONVO_IDS.eng, gifUrl });
 			return { active: true, scenario: 'inbox' };
 		}
 	}
