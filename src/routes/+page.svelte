@@ -935,17 +935,19 @@
 						{/if}
 					</div>
 
-					<ConversationInspector
-						conversation={currentConversation}
-						open={$ui.showInspector}
-						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => {
-							inviteAdminConversationId = id;
-						}}
-						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
-						onClose={() => setShowInspector(false)}
-						onLeftConversation={handleLeftConversation}
-					/>
+					{#if $ui.showInspector}
+						<ConversationInspector
+							conversation={currentConversation}
+							open={$ui.showInspector}
+							focusSection={$ui.inspectorFocusSection}
+							onInviteAdminChange={(id) => {
+								inviteAdminConversationId = id;
+							}}
+							onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
+							onClose={() => setShowInspector(false)}
+							onLeftConversation={handleLeftConversation}
+						/>
+					{/if}
 				</div>
 			{:else}
 				<div class="empty-column">
