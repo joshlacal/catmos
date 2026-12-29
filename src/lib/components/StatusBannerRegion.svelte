@@ -5,6 +5,7 @@
 		id?: string;
 		tone: StatusBannerTone;
 		message: string;
+		testId?: string;
 	}
 </script>
 
@@ -35,12 +36,12 @@
 >
 	<div class="banner-live-group" role="status" aria-live="polite" aria-atomic="false">
 		{#each politeItems as item, index (item.id ?? `${item.tone}-${index}-${item.message}`)}
-			<p class="banner {item.tone}">{item.message}</p>
+			<p class="banner {item.tone}" data-testid={item.testId}>{item.message}</p>
 		{/each}
 	</div>
 	<div class="banner-live-group" role="alert" aria-live="assertive" aria-atomic="true">
 		{#each assertiveItems as item, index (item.id ?? `${item.tone}-${index}-${item.message}`)}
-			<p class="banner err">{item.message}</p>
+			<p class="banner err" data-testid={item.testId}>{item.message}</p>
 		{/each}
 	</div>
 </div>

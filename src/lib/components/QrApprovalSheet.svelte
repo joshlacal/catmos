@@ -11,22 +11,28 @@
 	 * - A check-code mismatch aborts immediately and deletes the rendezvous relay channel.
 	 */
 	import {
+		buildQrPartridgeHandoff,
+		getLabyrinthStatus,
+		isLabyrinthDevicePendingApproval,
 		qrRendezvousAbortResponder,
 		qrRendezvousConfirmHandoff,
 		type QrRendezvousConfirmView,
 		type QrRendezvousScannedView
 	} from '#lib/wasm.ts';
+	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
 		did,
 		scanned,
+		backupUnlocked = null,
 		onApproved,
 		onCancel
 	}: {
 		did: string;
 		scanned: QrRendezvousScannedView;
+		backupUnlocked?: boolean | null;
 		onApproved: (result: QrRendezvousConfirmView) => void;
 		onCancel: () => void;
 	} = $props();
@@ -35,6 +41,36 @@
 	let confirmedIdentity = $state(false);
 	let busy = $state(false);
 	let error = $state<string | null>(null);
+	let probedBackupUnlocked = $state<boolean | null>(null);
+
+	const backupReady = $derived(backupUnlocked !== null ? backupUnlocked : probedBackupUnlocked);
+
+	$effect(() => {
+		if (backupUnlocked !== null) {
+			probedBackupUnlocked = backupUnlocked;
+			return;
+		}
+		let cancelled = false;
+		probedBackupUnlocked = null;
+		void (async () => {
+			try {
+				const [status, pendingApproval] = await Promise.all([
+					getLabyrinthStatus(did).catch(() => null),
+					isLabyrinthDevicePendingApproval(did).catch(() => false)
+				]);
+				if (!cancelled) {
+					probedBackupUnlocked = isBackupUnlockedForHandoff(status, pendingApproval);
+				}
+			} catch {
+				if (!cancelled) {
+					probedBackupUnlocked = false;
+				}
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	});
 
 	async function handleConfirm(event: SubmitEvent) {
 		event.preventDefault();
@@ -51,7 +87,11 @@
 		busy = true;
 		error = null;
 		try {
-			const res = await qrRendezvousConfirmHandoff(did, cleaned);
+			const handoff =
+				backupReady === false
+					? null
+					: await buildQrPartridgeHandoff(did, scanned.requestedJkt).catch(() => null);
+			const res = await qrRendezvousConfirmHandoff(did, cleaned, handoff ?? undefined);
 			onApproved(res);
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
@@ -78,26 +118,43 @@
 >
 	<div class="approval-head">
 		<span class="approval-icon" aria-hidden="true">
-			<Icon name="shield" size={18} />
+			<Icon name="shield" size={24} />
 		</span>
-		<div>
-			<h3 id="qr-approval-heading" class="approval-title">
-				Approve {scanned.deviceLabel || 'new device'}?
-			</h3>
-			<p class="approval-sub">
-				Confirming below sends your encrypted Partridge backup handoff after the new device finishes
-				standard Bluesky OAuth sign-in.
-			</p>
-		</div>
+		<h3 id="qr-approval-heading" class="approval-title">
+			Approve {scanned.deviceLabel || 'new device'}?
+		</h3>
+		{#if backupReady === true}
+			<div class="readiness-pill readiness-pill--ready" data-testid="qr-backup-ready-pill">
+				<Icon name="shield-filled" size={15} />
+				<span>Encrypted backup ready to hand off after Bluesky sign-in.</span>
+			</div>
+		{:else if backupReady === false}
+			<div
+				class="readiness-pill readiness-pill--warn"
+				role="status"
+				data-testid="qr-backup-locked-pill"
+			>
+				<Icon name="alert-triangle" size={15} />
+				<span>
+					Encrypted backup is not unlocked on this device. Confirming will approve Bluesky sign-in
+					only.
+				</span>
+			</div>
+		{:else}
+			<div class="readiness-pill readiness-pill--checking" role="status">
+				<span>Checking encrypted backup status…</span>
+			</div>
+		{/if}
 	</div>
 
 	<form class="approval-form" onsubmit={handleConfirm}>
 		<div class="approval-field">
-			<label for="qr-check-code-input" class="approval-label">
+			<label for="qr-check-code-input" class="visually-hidden">
 				2-digit security check code shown on the new device
 			</label>
 			<input
 				id="qr-check-code-input"
+				aria-label="2-digit security check code"
 				type="text"
 				inputmode="numeric"
 				maxlength="2"
@@ -130,6 +187,9 @@
 		<FieldError id="qr-check-code-error" message={error} class="approval-error" />
 
 		<div class="approval-actions">
+			<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={handleCancel}>
+				Cancel
+			</button>
 			<button
 				type="submit"
 				class="catmos-btn-primary"
@@ -137,9 +197,6 @@
 				data-testid="qr-approve-confirm-btn"
 			>
 				{busy ? 'Approving…' : 'Confirm & approve device'}
-			</button>
-			<button type="button" class="catmos-btn-ghost" disabled={busy} onclick={handleCancel}>
-				Cancel
 			</button>
 		</div>
 	</form>
@@ -149,16 +206,18 @@
 	.qr-approval-sheet {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-3);
-		padding: var(--space-4);
+		gap: var(--space-5);
+		padding: var(--space-5);
 		border-radius: var(--radius-lg);
-		background: var(--bg-app);
-		border: 1px solid color-mix(in oklab, var(--accent) 40%, var(--border));
+		background: var(--bg-elevated, var(--bg-app));
+		border: 1px solid color-mix(in oklab, var(--border) 85%, var(--accent));
 	}
 
 	.approval-head {
 		display: flex;
-		align-items: flex-start;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
 		gap: var(--space-3);
 	}
 
@@ -166,70 +225,109 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		inline-size: 2.25rem;
-		block-size: 2.25rem;
-		border-radius: var(--radius-md);
-		background: var(--bg-selected);
+		inline-size: 3rem;
+		block-size: 3rem;
+		border-radius: var(--radius-full);
+		background: color-mix(in oklab, var(--accent) 15%, transparent);
+		border: 1px solid color-mix(in oklab, var(--accent) 32%, transparent);
 		color: var(--text-link);
 		flex-shrink: 0;
 	}
 
 	.approval-title {
 		margin: 0;
-		font-size: var(--text-body);
-		font-weight: 700;
+		font-size: var(--text-heading, 1.125rem);
+		font-weight: 650;
+		color: var(--text-primary);
+		letter-spacing: -0.01em;
+	}
+
+	.readiness-pill {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+		padding: 6px 12px;
+		border-radius: var(--radius-full);
+		font-size: var(--text-xs);
+		font-weight: 500;
+		line-height: 1.4;
+		max-inline-size: 100%;
+	}
+
+	.readiness-pill--ready {
+		background: color-mix(in oklab, var(--shield) 12%, transparent);
+		border: 1px solid color-mix(in oklab, var(--shield) 30%, transparent);
+		color: var(--shield);
+	}
+
+	.readiness-pill--warn {
+		background: var(--warning-bg);
+		border: 1px solid color-mix(in oklab, var(--warning-border) 45%, transparent);
 		color: var(--text-primary);
 	}
 
-	.approval-sub {
-		margin: var(--space-1) 0 0;
-		font-size: var(--text-xs);
+	.readiness-pill--checking {
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
 		color: var(--text-secondary);
-		line-height: 1.45;
 	}
 
 	.approval-form {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-3);
+		gap: var(--space-4);
 	}
 
 	.approval-field {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-1);
-	}
-
-	.approval-label {
-		font-size: var(--text-xs);
-		font-weight: 600;
-		color: var(--text-primary);
+		align-items: center;
+		gap: var(--space-2);
+		padding-block: var(--space-1);
 	}
 
 	.approval-field input {
-		inline-size: 6rem;
+		inline-size: 7rem;
+		block-size: 5rem;
 		padding: var(--space-2) var(--space-3);
 		text-align: center;
 		font-family: var(--font-mono);
-		font-size: 1.5rem;
+		font-size: 2rem;
 		font-weight: 700;
 		letter-spacing: 0.2em;
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
 		background: var(--bg-input);
 		color: var(--text-primary);
+		transition:
+			border-color var(--dur-fast, 120ms) ease,
+			box-shadow var(--dur-fast, 120ms) ease;
+	}
+
+	.approval-field input:focus {
+		border-color: var(--focus-ring);
+		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 16%, transparent);
+		outline: none;
 	}
 
 	.approval-hint {
 		margin: 0;
 		font-size: var(--text-xs);
-		color: var(--text-muted);
+		color: var(--text-secondary);
+		text-align: center;
+		max-inline-size: 38ch;
+		line-height: 1.45;
 	}
 
 	.approval-checkbox {
 		display: flex;
 		align-items: center;
-		gap: var(--space-2);
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
+		background: color-mix(in oklab, var(--bg-app) 65%, transparent);
+		border: 1px solid var(--border);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 		cursor: pointer;
@@ -239,11 +337,14 @@
 		margin: 0;
 		font-size: var(--text-xs);
 		color: var(--danger-text);
+		text-align: center;
 	}
 
 	.approval-actions {
 		display: flex;
 		flex-wrap: wrap;
+		justify-content: flex-end;
 		gap: var(--space-2);
+		padding-block-start: var(--space-1);
 	}
 </style>

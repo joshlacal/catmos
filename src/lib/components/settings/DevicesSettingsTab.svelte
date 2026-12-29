@@ -30,6 +30,7 @@
 		normalizeLabyrinthDeviceList,
 		setMlsOptedInForDid
 	} from '#lib/labyrinth-ui.ts';
+	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
 
@@ -60,6 +61,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const backupUnlocked = $derived(
+		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
+	);
 	const needsRebind = $derived(
 		$connection.category === 'rebind' ||
 			$chatEnrollment.state === 'needs_restore' ||
@@ -76,7 +80,12 @@
 			items.push({ id: 'pending-approval', tone: 'warn', message: DEVICE_AWAITING_APPROVAL_COPY });
 		}
 		if (statusBanner) {
-			items.push({ id: 'status', tone: 'ok', message: statusBanner });
+			items.push({
+				id: 'status',
+				tone: 'ok',
+				message: statusBanner,
+				testId: 'devices-status-banner'
+			});
 		}
 		if (errorBanner) {
 			items.push({ id: 'error', tone: 'err', message: errorBanner });
@@ -302,6 +311,7 @@
 	<DeviceLinkingPanel
 		did={activeDid}
 		{optedIn}
+		{backupUnlocked}
 		{devicePendingApproval}
 		{pendingOtcSessions}
 		bind:busy
