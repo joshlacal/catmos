@@ -69,6 +69,7 @@
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import FieldError from './FieldError.svelte';
 	import GroupInviteSettings from './GroupInviteSettings.svelte';
 	import Icon from './Icon.svelte';
 	import UserSearch from './UserSearch.svelte';
@@ -625,7 +626,10 @@
 			triggerToRestore &&
 			triggerToRestore.isConnected &&
 			typeof document !== 'undefined' &&
-			(document.activeElement === document.body || document.activeElement === null)
+			(document.activeElement === document.body ||
+				document.activeElement === document.documentElement ||
+				document.activeElement === null ||
+				Boolean(memberPopoverEl?.contains(document.activeElement)))
 		) {
 			triggerToRestore.focus({ preventScroll: true });
 		}
@@ -1194,6 +1198,7 @@
 							maxlength="100"
 							required
 							aria-invalid={metadataError ? 'true' : 'false'}
+							aria-describedby={metadataError ? 'inspector-group-name-error' : undefined}
 							bind:value={editName}
 							disabled={savingMetadata}
 						/>
@@ -1211,9 +1216,11 @@
 							disabled={savingMetadata}></textarea>
 					</div>
 
-					{#if metadataError}
-						<p class="inline-error" role="alert">{metadataError}</p>
-					{/if}
+					<FieldError
+						id="inspector-group-name-error"
+						message={metadataError}
+						class="inline-error"
+					/>
 
 					<div class="metadata-actions">
 						<button
@@ -1508,6 +1515,7 @@
 										type="button"
 										class="member-more-btn"
 										aria-haspopup="menu"
+										aria-expanded={activeMemberMenu?.member.did === member.did ? 'true' : 'false'}
 										aria-label={`Actions for ${displayName}`}
 										onclick={(e) =>
 											void openMemberMenu(
@@ -1629,10 +1637,11 @@
 		bind:this={memberPopoverEl}
 		popover="auto"
 		class="catmos-popover member-popover"
+		aria-label={`Actions for ${activeDisplayName}`}
 		data-anchored="true"
 		data-placement="bottom-end"
 		style={`position-anchor: ${ACTIVE_MEMBER_ANCHOR};`}
-		use:useRovingMenu
+		use:useRovingMenu={{ role: 'menu', orientation: 'vertical' }}
 		ontoggle={handleMemberMenuToggle}
 	>
 		{#if isCurrentUserAdmin}
@@ -1883,15 +1892,17 @@
 				bind:selected={addMemberSelection}
 				inputId="inspector-add-members-search"
 				excludeDids={existingMemberDids}
+				invalid={Boolean(addMembersError)}
+				describedBy={addMembersError ? 'inspector-add-members-error' : undefined}
 			/>
 		</div>
 
-		{#if addMembersError}
-			<div class="modal-error" role="alert">
-				<Icon name="alert-triangle" size={16} />
-				<span>{addMembersError}</span>
-			</div>
-		{/if}
+		<FieldError
+			id="inspector-add-members-error"
+			message={addMembersError}
+			class="modal-error"
+			showIcon={true}
+		/>
 
 		<div class="modal-actions">
 			<button
@@ -2106,7 +2117,7 @@
 		opacity: 0.6;
 	}
 
-	.inline-error {
+	.metadata-form :global(.inline-error) {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
 	}

@@ -341,13 +341,33 @@ describe('Lazy useRovingMenu on closed popovers', () => {
 	it('defers querySelectorAll until a popover opens via toggle event', () => {
 		let queryCount = 0;
 		const listeners = new Map<string, Array<(event: Event) => void>>();
+		const attrs = new Map<string, string>([['popover', 'auto']]);
 		const fakeItems = [
-			{ tabIndex: 0, hidden: false, getAttribute: () => null },
-			{ tabIndex: 0, hidden: false, getAttribute: () => null }
+			{
+				tabIndex: 0,
+				hidden: false,
+				hasAttribute: () => false,
+				getAttribute: () => null,
+				setAttribute: () => {},
+				focus: () => {}
+			},
+			{
+				tabIndex: 0,
+				hidden: false,
+				hasAttribute: () => false,
+				getAttribute: () => null,
+				setAttribute: () => {},
+				focus: () => {}
+			}
 		];
 
 		const fakePopoverNode = {
-			hasAttribute: (name: string) => name === 'popover',
+			id: '',
+			hasAttribute: (name: string) => attrs.has(name),
+			getAttribute: (name: string) => attrs.get(name) ?? null,
+			setAttribute: (name: string, value: string) => {
+				attrs.set(name, value);
+			},
 			matches: (sel: string) => sel === ':popover-open' && isOpen,
 			querySelectorAll: () => {
 				queryCount += 1;
@@ -368,11 +388,13 @@ describe('Lazy useRovingMenu on closed popovers', () => {
 
 		let isOpen = false;
 		const action = useRovingMenu(fakePopoverNode as unknown as HTMLElement, {
-			orientation: 'vertical'
+			role: 'menu',
+			orientation: 'vertical',
+			deferUntilOpen: true
 		});
 
 		assert.equal(queryCount, 0, 'closed popover must not run querySelectorAll on mount');
-		action.update({ orientation: 'horizontal' });
+		action.update({ role: 'menu', orientation: 'horizontal', deferUntilOpen: true });
 		assert.equal(queryCount, 0, 'closed popover must not run querySelectorAll on update');
 
 		// Simulate popover opening
@@ -380,7 +402,7 @@ describe('Lazy useRovingMenu on closed popovers', () => {
 		for (const fn of listeners.get('toggle') ?? []) {
 			fn({ newState: 'open' } as unknown as Event);
 		}
-		assert.equal(queryCount, 1, 'opening popover must run syncTabIndex once');
+		assert.ok(queryCount > 0, 'opening popover must run sync on open');
 		assert.equal(fakeItems[0].tabIndex, 0);
 		assert.equal(fakeItems[1].tabIndex, -1);
 

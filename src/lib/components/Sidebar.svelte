@@ -23,7 +23,12 @@
 		supportsAnchorPositioning,
 		useRovingMenu
 	} from '#lib/utils/popover.ts';
-	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import {
+		announce,
+		announceStatus,
+		cancelStatusAnnouncement,
+		showToast
+	} from '#lib/utils/announcer.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -228,6 +233,30 @@
 
 	const hasActiveFilters = $derived(filterQuery.trim().length > 0 || activeFilter !== 'all');
 
+	const filterEmptyMessage = $derived.by(() => {
+		if (filterQuery.trim()) return `No conversations match "${filterQuery.trim()}"`;
+		if (activeFilter === 'unread') return 'No unread conversations';
+		if (activeFilter === 'direct') return 'No direct messages';
+		if (activeFilter === 'requests') return 'No incoming message requests';
+		return 'No group conversations';
+	});
+
+	$effect(() => {
+		if ($conversations.loading && $conversations.items.length === 0) {
+			announceStatus('sidebar-status', 'Loading conversations...', { delayMs: 250 });
+			return;
+		}
+		if (hasActiveFilters && filteredConversations.length === 0) {
+			announceStatus('sidebar-status', filterEmptyMessage, { delayMs: 250 });
+			return;
+		}
+		if ($conversations.items.length === 0 && !$conversations.error) {
+			announceStatus('sidebar-status', 'No conversations yet.', { delayMs: 250 });
+			return;
+		}
+		cancelStatusAnnouncement('sidebar-status');
+	});
+
 	const convoWindow = $derived(
 		computeFixedWindow(
 			filteredConversations.length,
@@ -371,7 +400,10 @@
 			triggerToRestore &&
 			triggerToRestore.isConnected &&
 			typeof document !== 'undefined' &&
-			(document.activeElement === document.body || document.activeElement === null)
+			(document.activeElement === document.body ||
+				document.activeElement === document.documentElement ||
+				document.activeElement === null ||
+				Boolean(convoMenuEl?.contains(document.activeElement)))
 		) {
 			triggerToRestore.focus({ preventScroll: true });
 		}
@@ -385,6 +417,7 @@
 	const leavingConvoTitle = $derived(leavingConvo ? resolveConvoTitle(leavingConvo) : '');
 
 	onDestroy(() => {
+		cancelStatusAnnouncement('sidebar-status');
 		if (navScrollRafId !== null && typeof cancelAnimationFrame === 'function') {
 			cancelAnimationFrame(navScrollRafId);
 			navScrollRafId = null;
@@ -717,19 +750,7 @@
 			</div>
 		{:else if hasActiveFilters}
 			<div class="sidebar-state">
-				<p class="state-title">
-					{#if filterQuery.trim()}
-						No conversations match "{filterQuery.trim()}"
-					{:else if activeFilter === 'unread'}
-						No unread conversations
-					{:else if activeFilter === 'direct'}
-						No direct messages
-					{:else if activeFilter === 'requests'}
-						No incoming message requests
-					{:else}
-						No group conversations
-					{/if}
-				</p>
+				<p class="state-title">{filterEmptyMessage}</p>
 				<button type="button" class="catmos-btn-secondary state-cta" onclick={clearFilters}>
 					Clear filter
 				</button>
@@ -798,11 +819,12 @@
 		bind:this={convoMenuEl}
 		class="catmos-popover convo-menu"
 		popover="auto"
+		aria-label={`Actions for ${resolveConvoTitle(menuConvo)}`}
 		data-anchored={activeConvoMenu.point ? undefined : 'true'}
 		data-placement="bottom-end"
 		style={activeConvoMenu.point ? undefined : `position-anchor: ${ACTIVE_CONVO_ANCHOR};`}
 		ontoggle={handleConvoMenuToggle}
-		use:useRovingMenu={{ orientation: 'vertical', loop: true }}
+		use:useRovingMenu={{ role: 'menu', orientation: 'vertical', loop: true }}
 	>
 		{#if menuConvo.unreadCount > 0}
 			<button
@@ -838,7 +860,8 @@
 			<Icon name="info" size={15} />
 			<span>Conversation details</span>
 		</button>
-		<hr class="convo-menu-sep" />
+		<!-- svelte-ignore a11y_no_redundant_roles -->
+		<hr class="convo-menu-sep" role="separator" />
 		<button
 			type="button"
 			class="convo-menu-item convo-menu-item--danger"

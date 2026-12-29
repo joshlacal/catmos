@@ -164,6 +164,7 @@
 		type="button"
 		class="convo-more-btn"
 		aria-haspopup="menu"
+		aria-expanded={menuOpen ? 'true' : 'false'}
 		aria-label={`More actions for ${displayName}`}
 		title="Conversation actions"
 		onclick={handleMoreClick}

@@ -22,6 +22,7 @@
 		messageId,
 		isOwn = false,
 		showAddTrigger = true,
+		pickerOpen = false,
 		onOpenPicker
 	}: {
 		reactions: Record<string, string[]>;
@@ -29,6 +30,7 @@
 		messageId: string;
 		isOwn?: boolean;
 		showAddTrigger?: boolean;
+		pickerOpen?: boolean;
 		onOpenPicker?: (triggerEl: HTMLElement) => void;
 	} = $props();
 
@@ -127,7 +129,8 @@
 				bind:this={triggerEl}
 				type="button"
 				class="reaction-add-btn"
-				aria-haspopup="menu"
+				aria-haspopup="true"
+				aria-expanded={pickerOpen ? 'true' : 'false'}
 				onclick={() => {
 					if (triggerEl) onOpenPicker?.(triggerEl);
 				}}

@@ -568,7 +568,10 @@
 			triggerToRestore &&
 			triggerToRestore.isConnected &&
 			typeof document !== 'undefined' &&
-			(document.activeElement === document.body || document.activeElement === null)
+			(document.activeElement === document.body ||
+				document.activeElement === document.documentElement ||
+				document.activeElement === null ||
+				Boolean(activePopoverEl?.contains(document.activeElement)))
 		) {
 			triggerToRestore.focus({ preventScroll: true });
 		}
@@ -996,6 +999,9 @@
 									isGroup={conversation.isGroup}
 									highlighted={activeHighlightId === row.message.id}
 									popoverOpen={activePopover?.request.message.id === row.message.id}
+									activePopoverKind={activePopover?.request.message.id === row.message.id
+										? activePopover.kind
+										: null}
 									{onReply}
 									onJumpToMessage={(id) => void scrollToMessageById(id)}
 									onOpenReactMenu={(req) => void openMessagePopover('react', req)}
@@ -1044,11 +1050,12 @@
 				bind:this={activePopoverEl}
 				popover="auto"
 				class="catmos-popover quick-react-popover"
+				aria-label="Quick reactions"
 				data-anchored="true"
 				data-placement={activePopover.request.placement}
 				style={`position-anchor: ${ACTIVE_POPOVER_ANCHOR};`}
 				ontoggle={handleActivePopoverToggle}
-				use:useRovingMenu={{ orientation: 'horizontal' }}
+				use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
 			>
 				{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 					{@const reacted = hasActivePopoverReacted(emoji)}
@@ -1068,21 +1075,32 @@
 				bind:this={activePopoverEl}
 				popover="auto"
 				class="catmos-popover more-menu-popover"
+				aria-label="Message actions"
 				data-anchored={activePopover.request.point ? undefined : 'true'}
 				data-placement={activePopover.request.placement}
 				style={activePopover.request.point
 					? undefined
 					: `position-anchor: ${ACTIVE_POPOVER_ANCHOR};`}
 				ontoggle={handleActivePopoverToggle}
-				use:useRovingMenu={{ orientation: 'vertical' }}
+				use:useRovingMenu={{
+					role: 'menu',
+					orientation: 'vertical',
+					horizontalGroupSelector: '.more-quick-react'
+				}}
 			>
-				<div class="more-quick-react" role="group" aria-label="Quick reactions">
+				<div
+					class="more-quick-react"
+					role="group"
+					aria-label="Quick reactions"
+					data-roving-orientation="horizontal"
+				>
 					{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 						{@const reacted = hasActivePopoverReacted(emoji)}
 						<button
 							type="button"
+							role="menuitemcheckbox"
 							class="more-emoji-btn"
-							aria-pressed={reacted}
+							aria-checked={reacted}
 							onclick={() => handlePopoverQuickReaction(emoji)}
 							aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
 						>
@@ -1423,7 +1441,7 @@
 		background: var(--bg-hover);
 	}
 
-	.more-emoji-btn[aria-pressed='true'] {
+	.more-emoji-btn[aria-checked='true'] {
 		background: var(--bg-selected);
 	}
 

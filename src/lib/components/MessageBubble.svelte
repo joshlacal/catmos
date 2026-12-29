@@ -76,6 +76,7 @@
 		isGroup = false,
 		highlighted = false,
 		popoverOpen = false,
+		activePopoverKind = null,
 		onReply,
 		onJumpToMessage,
 		onOpenReactMenu,
@@ -86,6 +87,7 @@
 		isGroup?: boolean;
 		highlighted?: boolean;
 		popoverOpen?: boolean;
+		activePopoverKind?: 'react' | 'more' | null;
 		onReply?: (message: Message) => void;
 		onJumpToMessage?: (messageId: string) => void;
 		onOpenReactMenu?: (req: MessagePopoverRequest) => void;
@@ -677,7 +679,8 @@
 						bind:this={reactTriggerEl}
 						type="button"
 						class="action-btn action-btn--secondary"
-						aria-haspopup="menu"
+						aria-haspopup="true"
+						aria-expanded={activePopoverKind === 'react' ? 'true' : 'false'}
 						onclick={handleReactButtonClick}
 						aria-label="Add reaction"
 						title="Add reaction"
@@ -690,6 +693,7 @@
 						type="button"
 						class="action-btn action-btn--more"
 						aria-haspopup="menu"
+						aria-expanded={activePopoverKind === 'more' ? 'true' : 'false'}
 						onclick={handleMoreButtonClick}
 						aria-label="More message actions"
 						title="More actions"

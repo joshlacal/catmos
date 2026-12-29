@@ -4,9 +4,14 @@
 
 export type PopoverPlacement = 'top-end' | 'bottom-end' | 'bottom-start';
 
+export type RovingMenuRole = 'menu' | 'toolbar';
+
 export interface RovingMenuOptions {
+	role: RovingMenuRole;
 	orientation?: 'vertical' | 'horizontal';
 	loop?: boolean;
+	horizontalGroupSelector?: string;
+	deferUntilOpen?: boolean;
 }
 
 export function supportsAnchorPositioning(): boolean {
@@ -111,26 +116,112 @@ export function positionPopoverAtPoint(
 }
 
 const ITEM_SELECTOR =
-	'button:not([disabled]):not([aria-hidden="true"]), a[href]:not([aria-hidden="true"]), [role="menuitem"]:not([aria-disabled="true"]), [role="option"]:not([aria-disabled="true"])';
+	'button:not([disabled]):not([aria-hidden="true"]), a[href]:not([aria-hidden="true"]), [role="menuitem"]:not([disabled]):not([aria-disabled="true"]):not([aria-hidden="true"]), [role="menuitemcheckbox"]:not([disabled]):not([aria-disabled="true"]):not([aria-hidden="true"]), [role="menuitemradio"]:not([disabled]):not([aria-disabled="true"]):not([aria-hidden="true"]), [role="option"]:not([disabled]):not([aria-disabled="true"]):not([aria-hidden="true"])';
+
+const MENU_ACTION_SELECTOR = 'button:not([aria-hidden="true"]), a[href]:not([aria-hidden="true"])';
+const PRESERVED_MENU_ITEM_ROLES = new Set(['menuitem', 'menuitemcheckbox', 'menuitemradio']);
+const DEFAULT_HORIZONTAL_GROUP_SELECTOR =
+	'[data-roving-orientation="horizontal"], [role="group"][aria-orientation="horizontal"]';
+
+function escapeAttrValue(value: string): string {
+	if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+		return CSS.escape(value);
+	}
+	return value.replace(/["\\]/g, '\\$&');
+}
+
+function isPopoverOpen(node: HTMLElement): boolean {
+	try {
+		return typeof node.matches === 'function' && node.matches(':popover-open');
+	} catch {
+		return false;
+	}
+}
 
 /**
- * Svelte action providing Arrow / Home / End roving tabindex keyboard navigation
- * inside popover button groups and menus.
+ * Svelte action providing composite ARIA semantics (`menu` / `toolbar`),
+ * native popover focus transfer + trigger ARIA syncing, and Arrow / Home / End
+ * roving tabindex keyboard navigation (including grouped two-axis navigation
+ * for horizontal strips nested inside vertical menus).
  */
 export function useRovingMenu(
 	node: HTMLElement,
-	options: RovingMenuOptions = {}
-): { update: (next?: RovingMenuOptions) => void; destroy: () => void } {
-	let orientation = options.orientation ?? 'vertical';
+	options: RovingMenuOptions
+): { update: (next: RovingMenuOptions) => void; destroy: () => void } {
+	let role: RovingMenuRole = options.role;
+	let orientation: 'vertical' | 'horizontal' = options.orientation ?? 'vertical';
 	let loop = options.loop ?? true;
+	let horizontalGroupSelector = options.horizontalGroupSelector;
+	let deferUntilOpen = options.deferUntilOpen ?? false;
+	let hostRoleManaged = false;
+
+	function syncHostRole(): void {
+		if (!node.hasAttribute('role') || hostRoleManaged) {
+			node.setAttribute('role', role);
+			hostRoleManaged = true;
+		}
+	}
+
+	function syncItemRoles(): void {
+		if (role !== 'menu') return;
+		const actions = node.querySelectorAll<HTMLElement>(MENU_ACTION_SELECTOR);
+		for (const el of actions) {
+			const existingRole = el.getAttribute('role');
+			if (!existingRole || !PRESERVED_MENU_ITEM_ROLES.has(existingRole)) {
+				el.setAttribute('role', 'menuitem');
+			}
+		}
+	}
+
+	function findTrigger(): HTMLElement | null {
+		if (typeof document === 'undefined' || !node.id) return null;
+		return document.querySelector<HTMLElement>(`[popovertarget="${escapeAttrValue(node.id)}"]`);
+	}
+
+	function syncTriggerAria(expanded?: boolean): void {
+		if (!node.hasAttribute('popover')) return;
+		const trigger = findTrigger();
+		if (!trigger) return;
+		const hasPopupValue = role === 'menu' ? 'menu' : 'true';
+		trigger.setAttribute('aria-haspopup', hasPopupValue);
+		const isExpanded = expanded ?? isPopoverOpen(node);
+		trigger.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+	}
 
 	function getItems(): HTMLElement[] {
 		return Array.from(node.querySelectorAll<HTMLElement>(ITEM_SELECTOR)).filter(
-			(el) => el.getAttribute('aria-disabled') !== 'true' && !el.hidden
+			(el) =>
+				!el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true' && !el.hidden
 		);
 	}
 
+	function getHorizontalGroup(el: HTMLElement): HTMLElement | null {
+		const selector = horizontalGroupSelector
+			? `${horizontalGroupSelector}, ${DEFAULT_HORIZONTAL_GROUP_SELECTOR}`
+			: DEFAULT_HORIZONTAL_GROUP_SELECTOR;
+		const group = typeof el.closest === 'function' ? el.closest<HTMLElement>(selector) : null;
+		if (!group || group === node || !node.contains(group)) return null;
+		return group;
+	}
+
+	function buildRows(
+		items: HTMLElement[]
+	): Array<{ group: HTMLElement | null; items: HTMLElement[] }> {
+		const rows: Array<{ group: HTMLElement | null; items: HTMLElement[] }> = [];
+		for (const item of items) {
+			const group = getHorizontalGroup(item);
+			const lastRow = rows[rows.length - 1];
+			if (group && lastRow && lastRow.group === group) {
+				lastRow.items.push(item);
+			} else {
+				rows.push({ group, items: [item] });
+			}
+		}
+		return rows;
+	}
+
 	function syncTabIndex(activeEl?: HTMLElement): void {
+		syncItemRoles();
 		const items = getItems();
 		if (items.length === 0) return;
 		const target = activeEl && items.includes(activeEl) ? activeEl : items[0];
@@ -139,49 +230,118 @@ export function useRovingMenu(
 		}
 	}
 
+	function focusItem(target: HTMLElement): void {
+		syncTabIndex(target);
+		target.focus({ preventScroll: true });
+	}
+
 	function onKeyDown(event: KeyboardEvent) {
+		syncItemRoles();
 		const items = getItems();
 		if (items.length === 0) return;
 
-		const nextKey = orientation === 'horizontal' ? 'ArrowRight' : 'ArrowDown';
-		const prevKey = orientation === 'horizontal' ? 'ArrowLeft' : 'ArrowUp';
+		const activeEl =
+			typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
 
-		const currentIndex = items.indexOf(document.activeElement as HTMLElement);
-		let nextIndex = -1;
-
-		if (event.key === nextKey) {
+		if (event.key === 'Home') {
 			event.preventDefault();
-			if (currentIndex === -1) {
-				nextIndex = 0;
-			} else if (currentIndex + 1 < items.length) {
-				nextIndex = currentIndex + 1;
-			} else if (loop) {
-				nextIndex = 0;
-			} else {
-				nextIndex = currentIndex;
-			}
-		} else if (event.key === prevKey) {
+			focusItem(items[0]);
+			return;
+		}
+		if (event.key === 'End') {
 			event.preventDefault();
-			if (currentIndex === -1) {
-				nextIndex = items.length - 1;
-			} else if (currentIndex - 1 >= 0) {
-				nextIndex = currentIndex - 1;
-			} else if (loop) {
-				nextIndex = items.length - 1;
-			} else {
-				nextIndex = currentIndex;
-			}
-		} else if (event.key === 'Home') {
-			event.preventDefault();
-			nextIndex = 0;
-		} else if (event.key === 'End') {
-			event.preventDefault();
-			nextIndex = items.length - 1;
+			focusItem(items[items.length - 1]);
+			return;
 		}
 
-		if (nextIndex >= 0 && items[nextIndex]) {
-			syncTabIndex(items[nextIndex]);
-			items[nextIndex].focus();
+		if (orientation === 'horizontal') {
+			const currentIndex = activeEl ? items.indexOf(activeEl) : -1;
+			let nextIndex = -1;
+			if (event.key === 'ArrowRight') {
+				event.preventDefault();
+				if (currentIndex === -1) {
+					nextIndex = 0;
+				} else if (currentIndex + 1 < items.length) {
+					nextIndex = currentIndex + 1;
+				} else if (loop) {
+					nextIndex = 0;
+				} else {
+					nextIndex = currentIndex;
+				}
+			} else if (event.key === 'ArrowLeft') {
+				event.preventDefault();
+				if (currentIndex === -1) {
+					nextIndex = items.length - 1;
+				} else if (currentIndex - 1 >= 0) {
+					nextIndex = currentIndex - 1;
+				} else if (loop) {
+					nextIndex = items.length - 1;
+				} else {
+					nextIndex = currentIndex;
+				}
+			}
+
+			if (nextIndex >= 0 && items[nextIndex]) {
+				focusItem(items[nextIndex]);
+			}
+			return;
+		}
+
+		// Vertical orientation (with optional nested horizontal strip rows)
+		const rows = buildRows(items);
+		let rowIdx = -1;
+		let colIdx = 0;
+		if (activeEl) {
+			for (let r = 0; r < rows.length; r++) {
+				const c = rows[r].items.indexOf(activeEl);
+				if (c !== -1) {
+					rowIdx = r;
+					colIdx = c;
+					break;
+				}
+			}
+		}
+
+		if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+			if (rowIdx === -1) return;
+			const row = rows[rowIdx];
+			if (!row.group) return;
+			event.preventDefault();
+			const len = row.items.length;
+			let nextCol = colIdx;
+			if (event.key === 'ArrowRight') {
+				nextCol = colIdx + 1 < len ? colIdx + 1 : loop ? 0 : colIdx;
+			} else {
+				nextCol = colIdx - 1 >= 0 ? colIdx - 1 : loop ? len - 1 : colIdx;
+			}
+			const target = row.items[nextCol];
+			if (target) focusItem(target);
+			return;
+		}
+
+		if (event.key === 'ArrowDown') {
+			event.preventDefault();
+			const nextRowIdx =
+				rowIdx === -1 ? 0 : rowIdx + 1 < rows.length ? rowIdx + 1 : loop ? 0 : rowIdx;
+			const nextRow = rows[nextRowIdx];
+			const target = nextRow.items[Math.min(colIdx, nextRow.items.length - 1)] ?? nextRow.items[0];
+			if (target) focusItem(target);
+			return;
+		}
+
+		if (event.key === 'ArrowUp') {
+			event.preventDefault();
+			const prevRowIdx =
+				rowIdx === -1
+					? rows.length - 1
+					: rowIdx - 1 >= 0
+						? rowIdx - 1
+						: loop
+							? rows.length - 1
+							: rowIdx;
+			const prevRow = rows[prevRowIdx];
+			const target = prevRow.items[Math.min(colIdx, prevRow.items.length - 1)] ?? prevRow.items[0];
+			if (target) focusItem(target);
 		}
 	}
 
@@ -192,43 +352,74 @@ export function useRovingMenu(
 		}
 	}
 
-	function isClosedPopover(): boolean {
-		if (!node.hasAttribute('popover')) return false;
-		try {
-			return !node.matches(':popover-open');
-		} catch {
-			return false;
-		}
+	const isPopover = node.hasAttribute('popover');
+
+	function shouldDeferSync(): boolean {
+		return deferUntilOpen && isPopover && !isPopoverOpen(node);
 	}
 
 	function onToggle(event: Event) {
 		const toggleEvent = event as ToggleEvent;
 		if (toggleEvent.newState === 'open') {
-			syncTabIndex();
+			syncHostRole();
+			syncItemRoles();
+			syncTriggerAria(true);
+			const items = getItems();
+			if (items.length > 0) {
+				focusItem(items[0]);
+			}
+		} else if (toggleEvent.newState === 'closed') {
+			syncTriggerAria(false);
+			const trigger = findTrigger();
+			if (trigger && trigger.isConnected) {
+				const activeEl =
+					typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+				const shouldRestore =
+					!activeEl ||
+					activeEl === document.body ||
+					activeEl === document.documentElement ||
+					node.contains(activeEl);
+				if (shouldRestore) {
+					trigger.focus({ preventScroll: true });
+				}
+			}
 		}
 	}
 
-	if (!isClosedPopover()) {
+	syncHostRole();
+	if (!shouldDeferSync()) {
 		syncTabIndex();
 	}
+	syncTriggerAria();
 	node.addEventListener('keydown', onKeyDown);
 	node.addEventListener('focusin', onFocusIn);
-	if (node.hasAttribute('popover')) {
+	if (isPopover) {
 		node.addEventListener('toggle', onToggle);
 	}
 
 	return {
-		update(next: RovingMenuOptions = {}) {
+		update(next: RovingMenuOptions) {
+			role = next.role;
 			orientation = next.orientation ?? 'vertical';
 			loop = next.loop ?? true;
-			if (!isClosedPopover()) {
+			horizontalGroupSelector = next.horizontalGroupSelector;
+			deferUntilOpen = next.deferUntilOpen ?? false;
+			syncHostRole();
+			if (!shouldDeferSync()) {
 				syncTabIndex();
 			}
+			syncTriggerAria();
 		},
 		destroy() {
 			node.removeEventListener('keydown', onKeyDown);
 			node.removeEventListener('focusin', onFocusIn);
-			node.removeEventListener('toggle', onToggle);
+			if (isPopover) {
+				node.removeEventListener('toggle', onToggle);
+				const trigger = findTrigger();
+				if (trigger && trigger.isConnected) {
+					trigger.setAttribute('aria-expanded', 'false');
+				}
+			}
 		}
 	};
 }
