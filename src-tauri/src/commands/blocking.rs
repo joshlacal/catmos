@@ -28,6 +28,14 @@ where
         .map_err(|e| format!("task join error: {e}"))
 }
 
+/// Spawns a fire-and-forget blocking closure on Tokio's blocking thread pool.
+pub(crate) fn spawn_blocking_detached<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    tokio::task::spawn_blocking(f);
+}
+
 /// Clones `state.mls_manager` and runs a blocking MLS closure on Tokio's
 /// blocking thread pool.
 pub(crate) async fn with_mls<F, T>(state: &AppState, f: F) -> Result<T, String>

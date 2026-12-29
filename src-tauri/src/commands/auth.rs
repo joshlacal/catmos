@@ -290,14 +290,6 @@ async fn activate_session(
 
     // ctl #2: Chat/Spaces is strictly OFF by default on fresh sign-ins.
     if state.mls_manager.is_opted_in(&signed_in.did) {
-        let mgr = state.mls_manager.clone();
-        let did_for_sync = signed_in.did.clone();
-        let _ = run_blocking_raw(move || {
-            if let Err(e) = mgr.sync(&did_for_sync) {
-                log_catmos!("Initial unified MLS sync warning: {}", e);
-            }
-        })
-        .await;
         start_kp_monitor(state, signed_in.did.clone()).await;
         start_sync_loop(state, signed_in.did.clone()).await;
     }

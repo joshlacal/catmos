@@ -15,7 +15,7 @@ use std::sync::Arc;
 use petrel::xrpc::{CallOptions, XrpcClient};
 
 use crate::auth::DesktopAuth;
-use crate::AppState;
+use crate::{AppState, SyncLoopHandle};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const PUBLIC_APPVIEW: &str = "https://public.api.bsky.app";
@@ -132,8 +132,10 @@ fn spawn_unified_sync_loop(
 ) -> tokio::task::JoinHandle<()> {
     use catbird_mls::constants::SYNC_INTERVAL_SECS;
     tokio::spawn(async move {
+        // Run an initial asynchronous sync right away off the activate_session critical path,
+        // then continue on the periodic interval. Single-flight + cooldown in TauriMlsManager::sync
+        // ensures concurrent triggers share one remote call.
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
             let _ = blocking::run_blocking_raw(move || {
@@ -142,6 +144,7 @@ fn spawn_unified_sync_loop(
                 }
             })
             .await;
+            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         }
     })
 }
@@ -149,22 +152,59 @@ fn spawn_unified_sync_loop(
 pub(crate) async fn start_sync_loop(state: &AppState, did: String) {
     let mut guard = state.sync_loop.lock().await;
     if let Some(handle) = guard.take() {
-        handle.abort();
+        handle.task.abort();
     }
-    *guard = Some(spawn_unified_sync_loop(state.mls_manager.clone(), did));
+    let task = spawn_unified_sync_loop(state.mls_manager.clone(), did.clone());
+    *guard = Some(SyncLoopHandle { did, task });
+}
+
+fn ensure_sync_loop_handle<F>(slot: &mut Option<SyncLoopHandle>, did: String, spawn: F) -> bool
+where
+    F: FnOnce(String) -> tokio::task::JoinHandle<()>,
+{
+    if let Some(existing) = slot.as_ref() {
+        if existing.did == did && !existing.task.is_finished() {
+            return false;
+        }
+    }
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+    }
+    let task = spawn(did.clone());
+    *slot = Some(SyncLoopHandle { did, task });
+    true
+}
+
+pub(crate) fn stop_sync_loop_handle(slot: &mut Option<SyncLoopHandle>) -> bool {
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) async fn ensure_sync_loop_running(state: &AppState, did: String) {
+    let mut guard = state.sync_loop.lock().await;
+    let mgr = state.mls_manager.clone();
+    ensure_sync_loop_handle(&mut guard, did, move |did| {
+        spawn_unified_sync_loop(mgr, did)
+    });
+}
+
+pub(crate) fn trigger_background_sync(mgr: Arc<crate::mls::TauriMlsManager>, did: String) {
+    blocking::spawn_blocking_detached(move || {
+        if let Err(e) = mgr.sync(&did) {
+            tracing::debug!("Background unified sync warning: {}", e);
+        }
+    });
 }
 
 pub(crate) async fn stop_background_tasks_and_subscriptions(state: &AppState) {
     if let Some(handle) = state.kp_monitor.lock().await.take() {
         handle.abort();
     }
-    if let Some(handle) = state.sync_loop.lock().await.take() {
-        handle.abort();
-    }
-    let mut handles = state.ws_handles.lock().await;
-    for (_, handle) in handles.drain() {
-        let _ = handle.shutdown.send(true);
-    }
+    stop_sync_loop_handle(&mut *state.sync_loop.lock().await);
 }
 
 pub(crate) fn require_authenticated_did(state: &AppState) -> Result<String, String> {
@@ -293,5 +333,76 @@ mod tests {
         super::purge_diagnostic_logs_at(&log_dir);
         assert!(!main_log.exists());
         assert!(!rotated_log.exists());
+    }
+
+    #[tokio::test]
+    async fn sync_loop_reuses_active_handle_and_aborts_on_replace_or_stop() {
+        let mut slot: Option<crate::SyncLoopHandle> = None;
+        let (alice_tx, alice_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bob_tx, bob_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut spawn_count = 0usize;
+
+        let spawned =
+            super::ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+                spawn_count += 1;
+                tokio::spawn(async move {
+                    let _hold = alice_tx;
+                    std::future::pending::<()>().await;
+                })
+            });
+        assert!(spawned);
+        assert_eq!(spawn_count, 1);
+
+        // Same DID with an active task must not spawn a duplicate sync loop.
+        let spawned_again =
+            super::ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+                spawn_count += 1;
+                tokio::spawn(async {})
+            });
+        assert!(!spawned_again);
+        assert_eq!(spawn_count, 1);
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:alice"));
+
+        // Switching to a different DID aborts the previous loop and installs the new one.
+        let replaced = super::ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                let _hold = bob_tx;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(replaced);
+        assert_eq!(spawn_count, 2);
+        assert!(
+            alice_rx.await.is_err(),
+            "previous DID sync loop should abort"
+        );
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:bob"));
+
+        // Stopping the sync loop aborts the active task and clears the slot.
+        assert!(super::stop_sync_loop_handle(&mut slot));
+        assert!(slot.is_none());
+        assert!(bob_rx.await.is_err(), "stopped sync loop should abort");
+        assert!(!super::stop_sync_loop_handle(&mut slot));
+
+        // A finished task for the same DID is replaced on the next ensure call.
+        slot = Some(crate::SyncLoopHandle {
+            did: "did:plc:bob".to_string(),
+            task: tokio::spawn(async {}),
+        });
+        // Wait for the trivial task to complete before calling ensure.
+        while !slot.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let restarted =
+            super::ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+                spawn_count += 1;
+                tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                })
+            });
+        assert!(restarted);
+        assert_eq!(spawn_count, 3);
+        assert!(super::stop_sync_loop_handle(&mut slot));
     }
 }

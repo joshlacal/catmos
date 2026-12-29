@@ -8,7 +8,9 @@ use tauri::State;
 
 use crate::chat_payload::{parse_chat_payload, ParsedChatPayload, ReactionRef};
 use crate::commands::blocking::{with_mls, with_mls_actionable};
-use crate::commands::{log_catmos, require_authenticated_did, rfc3339_from_ms};
+use crate::commands::{
+    log_catmos, require_authenticated_did, rfc3339_from_ms, trigger_background_sync,
+};
 use crate::recovery::actionable_error;
 use crate::AppState;
 
@@ -535,22 +537,25 @@ pub async fn get_messages(
 pub async fn fetch_new_messages(
     state: State<'_, AppState>,
     conversation_id: String,
+    sync: Option<bool>,
 ) -> Result<Vec<Message>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
+    let did_for_read = did.clone();
     let rows = with_mls(&state, move |mgr| {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
-        }
-        let listed = mgr.list_messages(&did, &conversation_id, None, 50)?;
+        let listed = mgr.list_messages(&did_for_read, &conversation_id, None, 50)?;
         if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
-            let _ = mgr.advance_read_state(&did, &conversation_id, max_seq as u64);
+            let _ = mgr.advance_read_state(&did_for_read, &conversation_id, max_seq as u64);
         }
         Ok(listed)
     })
     .await?;
+
+    if sync.unwrap_or(true) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
 
     let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
     messages.sort_by_key(|m| m.sequence_number);
