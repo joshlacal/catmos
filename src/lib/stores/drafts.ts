@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import type { Readable } from 'svelte/store';
 import { stripDidFragment } from '#lib/did.ts';
 import { decryptAccountDraftsJson, encryptAccountDraftsJson } from '#lib/webcrypto-keystore.ts';
 
@@ -111,18 +111,54 @@ function createDraftsStore() {
 	let scopeGeneration = 0;
 	let map = new Map<string, string>();
 	const sessionCacheByDid = new Map<string, Map<string, string>>();
-	const { subscribe, set } = writable<Map<string, string>>(new Map());
+	const rootSubscribers = new Set<(value: Map<string, string>) => void>();
+	const convoSubscribers = new Map<string, Set<(text: string) => void>>();
 	const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const inFlightLoads = new Set<Promise<void>>();
 	const inFlightWrites = new Set<Promise<void>>();
+
+	function subscribe(run: (value: Map<string, string>) => void) {
+		run(cloneMap(map));
+		rootSubscribers.add(run);
+		return () => {
+			rootSubscribers.delete(run);
+		};
+	}
 
 	function clearTimers() {
 		for (const timer of debounceTimers.values()) clearTimeout(timer);
 		debounceTimers.clear();
 	}
 
-	function notify() {
-		set(cloneMap(map));
+	function notifyRoot() {
+		if (rootSubscribers.size === 0) return;
+		const snapshot = cloneMap(map);
+		for (const run of rootSubscribers) {
+			run(snapshot);
+		}
+	}
+
+	function notifyConversation(convoId: string) {
+		const subs = convoSubscribers.get(convoId);
+		if (!subs || subs.size === 0) return;
+		const value = map.get(convoId) ?? '';
+		for (const run of subs) {
+			run(value);
+		}
+	}
+
+	function notifyAllConversations() {
+		for (const [convoId, subs] of convoSubscribers) {
+			const value = map.get(convoId) ?? '';
+			for (const run of subs) {
+				run(value);
+			}
+		}
+	}
+
+	function notifyAll() {
+		notifyAllConversations();
+		notifyRoot();
 	}
 
 	function enqueuePersist(
@@ -151,44 +187,79 @@ function createDraftsStore() {
 			activeKey = nextKey;
 			if (!bare) {
 				map = new Map();
-				notify();
+				notifyAll();
 				return;
 			}
-			const cached = sessionCacheByDid.get(bare);
-			map = cached ? cloneMap(cached) : new Map();
-			notify();
+			let cached = sessionCacheByDid.get(bare);
+			if (!cached) {
+				cached = new Map();
+				sessionCacheByDid.set(bare, cached);
+			}
+			map = cached;
+			notifyAll();
 
 			const loadTask = loadDraftsEncrypted(bare, nextKey)
 				.then(({ entries, wasLegacyPlaintext }) => {
 					if (scopeGeneration !== gen || activeBareDid !== bare) return;
-					let changed = false;
+					const changedIds: string[] = [];
 					for (const [convoId, draftText] of entries) {
 						if (!map.has(convoId) && draftText.trim()) {
 							map.set(convoId, draftText);
-							changed = true;
+							changedIds.push(convoId);
 						}
 					}
-					sessionCacheByDid.set(bare, cloneMap(map));
 					if (wasLegacyPlaintext) {
 						enqueuePersist(bare, nextKey, map);
 					}
-					if (changed) notify();
+					if (changedIds.length > 0) {
+						for (const convoId of changedIds) {
+							notifyConversation(convoId);
+						}
+						notifyRoot();
+					}
 				})
 				.finally(() => {
 					inFlightLoads.delete(loadTask);
 				});
 			inFlightLoads.add(loadTask);
 		},
+		draftFor(convoId: string): Readable<string> {
+			return {
+				subscribe(run: (text: string) => void) {
+					run(map.get(convoId) ?? '');
+					let subs = convoSubscribers.get(convoId);
+					if (!subs) {
+						subs = new Set();
+						convoSubscribers.set(convoId, subs);
+					}
+					subs.add(run);
+					return () => {
+						const current = convoSubscribers.get(convoId);
+						if (!current) return;
+						current.delete(run);
+						if (current.size === 0) {
+							convoSubscribers.delete(convoId);
+						}
+					};
+				}
+			};
+		},
 		setDraft(convoId: string, text: string): void {
-			if (text.trim()) {
+			const prev = map.get(convoId) ?? '';
+			const hasContent = text.trim().length > 0;
+			const next = hasContent ? text : '';
+			if (hasContent) {
 				map.set(convoId, text);
 			} else {
 				map.delete(convoId);
 			}
-			if (activeBareDid) {
-				sessionCacheByDid.set(activeBareDid, cloneMap(map));
+			if (activeBareDid && sessionCacheByDid.get(activeBareDid) !== map) {
+				sessionCacheByDid.set(activeBareDid, map);
 			}
-			notify();
+			if (prev !== next) {
+				notifyConversation(convoId);
+				notifyRoot();
+			}
 
 			const existing = debounceTimers.get(convoId);
 			if (existing) clearTimeout(existing);
@@ -214,12 +285,17 @@ function createDraftsStore() {
 				clearTimeout(existing);
 				debounceTimers.delete(convoId);
 			}
-			map.delete(convoId);
+			const existed = map.delete(convoId);
 			if (activeBareDid) {
-				sessionCacheByDid.set(activeBareDid, cloneMap(map));
+				if (sessionCacheByDid.get(activeBareDid) !== map) {
+					sessionCacheByDid.set(activeBareDid, map);
+				}
 				enqueuePersist(activeBareDid, activeKey, map);
 			}
-			notify();
+			if (existed) {
+				notifyConversation(convoId);
+				notifyRoot();
+			}
 		},
 		hasDraft(convoId: string): boolean {
 			return map.has(convoId) && (map.get(convoId)?.trim().length ?? 0) > 0;
@@ -245,7 +321,7 @@ function createDraftsStore() {
 				activeBareDid = null;
 				activeKey = STORAGE_PREFIX;
 				map = new Map();
-				notify();
+				notifyAll();
 			}
 		},
 		async flushPending(): Promise<void> {
@@ -274,7 +350,7 @@ function createDraftsStore() {
 					// Ignore storage removal errors
 				}
 			}
-			notify();
+			notifyAll();
 		}
 	};
 }

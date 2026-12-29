@@ -8,6 +8,7 @@ import {
 	storePendingQrHandoff
 } from '#lib/qr-handoff.ts';
 import { isSameAccountDid, stripDidFragment, tryNormalizeAccountDid } from '#lib/did.ts';
+import { purgeAllBlockCaches, setBlockCacheActiveDid } from '#lib/block-cache.ts';
 import type { AuthState } from '#lib/tauri.ts';
 import type { PartridgeAppHandoffView } from '#lib/wasm.ts';
 import { profiles } from './profiles.ts';
@@ -154,6 +155,39 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	const runtimeDrafts = deps.drafts ?? drafts;
 	const runtimeConnection = deps.connection ?? connection;
 
+	/**
+	 * Fetch the user's own Bluesky profile in the background and patch handle,
+	 * displayName, and avatar only if the same DID is still signed in.
+	 */
+	async function fetchOwnProfile(targetDid: string) {
+		const bareTargetDid = stripDidFragment(targetDid);
+		if (!bareTargetDid) return;
+		try {
+			const results = await runtimeGetProfiles([targetDid]);
+			if (results.length === 0) return;
+			const p = results[0];
+			const currentDid = stripDidFragment(get({ subscribe }).user?.did);
+			if (currentDid !== bareTargetDid) return;
+			profiles.setProfile(p);
+			update((s) => {
+				if (!s.user || stripDidFragment(s.user.did) !== bareTargetDid) {
+					return s;
+				}
+				return {
+					...s,
+					user: {
+						...s.user,
+						handle: p.handle && p.handle !== p.did ? p.handle : s.user.handle,
+						displayName: p.displayName,
+						avatar: p.avatar
+					}
+				};
+			});
+		} catch {
+			// Non-fatal: profile fetch can fail silently
+		}
+	}
+
 	let unlistenOAuth: (() => void) | null = null;
 	let unlistenOAuthError: (() => void) | null = null;
 	let inFlightRestore: Promise<void> | null = null;
@@ -232,30 +266,17 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		const accountDid = stripDidFragment(user?.did) || null;
 		runtimeDrafts.setActiveDid(accountDid);
 		setPreferencesActiveDid(accountDid);
+		setBlockCacheActiveDid(accountDid);
 	}
 
 	function enrollChat(user: AuthState) {
 		void runtimeEnsureChatEnrolled(user.did, user.grantedScopes ?? []);
 	}
 
-	async function loadOwnProfile(user: AuthState) {
-		try {
-			const results = await runtimeGetProfiles([user.did]);
-			if (results.length > 0) {
-				const p = results[0];
-				if (p.handle && p.handle !== p.did) user.handle = p.handle;
-				user.displayName = p.displayName;
-				user.avatar = p.avatar;
-				profiles.setProfile(p);
-			}
-		} catch {
-			// Non-fatal: profile fetch can fail silently
-		}
-	}
-
 	function resetStores(purgedDid?: string | null) {
 		resetChatEnrollment();
 		runtimeDrafts.purgeAccount(purgedDid);
+		purgeAllBlockCaches();
 		conversations.reset();
 		messages.setAccount(undefined);
 		profiles.reset();
@@ -344,7 +365,6 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 								if (expectedDid && !isSameAccountDid(user.did, expectedDid)) {
 									throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
 								}
-								await loadOwnProfile(user);
 								syncScope(user);
 								set({
 									user,
@@ -354,6 +374,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 									restoreFailed: false
 								});
 								enrollChat(user);
+								void fetchOwnProfile(user.did);
 								if (preserveUser) {
 									runtimeConnection.retryNow();
 								}
@@ -476,7 +497,6 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				try {
 					const user = await runtimeTryRestoreSession();
 					if (user) {
-						await loadOwnProfile(user);
 						syncScope(user);
 						set({
 							user,
@@ -486,6 +506,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 							restoreFailed: false
 						});
 						enrollChat(user);
+						void fetchOwnProfile(user.did);
 					} else {
 						syncScope(null);
 						set({ ...initialState, loading: false });
@@ -579,10 +600,10 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				if (expectedDid && !isSameAccountDid(user.did, expectedDid)) {
 					throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
 				}
-				await loadOwnProfile(user);
 				syncScope(user);
 				set({ user, loading: false, error: null, waitingForOAuth: false, restoreFailed: false });
 				enrollChat(user);
+				void fetchOwnProfile(user.did);
 				if (expectedDid) {
 					runtimeConnection.retryNow();
 				}
