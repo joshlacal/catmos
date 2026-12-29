@@ -19,6 +19,7 @@ export interface Conversation {
 	members: string[];
 	lastMessage?: string;
 	lastMessageAt?: string;
+	lastMessageSeq?: number;
 	unreadCount: number;
 	isGroup: boolean;
 	mutedUntil?: string;
@@ -84,6 +85,7 @@ export interface AudioAttachment {
 	durationMs: number;
 	waveform: number[];
 	transcript?: string;
+	localUrl?: string;
 }
 
 export interface PreparedImageUpload {
