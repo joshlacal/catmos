@@ -760,7 +760,7 @@
 								</span>
 							{:else if message.status === 'read'}
 								<span class="delivery-icon read">
-									<Icon name="check-double" size={14} label="Read" />
+									<Icon name="check-double-read" size={14} label="Read" />
 								</span>
 							{/if}
 						{/if}

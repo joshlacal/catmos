@@ -862,6 +862,10 @@
 			color var(--dur-fast) var(--ease-out);
 	}
 
+	.settings-tab :global(svg) {
+		flex-shrink: 0;
+	}
+
 	.settings-tab:hover {
 		background: var(--bg-hover);
 		color: var(--text-primary);
@@ -900,13 +904,13 @@
 	}
 
 	.theme-segmented {
-		width: 100%;
-		grid-auto-flow: column;
-		grid-auto-columns: 1fr;
+		display: flex;
+		flex-wrap: wrap;
+		inline-size: 100%;
+		border-radius: var(--radius-lg);
 	}
 
 	.theme-segmented label {
-		white-space: nowrap;
 		padding-inline: var(--space-2);
 	}
 
@@ -917,8 +921,11 @@
 	}
 
 	.density-segmented {
-		width: 100%;
+		display: flex;
+		flex-wrap: wrap;
+		inline-size: 100%;
 		max-inline-size: 20rem;
+		border-radius: var(--radius-lg);
 	}
 
 	.accent-grid {
@@ -1002,6 +1009,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+		min-inline-size: 0;
 		cursor: pointer;
 		max-inline-size: 48ch;
 	}
@@ -1167,6 +1175,7 @@
 
 	.blocked-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
@@ -1274,6 +1283,7 @@
 
 	.shortcut-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-4);
@@ -1356,8 +1366,9 @@
 
 		.settings-tabs {
 			flex-direction: row;
-			overflow-x: auto;
-			overflow-y: hidden;
+			flex-wrap: wrap;
+			overflow-x: visible;
+			overflow-y: visible;
 			border-inline-end: none;
 			border-block-end: 1px solid var(--border);
 			padding: var(--space-2) var(--space-3);
@@ -1365,8 +1376,12 @@
 
 		.settings-tab {
 			width: auto;
-			white-space: nowrap;
-			flex-shrink: 0;
+			flex: 0 1 auto;
+			max-inline-size: 100%;
+			min-block-size: max(2rem, var(--touch-min));
+			padding-inline: var(--space-2);
+			padding-block: var(--space-1);
+			white-space: normal;
 		}
 
 		.settings-panel {

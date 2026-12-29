@@ -51,7 +51,7 @@
 	--transition-slow: 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
 	/* Workspace geometry */
-	--sidebar-width: 308px;
+	--sidebar-width: clamp(260px, 19.25rem, 35vw);
 	--sidebar-collapsed-width: 0px;
 	--inspector-width: 296px;
 	--member-list-width: 296px;
@@ -132,7 +132,8 @@
 
 	--border: rgba(255, 255, 255, 0.085);
 	--border-strong: rgba(255, 255, 255, 0.16);
-	--border-input: #323540;
+	--border-input: #747888;
+	--track-inactive: #747888;
 
 	--scrollbar-thumb: #3c404d;
 	--scrollbar-track: transparent;
@@ -191,7 +192,8 @@
 
 		--border: rgba(17, 19, 24, 0.085);
 		--border-strong: rgba(17, 19, 24, 0.16);
-		--border-input: #d1d1d6;
+		--border-input: #82828b;
+		--track-inactive: #82828b;
 
 		--scrollbar-thumb: #c4c4cc;
 		--scrollbar-track: transparent;
@@ -250,7 +252,8 @@
 
 	--border: rgba(17, 19, 24, 0.085);
 	--border-strong: rgba(17, 19, 24, 0.16);
-	--border-input: #d1d1d6;
+	--border-input: #82828b;
+	--track-inactive: #82828b;
 
 	--scrollbar-thumb: #c4c4cc;
 	--scrollbar-track: transparent;
@@ -308,7 +311,8 @@
 
 	--border: rgba(255, 255, 255, 0.11);
 	--border-strong: rgba(255, 255, 255, 0.22);
-	--border-input: #262629;
+	--border-input: #6c6c74;
+	--track-inactive: #6c6c74;
 
 	--scrollbar-thumb: #3a3a3f;
 	--scrollbar-track: transparent;
@@ -580,6 +584,7 @@
 	--border: #111318;
 	--border-strong: #000000;
 	--border-input: #000000;
+	--track-inactive: #000000;
 	--scrollbar-thumb: #000000;
 	--text-primary: #000000;
 	--text-secondary: #111318;
@@ -599,6 +604,7 @@
 	--border: #d8d8e0;
 	--border-strong: #ffffff;
 	--border-input: #ffffff;
+	--track-inactive: #ffffff;
 	--scrollbar-thumb: #ffffff;
 	--text-primary: #ffffff;
 	--text-secondary: #e6e6ec;
@@ -628,6 +634,7 @@
 		--border: #111318;
 		--border-strong: #000000;
 		--border-input: #000000;
+		--track-inactive: #000000;
 		--scrollbar-thumb: #000000;
 		--text-primary: #000000;
 		--text-secondary: #111318;
@@ -647,6 +654,7 @@
 		--border: #d8d8e0;
 		--border-strong: #ffffff;
 		--border-input: #ffffff;
+		--track-inactive: #ffffff;
 		--scrollbar-thumb: #ffffff;
 		--text-primary: #ffffff;
 		--text-secondary: #e6e6ec;
@@ -709,6 +717,7 @@
 		--border: CanvasText;
 		--border-strong: CanvasText;
 		--border-input: ButtonBorder;
+		--track-inactive: CanvasText;
 
 		--shield: Highlight;
 		--success: Highlight;
@@ -751,9 +760,7 @@
 
 html,
 body {
-	height: 100%;
 	min-height: 100dvh;
-	overflow: hidden;
 	font-family: var(--font-sans);
 	font-feature-settings:
 		'liga' 1,
@@ -862,13 +869,13 @@ aside[tabindex='-1']:focus:not(:focus-visible) {
 /* Responsive shell tokens */
 @media (max-width: 1023px) {
 	:root {
-		--sidebar-width: 280px;
+		--sidebar-width: clamp(240px, 17.5rem, 36vw);
 	}
 }
 
 @media (max-width: 767px) {
 	:root {
-		--sidebar-width: 100vw;
+		--sidebar-width: 100%;
 		--inspector-width: min(90vw, 340px);
 		--member-list-width: min(90vw, 340px);
 	}
@@ -1195,19 +1202,23 @@ dialog::backdrop {
 
 /* Segmented radio group control */
 .catmos-segmented {
-	display: inline-grid;
-	grid-auto-flow: column;
-	grid-auto-columns: 1fr;
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: stretch;
 	gap: 2px;
+	max-inline-size: 100%;
 	padding: 3px;
 	border: 1px solid var(--border);
-	border-radius: var(--radius-full);
+	border-radius: var(--radius-lg);
 	background: var(--bg-surface);
 	user-select: none;
 }
 
 .catmos-segmented label {
 	position: relative;
+	flex: 1 0 auto;
+	min-inline-size: 0;
+	max-inline-size: 100%;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -1221,6 +1232,7 @@ dialog::backdrop {
 	color: var(--text-secondary);
 	cursor: pointer;
 	text-align: center;
+	overflow-wrap: break-word;
 	transition:
 		background-color var(--dur-fast) var(--ease-out),
 		color var(--dur-fast) var(--ease-out),
@@ -1262,7 +1274,7 @@ dialog::backdrop {
 	block-size: 1.625rem;
 	border-radius: var(--radius-full);
 	background: var(--bg-surface);
-	border: 1.5px solid var(--border-strong);
+	border: 1.5px solid var(--border-input);
 	cursor: pointer;
 	user-select: none;
 	transition:
