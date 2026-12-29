@@ -1,9 +1,9 @@
 /**
- * `static/oauth-client-metadata.json` and `static/oauth/client-metadata.json` are the Catmos
- * OAuth client documents. An authorization server refuses a request (`invalid_scope`) for any
- * scope the document does not declare, and it matches declared strings exactly.
+ * `static/oauth/client-metadata.json` is the Catmos OAuth client document. An authorization server
+ * refuses a request (`invalid_scope`) for any scope the document does not declare, and it matches
+ * declared strings exactly.
  *
- * After the clean-slate Partridge cutover, both metadata files must declare the exact
+ * After the clean-slate Partridge cutover, the metadata file must declare the exact
  * `blue.catbird.partridge.*` scopes (including `inviteLinkSecret` and full CRUD `mailboxKeys`)
  * and zero legacy `blue.catbird.labyrinth.*` scopes.
  */
@@ -15,10 +15,7 @@ import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '../src/lib/labyrinth-ui.ts';
 
 const INVITE_LINK_COLLECTION = '&collection=blue.catbird.partridge.inviteLinkSecret';
 
-const METADATA_FILES = [
-	'../static/oauth-client-metadata.json',
-	'../static/oauth/client-metadata.json'
-] as const;
+const METADATA_FILES = ['../static/oauth/client-metadata.json'] as const;
 
 function loadDeclaredScopes(relPath: string): string[] {
 	const metadata = JSON.parse(readFileSync(new URL(relPath, import.meta.url), 'utf8')) as {

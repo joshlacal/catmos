@@ -63,6 +63,7 @@
 		resolveLabyrinthPasskeyRpId,
 		setMlsOptedInForDid
 	} from '#lib/labyrinth-ui.ts';
+	import { cleanRecoveryCode } from '#lib/components/welcome/welcome-flow.ts';
 	import BackupStatusSection from './BackupStatusSection.svelte';
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
 	import {
@@ -406,7 +407,8 @@
 
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
 		event.preventDefault();
-		const validation = validateRecoveryCodeInput(restoreCodeInput);
+		const cleanedCode = cleanRecoveryCode(restoreCodeInput);
+		const validation = validateRecoveryCodeInput(cleanedCode);
 		if (!validation.valid) {
 			restoreCodeError = validation.errors.restoreCode ?? null;
 			if (validation.announcement) {
@@ -423,7 +425,7 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, restoreCodeInput.trim());
+			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, cleanedCode);
 			if (!(await applyAccountStatus(did, session, nextStatus))) return;
 			await refreshDeviceIdentityAndStatus(did);
 			await refreshChatEnrollment(did);
