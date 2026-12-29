@@ -82,6 +82,18 @@ describe('recovery code formatting', () => {
 		assert.equal(cleanRecoveryCode('ABCD-2345 EFGH'), 'ABCD2345EFGH');
 		assert.equal(formatRecoveryCode('ABCD2345EFGH'), 'ABCD 2345 EFGH');
 	});
+	it('strips legacy Group 1: through Group 10: prefixes with mixed case, spaces, and dashes', () => {
+		const groups = groupRecoveryCode(CODE);
+		const labeled = groups.map((g, i) => `Group ${i + 1}: ${g}`).join('\n');
+		assert.equal(cleanRecoveryCode(labeled), CODE);
+
+		const mixedLabeled = groups
+			.map((g, i) => `${i % 2 === 0 ? 'group' : 'GROUP'}  ${i + 1} : ${g}`)
+			.join(' - ');
+		assert.equal(cleanRecoveryCode(mixedLabeled), CODE);
+
+		assert.equal(cleanRecoveryCode('Group 1: ABCD-Group 2:2345\tgroup 10 : EFGH'), 'ABCD2345EFGH');
+	});
 	it('keeps a short tail group', () => {
 		assert.deepEqual(groupRecoveryCode('ABCDEF'), ['ABCD', 'EF']);
 	});

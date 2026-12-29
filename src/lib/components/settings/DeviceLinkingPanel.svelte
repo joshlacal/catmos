@@ -29,6 +29,7 @@
 	let {
 		did,
 		optedIn,
+		backupUnlocked = null,
 		devicePendingApproval,
 		pendingOtcSessions,
 		busy = $bindable(false),
@@ -40,6 +41,7 @@
 	}: {
 		did: string | null;
 		optedIn: boolean;
+		backupUnlocked?: boolean | null;
 		devicePendingApproval: boolean;
 		pendingOtcSessions: PendingOtcSessionView[];
 		busy: boolean;
@@ -252,9 +254,15 @@
 		}
 	}
 
-	async function handleQrApproved(_result: QrRendezvousConfirmView) {
+	async function handleQrApproved(result: QrRendezvousConfirmView) {
 		scannedQrOffer = null;
-		onStatus('New device approved. Encrypted backup handoff sent.');
+		if (result.handoffSent) {
+			onStatus('New device approved. Encrypted backup handoff sent.');
+		} else {
+			onStatus(
+				'New device approved for Bluesky sign-in. Encrypted backup was not sent — restore backup on the new device after sign-in.'
+			);
+		}
 		await onLinkedOrApproved();
 	}
 
@@ -378,6 +386,7 @@
 				<QrApprovalSheet
 					{did}
 					scanned={scannedQrOffer}
+					{backupUnlocked}
 					onApproved={handleQrApproved}
 					onCancel={() => {
 						scannedQrOffer = null;

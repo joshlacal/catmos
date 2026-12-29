@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
 	import {
+		cleanRecoveryCode,
 		groupRecoveryCode,
 		formatRecoveryCode,
 		recoveryFileText,
@@ -39,12 +40,25 @@
 			status = 'Download did not work here. Use Copy instead.';
 		}
 	}
+	function handleGridCopy(event: ClipboardEvent) {
+		if (!event.clipboardData) return;
+		const selection = window.getSelection();
+		if (!selection || selection.isCollapsed) return;
+		const expected = cleanRecoveryCode(code);
+		if (!expected || cleanRecoveryCode(selection.toString()) !== expected) return;
+		event.preventDefault();
+		event.clipboardData.setData('text/plain', formatRecoveryCode(code));
+	}
 </script>
 
 <div class="rc">
-	<ol class="rc-grid" aria-label="Your recovery code, 10 groups of 4 characters">
+	<ol
+		class="rc-grid"
+		aria-label="Your recovery code, 10 groups of 4 characters"
+		oncopy={handleGridCopy}
+	>
 		{#each groups as g, i (i)}
-			<li><span class="visually-hidden">Group {i + 1}: </span>{g}</li>
+			<li>{g}</li>
 		{/each}
 	</ol>
 	<div class="wl-row">
