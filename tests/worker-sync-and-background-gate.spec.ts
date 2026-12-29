@@ -311,6 +311,149 @@ describe('Scoped worker sync scans and gated background refreshes', () => {
 			['room-15-m6'],
 			'rejected targeted sync must still surface changed rooms via unscoped diff'
 		);
+
+		// 7. Unknown target succeeding with applied=1 (WASM sync_conversation_impl fallback to sync_impl)
+		// must fall back to unscoped notification and surface messages applied to other rooms.
+		syncConversationShouldReject = false;
+		syncConversationApplied = 1;
+		listConversationsCalls = 0;
+		listMessagesCalls.length = 0;
+		receivedEvents.length = 0;
+		receivedMessages.length = 0;
+		room7Rows.unshift({
+			message_id: 'room-7-m7',
+			conversation_id: 'room-7',
+			seq: 7,
+			sender_did: 'did:plc:frank',
+			plaintext_json: JSON.stringify({
+				messageType: 'text',
+				text: 'applied via unknown-room fallback'
+			}),
+			created_at_ms: 1_700_013_000_000,
+			is_own: false
+		});
+		roomRows[7] = {
+			...roomRows[7],
+			updated_at_ms: 1_700_013_000_000,
+			unread_count: 2,
+			last_seq: 7
+		};
+		await workerApi.fetchNewMessages('unknown-room');
+		assert.equal(
+			listConversationsCalls,
+			1,
+			'unknown-room fallback must trigger one unscoped listConversations diff'
+		);
+		assert.deepEqual(
+			receivedEvents,
+			[{ type: 'messagesChanged' }],
+			'unknown-room fallback must emit unscoped messagesChanged'
+		);
+		assert.deepEqual(
+			receivedMessages.map((m) => m.id),
+			['room-7-m7'],
+			'unknown-room fallback must surface newly applied messages in other rooms'
+		);
+		assert.deepEqual(
+			listMessagesCalls.map((c) => c.cid).filter((cid) => cid !== 'unknown-room'),
+			['room-7'],
+			'unknown-room fallback must only scan dirty rooms rather than all 100 rooms'
+		);
+
+		// 8. Known but retired target succeeding with applied=1 (WASM sync_conversation_impl fallback
+		// to sync_impl) applies a message to another room while the target room has no new messages;
+		// worker must fall back to unscoped notification and surface the affected room.
+		syncConversationApplied = 1;
+		listConversationsCalls = 0;
+		listMessagesCalls.length = 0;
+		receivedEvents.length = 0;
+		receivedMessages.length = 0;
+		const room22Rows = messagesByRoom.get('room-22')!;
+		room22Rows.unshift({
+			message_id: 'room-22-m6',
+			conversation_id: 'room-22',
+			seq: 6,
+			sender_did: 'did:plc:grace',
+			plaintext_json: JSON.stringify({
+				messageType: 'text',
+				text: 'applied via retired-room fallback'
+			}),
+			created_at_ms: 1_700_014_000_000,
+			is_own: false
+		});
+		roomRows[22] = {
+			...roomRows[22],
+			updated_at_ms: 1_700_014_000_000,
+			unread_count: 1,
+			last_seq: 6
+		};
+		await workerApi.fetchNewMessages('room-3');
+		assert.equal(
+			listConversationsCalls,
+			1,
+			'retired-room fallback must trigger one unscoped listConversations diff'
+		);
+		assert.deepEqual(
+			receivedEvents,
+			[{ type: 'messagesChanged' }],
+			'retired-room fallback must emit unscoped messagesChanged'
+		);
+		assert.deepEqual(
+			receivedMessages.map((m) => m.id),
+			['room-22-m6'],
+			'retired-room fallback must surface newly applied messages in other rooms'
+		);
+
+		// 9. Known retired target rejoined alongside another room (applied=2, target gains 1 message
+		// and another room gains 1 message) must also fall back to unscoped notification so both rooms surface.
+		syncConversationApplied = 2;
+		listConversationsCalls = 0;
+		listMessagesCalls.length = 0;
+		receivedEvents.length = 0;
+		receivedMessages.length = 0;
+		const room3Rows = messagesByRoom.get('room-3')!;
+		room3Rows.unshift({
+			message_id: 'room-3-m6',
+			conversation_id: 'room-3',
+			seq: 6,
+			sender_did: 'did:plc:heidi',
+			plaintext_json: JSON.stringify({ messageType: 'text', text: 'rejoined target room msg' }),
+			created_at_ms: 1_700_015_000_000,
+			is_own: false
+		});
+		roomRows[3] = {
+			...roomRows[3],
+			updated_at_ms: 1_700_015_000_000,
+			unread_count: 1,
+			last_seq: 6
+		};
+		const room23Rows = messagesByRoom.get('room-23')!;
+		room23Rows.unshift({
+			message_id: 'room-23-m6',
+			conversation_id: 'room-23',
+			seq: 6,
+			sender_did: 'did:plc:ivan',
+			plaintext_json: JSON.stringify({ messageType: 'text', text: 'sibling room msg' }),
+			created_at_ms: 1_700_015_000_000,
+			is_own: false
+		});
+		roomRows[23] = {
+			...roomRows[23],
+			updated_at_ms: 1_700_015_000_000,
+			unread_count: 1,
+			last_seq: 6
+		};
+		await workerApi.fetchNewMessages('room-3');
+		assert.deepEqual(
+			receivedEvents,
+			[{ type: 'messagesChanged' }],
+			'multi-room fallback where target accounts for fewer than applied entries must emit unscoped messagesChanged'
+		);
+		assert.deepEqual(
+			receivedMessages.map((m) => m.id).sort(),
+			['room-23-m6', 'room-3-m6'],
+			'both the target room and sibling room messages must reach the listener'
+		);
 	});
 
 	it('diffs room snapshots accurately including new rooms, removed rooms, and minimal rows', () => {

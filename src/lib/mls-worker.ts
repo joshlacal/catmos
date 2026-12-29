@@ -425,7 +425,56 @@ const lastAdvancedReadSeq = new Map<string, number>();
 const inFlightReadSeq = new Map<string, number>();
 const roomHighWaterSeq = new Map<string, number>();
 const roomLastMessageId = new Map<string, string>();
+const knownConversationIds = new Set<string>();
 const MAX_WORKER_MESSAGE_WINDOW_LIMIT = 500;
+
+function syncKnownConversationIds(rows: Array<RawConversationRow & { conversationId?: unknown }>) {
+	knownConversationIds.clear();
+	for (const row of rows) {
+		const cid =
+			typeof row?.conversation_id === 'string'
+				? row.conversation_id
+				: typeof row?.conversationId === 'string'
+					? row.conversationId
+					: '';
+		if (cid) knownConversationIds.add(cid);
+	}
+}
+
+function didTargetRoomAccountForApplied(
+	client: wasm.WasmMlsClient,
+	conversationId: string,
+	applied: number,
+	beforeSeq: number | undefined,
+	beforeLastId: string | undefined
+): boolean {
+	if (beforeSeq === undefined || !Number.isFinite(applied) || applied <= 0) {
+		return false;
+	}
+	const limit = Math.min(Math.max(20, Math.trunc(applied)), MAX_WORKER_MESSAGE_WINDOW_LIMIT);
+	if (applied > limit) return false;
+	try {
+		const rows = (plain(client.listMessages(conversationId, null, limit)) as unknown[]) ?? [];
+		let observedNew = 0;
+		const seen = new Set<string>();
+		for (const raw of rows) {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const row = raw as any;
+			const msgId = String(row?.message_id ?? '');
+			if (!msgId || seen.has(msgId)) continue;
+			seen.add(msgId);
+			const seq = Math.max(0, Number(row?.seq ?? 0));
+			if (seq > beforeSeq) {
+				observedNew += 1;
+			} else if (seq === 0 && msgId !== beforeLastId) {
+				observedNew += 1;
+			}
+		}
+		return observedNew >= applied;
+	} catch {
+		return false;
+	}
+}
 
 function recordRoomHighWaterSeq(convoId: string, seq: number, lastId?: string) {
 	if (!convoId || !Number.isFinite(seq) || seq < 0) return;
@@ -443,6 +492,7 @@ function resetReadStateWatermarks() {
 	inFlightReadSeq.clear();
 	roomHighWaterSeq.clear();
 	roomLastMessageId.clear();
+	knownConversationIds.clear();
 }
 
 function clampMessageLimit(limit?: number): number {
@@ -694,6 +744,31 @@ const syncAccount = createInventoryPoll();
 
 async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
 	const targeted = Boolean(conversationId && typeof client.syncConversation === 'function');
+	const targetedKnownRoom = Boolean(
+		targeted && conversationId && knownConversationIds.has(conversationId)
+	);
+	let beforeTargetSeq: number | undefined;
+	let beforeTargetLastId: string | undefined;
+	if (targetedKnownRoom) {
+		beforeTargetSeq = roomHighWaterSeq.get(conversationId!);
+		beforeTargetLastId = roomLastMessageId.get(conversationId!);
+		if (beforeTargetSeq === undefined) {
+			try {
+				const latestRows =
+					(plain(client.listMessages(conversationId!, null, 1)) as unknown[]) ?? [];
+				if (latestRows.length > 0) {
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					const latest = latestRows[0] as any;
+					beforeTargetSeq = Math.max(0, Number(latest?.seq ?? 0));
+					beforeTargetLastId = String(latest?.message_id ?? '') || undefined;
+				} else {
+					beforeTargetSeq = 0;
+				}
+			} catch {
+				// Leave undefined so post-sync verification falls back to unscoped reconciliation
+			}
+		}
+	}
 	// Only fall back to per-room `listMessages(cid, null, 1)` watermark diffing for untargeted
 	// syncs when `listConversations` rows lack comparable metadata (e.g. minimal rows without
 	// `updated_at_ms`/`unread_count`/`last_seq`/`epoch`). When metadata is present, wildcard
@@ -703,6 +778,7 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 	if (!targeted) {
 		try {
 			const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+			syncKnownConversationIds(rooms);
 			if (!roomsHaveComparableMetadata(rooms)) {
 				beforeWatermarks = captureRoomWatermarks(client, conversationId);
 				for (const [cid, wm] of beforeWatermarks) {
@@ -721,11 +797,23 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 		return applied;
 	} finally {
 		// A rejected sync can still have committed a deletion or an earlier room's entries,
-		// so fall back to an unscoped notification when `applied === undefined` or when no
-		// targeted `syncConversation` ran. When a targeted sync succeeds with applied entries,
-		// preserve `conversationId` so listeners scan only that room.
+		// and `sync_conversation_impl` in WASM falls back to full `sync_impl()` when the target
+		// conversation is unknown or retired — which can apply messages to other rooms even on
+		// a successful call. Only use the scoped single-room fast path when `conversationId` is a
+		// known local room whose new messages account for all `applied` entries; otherwise fall
+		// back to unscoped notification so all affected rooms surface.
 		if (applied === undefined || applied > 0) {
-			if (targeted && applied !== undefined) {
+			if (
+				targetedKnownRoom &&
+				applied !== undefined &&
+				didTargetRoomAccountForApplied(
+					client,
+					conversationId!,
+					applied,
+					beforeTargetSeq,
+					beforeTargetLastId
+				)
+			) {
 				notifyStorageChanges(client, conversationId);
 			} else if (beforeWatermarks) {
 				const afterWatermarks = captureRoomWatermarks(client, conversationId);
@@ -1008,9 +1096,13 @@ const api = {
 		};
 		if (typeof dynamicClient.listConversationsDetailed === 'function') {
 			const detailed = plain(dynamicClient.listConversationsDetailed(null, 100)) as unknown[];
+			syncKnownConversationIds(
+				(detailed ?? []) as Array<RawConversationRow & { conversationId?: unknown }>
+			);
 			return (detailed ?? []).map(mapDetailedConversationToUi);
 		}
 		const rows = (plain(unifiedClient.listConversations(null, 100)) as unknown[]) ?? [];
+		syncKnownConversationIds(rows as RawConversationRow[]);
 		return rows.map((row) => {
 			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			const convoId = String((row as any).conversation_id ?? '');
@@ -1322,6 +1414,7 @@ const api = {
 		} else {
 			try {
 				const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+				syncKnownConversationIds(rooms);
 				const initialSeqs = captureRoomSnapshots(rooms, roomSnapshots);
 				for (const [cid, seq] of initialSeqs) {
 					seedHighWaterSeq.set(cid, seq);
@@ -1487,6 +1580,7 @@ const api = {
 					emitUnseenMessages([convoId]);
 				} else {
 					const rooms = (plain(client.listConversations(null, 100)) as RawConversationRow[]) ?? [];
+					syncKnownConversationIds(rooms);
 					const changedIds = diffChangedRooms(rooms, roomSnapshots);
 					if (changedIds.length > 0) emitUnseenMessages(changedIds);
 				}
@@ -1808,6 +1902,7 @@ const api = {
 			await client.declineDirectRequest(String((pending as any).request_id));
 		} else {
 			await client.leaveConversation(convoId);
+			knownConversationIds.delete(convoId);
 		}
 	},
 
