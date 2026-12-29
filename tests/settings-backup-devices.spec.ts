@@ -2,12 +2,24 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { get } from 'svelte/store';
+import type { Remote } from 'comlink';
+import { wasmPkgEntry } from '../scripts/wasm-package.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import {
+	__setWorkerFactoryForTests,
+	syncLabyrinthBackfill,
+	type LabyrinthBackupStatusView
+} from '../src/lib/wasm.ts';
 import { openSettings, resetUi, ui, type SettingsTab } from '../src/lib/stores/ui.ts';
 import { plainBackupMessage } from '../src/lib/backup-actions.ts';
-import { deriveBackupEnrollmentFlags } from '../src/lib/components/settings/backup-settings-helpers.ts';
+import {
+	deriveBackupEnrollmentFlags,
+	deriveWebBackfillSyncBanners
+} from '../src/lib/components/settings/backup-settings-helpers.ts';
 import { OAUTH_RETURN_TO_KEY, resolveOAuthCallbackDestination } from '../src/lib/invite-links.ts';
+import { createDemoDataset, createDemoWorkerFactory } from '../src/lib/dev/fixtures.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'src');
@@ -193,5 +205,325 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		};
 		storage.setItem(OAUTH_RETURN_TO_KEY, '/settings/backup');
 		assert.equal(resolveOAuthCallbackDestination(storage), '/settings/backup');
+	});
+
+	it('keeps web queue flush wired while gating unavailable archive restore actions until pinned', () => {
+		const worker = read('lib/mls-worker.ts');
+		assert.ok(
+			worker.includes('flushLabyrinthQueue: async () =>'),
+			'mls-worker must expose flushLabyrinthQueue'
+		);
+		assert.ok(
+			!worker.includes('requireUnified().restoreArchivedConversations'),
+			'mls-worker must not call absent restoreArchivedConversations on pinned WasmMlsClient'
+		);
+		assert.ok(
+			!worker.includes('requireUnified().restoreConversationFromOwnerMailbox'),
+			'mls-worker must not call absent restoreConversationFromOwnerMailbox on pinned WasmMlsClient'
+		);
+
+		const wasmBridge = read('lib/wasm.ts');
+		assert.ok(
+			wasmBridge.includes('export const supportsLabyrinthArchiveRestore = isTauri;'),
+			'wasm.ts must export supportsLabyrinthArchiveRestore gated on isTauri until web restore is pinned'
+		);
+
+		const restoreAllFn =
+			wasmBridge.match(
+				/export async function restoreArchivedLabyrinthConversations[\s\S]*?\n\}/
+			)?.[0] ?? '';
+		assert.ok(
+			restoreAllFn.includes(
+				"throw new Error('Archive restore is not yet available in browser builds.')"
+			),
+			'restoreArchivedLabyrinthConversations must reject on web rather than returning hardcoded zeros'
+		);
+		assert.ok(
+			!restoreAllFn.includes('conversationsDiscovered: 0'),
+			'restoreArchivedLabyrinthConversations must not return hardcoded zeros'
+		);
+
+		const restoreOneFn =
+			wasmBridge.match(
+				/export async function restoreLabyrinthConversationHistory[\s\S]*?\n\}/
+			)?.[0] ?? '';
+		assert.ok(
+			restoreOneFn.includes(
+				"throw new Error('Conversation archive restore is not yet available in browser builds.')"
+			),
+			'restoreLabyrinthConversationHistory must reject on web rather than delegating to verifyAndReindexLabyrinthHistory'
+		);
+		assert.ok(
+			!restoreOneFn.includes('verifyAndReindexLabyrinthHistory'),
+			'restoreLabyrinthConversationHistory must not delegate to verifyAndReindexLabyrinthHistory'
+		);
+
+		const backfillFn =
+			wasmBridge.match(/export async function syncLabyrinthBackfill[\s\S]*?\n\}/)?.[0] ?? '';
+		assert.ok(
+			backfillFn.includes('await w.syncUnified();'),
+			'syncLabyrinthBackfill must run syncUnified on web'
+		);
+		assert.ok(
+			backfillFn.includes("getWorkerMethod(w, 'flushLabyrinthQueue')"),
+			'syncLabyrinthBackfill must flush outbound archive queue on web via getWorkerMethod'
+		);
+		assert.ok(
+			!backfillFn.includes('w.restoreArchivedConversations()'),
+			'syncLabyrinthBackfill must not call absent restoreArchivedConversations on web'
+		);
+
+		const backupTab = read('lib/components/settings/BackupSettingsTab.svelte');
+		const syncHandler =
+			backupTab.match(/async function handleSyncBackfillNow\(\)[\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			syncHandler.includes('if (supportsLabyrinthArchiveRestore)'),
+			'handleSyncBackfillNow must gate archive restore behind supportsLabyrinthArchiveRestore'
+		);
+		assert.ok(
+			syncHandler.includes('syncLabyrinthBackfill(did)'),
+			'handleSyncBackfillNow must run syncLabyrinthBackfill (including queue flush) on web'
+		);
+		assert.ok(
+			syncHandler.includes('deriveWebBackfillSyncBanners(result)'),
+			'handleSyncBackfillNow must derive web sync/flush banners from the structured sync result'
+		);
+		assert.ok(
+			!syncHandler.includes("statusBanner = 'History synced and backup queue flushed.';"),
+			'handleSyncBackfillNow must not unconditionally report a successful queue flush'
+		);
+		assert.ok(
+			backupTab.includes('{#if supportsLabyrinthArchiveRestore}'),
+			'BackupSettingsTab must gate the Restore from archive button behind supportsLabyrinthArchiveRestore'
+		);
+	});
+
+	it('verifies worker WasmMlsClient calls against the real compiled catbird-mls-web package', async (t) => {
+		const pkgEntry = process.env.CATMOS_WASM_PKG_ENTRY
+			? path.resolve(process.env.CATMOS_WASM_PKG_ENTRY)
+			: wasmPkgEntry;
+		const wasmBinaryPath = path.join(path.dirname(pkgEntry), 'catbird_mls_web_bg.wasm');
+		if (!fs.existsSync(pkgEntry) || !fs.existsSync(wasmBinaryPath)) {
+			t.skip(`real compiled catbird-mls-web package not present at ${pkgEntry}`);
+			return;
+		}
+
+		const mod = (await import(pathToFileURL(pkgEntry).href)) as {
+			initSync: (args: { module: Buffer }) => unknown;
+			WasmMlsClient: { prototype: Record<string, unknown> };
+		};
+		mod.initSync({ module: fs.readFileSync(wasmBinaryPath) });
+
+		const proto = mod.WasmMlsClient.prototype;
+		assert.equal(
+			typeof proto.flushLabyrinthQueue,
+			'function',
+			'WasmMlsClient.prototype.flushLabyrinthQueue must exist in the compiled browser package'
+		);
+		assert.equal(
+			typeof proto.verifyAndReindexHistory,
+			'function',
+			'WasmMlsClient.prototype.verifyAndReindexHistory must exist in the compiled browser package'
+		);
+		assert.equal(
+			typeof proto.labyrinthStatus,
+			'function',
+			'WasmMlsClient.prototype.labyrinthStatus must exist in the compiled browser package'
+		);
+
+		const worker = read('lib/mls-worker.ts');
+		const invokedMethods = new Set<string>();
+		for (const match of worker.matchAll(/requireUnified\(\)\.([A-Za-z0-9_]+)\s*\(/g)) {
+			invokedMethods.add(match[1]);
+		}
+		assert.ok(invokedMethods.size > 0, 'expected requireUnified() method calls in mls-worker.ts');
+		for (const method of invokedMethods) {
+			assert.equal(
+				typeof proto[method],
+				'function',
+				`mls-worker.ts calls requireUnified().${method}() which is missing on WasmMlsClient.prototype`
+			);
+		}
+	});
+
+	it('reports a partial result and never claims a flushed queue when syncUnified succeeds but flushLabyrinthQueue rejects', async () => {
+		const did = 'did:plc:flushfailtest123';
+		const normalStatus: LabyrinthBackupStatusView = {
+			backup_enabled: true,
+			mailbox_space_uri: 'at://did:plc:flushfailtest123/blue.catbird.mlsChat.labyrinth/self',
+			epoch_seq: 4,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			current_device_id: 'dev-web-1',
+			active_device_ids: ['dev-web-1'],
+			devices: []
+		};
+		let syncCalls = 0;
+		let flushCalls = 0;
+		let statusCalls = 0;
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-flush' }),
+				syncUnified: async () => {
+					syncCalls += 1;
+					return 1;
+				},
+				flushLabyrinthQueue: async () => {
+					flushCalls += 1;
+					throw new Error('ATProto Spaces 503 service unavailable');
+				},
+				labyrinthStatus: async () => {
+					statusCalls += 1;
+					return normalStatus;
+				}
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const partial = await syncLabyrinthBackfill(did);
+			assert.equal(syncCalls, 1);
+			assert.equal(flushCalls, 1);
+			assert.equal(statusCalls, 1);
+			assert.deepEqual(partial.status, normalStatus);
+			assert.equal(partial.queueFlushed, false);
+			assert.equal(partial.flushError, 'ATProto Spaces 503 service unavailable');
+
+			const banners = deriveWebBackfillSyncBanners(partial);
+			assert.equal(
+				banners.statusBanner,
+				null,
+				'partial flush failure must never display a success status banner'
+			);
+			assert.ok(
+				banners.errorBanner && banners.errorBanner.includes('backup is still pending'),
+				'partial flush failure must inform the user that their backup is still pending'
+			);
+			assert.doesNotMatch(
+				banners.errorBanner ?? '',
+				/backup queue flushed/i,
+				'partial flush failure must never report a successful flush'
+			);
+			assert.doesNotMatch(
+				banners.errorBanner ?? '',
+				/ATProto Spaces/i,
+				'flush failure banner must strip protocol jargon via plainBackupMessage'
+			);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+
+		// Verify the full success path still reports a flushed queue.
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-flush' }),
+				syncUnified: async () => 1,
+				flushLabyrinthQueue: async () => 2,
+				labyrinthStatus: async () => normalStatus
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const ok = await syncLabyrinthBackfill(did);
+			assert.deepEqual(ok, {
+				status: normalStatus,
+				queueFlushed: true,
+				flushError: null
+			});
+			const banners = deriveWebBackfillSyncBanners(ok);
+			assert.equal(banners.statusBanner, 'History synced and backup queue flushed.');
+			assert.equal(banners.errorBanner, null);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+	});
+
+	it('implements empty-queue flushLabyrinthQueue in the offline demo worker', async () => {
+		const dataset = createDemoDataset();
+		__setWorkerFactoryForTests(createDemoWorkerFactory(dataset));
+
+		try {
+			const result = await syncLabyrinthBackfill(dataset.user.did);
+			assert.equal(result.queueFlushed, true);
+			assert.equal(result.flushError, null);
+			assert.ok(result.status, 'demo syncLabyrinthBackfill should return backup status');
+
+			const banners = deriveWebBackfillSyncBanners(result);
+			assert.equal(banners.statusBanner, 'History synced and backup queue flushed.');
+			assert.equal(banners.errorBanner, null);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+	});
+
+	it('avoids leaking JavaScript implementation errors in the backup notice when flushLabyrinthQueue is missing', async () => {
+		const did = 'did:plc:missingflush123';
+		const normalStatus: LabyrinthBackupStatusView = {
+			backup_enabled: true,
+			mailbox_space_uri: 'at://did:plc:missingflush123/blue.catbird.mlsChat.labyrinth/self',
+			epoch_seq: 2,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			current_device_id: 'dev-web-1',
+			active_device_ids: ['dev-web-1'],
+			devices: []
+		};
+
+		// Worker omits flushLabyrinthQueue completely.
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				ping: () => 'pong',
+				openUnifiedClient: async () => ({ accountDid: did, accountDidHash: 'hash-missing' }),
+				syncUnified: async () => 1,
+				labyrinthStatus: async () => normalStatus
+			} as unknown as Remote<WorkerApi>
+		}));
+
+		try {
+			const missing = await syncLabyrinthBackfill(did);
+			assert.deepEqual(missing.status, normalStatus);
+			assert.equal(missing.queueFlushed, false);
+			assert.equal(missing.flushError, null);
+
+			const banners = deriveWebBackfillSyncBanners(missing);
+			assert.equal(banners.statusBanner, null);
+			assert.equal(
+				banners.errorBanner,
+				'History synced, but your backup is still pending. Try syncing again in a moment.'
+			);
+			assert.doesNotMatch(banners.errorBanner ?? '', /is not a function|TypeError|flushLabyrinth/i);
+		} finally {
+			__setWorkerFactoryForTests(null);
+		}
+
+		// Even if a remote Comlink proxy rejects with a raw JS TypeError string, never show it to users.
+		const comlinkFallback = deriveWebBackfillSyncBanners({
+			status: normalStatus,
+			queueFlushed: false,
+			flushError: 'w.flushLabyrinthQueue is not a function'
+		});
+		assert.equal(comlinkFallback.statusBanner, null);
+		assert.equal(
+			comlinkFallback.errorBanner,
+			'History synced, but your backup is still pending. Try syncing again in a moment.'
+		);
+		assert.doesNotMatch(
+			comlinkFallback.errorBanner ?? '',
+			/is not a function|TypeError|flushLabyrinth/i
+		);
+
+		assert.equal(
+			plainBackupMessage(new TypeError('w.flushLabyrinthQueue is not a function'), ''),
+			''
+		);
+		assert.equal(
+			plainBackupMessage(
+				'Worker method "flushLabyrinthQueue" is not available in this runtime',
+				''
+			),
+			''
+		);
 	});
 });

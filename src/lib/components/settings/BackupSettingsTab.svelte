@@ -37,6 +37,7 @@
 		restoreWithLabyrinthRecoveryCode,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
+		supportsLabyrinthArchiveRestore,
 		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
@@ -60,7 +61,10 @@
 	import { cleanRecoveryCode } from '#lib/components/welcome/welcome-flow.ts';
 	import BackupStatusSection from './BackupStatusSection.svelte';
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
-	import { deriveBackupEnrollmentFlags } from './backup-settings-helpers.ts';
+	import {
+		deriveBackupEnrollmentFlags,
+		deriveWebBackfillSyncBanners
+	} from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -314,7 +318,7 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			if (isTauri) {
+			if (supportsLabyrinthArchiveRestore) {
 				const summary = await restoreArchivedLabyrinthConversations(did);
 				const nextStatus = await getLabyrinthStatus(did);
 				if (!(await applyAccountStatus(did, session, nextStatus))) return;
@@ -325,10 +329,13 @@
 					errorBanner = plainBackupMessage(summary.errors.join(' | '));
 				}
 			} else {
-				const nextStatus = await syncLabyrinthBackfill(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				const result = await syncLabyrinthBackfill(did);
+				if (!(await applyAccountStatus(did, session, result.status))) return;
+				await refreshDeviceIdentityAndStatus(did);
 				await conversations.load();
-				statusBanner = 'History synced.';
+				const banners = deriveWebBackfillSyncBanners(result);
+				statusBanner = banners.statusBanner;
+				errorBanner = banners.errorBanner;
 			}
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -531,6 +538,10 @@
 	}
 
 	async function handleRestoreConversationFromArchive() {
+		if (!supportsLabyrinthArchiveRestore) {
+			errorBanner = 'Restoring archived conversations is not yet available in browser builds.';
+			return;
+		}
 		if (!reindexConversationId.trim()) return;
 		busy = true;
 		errorBanner = null;
@@ -703,18 +714,26 @@
 						bind:value={reindexConversationId}
 						disabled={!optedIn || busy}
 					/>
-					<button
-						type="button"
-						class="catmos-btn-primary"
-						disabled={!optedIn || busy || !reindexConversationId.trim()}
-						onclick={handleRestoreConversationFromArchive}
-					>
-						Restore from archive
-					</button>
+					{#if supportsLabyrinthArchiveRestore}
+						<button
+							type="button"
+							class="catmos-btn-primary"
+							disabled={!optedIn || busy || !reindexConversationId.trim()}
+							onclick={handleRestoreConversationFromArchive}
+						>
+							Restore from archive
+						</button>
+					{/if}
 					<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
 						Verify and re-index
 					</button>
 				</div>
+				{#if !supportsLabyrinthArchiveRestore}
+					<p class="hint">
+						Restoring archived conversation history from your encrypted backup is currently
+						available in the desktop app.
+					</p>
+				{/if}
 			</form>
 		</div>
 	</details>

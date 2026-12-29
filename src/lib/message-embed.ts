@@ -43,11 +43,19 @@ export interface DisplayEmbed {
 	data: Record<string, unknown>;
 }
 
+export interface ReplyReference {
+	messageId: string;
+	senderDid: string;
+	preview: string;
+}
+
 export interface MessageDetails {
 	messageType: string;
 	content: string;
 	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: ReactionPayload;
+	/** Optional top-level reply reference carried on structured image/media/text envelopes. */
+	reply?: ReplyReference;
 	image?: ImagePayload;
 	audio?: AudioPayload;
 	embed?: DisplayEmbed;
@@ -58,8 +66,130 @@ const DISPLAY_EMBED_KINDS = new Set(['post', 'link', 'gif']);
 export const MAX_WAVEFORM_READ_SAMPLES = 128;
 export const MAX_WAVEFORM_SEND_SAMPLES = 256;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+export const MAX_GIF_EMBED_BYTES = 25 * 1024 * 1024;
 
 const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const DATA_VIDEO_URL_RE = /^data:video\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*(?:;base64)?,/i;
+
+/**
+ * Verify a fetched GIF/video response MIME type is safe to wrap in a `blob:` URL
+ * for `<video>` playback (rejecting HTML, SVG, JSON, or scriptable responses).
+ */
+export function isAllowedGifMediaMime(contentType: string | null | undefined): boolean {
+	const normalized = String(contentType ?? '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	if (!normalized) return true;
+	return normalized.startsWith('video/') || normalized === 'application/octet-stream';
+}
+
+export type GifMediaSourceKind = 'direct' | 'fetch-blob' | 'unsupported';
+
+export interface NormalizedGifEmbed {
+	rawUrl: string;
+	sourceKind: GifMediaSourceKind;
+	/** Approved `media-src` URL (`'self'`, `blob:`, or `data:video/...`) when `sourceKind === 'direct'`. */
+	directSrc: string | null;
+	title: string;
+	width: number;
+	height: number;
+}
+
+/**
+ * Normalize a GIF embed payload and classify its media URL against the strict
+ * `media-src 'self' blob: data:` Content Security Policy.
+ *
+ * - `'direct'`: Same-origin path/URL, `blob:`, or `data:video/...` URLs can be assigned
+ *   directly to `<video src>`.
+ * - `'fetch-blob'`: Cross-origin `https:` URLs (without embedded credentials) must be
+ *   fetched and converted into an owned `blob:` URL so `<video>` never violates `media-src`.
+ * - `'unsupported'`: Missing, malformed, or disallowed schemes render the unavailable fallback.
+ */
+export function normalizeGifEmbed(
+	rawData: Record<string, unknown> | null | undefined,
+	currentOrigin?: string | null
+): NormalizedGifEmbed | null {
+	if (!rawData) return null;
+	const rawCandidate = rawData.mp4_url ?? rawData.mp4URL;
+	const rawUrl = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+	const title =
+		typeof rawData.title === 'string' && rawData.title.trim() ? rawData.title.trim() : 'GIF';
+	const widthNum = Number(rawData.width ?? 0);
+	const heightNum = Number(rawData.height ?? 0);
+	const width = Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 1;
+	const height = Number.isFinite(heightNum) && heightNum > 0 ? heightNum : 1;
+
+	if (!rawUrl) {
+		return { rawUrl: '', sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (DATA_VIDEO_URL_RE.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	if (/^blob:/i.test(rawUrl)) {
+		try {
+			const parsedBlob = new URL(rawUrl);
+			if (parsedBlob.protocol === 'blob:') {
+				return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+			}
+		} catch {
+			return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+		}
+	}
+
+	// Relative same-origin path (e.g. `/media/demo.webm`), excluding protocol-relative `//host/...`
+	if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !/\s/.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (parsed.username || parsed.password || !parsed.hostname) {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	const resolvedOrigin =
+		currentOrigin !== undefined
+			? currentOrigin
+			: typeof window !== 'undefined'
+				? window.location.origin
+				: null;
+
+	if (
+		resolvedOrigin &&
+		parsed.origin === resolvedOrigin &&
+		(parsed.protocol === 'https:' || parsed.protocol === 'http:')
+	) {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'direct',
+			directSrc: parsed.href,
+			title,
+			width,
+			height
+		};
+	}
+
+	if (parsed.protocol === 'https:') {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'fetch-blob',
+			directSrc: null,
+			title,
+			width,
+			height
+		};
+	}
+
+	return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+}
 
 /**
  * Restrict rendered attachment blobs to safe non-scriptable raster image MIME types (`acf_3fc0c29d`).
@@ -204,6 +334,40 @@ function num(d: Record<string, unknown>, ...names: string[]): number {
 	return Number.isFinite(n) ? n : 0;
 }
 
+export function parseReplyReference(raw: unknown): ReplyReference | undefined {
+	const obj = asRecord(raw);
+	if (!obj) return undefined;
+	const messageId = typeof obj.messageId === 'string' ? obj.messageId.trim() : '';
+	const senderDid = typeof obj.senderDid === 'string' ? obj.senderDid.trim() : '';
+	if (!messageId || !senderDid) return undefined;
+	const preview = typeof obj.preview === 'string' ? obj.preview : '';
+	return { messageId, senderDid, preview };
+}
+
+/**
+ * Recover historical double-wrapped reaction strings that older web builds sent through
+ * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ */
+function extractDoubleWrappedReaction(text: string): MessageDetails | null {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith('{')) return null;
+	let inner: Record<string, unknown> | null;
+	try {
+		inner = asRecord(JSON.parse(trimmed));
+	} catch {
+		return null;
+	}
+	if (!inner) return null;
+	const innerKind = classifyPayload(inner);
+	if (innerKind.kind !== 'reaction' || !innerKind.reaction) return null;
+	const preview = controlPayloadPreview(trimmed);
+	return {
+		messageType: 'reaction',
+		content: preview ?? '',
+		reaction: innerKind.reaction
+	};
+}
+
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
 	try {
 		const parsed = JSON.parse(plaintextJson) as Record<string, unknown>;
@@ -227,6 +391,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
 		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
+		if (!embed && typeof parsed.text === 'string') {
+			const recovered = extractDoubleWrappedReaction(parsed.text);
+			if (recovered) return recovered;
+		}
+		const reply = parseReplyReference(parsed.reply);
 		const content =
 			typeof parsed.text === 'string'
 				? parsed.text
@@ -237,7 +406,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 						: plaintextJson;
 
 		if (!embed || typeof embed.type !== 'string') {
-			return { messageType, content };
+			return { messageType, content, ...(reply ? { reply } : {}) };
 		}
 		// Wire shape nests fields under `data`; legacy Catmos wrote them flat.
 		const d = asRecord(embed.data) ?? embed;
@@ -246,6 +415,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'image',
 				content,
+				...(reply ? { reply } : {}),
 				image: {
 					blobId: str(d, '', 'blob_id', 'blobId'),
 					keyB64: str(d, '', 'key', 'keyB64'),
@@ -267,6 +437,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'voice',
 				content,
+				...(reply ? { reply } : {}),
 				audio: {
 					blobId: str(d, '', 'blob_id', 'blobId'),
 					key: decodeBase64Bytes(keyB64),
@@ -286,10 +457,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType,
 				content,
+				...(reply ? { reply } : {}),
 				embed: { type: embed.type as DisplayEmbed['type'], data: d }
 			};
 		}
-		return { messageType, content };
+		return { messageType, content, ...(reply ? { reply } : {}) };
 	} catch {
 		return { messageType: 'text', content: plaintextJson };
 	}

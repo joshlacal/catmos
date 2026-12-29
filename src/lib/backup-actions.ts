@@ -104,6 +104,18 @@ export function plainBackupMessage(err: unknown, fallback = GENERIC_FAILURE): st
 					: '';
 	const text = raw.trim();
 	if (!text) return fallback;
+	if (
+		err instanceof TypeError ||
+		err instanceof ReferenceError ||
+		err instanceof SyntaxError ||
+		/\bis not a function\b/i.test(text) ||
+		/\bcannot read propert(?:y|ies) of (?:undefined|null)\b/i.test(text) ||
+		/\b(?:undefined|null) is not an object\b/i.test(text) ||
+		/\b(?:TypeError|ReferenceError|SyntaxError)\b/.test(text) ||
+		/\bworker method\b.*\bnot available\b/i.test(text)
+	) {
+		return fallback;
+	}
 	const lower = text.toLowerCase();
 	if (
 		lower.includes('checksum') ||
