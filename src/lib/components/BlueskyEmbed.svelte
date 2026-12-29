@@ -308,13 +308,13 @@
 	}
 
 	.bsky-embed.own {
-		background: rgba(255, 255, 255, 0.14);
+		background: var(--own-embed-bg);
 		border-color: rgba(255, 255, 255, 0.22);
 		color: var(--text-on-bubble-own);
 	}
 
 	.bsky-embed.own:hover {
-		background: rgba(255, 255, 255, 0.22);
+		background: var(--own-embed-bg-hover);
 		border-color: rgba(255, 255, 255, 0.34);
 	}
 
@@ -450,12 +450,12 @@
 	}
 
 	.bsky-embed-link.own {
-		background: rgba(255, 255, 255, 0.16);
+		background: var(--own-embed-bg);
 		color: var(--text-on-bubble-own);
 	}
 
 	.bsky-embed-link.own:hover {
-		background: rgba(255, 255, 255, 0.24);
+		background: var(--own-embed-bg-hover);
 	}
 
 	.bsky-embed-link.own .bsky-logo {
