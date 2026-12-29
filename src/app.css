@@ -132,7 +132,8 @@
 
 	--border: rgba(255, 255, 255, 0.085);
 	--border-strong: rgba(255, 255, 255, 0.16);
-	--border-input: #323540;
+	--border-input: #747888;
+	--track-inactive: #747888;
 
 	--scrollbar-thumb: #3c404d;
 	--scrollbar-track: transparent;
@@ -191,7 +192,8 @@
 
 		--border: rgba(17, 19, 24, 0.085);
 		--border-strong: rgba(17, 19, 24, 0.16);
-		--border-input: #d1d1d6;
+		--border-input: #82828b;
+		--track-inactive: #82828b;
 
 		--scrollbar-thumb: #c4c4cc;
 		--scrollbar-track: transparent;
@@ -250,7 +252,8 @@
 
 	--border: rgba(17, 19, 24, 0.085);
 	--border-strong: rgba(17, 19, 24, 0.16);
-	--border-input: #d1d1d6;
+	--border-input: #82828b;
+	--track-inactive: #82828b;
 
 	--scrollbar-thumb: #c4c4cc;
 	--scrollbar-track: transparent;
@@ -308,7 +311,8 @@
 
 	--border: rgba(255, 255, 255, 0.11);
 	--border-strong: rgba(255, 255, 255, 0.22);
-	--border-input: #262629;
+	--border-input: #6c6c74;
+	--track-inactive: #6c6c74;
 
 	--scrollbar-thumb: #3a3a3f;
 	--scrollbar-track: transparent;
@@ -580,6 +584,7 @@
 	--border: #111318;
 	--border-strong: #000000;
 	--border-input: #000000;
+	--track-inactive: #000000;
 	--scrollbar-thumb: #000000;
 	--text-primary: #000000;
 	--text-secondary: #111318;
@@ -599,6 +604,7 @@
 	--border: #d8d8e0;
 	--border-strong: #ffffff;
 	--border-input: #ffffff;
+	--track-inactive: #ffffff;
 	--scrollbar-thumb: #ffffff;
 	--text-primary: #ffffff;
 	--text-secondary: #e6e6ec;
@@ -628,6 +634,7 @@
 		--border: #111318;
 		--border-strong: #000000;
 		--border-input: #000000;
+		--track-inactive: #000000;
 		--scrollbar-thumb: #000000;
 		--text-primary: #000000;
 		--text-secondary: #111318;
@@ -647,6 +654,7 @@
 		--border: #d8d8e0;
 		--border-strong: #ffffff;
 		--border-input: #ffffff;
+		--track-inactive: #ffffff;
 		--scrollbar-thumb: #ffffff;
 		--text-primary: #ffffff;
 		--text-secondary: #e6e6ec;
@@ -709,6 +717,7 @@
 		--border: CanvasText;
 		--border-strong: CanvasText;
 		--border-input: ButtonBorder;
+		--track-inactive: CanvasText;
 
 		--shield: Highlight;
 		--success: Highlight;
@@ -1262,7 +1271,7 @@ dialog::backdrop {
 	block-size: 1.625rem;
 	border-radius: var(--radius-full);
 	background: var(--bg-surface);
-	border: 1.5px solid var(--border-strong);
+	border: 1.5px solid var(--border-input);
 	cursor: pointer;
 	user-select: none;
 	transition:

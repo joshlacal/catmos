@@ -1196,7 +1196,7 @@
 
 	.composer-dock {
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: 1.5rem;
 		box-shadow: var(--shadow-sm);
 		overflow: hidden;

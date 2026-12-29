@@ -321,7 +321,7 @@
 		flex: 1;
 		min-inline-size: 2px;
 		border-radius: var(--radius-full);
-		background: var(--border-strong);
+		background: var(--track-inactive);
 		transition: background-color var(--dur-fast) var(--ease-out);
 	}
 
@@ -335,6 +335,19 @@
 
 	.own .bar.active {
 		background: var(--text-on-bubble-own);
+	}
+
+	@media (forced-colors: active) {
+		.bar {
+			border: 1px solid CanvasText;
+		}
+
+		.bar.active,
+		.own .bar.active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
 	}
 
 	.seek-input {

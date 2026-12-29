@@ -339,7 +339,7 @@
 		display: flex;
 		align-items: center;
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		transition:
 			border-color var(--dur-fast) var(--ease-out),
