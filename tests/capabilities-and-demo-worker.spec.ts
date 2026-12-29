@@ -25,7 +25,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			imageReplies: true
+			imageReplies: true,
+			localDelete: true
 		});
 	});
 
@@ -36,7 +37,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
-			imageReplies: false
+			imageReplies: false,
+			localDelete: false
 		});
 
 		const wrapperOnlyWeb = resolveRuntimeCapabilities({
@@ -45,7 +47,8 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				deleteMessageLocally: async () => {}
 			}
 		});
 		assert.equal(wrapperOnlyWeb.inviteLinks, true);
@@ -54,14 +57,21 @@ describe('runtime capability manifest', () => {
 			false,
 			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
 		);
+		assert.equal(
+			wrapperOnlyWeb.localDelete,
+			false,
+			'worker wrapper method alone must not enable localDelete without underlying WASM deleteLocalMessage'
+		);
 
 		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: { ping: () => 'pong' },
-			hasRoleManagementExport: true
+			hasRoleManagementExport: true,
+			hasLocalDeleteSupport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
+		assert.equal(missingInvitesAndRoles.localDelete, false);
 
 		const withWasmExports = resolveRuntimeCapabilities({
 			isTauri: false,
@@ -69,14 +79,17 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				deleteMessageLocally: async () => {}
 			},
 			hasRoleManagementExport: true,
-			hasImageRepliesSupport: true
+			hasImageRepliesSupport: true,
+			hasLocalDeleteSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
 		assert.equal(withWasmExports.imageReplies, true);
+		assert.equal(withWasmExports.localDelete, true);
 	});
 
 	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {
@@ -155,7 +168,8 @@ describe('runtime capability manifest', () => {
 			Object.assign(base.worker, {
 				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
 					...(await origOpen(...args)),
-					roleManagementSupported
+					roleManagementSupported,
+					localDeleteSupported: roleManagementSupported
 				})
 			});
 			return base;
@@ -232,12 +246,15 @@ describe('demo fixture worker invite links & capabilities', () => {
 			dbKeyHex: '00'.repeat(32)
 		});
 		assert.equal(openResult.roleManagementSupported, true);
+		assert.equal(openResult.localDeleteSupported, true);
 		const afterOpenCaps = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker,
-			hasRoleManagementExport: openResult.roleManagementSupported
+			hasRoleManagementExport: openResult.roleManagementSupported,
+			hasLocalDeleteSupport: openResult.localDeleteSupported
 		});
 		assert.equal(afterOpenCaps.roleManagement, true);
+		assert.equal(afterOpenCaps.localDelete, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');

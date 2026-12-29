@@ -623,3 +623,519 @@ test('tombstones permanently dominate earlier and later edits and reactions rega
 	assert.equal(afterTombstone[0].content, '');
 	assert.equal(afterTombstone[0].reactions, undefined);
 });
+
+test('worker deleteMessageLocally rejects when WasmMlsClient.deleteLocalMessage is absent, awaits rejection, and persists successful deletion across reload', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const {
+		__setWorkerFactoryForTests,
+		clearBrowserAuth,
+		getRuntimeCapabilities,
+		persistBrowserAuth
+	} = await import('../src/lib/wasm.ts');
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	const msgId1 = '22222222-2222-4222-8222-222222222221';
+	const msgId2 = '22222222-2222-4222-8222-222222222222';
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	async function loadWorkerWithClient(
+		tag: string,
+		client: Record<string, unknown>
+	): Promise<{ worker: WorkerApi; cleanup: () => void }> {
+		let workerApi!: WorkerApi;
+		const bindingKey = `catmosLocalDeleteBindings_${tag}`;
+		const capture = (w: WorkerApi) => {
+			workerApi = w;
+		};
+		Object.assign(globalThis, { [bindingKey]: { capture, client } });
+		const modules: Record<string, string> = {
+			comlink: `export const expose = globalThis.${bindingKey}.capture;`,
+			'catbird-mls-web': `export default async function init() {} export class WasmAuthClient { constructor() {} } export const WasmMlsClient = { openAsync: async () => globalThis.${bindingKey}.client };`
+		};
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				const source = modules[specifier];
+				return source
+					? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+					: nextResolve(specifier, context);
+			}
+		});
+		await import(`../src/lib/mls-worker.ts?local-delete=${tag}-${Date.now()}`);
+		return {
+			worker: workerApi,
+			cleanup: () => {
+				hooks.deregister();
+				Reflect.deleteProperty(globalThis, bindingKey);
+			}
+		};
+	}
+
+	const makeStoredRows = () => [
+		{
+			message_id: msgId1,
+			conversation_id: convoId,
+			sender_did: 'did:plc:alice',
+			plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'first message' }),
+			created_at_ms: 1_700_000_001_000,
+			seq: 1,
+			is_own: true
+		},
+		{
+			message_id: msgId2,
+			conversation_id: convoId,
+			sender_did: 'did:plc:bob',
+			plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'second message' }),
+			created_at_ms: 1_700_000_002_000,
+			seq: 2,
+			is_own: false
+		}
+	];
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	// 1. Absent WasmMlsClient.deleteLocalMessage (pinned package): must reject before store mutation.
+	{
+		const rows = makeStoredRows();
+		let listCalls = 0;
+		const pinnedClient = {
+			accountDid: () => 'did:plc:alice',
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			listMessages: () => {
+				listCalls += 1;
+				return rows.slice().reverse();
+			},
+			advanceReadState: async () => ({ readThroughSeq: 2 })
+		};
+		const { worker, cleanup } = await loadWorkerWithClient('absent', pinnedClient);
+		try {
+			__setWorkerFactoryForTests(() => ({
+				worker: worker as unknown as import('comlink').Remote<WorkerApi>
+			}));
+			messages.setAccount('did:plc:alice');
+			await messages.load(convoId);
+			assert.equal(getRuntimeCapabilities().localDelete, false);
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId1, msgId2]
+			);
+
+			const listCallsBefore = listCalls;
+			await assert.rejects(
+				() => messages.deleteMessageLocally(convoId, msgId1),
+				/not supported in this browser runtime/i
+			);
+			assert.equal(
+				listCalls,
+				listCallsBefore,
+				'unsupported local delete must fail before reloading local history'
+			);
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId1, msgId2],
+				'store rows must stay unchanged when local delete is unsupported'
+			);
+		} finally {
+			cleanup();
+			__setWorkerFactoryForTests(null);
+		}
+	}
+
+	// 2. Rejected WasmMlsClient.deleteLocalMessage (both sync throw and async rejection): must await and propagate.
+	{
+		const rows = makeStoredRows();
+		let rejectAsync = true;
+		const failingClient = {
+			accountDid: () => 'did:plc:alice',
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			listMessages: () => rows.slice().reverse(),
+			advanceReadState: async () => ({ readThroughSeq: 2 }),
+			deleteLocalMessage: (cid: string, mid: string) => {
+				assert.equal(cid, convoId);
+				assert.equal(mid, msgId1);
+				if (rejectAsync) {
+					return Promise.reject(new Error('sqlite busy: delete failed'));
+				}
+				throw new Error('sync storage error');
+			}
+		};
+		const { worker, cleanup } = await loadWorkerWithClient('rejected', failingClient);
+		try {
+			__setWorkerFactoryForTests(() => ({
+				worker: worker as unknown as import('comlink').Remote<WorkerApi>
+			}));
+			messages.setAccount('did:plc:alice');
+			await messages.load(convoId);
+			assert.equal(getRuntimeCapabilities().localDelete, true);
+
+			await assert.rejects(
+				() => messages.deleteMessageLocally(convoId, msgId1),
+				/sqlite busy: delete failed/
+			);
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId1, msgId2],
+				'store rows must remain intact after rejected async deleteLocalMessage'
+			);
+
+			rejectAsync = false;
+			await assert.rejects(
+				() => messages.deleteMessageLocally(convoId, msgId1),
+				/sync storage error/
+			);
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId1, msgId2],
+				'store rows must remain intact after synchronous deleteLocalMessage throw'
+			);
+		} finally {
+			cleanup();
+			__setWorkerFactoryForTests(null);
+		}
+	}
+
+	// 3. Successful async WasmMlsClient.deleteLocalMessage: awaited before store update and stays removed on local reload.
+	{
+		let rows = makeStoredRows();
+		let deleteCompleted = false;
+		const workingClient = {
+			accountDid: () => 'did:plc:alice',
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			listMessages: () => rows.slice().reverse(),
+			advanceReadState: async () => ({ readThroughSeq: 2 }),
+			deleteLocalMessage: async (cid: string, mid: string) => {
+				assert.equal(cid, convoId);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				rows = rows.filter((r) => r.message_id !== mid);
+				deleteCompleted = true;
+			}
+		};
+		const { worker, cleanup } = await loadWorkerWithClient('success', workingClient);
+		try {
+			__setWorkerFactoryForTests(() => ({
+				worker: worker as unknown as import('comlink').Remote<WorkerApi>
+			}));
+			messages.setAccount('did:plc:alice');
+			await messages.load(convoId);
+			assert.equal(getRuntimeCapabilities().localDelete, true);
+
+			await messages.deleteMessageLocally(convoId, msgId1);
+			assert.equal(deleteCompleted, true, 'worker must await async deleteLocalMessage');
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId2]
+			);
+
+			// Full local reload from worker storage proves the deletion stays removed.
+			messages.setConversationMessages(convoId, []);
+			await messages.load(convoId);
+			assert.deepEqual(
+				get(messages)
+					.byConversation.get(convoId)
+					?.map((m) => m.id),
+				[msgId2]
+			);
+		} finally {
+			cleanup();
+			__setWorkerFactoryForTests(null);
+		}
+	}
+});
+
+test('worker editMessage and deleteMessageForEveryone use typed WASM methods when present and interoperable non-double-wrapped sendMessage fallback on pinned package', async () => {
+	const convoId = '11111111-1111-4111-8111-111111111111';
+
+	// Helper mirroring pinned catbird-mls-web `canonical_labyrinth_frame_for_text` +
+	// `chat_wire::canonical_labyrinth_frame_json` + `archive_policy::stamp_outgoing`.
+	function simulatePinnedSendMessage(input: string): { displayJson: string; wireJson: string } {
+		const parsed = JSON.parse(input) as Record<string, unknown>;
+		if (typeof parsed.text === 'string') {
+			// Recognized as structured MLSMessagePayload (version + messageType + text) — NOT double-wrapped.
+			return {
+				displayJson: input,
+				wireJson: JSON.stringify({ ...parsed, backupPolicy: 1 })
+			};
+		}
+		// Missing `text` string causes pinned WASM to double-wrap as plain text!
+		const displayJson = JSON.stringify({ text: input });
+		const wireJson = JSON.stringify({
+			version: 1,
+			messageType: 'text',
+			text: input,
+			backupPolicy: 1
+		});
+		return { displayJson, wireJson };
+	}
+
+	// 1. Typed WASM client (sendEdit / sendTombstone present)
+	{
+		let api!: WorkerApi;
+		const editCalls: Array<[string, string, string, string, bigint | null | undefined]> = [];
+		const tombstoneCalls: Array<[string, string, string, bigint | null | undefined]> = [];
+		const sendMessageCalls: unknown[] = [];
+
+		const typedClient = {
+			accountDid: () => 'did:plc:alice',
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			listMessages: () => [],
+			sendMessage: async (...args: unknown[]) => {
+				sendMessageCalls.push(args);
+			},
+			sendEdit: async (
+				cid: string,
+				mid: string,
+				targetMid: string,
+				replacementText: string,
+				targetSeq?: bigint | null
+			) => {
+				editCalls.push([cid, mid, targetMid, replacementText, targetSeq]);
+			},
+			sendTombstone: async (
+				cid: string,
+				mid: string,
+				targetMid: string,
+				targetSeq?: bigint | null
+			) => {
+				tombstoneCalls.push([cid, mid, targetMid, targetSeq]);
+			},
+			warmSendServiceAuth: async () => true,
+			flushLabyrinthQueue: async () => {}
+		};
+
+		const capture = (w: WorkerApi) => {
+			api = w;
+		};
+		Object.assign(globalThis, { catmosTypedMutationBindings: { capture, client: typedClient } });
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				if (specifier === 'comlink') {
+					return {
+						url:
+							'data:text/javascript,' +
+							encodeURIComponent(
+								'export const expose = globalThis.catmosTypedMutationBindings.capture;'
+							),
+						shortCircuit: true
+					};
+				}
+				if (specifier === 'catbird-mls-web') {
+					return {
+						url:
+							'data:text/javascript,' +
+							encodeURIComponent(
+								'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosTypedMutationBindings.client };'
+							),
+						shortCircuit: true
+					};
+				}
+				return nextResolve(specifier, context);
+			}
+		});
+		try {
+			await import(`../src/lib/mls-worker.ts?typed-mutations=${Date.now()}`);
+			await api.openUnifiedClient({
+				accountDid: 'did:plc:alice',
+				deviceId: 'device-1',
+				homeDsDid: '',
+				homeDsEndpoint: '',
+				pdsEndpoint: '',
+				dbKeyHex: '',
+				authToken: 'token'
+			});
+
+			await api.editMessage(convoId, target, 'edited via typed sendEdit', 7);
+			await api.deleteMessageForEveryone(convoId, target, 7);
+
+			assert.equal(sendMessageCalls.length, 0);
+			assert.equal(editCalls.length, 1);
+			assert.equal(editCalls[0][0], convoId);
+			assert.match(editCalls[0][1], UUID_V4_LOWER_RE);
+			assert.equal(editCalls[0][2], target);
+			assert.equal(editCalls[0][3], 'edited via typed sendEdit');
+			assert.equal(editCalls[0][4], 7n);
+
+			assert.equal(tombstoneCalls.length, 1);
+			assert.equal(tombstoneCalls[0][0], convoId);
+			assert.match(tombstoneCalls[0][1], UUID_V4_LOWER_RE);
+			assert.equal(tombstoneCalls[0][2], target);
+			assert.equal(tombstoneCalls[0][3], 7n);
+		} finally {
+			hooks.deregister();
+			Reflect.deleteProperty(globalThis, 'catmosTypedMutationBindings');
+		}
+	}
+
+	// 2. Pinned WASM client (no sendEdit / sendTombstone): falls back to sendMessage with `text: ''`
+	// and interoperates cleanly with a second client on the pinned package.
+	{
+		let api!: WorkerApi;
+		const sentFrames: Array<{ messageId: string; displayJson: string; wireJson: string }> = [];
+
+		const pinnedClient = {
+			accountDid: () => 'did:plc:alice',
+			accountDidHash: () => 'alice-hash',
+			setAuthToken: () => {},
+			listMessages: () => [],
+			sendMessage: async (_cid: string, messageId: string, text: string) => {
+				const framed = simulatePinnedSendMessage(text);
+				sentFrames.push({ messageId, ...framed });
+				return {
+					message_id: messageId,
+					conversation_id: convoId,
+					plaintext_json: framed.displayJson
+				};
+			},
+			warmSendServiceAuth: async () => true,
+			flushLabyrinthQueue: async () => {}
+		};
+
+		const capture = (w: WorkerApi) => {
+			api = w;
+		};
+		Object.assign(globalThis, { catmosPinnedMutationBindings: { capture, client: pinnedClient } });
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				if (specifier === 'comlink') {
+					return {
+						url:
+							'data:text/javascript,' +
+							encodeURIComponent(
+								'export const expose = globalThis.catmosPinnedMutationBindings.capture;'
+							),
+						shortCircuit: true
+					};
+				}
+				if (specifier === 'catbird-mls-web') {
+					return {
+						url:
+							'data:text/javascript,' +
+							encodeURIComponent(
+								'export default async function init() {} export const WasmMlsClient = { openAsync: async () => globalThis.catmosPinnedMutationBindings.client };'
+							),
+						shortCircuit: true
+					};
+				}
+				return nextResolve(specifier, context);
+			}
+		});
+		try {
+			await import(`../src/lib/mls-worker.ts?pinned-mutations=${Date.now()}`);
+			await api.openUnifiedClient({
+				accountDid: 'did:plc:alice',
+				deviceId: 'device-1',
+				homeDsDid: '',
+				homeDsEndpoint: '',
+				pdsEndpoint: '',
+				dbKeyHex: '',
+				authToken: 'token'
+			});
+
+			await api.editMessage(convoId, target, 'edited on pinned wasm', 1);
+			await api.deleteMessageForEveryone(convoId, target, 1);
+
+			assert.equal(sentFrames.length, 2);
+
+			// Verify neither frame was double-wrapped by pinned canonical_labyrinth_frame_for_text.
+			const editWire = JSON.parse(sentFrames[0].wireJson) as Record<string, unknown>;
+			assert.equal(editWire.messageType, 'edit');
+			assert.equal(editWire.text, '');
+			assert.equal(editWire.backupPolicy, 1);
+
+			const tombstoneWire = JSON.parse(sentFrames[1].wireJson) as Record<string, unknown>;
+			assert.equal(tombstoneWire.messageType, 'tombstone');
+			assert.equal(tombstoneWire.text, '');
+			assert.equal(tombstoneWire.backupPolicy, 1);
+
+			// Verify both Client 1 (sender displayJson) and Client 2 (receiver wireJson) fold cleanly.
+			for (const [role, editJson, tombstoneJson, isOwn] of [
+				['sender', sentFrames[0].displayJson, sentFrames[1].displayJson, true],
+				['second-client-receiver', sentFrames[0].wireJson, sentFrames[1].wireJson, false]
+			] as const) {
+				const editDetails = extractMessageDetails(editJson);
+				assert.equal(editDetails.messageType, 'edit', `${role} edit must classify as edit`);
+				assert.equal(editDetails.edit?.replacementText, 'edited on pinned wasm');
+				assert.equal(isSilentIncoming(editDetails), true);
+
+				const tombstoneDetails = extractMessageDetails(tombstoneJson);
+				assert.equal(
+					tombstoneDetails.messageType,
+					'tombstone',
+					`${role} tombstone must classify as tombstone`
+				);
+				assert.equal(tombstoneDetails.tombstone?.messageId, target);
+				assert.equal(isSilentIncoming(tombstoneDetails), true);
+
+				const baseRow = msg(target, 1, { senderDid: 'did:plc:alice', isOwn });
+				const editRow = msg(sentFrames[0].messageId, 2, {
+					senderDid: 'did:plc:alice',
+					isOwn,
+					...editDetails
+				} as Partial<Message>);
+				const tombstoneRow = msg(sentFrames[1].messageId, 3, {
+					senderDid: 'did:plc:alice',
+					isOwn,
+					...tombstoneDetails
+				} as Partial<Message>);
+
+				const afterEdit = reconcileMessages([], [baseRow, editRow]);
+				assert.equal(afterEdit.length, 1);
+				assert.equal(afterEdit[0].content, 'edited on pinned wasm');
+				assert.equal(afterEdit[0].edited, true);
+
+				const afterDelete = reconcileMessages(afterEdit, [baseRow, editRow, tombstoneRow]);
+				assert.equal(afterDelete.length, 1);
+				assert.equal(afterDelete[0].deleted, true);
+				assert.equal(afterDelete[0].content, '');
+			}
+
+			// An un-upgraded second client (only knowing text/reaction/system) sees `text: ''` +
+			// unknown messageType -> classifies as silent control rather than raw JSON text.
+			assert.equal(editWire.text, '');
+			assert.equal(tombstoneWire.text, '');
+			assert.notEqual(editWire.messageType, 'text');
+			assert.notEqual(tombstoneWire.messageType, 'text');
+		} finally {
+			hooks.deregister();
+			Reflect.deleteProperty(globalThis, 'catmosPinnedMutationBindings');
+		}
+	}
+});

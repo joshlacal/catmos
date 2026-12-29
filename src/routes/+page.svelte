@@ -73,7 +73,7 @@
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import * as api from '#lib/wasm.ts';
-	import { isTauri, listenForEvent } from '#lib/wasm.ts';
+	import { isTauri, listenForEvent, runtimeCapabilities } from '#lib/wasm.ts';
 
 	let replyingTo = $state<Message | null>(null);
 	let editingMessage = $state<Message | null>(null);
@@ -1059,6 +1059,7 @@
 			deletingMessage &&
 			(deletingMessage.isOwn || isSameAccountDid(deletingMessage.senderDid, $auth.user?.did))
 		)}
+		canDeleteForMe={$runtimeCapabilities.localDelete}
 		busy={deletingBusy}
 		onDeleteForEveryone={handleDeleteForEveryone}
 		onDeleteForMe={handleDeleteForMe}

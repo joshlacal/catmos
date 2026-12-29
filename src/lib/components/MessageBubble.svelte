@@ -48,7 +48,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import type { Message } from '#lib/wasm.ts';
+	import { runtimeCapabilities, type Message } from '#lib/wasm.ts';
 	import { foldReactionsByAccount, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -425,8 +425,15 @@
 			Boolean(rawContent.trim())
 	);
 
+	let canDeleteForEveryone = $derived(
+		isOwn && !isDeleted && message.status !== 'sending' && message.status !== 'failed'
+	);
+
 	let canDelete = $derived(
-		Boolean(onDelete) && message.status !== 'sending' && message.status !== 'failed'
+		Boolean(onDelete) &&
+			message.status !== 'sending' &&
+			message.status !== 'failed' &&
+			(canDeleteForEveryone || $runtimeCapabilities.localDelete)
 	);
 
 	function buildPopoverRequest(

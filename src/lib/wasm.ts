@@ -151,13 +151,15 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerLocalDeleteSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
+		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasLocalDeleteSupport: _workerLocalDeleteSupported
 	});
 }
 
@@ -167,7 +169,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.imageReplies === b.imageReplies
+		a.imageReplies === b.imageReplies &&
+		a.localDelete === b.localDelete
 	);
 }
 
@@ -175,7 +178,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasImageRepliesSupport: _workerImageRepliesSupported
+	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasLocalDeleteSupport: _workerLocalDeleteSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -276,6 +280,7 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerLocalDeleteSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -2203,7 +2208,9 @@ export async function deleteMessageLocally(
 	if (isTauri) {
 		return tauriInvoke('delete_message_locally', { conversationId, messageId });
 	}
-	return callWorker((w) => w.deleteMessageLocally(conversationId, messageId)) as Promise<void>;
+	return callWorker((w) =>
+		requireWorkerMethod(w, 'deleteMessageLocally')(conversationId, messageId)
+	) as Promise<void>;
 }
 
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
@@ -2973,6 +2980,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerLocalDeleteSupported = Boolean(
+					(openResult as { localDeleteSupported?: boolean } | null | undefined)
+						?.localDeleteSupported
 				);
 				syncRuntimeCapabilities();
 			}

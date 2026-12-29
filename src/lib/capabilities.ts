@@ -17,6 +17,8 @@ export interface RuntimeCapabilities {
 	inviteLinks: boolean;
 	/** Send an image attachment with an attached reply reference. */
 	imageReplies: boolean;
+	/** Delete a message from local device storage only (`deleteMessageLocally`). */
+	localDelete: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -41,10 +43,17 @@ export interface RuntimeCapabilityContext {
 	 * Defaults to `false`.
 	 */
 	hasImageRepliesSupport?: boolean;
+	/**
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `deleteLocalMessage`. Defaults to `false` so "Delete for me"
+	 * stays disabled until the active runtime supports persisting local deletes.
+	 */
+	hasLocalDeleteSupport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
 const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
+const REQUIRED_LOCAL_DELETE_WORKER_METHODS = ['deleteMessageLocally'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -71,7 +80,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			imageReplies: true
+			imageReplies: true,
+			localDelete: true
 		};
 	}
 
@@ -87,11 +97,18 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
 
+	const localDelete =
+		Boolean(ctx.hasLocalDeleteSupport) &&
+		(ctx.worker
+			? REQUIRED_LOCAL_DELETE_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
+
 	return {
 		roleManagement,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
-		imageReplies
+		imageReplies,
+		localDelete
 	};
 }

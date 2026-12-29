@@ -5,6 +5,7 @@
 	let {
 		message = null,
 		isOwn = false,
+		canDeleteForMe = true,
 		busy = false,
 		onDeleteForEveryone,
 		onDeleteForMe,
@@ -12,6 +13,7 @@
 	}: {
 		message: Message | null;
 		isOwn?: boolean;
+		canDeleteForMe?: boolean;
 		busy?: boolean;
 		onDeleteForEveryone: (message: Message) => void;
 		onDeleteForMe: (message: Message) => void;
@@ -54,7 +56,7 @@
 	}
 
 	function handleDeleteForMe() {
-		if (!message || busy) return;
+		if (!message || busy || !canDeleteForMe) return;
 		onDeleteForMe(message);
 	}
 </script>
@@ -69,15 +71,24 @@
 >
 	<div class="delete-dialog-body">
 		<h3 id="delete-message-dialog-title" class="dialog-title">Delete message?</h3>
-		{#if canDeleteForEveryone}
+		{#if canDeleteForEveryone && canDeleteForMe}
 			<p class="dialog-copy">
 				Delete for everyone replaces this message with a deleted notice for all members in this
 				conversation. Delete for me removes it only from this device.
 			</p>
-		{:else}
+		{:else if canDeleteForEveryone}
+			<p class="dialog-copy">
+				Delete for everyone replaces this message with a deleted notice for all members in this
+				conversation.
+			</p>
+		{:else if canDeleteForMe}
 			<p class="dialog-copy">
 				This removes the message from this device only. Other members will still see it in their
 				conversation.
+			</p>
+		{:else}
+			<p class="dialog-copy">
+				Deleting messages only from this device is not supported in this browser runtime.
 			</p>
 		{/if}
 		<div class="dialog-actions">
@@ -85,14 +96,16 @@
 				Cancel
 			</button>
 			{#if canDeleteForEveryone}
-				<button
-					type="button"
-					class="catmos-btn-secondary"
-					disabled={busy}
-					onclick={handleDeleteForMe}
-				>
-					Delete for me
-				</button>
+				{#if canDeleteForMe}
+					<button
+						type="button"
+						class="catmos-btn-secondary"
+						disabled={busy}
+						onclick={handleDeleteForMe}
+					>
+						Delete for me
+					</button>
+				{/if}
 				<button
 					type="button"
 					class="catmos-btn-danger"
@@ -102,7 +115,12 @@
 					Delete for everyone
 				</button>
 			{:else}
-				<button type="button" class="catmos-btn-danger" disabled={busy} onclick={handleDeleteForMe}>
+				<button
+					type="button"
+					class="catmos-btn-danger"
+					disabled={busy || !canDeleteForMe}
+					onclick={handleDeleteForMe}
+				>
 					Delete for me
 				</button>
 			{/if}

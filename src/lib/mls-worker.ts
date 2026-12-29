@@ -651,10 +651,19 @@ type RoleTransitionClient = wasm.WasmMlsClient & {
 	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
 };
 
+export const LOCAL_DELETE_UNSUPPORTED_ERROR =
+	'Deleting messages from this device is not supported in this browser runtime.';
+
 function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
 	const target = (client ?? wasm.WasmMlsClient?.prototype) as
 		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
 	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
+}
+
+export function hasWasmLocalDeleteSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ deleteLocalMessage?: unknown } | undefined;
+	return typeof target?.deleteLocalMessage === 'function';
 }
 
 function requireUnified(): wasm.WasmMlsClient {
@@ -1234,7 +1243,12 @@ const api = {
 				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
 			await typedClient.sendEdit(convoId, editMsgId, targetMessageId, replacementText, seqBigInt);
 		} else {
-			const payload = buildEditPayloadJson(targetMessageId, replacementText, targetSeq);
+			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
+			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
+			// double-wrapping it as plain text for other clients.
+			const payload = buildEditPayloadJson(targetMessageId, replacementText, targetSeq, {
+				includeEmptyTextFallback: true
+			});
 			await client.sendMessage(convoId, editMsgId, payload);
 		}
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
@@ -1263,7 +1277,12 @@ const api = {
 				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
 			await typedClient.sendTombstone(convoId, tombstoneMsgId, targetMessageId, seqBigInt);
 		} else {
-			const payload = buildTombstonePayloadJson(targetMessageId, targetSeq);
+			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
+			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
+			// double-wrapping it as plain text for other clients.
+			const payload = buildTombstonePayloadJson(targetMessageId, targetSeq, {
+				includeEmptyTextFallback: true
+			});
 			await client.sendMessage(convoId, tombstoneMsgId, payload);
 		}
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
@@ -1275,11 +1294,12 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const typedClient = client as unknown as {
-			deleteLocalMessage?: (convoId: string, messageId: string) => void;
+			deleteLocalMessage?: (convoId: string, messageId: string) => Promise<void> | void;
 		};
-		if (typeof typedClient.deleteLocalMessage === 'function') {
-			typedClient.deleteLocalMessage(convoId, messageId);
+		if (typeof typedClient.deleteLocalMessage !== 'function') {
+			throw new Error(LOCAL_DELETE_UNSUPPORTED_ERROR);
 		}
+		await typedClient.deleteLocalMessage(convoId, messageId);
 	},
 	updateCursor: async (convoId: string, cursor: string) => {
 		await wasmReady;
@@ -2000,6 +2020,7 @@ const api = {
 		localStateWasReset?: boolean;
 		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
+		localDeleteSupported?: boolean;
 	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
@@ -2025,7 +2046,8 @@ const api = {
 					accountDidHash: unifiedClient.accountDidHash(),
 					localStateWasReset: false,
 					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+					localDeleteSupported: hasWasmLocalDeleteSupport(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -2067,7 +2089,8 @@ const api = {
 				accountDidHash: unifiedClient.accountDidHash(),
 				localStateWasReset,
 				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+				localDeleteSupported: hasWasmLocalDeleteSupport(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>

@@ -117,7 +117,8 @@ export function parseTombstonePayload(payload: Record<string, unknown>): Tombsto
 export function buildEditPayloadJson(
 	targetMessageId: string,
 	replacementText: string,
-	targetSeq?: number
+	targetSeq?: number,
+	options?: { includeEmptyTextFallback?: boolean }
 ): string {
 	const trimmedTarget = targetMessageId.trim();
 	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
@@ -134,6 +135,7 @@ export function buildEditPayloadJson(
 	return JSON.stringify({
 		version: 1,
 		messageType: 'edit',
+		...(options?.includeEmptyTextFallback ? { text: '' } : {}),
 		edit: {
 			$type: 'blue.catbird.chat.defs#editFrameBody',
 			target,
@@ -144,7 +146,11 @@ export function buildEditPayloadJson(
 }
 
 /** Build a canonical `tombstoneFrameBody`-backed payload JSON string. */
-export function buildTombstonePayloadJson(targetMessageId: string, targetSeq?: number): string {
+export function buildTombstonePayloadJson(
+	targetMessageId: string,
+	targetSeq?: number,
+	options?: { includeEmptyTextFallback?: boolean }
+): string {
 	const trimmedTarget = targetMessageId.trim();
 	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
 	const target: Record<string, unknown> = { targetMessageId: trimmedTarget };
@@ -154,6 +160,7 @@ export function buildTombstonePayloadJson(targetMessageId: string, targetSeq?: n
 	return JSON.stringify({
 		version: 1,
 		messageType: 'tombstone',
+		...(options?.includeEmptyTextFallback ? { text: '' } : {}),
 		tombstone: {
 			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
 			target,
