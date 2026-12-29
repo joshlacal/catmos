@@ -1491,6 +1491,7 @@
 	}
 
 	.mention-option {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -1498,15 +1499,25 @@
 		min-block-size: max(2.75rem, var(--touch-min));
 		padding-inline: var(--space-2);
 		padding-block: var(--space-1);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-sm);
 		text-align: start;
 		color: var(--text-primary);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
-	.mention-option:hover,
+	.mention-option:hover {
+		background: var(--bg-hover);
+	}
+
 	.mention-option.is-active {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
 	}
 
 	.mention-option-text {
@@ -1527,6 +1538,10 @@
 		text-overflow: ellipsis;
 	}
 
+	.mention-option.is-active .mention-display-name {
+		color: var(--text-on-selected);
+	}
+
 	.mention-handle {
 		font-size: var(--text-sm);
 		line-height: 1.25;
@@ -1534,6 +1549,23 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+
+	.mention-option.is-active .mention-handle {
+		color: var(--text-on-selected-muted);
+	}
+
+	@media (forced-colors: active) {
+		.mention-option.is-active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.mention-option.is-active,
+		.mention-option.is-active * {
+			color: HighlightText;
+		}
 	}
 
 	/* Drag-and-drop overlay */
