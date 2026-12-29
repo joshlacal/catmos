@@ -396,6 +396,10 @@ describe('In-place OAuth re-authentication', () => {
 
 	it('browser cancelled retry preserves active account, clears pending reauth state, and ignores stale startLogin failure', async () => {
 		let rejectRetryStart!: (err: Error) => void;
+		let markRetryStartEntered!: () => void;
+		const retryStartEntered = new Promise<void>((resolve) => {
+			markRetryStartEntered = resolve;
+		});
 		let startCount = 0;
 
 		const store = createAuthStore({
@@ -405,6 +409,7 @@ describe('In-place OAuth re-authentication', () => {
 				if (startCount === 2) {
 					return new Promise<void>((_resolve, reject) => {
 						rejectRetryStart = reject;
+						markRetryStartEntered();
 					});
 				}
 			},
@@ -438,7 +443,7 @@ describe('In-place OAuth re-authentication', () => {
 
 		// 2. User retries reauthenticate() and cancels while the retry is in flight.
 		const retryPromise = store.reauthenticate('/');
-		await Promise.resolve();
+		await retryStartEntered;
 		assert.equal(get(store).waitingForOAuth, true);
 		assert.ok(fakeSessionStorage.getItem(OAUTH_REAUTH_ACCOUNT_KEY));
 

@@ -2,8 +2,14 @@ import { get, writable } from 'svelte/store';
 import * as api from '#lib/wasm.ts';
 import { IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR, listenForEvent, isTauri } from '#lib/wasm.ts';
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '#lib/labyrinth-ui.ts';
+import {
+	clearPendingQrHandoff,
+	isCompletePartridgeAppHandoff,
+	storePendingQrHandoff
+} from '#lib/qr-handoff.ts';
 import { isSameAccountDid, stripDidFragment, tryNormalizeAccountDid } from '#lib/did.ts';
 import type { AuthState } from '#lib/tauri.ts';
+import type { PartridgeAppHandoffView } from '#lib/wasm.ts';
 import { profiles } from './profiles.ts';
 import { conversations } from './conversations.ts';
 import { messages } from './messages.ts';
@@ -110,6 +116,8 @@ export interface StartLoginOptions {
 	 * desktop and browser OAuth payloads, and triggers `connection.retryNow()` on success.
 	 */
 	inPlaceReauthDid?: string;
+	qrHandoff?: PartridgeAppHandoffView | null;
+	qrRequestedJkt?: string | null;
 }
 
 export interface AuthStoreDependencies {
@@ -280,6 +288,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		async startLogin(identifier: string, options?: StartLoginOptions) {
 			const validated = validateLoginIdentifier(identifier);
 			if (!validated.ok) {
+				await clearPendingQrHandoff();
 				update((s) => ({
 					...s,
 					loading: false,
@@ -312,6 +321,17 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				restoreFailed: false
 			}));
 			try {
+				if (isCompletePartridgeAppHandoff(options?.qrHandoff)) {
+					await storePendingQrHandoff(validated.identifier, options.qrHandoff, {
+						isTauri: runtimeIsTauri,
+						requestedJkt: options.qrRequestedJkt ?? null
+					});
+				} else {
+					await clearPendingQrHandoff();
+				}
+				if (attemptId !== loginAttemptId) {
+					return;
+				}
 				if (runtimeIsTauri) {
 					// Tauri: the desktop backend finishes the OAuth flow itself and
 					// reports the signed-in account. Validate the IPC payload first.
@@ -358,6 +378,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 					unlistenOAuth = stopSignedIn;
 					const stopError = await runtimeListenForEvent<string>('oauth-error', (rawErr) => {
 						if (attemptId !== loginAttemptId) return;
+						void clearPendingQrHandoff();
 						const safeMessage =
 							typeof rawErr === 'string'
 								? rawErr
@@ -386,6 +407,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				await runtimeStartLogin(validated.identifier);
 			} catch (e) {
 				if (attemptId !== loginAttemptId) return;
+				await clearPendingQrHandoff();
 				cleanupOAuthListeners();
 				clearPendingBrowserReauth(preserveUser);
 				const message = e instanceof Error ? e.message : String(e);
@@ -415,11 +437,13 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 			} else {
 				set(initialState);
 			}
+			await clearPendingQrHandoff();
 			await runtimeCancelLogin().catch(() => undefined);
 		},
 		async logout() {
 			const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 			loginAttemptId += 1;
+			await clearPendingQrHandoff();
 			cleanupOAuthListeners();
 			clearPendingBrowserReauth(true);
 			runtimeDrafts.purgeAccount(prevDid);
@@ -434,6 +458,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		async deleteAccountData(did?: string) {
 			const prevDid = stripDidFragment(did ?? get({ subscribe }).user?.did) || null;
 			loginAttemptId += 1;
+			await clearPendingQrHandoff();
 			cleanupOAuthListeners();
 			clearPendingBrowserReauth(true);
 			// D-3 fail-closed: only clear local auth/UI stores after remote + local deletion succeeds.
@@ -563,6 +588,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				}
 				return user;
 			} catch (e) {
+				await clearPendingQrHandoff();
 				const message = e instanceof Error ? e.message : String(e);
 				update((s) => ({
 					user: preservedUser ?? (expectedDid ? s.user : null),
