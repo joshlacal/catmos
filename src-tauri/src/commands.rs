@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::chat_payload::{parse_chat_payload, ParsedChatPayload, ReactionRef};
 use crate::recovery::actionable_error;
-use crate::{AppState, WsHandle};
+use crate::{AppState, SyncLoopHandle};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WAVEFORM_READ_SAMPLES: usize = 128;
@@ -134,17 +134,6 @@ fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
     }
 }
 
-async fn cleanup_ws_handle(
-    handles: &Arc<tokio::sync::Mutex<std::collections::HashMap<String, WsHandle>>>,
-    key: &str,
-    owner: &tokio::sync::watch::Sender<bool>,
-) {
-    let mut handles = handles.lock().await;
-    if handles.get(key).is_some_and(|handle| handle.owns(owner)) {
-        handles.remove(key);
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileView {
@@ -197,8 +186,10 @@ fn spawn_unified_sync_loop(
 ) -> tokio::task::JoinHandle<()> {
     use catbird_mls::constants::SYNC_INTERVAL_SECS;
     tokio::spawn(async move {
+        // Run an initial asynchronous sync right away off the activate_session critical path,
+        // then continue on the periodic interval. Single-flight + cooldown in TauriMlsManager::sync
+        // ensures concurrent triggers share one remote call.
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -207,6 +198,7 @@ fn spawn_unified_sync_loop(
                 }
             })
             .await;
+            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         }
     })
 }
@@ -214,22 +206,59 @@ fn spawn_unified_sync_loop(
 async fn start_sync_loop(state: &AppState, did: String) {
     let mut guard = state.sync_loop.lock().await;
     if let Some(handle) = guard.take() {
-        handle.abort();
+        handle.task.abort();
     }
-    *guard = Some(spawn_unified_sync_loop(state.mls_manager.clone(), did));
+    let task = spawn_unified_sync_loop(state.mls_manager.clone(), did.clone());
+    *guard = Some(SyncLoopHandle { did, task });
+}
+
+fn ensure_sync_loop_handle<F>(slot: &mut Option<SyncLoopHandle>, did: String, spawn: F) -> bool
+where
+    F: FnOnce(String) -> tokio::task::JoinHandle<()>,
+{
+    if let Some(existing) = slot.as_ref() {
+        if existing.did == did && !existing.task.is_finished() {
+            return false;
+        }
+    }
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+    }
+    let task = spawn(did.clone());
+    *slot = Some(SyncLoopHandle { did, task });
+    true
+}
+
+fn stop_sync_loop_handle(slot: &mut Option<SyncLoopHandle>) -> bool {
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+        true
+    } else {
+        false
+    }
+}
+
+async fn ensure_sync_loop_running(state: &AppState, did: String) {
+    let mut guard = state.sync_loop.lock().await;
+    let mgr = state.mls_manager.clone();
+    ensure_sync_loop_handle(&mut guard, did, move |did| {
+        spawn_unified_sync_loop(mgr, did)
+    });
+}
+
+fn trigger_background_sync(mgr: Arc<crate::mls::TauriMlsManager>, did: String) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = mgr.sync(&did) {
+            tracing::debug!("Background unified sync warning: {}", e);
+        }
+    });
 }
 
 async fn stop_background_tasks_and_subscriptions(state: &AppState) {
     if let Some(handle) = state.kp_monitor.lock().await.take() {
         handle.abort();
     }
-    if let Some(handle) = state.sync_loop.lock().await.take() {
-        handle.abort();
-    }
-    let mut handles = state.ws_handles.lock().await;
-    for (_, handle) in handles.drain() {
-        let _ = handle.shutdown.send(true);
-    }
+    stop_sync_loop_handle(&mut *state.sync_loop.lock().await);
 }
 
 fn require_authenticated_did(state: &AppState) -> Result<String, String> {
@@ -257,6 +286,50 @@ fn require_session(state: &AppState) -> Result<(Arc<DesktopAuth>, String), Strin
         .filter(|did| !did.trim().is_empty())
         .ok_or_else(|| "Not authenticated".to_string())?;
     Ok((state.auth()?, did))
+}
+
+/// Requires an active in-memory desktop session DID (without falling back to
+/// the OS keyring `user_did` entry) and returns its normalized form.
+fn require_active_session_did(state: &AppState) -> Result<String, String> {
+    let raw_session_did = state
+        .current_did()
+        .filter(|did| !did.trim().is_empty())
+        .ok_or_else(|| "Not authenticated".to_string())?;
+    catbird_mls::client::normalize_account_did(&raw_session_did)
+        .map_err(|e| format!("Invalid active session DID: {e}"))
+}
+
+/// Verifies an active in-memory session exists and that `requested_did`
+/// normalizes to the active session DID. Returns the verified normalized DID.
+fn require_session_did(state: &AppState, requested_did: &str) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    let requested = catbird_mls::client::normalize_account_did(requested_did)
+        .map_err(|e| format!("Invalid account DID: {e}"))?;
+    if requested != session_did {
+        return Err(
+            "Unauthorized: requested account DID does not match the active session".to_string(),
+        );
+    }
+    Ok(session_did)
+}
+
+/// Verifies an active in-memory session exists and, when `requested_did` is
+/// provided and non-blank, that it normalizes to the active session DID.
+fn require_optional_session_did(
+    state: &AppState,
+    requested_did: Option<&str>,
+) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    if let Some(raw_requested) = requested_did.map(str::trim).filter(|d| !d.is_empty()) {
+        let requested = catbird_mls::client::normalize_account_did(raw_requested)
+            .map_err(|e| format!("Invalid account DID: {e}"))?;
+        if requested != session_did {
+            return Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            );
+        }
+    }
+    Ok(session_did)
 }
 
 fn fallback_text_and_type_from_value(val: &serde_json::Value, raw: &str) -> (String, String) {
@@ -499,12 +572,16 @@ fn ui_conversation_from_row(
         .as_ref()
         .and_then(|m| m.description.clone())
         .filter(|s| !s.trim().is_empty());
-    let (last_message, last_message_at) = match last_msg {
+    let (last_message, last_message_at, last_message_seq) = match last_msg {
         Some(m) => {
             let (_mt, txt) = extract_message_text_and_type(&m.plaintext_json);
-            (Some(txt), Some(rfc3339_from_ms(m.created_at_ms)))
+            (
+                Some(txt),
+                Some(rfc3339_from_ms(m.created_at_ms)),
+                Some(m.seq.max(0) as u64),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let is_group = members.len() > 2 || members.len() <= 1 || meta.is_some();
     Conversation {
@@ -515,7 +592,45 @@ fn ui_conversation_from_row(
         members,
         last_message,
         last_message_at,
+        last_message_seq,
         unread_count: row.unread_count.max(0) as u32,
+        is_group,
+        avatar_data_url: None,
+    }
+}
+
+fn ui_conversation_from_summary(summary: crate::mls::ConversationSummary) -> Conversation {
+    let meta_title = summary.meta_title.filter(|s| !s.trim().is_empty());
+    let row_title = summary.title.filter(|s| !s.trim().is_empty());
+    let display_name = meta_title.or(row_title).unwrap_or_else(|| {
+        if summary.members.is_empty() {
+            summary.conversation_id.clone()
+        } else {
+            summary.members.join(", ")
+        }
+    });
+    let description = summary.meta_description.filter(|s| !s.trim().is_empty());
+    let (last_message, last_message_at) = match (
+        summary.last_message_plaintext_json,
+        summary.last_message_created_at_ms,
+    ) {
+        (Some(plaintext_json), Some(created_at_ms)) => {
+            let (_mt, txt) = extract_message_text_and_type(&plaintext_json);
+            (Some(txt), Some(rfc3339_from_ms(created_at_ms)))
+        }
+        _ => (None, None),
+    };
+    let is_group = summary.members.len() > 2 || summary.members.len() <= 1 || summary.has_meta;
+    Conversation {
+        id: summary.conversation_id,
+        group_id: hex::encode(&summary.group_id),
+        display_name,
+        description,
+        members: summary.members,
+        last_message,
+        last_message_at,
+        last_message_seq: summary.last_message_seq,
+        unread_count: summary.unread_count,
         is_group,
         avatar_data_url: None,
     }
@@ -532,11 +647,25 @@ pub struct AuthResponse {
     pub granted_scopes: Vec<String>,
 }
 
-fn clear_saved_session_credentials() {
-    for key in ["session_id", "user_did", "chat_dpop_jkt"] {
-        if let Ok(entry) = crate::native_keyring::entry("catmos", key) {
+const SAVED_SESSION_CREDENTIAL_KEYS: [&str; 3] = ["session_id", "user_did", "chat_dpop_jkt"];
+
+trait SessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str);
+}
+
+struct NativeSessionCredentialStore;
+
+impl SessionCredentialStore for NativeSessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str) {
+        if let Ok(entry) = crate::native_keyring::entry(service, key) {
             let _ = entry.delete_credential();
         }
+    }
+}
+
+fn clear_saved_session_credentials_in(store: &dyn SessionCredentialStore) {
+    for key in SAVED_SESSION_CREDENTIAL_KEYS {
+        store.delete_credential("catmos", key);
     }
 }
 
@@ -550,6 +679,8 @@ pub struct Conversation {
     pub members: Vec<String>,
     pub last_message: Option<String>,
     pub last_message_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_seq: Option<u64>,
     pub unread_count: u32,
     pub is_group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -925,6 +1056,7 @@ pub async fn labyrinth_sync_backfill(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<catbird_mls::client::LabyrinthBackupStatus>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         match mgr.restore_archived_conversations(&did) {
@@ -955,6 +1087,7 @@ pub async fn labyrinth_restore_archived_conversations(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<crate::mls::LabyrinthArchiveRestoreSummary, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let summary = tokio::task::spawn_blocking(move || mgr.restore_archived_conversations(&did))
         .await
@@ -975,6 +1108,7 @@ pub async fn labyrinth_restore_conversation_history(
     did: String,
     conversation_id: String,
 ) -> Result<u32, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let cid = conversation_id.trim().to_string();
     let count = tokio::task::spawn_blocking(move || {
@@ -1007,14 +1141,6 @@ async fn activate_session(
 
     // ctl #2: Chat/Spaces is strictly OFF by default on fresh sign-ins.
     if state.mls_manager.is_opted_in(&signed_in.did) {
-        let mgr = state.mls_manager.clone();
-        let did_for_sync = signed_in.did.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = mgr.sync(&did_for_sync) {
-                log_catmos!("Initial unified MLS sync warning: {}", e);
-            }
-        })
-        .await;
         start_kp_monitor(state, signed_in.did.clone()).await;
         start_sync_loop(state, signed_in.did.clone()).await;
     }
@@ -1032,11 +1158,19 @@ async fn activate_session(
     }
 }
 
-fn sign_out_locally(state: &AppState) {
+fn clear_in_memory_session_state(state: &AppState) {
     state.mls_manager.set_account_did(None);
     state.mls_manager.set_account_auth(None);
     state.clear_session_auth();
-    clear_saved_session_credentials();
+}
+
+fn sign_out_locally_with_store(state: &AppState, credential_store: &dyn SessionCredentialStore) {
+    clear_in_memory_session_state(state);
+    clear_saved_session_credentials_in(credential_store);
+}
+
+fn sign_out_locally(state: &AppState) {
+    sign_out_locally_with_store(state, &NativeSessionCredentialStore);
 }
 
 #[tauri::command]
@@ -1106,10 +1240,7 @@ pub async fn retire_current_device(
     state: State<'_, AppState>,
     did: Option<String>,
 ) -> Result<(), String> {
-    let target_did = match did.filter(|d| !d.trim().is_empty()) {
-        Some(d) => d,
-        None => require_authenticated_did(&state)?,
-    };
+    let target_did = require_optional_session_did(&state, did.as_deref())?;
     if !state.mls_manager.is_opted_in(&target_did) {
         return Ok(());
     }
@@ -1128,10 +1259,7 @@ pub async fn delete_account_data(
     state: State<'_, AppState>,
     did: Option<String>,
 ) -> Result<(), String> {
-    let target_did = match did.filter(|d| !d.trim().is_empty()) {
-        Some(d) => d,
-        None => require_authenticated_did(&state)?,
-    };
+    let target_did = require_optional_session_did(&state, did.as_deref())?;
     if state.mls_manager.is_opted_in(&target_did) {
         let mgr = state.mls_manager.clone();
         let did_for_delete = target_did.clone();
@@ -1153,27 +1281,29 @@ pub async fn delete_account_data(
 }
 
 #[tauri::command]
-pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
+pub async fn get_conversations(
+    state: State<'_, AppState>,
+    sync: Option<bool>,
+) -> Result<Vec<Conversation>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
 
     let mgr = state.mls_manager.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in get_conversations: {}", e);
-        }
-        mgr.list_conversations_detailed(&did, 100)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))??;
+    let did_for_read = did.clone();
+    let summaries =
+        tokio::task::spawn_blocking(move || mgr.list_conversation_summaries(&did_for_read, 100))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(rows
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(summaries
         .into_iter()
-        .map(|(row, members, meta, last_msg)| {
-            ui_conversation_from_row(row, members, meta, last_msg)
-        })
+        .map(ui_conversation_from_summary)
         .collect())
 }
 
@@ -1181,21 +1311,26 @@ pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Convers
 pub async fn list_direct_requests(
     state: State<'_, AppState>,
     consent_filter: Option<String>,
+    sync: Option<bool>,
 ) -> Result<Vec<catbird_mls::storage::RequestRow>, String> {
     let did = state.current_did().ok_or("Not authenticated")?;
     let manager = state.mls_manager.clone();
     if !manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = manager.sync(&did) {
-            tracing::debug!("Could not refresh direct requests: {error}");
-        }
-        manager.list_requests(&did, consent_filter.as_deref())
+    let did_for_read = did.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        manager.list_requests(&did_for_read, consent_filter.as_deref())
     })
     .await
     .map_err(|error| format!("task join error: {error}"))?
-    .map_err(actionable_error)
+    .map_err(actionable_error)?;
+
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -1537,190 +1672,43 @@ pub async fn get_group_members(
     Ok(group_members_from_roles_and_status(members))
 }
 
-async fn run_unified_sync_subscription(
-    app: tauri::AppHandle,
-    mgr: std::sync::Arc<crate::mls::TauriMlsManager>,
-    did: String,
-    target_convo: Option<String>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut seen_ids = std::collections::HashSet::<(String, String)>::new();
-    {
-        let mgr_seed = mgr.clone();
-        let did_seed = did.clone();
-        let target_seed = target_convo.clone();
-        if let Ok(Ok(seeded)) =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>, String> {
-                let mut pairs = Vec::new();
-                let convos: Vec<String> = match target_seed {
-                    Some(cid) => vec![cid],
-                    None => mgr_seed
-                        .list_conversations_detailed(&did_seed, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                for cid in convos {
-                    if let Ok(msgs) = mgr_seed.list_messages(&did_seed, &cid, None, 50) {
-                        for m in msgs {
-                            pairs.push((cid.clone(), m.message_id));
-                        }
-                    }
-                }
-                Ok(pairs)
-            })
-            .await
-        {
-            seen_ids.extend(seeded);
-        }
-    }
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
-            _ = shutdown.changed() => {
-                break;
-            }
-        }
-        if *shutdown.borrow() {
-            break;
-        }
-
-        let mgr_tick = mgr.clone();
-        let did_tick = did.clone();
-        let target_tick = target_convo.clone();
-        let sync_res = tokio::task::spawn_blocking(
-            move || -> Result<Vec<catbird_mls::storage::MessageRow>, String> {
-                let _ = mgr_tick.sync(&did_tick)?;
-                let convos: Vec<String> = match target_tick {
-                    Some(cid) => vec![cid],
-                    None => mgr_tick
-                        .list_conversations_detailed(&did_tick, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                let mut rows = Vec::new();
-                for cid in convos {
-                    if let Ok(mut msgs) = mgr_tick.list_messages(&did_tick, &cid, None, 20) {
-                        msgs.sort_by_key(|m| m.seq);
-                        rows.extend(msgs);
-                    }
-                }
-                Ok(rows)
-            },
-        )
-        .await;
-
-        if let Ok(Ok(rows)) = sync_res {
-            for row in rows {
-                let key = (row.conversation_id.clone(), row.message_id.clone());
-                if seen_ids.insert(key) {
-                    let cid = row.conversation_id.clone();
-                    let ui_msg = ui_message_from_row(row);
-                    let _ = app.emit("mls-incoming-message", &ui_msg);
-                    let _ = app.emit("mls-refresh-group", &cid);
-                }
-            }
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn subscribe_conversation(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(&conversation_id) {
-            return Ok(());
-        }
-    }
-
+    let _ = conversation_id;
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        conversation_id.clone(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    let convo_id = conversation_id.clone();
-    let task_convo_id = convo_id.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, Some(task_convo_id), shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, &convo_id, &owner).await;
-    });
-    log_catmos!(" subscribe_conversation (unified) opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_conversation(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove(&conversation_id) {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_conversation closed");
-    }
+    let _ = conversation_id;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn subscribe_all_events(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    const GLOBAL_KEY: &str = "__global__";
-
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(GLOBAL_KEY) {
-            return Ok(());
-        }
-    }
-
+pub async fn subscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        GLOBAL_KEY.to_string(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, None, shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, GLOBAL_KEY, &owner).await;
-    });
-    log_catmos!(" subscribe_all_events (unified): global sync loop opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove("__global__") {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_all_events: global sync loop torn down");
+    if stop_sync_loop_handle(&mut *state.sync_loop.lock().await) {
+        log_catmos!(" unsubscribe_all_events: background sync loop stopped");
     }
     Ok(())
 }
@@ -1729,25 +1717,28 @@ pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), St
 pub async fn fetch_new_messages(
     state: State<'_, AppState>,
     conversation_id: String,
+    sync: Option<bool>,
 ) -> Result<Vec<Message>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
+    let did_for_read = did.clone();
     let convo_id = conversation_id.clone();
     let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
-        }
-        let listed = mgr.list_messages(&did, &convo_id, None, 50)?;
+        let listed = mgr.list_messages(&did_for_read, &convo_id, None, 50)?;
         if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
-            let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
+            let _ = mgr.advance_read_state(&did_for_read, &convo_id, max_seq as u64);
         }
         Ok::<_, String>(listed)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))??;
+
+    if sync.unwrap_or(true) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
 
     let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
     messages.sort_by_key(|m| m.sequence_number);
@@ -2549,6 +2540,7 @@ pub async fn labyrinth_enable_and_enroll(
     did: String,
     granted_scopes: Option<Vec<String>>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_enroll = did.clone();
     let status =
@@ -2566,6 +2558,7 @@ pub async fn labyrinth_status(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<catbird_mls::client::LabyrinthBackupStatus>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.status(&did))
         .await
@@ -2577,6 +2570,7 @@ pub async fn labyrinth_current_device_id(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<String>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.current_device_id(&did))
         .await
@@ -2588,6 +2582,7 @@ pub async fn labyrinth_setup_recovery_code(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<String, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.setup_recovery_code(&did))
         .await
@@ -2600,6 +2595,7 @@ pub async fn labyrinth_restore_recovery_code(
     did: String,
     recovery_code_input: String,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_restore = did.clone();
     let status = tokio::task::spawn_blocking(move || {
@@ -2636,6 +2632,7 @@ pub async fn labyrinth_register_passkey_prf(
     prf_output32: Vec<u8>,
     rp_id: Option<String>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.register_passkey_prf(&did, credential_id, prf_output32, rp_id)
@@ -2650,6 +2647,7 @@ pub async fn list_passkey_bundles_for_rp_id(
     did: String,
     rp_id: String,
 ) -> Result<Vec<catbird_mls::client::PasskeyBundleView>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_passkey_bundles_for_rp_id(&did, rp_id))
         .await
@@ -2663,6 +2661,7 @@ pub async fn labyrinth_restore_passkey_prf(
     credential_id: Vec<u8>,
     prf_output32: Vec<u8>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_restore = did.clone();
     let status = tokio::task::spawn_blocking(move || {
@@ -2696,6 +2695,7 @@ pub async fn labyrinth_is_device_pending_approval(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<bool, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.is_device_pending_approval(&did))
         .await
@@ -2708,6 +2708,7 @@ pub async fn labyrinth_approve_device(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.approve_device(&did, &target_device_id)?;
@@ -2723,6 +2724,7 @@ pub async fn labyrinth_list_devices(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::RegisteredDeviceInfo>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_devices(&did))
         .await
@@ -2735,6 +2737,7 @@ pub async fn labyrinth_revoke_device(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::LabyrinthRevocationOutcome, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.revoke_device(&did, &target_device_id))
         .await
@@ -2747,6 +2750,7 @@ pub async fn labyrinth_revoke_device_live(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::DeviceRevocationReport, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.revoke_device_live(&did, &target_device_id))
         .await
@@ -2758,6 +2762,7 @@ pub async fn labyrinth_initiate_otc(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<catbird_mls::client::OtcPairingOffer, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.initiate_otc(&did))
         .await
@@ -2770,6 +2775,7 @@ pub async fn labyrinth_start_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcInitiatedSession, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.start_otc(&did, &six_digit_code))
         .await
@@ -2783,6 +2789,7 @@ pub async fn labyrinth_respond_otc(
     session_id_hex: String,
     six_digit_code: Option<String>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.respond_otc(&did, &session_id_hex, six_digit_code.as_deref())
@@ -2797,6 +2804,7 @@ pub async fn labyrinth_complete_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcPairingCompletion, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_otc = did.clone();
     let completion = tokio::task::spawn_blocking(move || {
@@ -2831,6 +2839,7 @@ pub async fn labyrinth_verify_and_reindex_history(
     did: String,
     conversation_id: String,
 ) -> Result<u32, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.verify_and_reindex_history(&did, &conversation_id))
         .await
@@ -2843,6 +2852,7 @@ pub async fn labyrinth_get_read_state(
     did: String,
     conversation_id: String,
 ) -> Result<Option<catbird_mls::client::MailboxReadStateRecord>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.get_read_state(&did, &conversation_id))
         .await
@@ -2856,6 +2866,7 @@ pub async fn labyrinth_advance_read_state(
     conversation_id: String,
     candidate_seq: u64,
 ) -> Result<catbird_mls::client::MailboxReadStateRecord, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.advance_read_state(&did, &conversation_id, candidate_seq)
@@ -2869,6 +2880,7 @@ pub async fn labyrinth_list_read_states(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::MailboxReadStateRecord>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_read_states(&did))
         .await
@@ -3034,6 +3046,7 @@ pub async fn start_otc_with_generated_code(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<catbird_mls::client::OtcInitiatedPairing, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.start_otc_with_generated_code(&did))
         .await
@@ -3046,6 +3059,7 @@ pub async fn poll_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcPairingPollOutcome, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_poll = did.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -3076,6 +3090,7 @@ pub async fn list_pending_otc(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::PendingOtcSessionInfo>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_pending_otc(&did))
         .await
@@ -3084,6 +3099,7 @@ pub async fn list_pending_otc(
 
 #[tauri::command]
 pub async fn cancel_otc(state: State<'_, AppState>, did: String) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.cancel_otc(&did))
         .await
@@ -3096,6 +3112,7 @@ pub async fn propose_peer_repin(
     did: String,
     peer_did: String,
 ) -> Result<catbird_mls::client::PeerRepinProposalInfo, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.propose_peer_repin(&did, &peer_did))
         .await
@@ -3109,6 +3126,7 @@ pub async fn repin_peer(
     peer_did: String,
     confirmed_head: Vec<u8>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.repin_peer(&did, &peer_did, confirmed_head))
         .await
@@ -3121,6 +3139,7 @@ pub async fn set_witness_endpoint(
     did: String,
     endpoint: Option<String>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.set_witness_endpoint(&did, endpoint))
         .await
@@ -3133,6 +3152,7 @@ pub async fn cross_check_witness(
     did: String,
     target_did: Option<String>,
 ) -> Result<catbird_mls::client::WitnessCrossCheckReport, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let target = target_did.unwrap_or_else(|| did.clone());
     tokio::task::spawn_blocking(move || mgr.cross_check_witness(&did, &target))
@@ -3146,6 +3166,7 @@ pub async fn store_own_admission_proof(
     did: String,
     proof_json: String,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.store_own_admission_proof(&did, &proof_json))
         .await
@@ -3674,15 +3695,13 @@ pub async fn qr_rendezvous_abort_responder(state: State<'_, AppState>) -> Result
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_callback_query, classify_pds_spaces_probe_response, cleanup_ws_handle,
-        ui_message_from_row, wait_for_callback, CallbackQuery,
+        classify_callback_query, classify_pds_spaces_probe_response, ensure_sync_loop_handle,
+        stop_sync_loop_handle, ui_message_from_row, wait_for_callback, CallbackQuery,
     };
     use catbird_mls::payload_types::{
         MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload,
     };
     use catbird_mls::storage::MessageRow;
-    use std::collections::HashMap;
-    use std::sync::Arc;
 
     fn row_with_payload(payload_json: String) -> MessageRow {
         MessageRow {
@@ -3980,21 +3999,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_exit_only_removes_its_current_handle() {
-        let handles = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let (old_owner, _old_rx) = tokio::sync::watch::channel(false);
-        let (new_owner, _new_rx) = tokio::sync::watch::channel(false);
-        handles.lock().await.insert(
-            "conversation".to_string(),
-            crate::WsHandle {
-                shutdown: new_owner.clone(),
-            },
-        );
+    async fn sync_loop_reuses_active_handle_and_aborts_on_replace_or_stop() {
+        let mut slot: Option<crate::SyncLoopHandle> = None;
+        let (alice_tx, alice_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bob_tx, bob_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut spawn_count = 0usize;
 
-        cleanup_ws_handle(&handles, "conversation", &old_owner).await;
-        assert!(handles.lock().await.contains_key("conversation"));
-        cleanup_ws_handle(&handles, "conversation", &new_owner).await;
-        assert!(!handles.lock().await.contains_key("conversation"));
+        let spawned = ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                let _hold = alice_tx;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(spawned);
+        assert_eq!(spawn_count, 1);
+
+        // Same DID with an active task must not spawn a duplicate sync loop.
+        let spawned_again = ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async {})
+        });
+        assert!(!spawned_again);
+        assert_eq!(spawn_count, 1);
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:alice"));
+
+        // Switching to a different DID aborts the previous loop and installs the new one.
+        let replaced = ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                let _hold = bob_tx;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(replaced);
+        assert_eq!(spawn_count, 2);
+        assert!(
+            alice_rx.await.is_err(),
+            "previous DID sync loop should abort"
+        );
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:bob"));
+
+        // Stopping the sync loop aborts the active task and clears the slot.
+        assert!(stop_sync_loop_handle(&mut slot));
+        assert!(slot.is_none());
+        assert!(bob_rx.await.is_err(), "stopped sync loop should abort");
+        assert!(!stop_sync_loop_handle(&mut slot));
+
+        // A finished task for the same DID is replaced on the next ensure call.
+        slot = Some(crate::SyncLoopHandle {
+            did: "did:plc:bob".to_string(),
+            task: tokio::spawn(async {}),
+        });
+        // Wait for the trivial task to complete before calling ensure.
+        while !slot.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let restarted = ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(restarted);
+        assert_eq!(spawn_count, 3);
+        assert!(stop_sync_loop_handle(&mut slot));
     }
 
     #[test]
@@ -4285,6 +4354,182 @@ mod login_flow_tests {
         )
         .await;
         assert!(matches!(ended, Ok(Ok(_))));
+    }
+}
+
+#[cfg(test)]
+mod session_did_binding_tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{
+        require_optional_session_did, require_session_did, sign_out_locally_with_store,
+        SessionCredentialStore,
+    };
+    use crate::mls::TauriMlsManager;
+    use crate::AppState;
+
+    struct DisposableSessionCredentialStore {
+        entries: RefCell<HashMap<(String, String), String>>,
+        deleted: RefCell<Vec<(String, String)>>,
+    }
+
+    impl DisposableSessionCredentialStore {
+        fn with_entries(entries: &[(&str, &str, &str)]) -> Self {
+            let map = entries
+                .iter()
+                .map(|(service, key, value)| {
+                    (
+                        ((*service).to_string(), (*key).to_string()),
+                        (*value).to_string(),
+                    )
+                })
+                .collect();
+            Self {
+                entries: RefCell::new(map),
+                deleted: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn contains(&self, service: &str, key: &str) -> bool {
+            self.entries
+                .borrow()
+                .contains_key(&(service.to_string(), key.to_string()))
+        }
+
+        fn deleted_keys(&self) -> Vec<(String, String)> {
+            self.deleted.borrow().clone()
+        }
+    }
+
+    impl SessionCredentialStore for DisposableSessionCredentialStore {
+        fn delete_credential(&self, service: &str, key: &str) {
+            let entry_key = (service.to_string(), key.to_string());
+            self.entries.borrow_mut().remove(&entry_key);
+            self.deleted.borrow_mut().push(entry_key);
+        }
+    }
+
+    #[test]
+    fn require_session_did_rejects_unauthenticated_and_mismatched_dids_without_keyring_fallback() {
+        let native_calls_before = crate::native_keyring::call_count();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+                .with_session_did_binding(),
+        );
+        let state = AppState::new_for_testing(tmp.path().to_path_buf(), mgr);
+
+        let alice_mixed = "did:web:Alice.Example";
+        let alice_norm = "did:web:alice.example";
+        let bob = "did:plc:catmoscmdbob000000000001";
+
+        // No active in-memory session -> must reject without falling back to OS keyring.
+        assert_eq!(
+            require_session_did(&state, alice_mixed).unwrap_err(),
+            "Not authenticated"
+        );
+        assert_eq!(
+            require_optional_session_did(&state, None).unwrap_err(),
+            "Not authenticated"
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some(alice_mixed)).unwrap_err(),
+            "Not authenticated"
+        );
+
+        // Activate Alice's session.
+        state.set_session_did(alice_mixed.to_string());
+
+        // Matching DID (including did:web case normalization) succeeds.
+        assert_eq!(
+            require_session_did(&state, "did:web:ALICE.EXAMPLE").unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, None).unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some("   ")).unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some("did:web:ALICE.EXAMPLE")).unwrap(),
+            alice_norm
+        );
+
+        // Mismatched or blank/invalid DIDs are rejected.
+        let mismatch = require_session_did(&state, bob).unwrap_err();
+        assert!(mismatch.contains("Unauthorized"), "unexpected: {mismatch}");
+        assert!(require_session_did(&state, "   ").is_err());
+
+        let opt_mismatch = require_optional_session_did(&state, Some(bob)).unwrap_err();
+        assert!(
+            opt_mismatch.contains("Unauthorized"),
+            "unexpected: {opt_mismatch}"
+        );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "session DID checks must not touch the native credential store"
+        );
+    }
+
+    #[test]
+    fn sign_out_locally_clears_session_did_and_cached_mls_clients() {
+        let native_calls_before = crate::native_keyring::call_count();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+                .with_session_did_binding(),
+        );
+        let state = AppState::new_for_testing(tmp.path().to_path_buf(), Arc::clone(&mgr));
+        let alice = "did:plc:catmossignoutalice000001";
+        let store = DisposableSessionCredentialStore::with_entries(&[
+            ("catmos", "session_id", "sess-1"),
+            ("catmos", "user_did", alice),
+            ("catmos", "chat_dpop_jkt", "jkt-1"),
+            ("catmos", "unrelated_key", "keep-me"),
+        ]);
+
+        state.set_session_did(alice.to_string());
+        mgr.set_account_did(Some(alice.to_string()));
+        mgr.open_or_get_client(alice)
+            .expect("open active session client");
+        assert_eq!(mgr.cached_client_count(), 1);
+
+        sign_out_locally_with_store(&state, &store);
+
+        assert_eq!(state.current_did(), None);
+        assert_eq!(mgr.cached_client_count(), 0);
+        assert_eq!(
+            require_session_did(&state, alice).unwrap_err(),
+            "Not authenticated"
+        );
+        let err = mgr
+            .open_or_get_client(alice)
+            .err()
+            .expect("signed-out manager must reject open_or_get_client");
+        assert!(err.contains("Not authenticated"), "unexpected: {err}");
+        assert!(!store.contains("catmos", "session_id"));
+        assert!(!store.contains("catmos", "user_did"));
+        assert!(!store.contains("catmos", "chat_dpop_jkt"));
+        assert!(store.contains("catmos", "unrelated_key"));
+        assert_eq!(
+            store.deleted_keys(),
+            vec![
+                ("catmos".to_string(), "session_id".to_string()),
+                ("catmos".to_string(), "user_did".to_string()),
+                ("catmos".to_string(), "chat_dpop_jkt".to_string()),
+            ]
+        );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "unit test must not touch the native credential store"
+        );
     }
 }
 

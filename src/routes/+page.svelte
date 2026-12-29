@@ -24,6 +24,7 @@
 	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -99,6 +100,7 @@
 	let globalSubscription = Symbol();
 	const lastOnMessageAtByConvo = new Map<string, number>();
 	const requestConsentGate = createRequestConsentGate();
+	const platformWatermarks = new ConversationSeqWatermarkTracker();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
@@ -249,6 +251,41 @@
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
+	}
+
+	async function handlePlatformMessagesUpdated(convoId: string) {
+		await messages.refreshLocal(convoId);
+		if (!mounted) return;
+		const currentUserDid = get(auth).user?.did;
+		if (!currentUserDid) return;
+
+		const rows = get(messages).byConversation.get(convoId) ?? [];
+		const freshMessages = platformWatermarks.observeMessages(convoId, rows);
+		const convoKnown = get(conversations).items.some((c) => c.id === convoId);
+		if (!convoKnown) {
+			void conversations.load(false).then(() => {
+				if (mounted && get(auth).user?.did === currentUserDid) {
+					platformWatermarks.seedFromConversations(get(conversations).items);
+				}
+			});
+		}
+
+		for (const msg of freshMessages) {
+			saveCursor(convoId, msg.id);
+			conversations.applyMessageActivity(convoId, {
+				text: msg.content,
+				timestamp: msg.timestamp,
+				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
+				isSelected: get(conversations).selectedId === convoId
+			});
+			if (isSilentIncoming(msg)) continue;
+			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
+			notifyIncomingMessage(senderLabel, msg.content, convoId, {
+				senderDid: msg.senderDid,
+				currentUserDid,
+				onSelectConversation: handleSelectConvo
+			});
+		}
 	}
 
 	async function subscribeGlobalEvents(options: { throwOnError?: boolean } = {}) {
@@ -486,6 +523,7 @@
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
 			requestConsentGate.reset();
+			platformWatermarks.reset();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
@@ -536,6 +574,7 @@
 		}
 
 		listenForEvent<Message>('mls-incoming-message', (payload) => {
+			platformWatermarks.recordMessage(payload.conversationId, payload.sequenceNumber);
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
@@ -571,14 +610,22 @@
 			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
 		>('mls://platform-change', (event) => {
 			if (event === 'ConversationsUpdated') {
-				refreshRequestConsent();
+				const activeDid = get(auth).user?.did;
 				const current = get(selectedConversation);
-				if (current?.awaitingLeaf) void checkWelcome();
-				else void messages.refreshCached(current?.id);
+				if (current?.awaitingLeaf) {
+					void checkWelcome();
+				} else {
+					void conversations.load(false).then(() => {
+						if (mounted && activeDid && get(auth).user?.did === activeDid) {
+							platformWatermarks.seedFromConversations(get(conversations).items);
+						}
+					});
+					void messages.refreshCached(current?.id);
+				}
 			} else if (typeof event === 'object' && event !== null) {
 				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					void handlePlatformMessagesUpdated(event.MessagesUpdated.conversation_id);
 				}
 				if (
 					event.UnrecognizedOwnDeviceDetected ||
@@ -678,6 +725,7 @@
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
 			requestConsentGate.reset();
+			platformWatermarks.reset();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
 			return;
@@ -688,12 +736,16 @@
 		}
 		if (lastInitializedDid === activeDid) return;
 		lastInitializedDid = activeDid;
+		platformWatermarks.reset();
 
 		void subscribeGlobalEvents();
 
 		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
 		conversations.load().then(() => {
+			if (mounted && get(auth).user?.did === activeDid) {
+				platformWatermarks.seedFromConversations(get(conversations).items);
+			}
 			if (!blockReconcileRan) {
 				blockReconcileRan = true;
 				reconcileBlockedConversations().catch((err) => {
@@ -843,6 +895,7 @@
 		unlistenRecovery?.();
 		globalSubscription = Symbol();
 		lastOnMessageAtByConvo.clear();
+		platformWatermarks.reset();
 		if (subscribedConvoId) {
 			if (isTauri) {
 				api.unsubscribeConversation(subscribedConvoId).catch(() => {});

@@ -706,9 +706,6 @@ describe('Scoped worker sync scans and gated background refreshes', () => {
 			/refreshRequestConsent\(\{\s*conversationId:\s*changedId,\s*throttle:\s*true\s*\}\)/
 		);
 		// Tauri native platform-change listener still calls unthrottled refreshRequestConsent()
-		assert.match(
-			pageSrc,
-			/if \(event === 'ConversationsUpdated'\) \{\s*refreshRequestConsent\(\);/
-		);
+		assert.match(pageSrc, /if \(event\.MessagesUpdated\) \{\s*refreshRequestConsent\(\);/);
 	});
 });
