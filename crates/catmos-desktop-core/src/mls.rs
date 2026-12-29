@@ -18,18 +18,20 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use catbird_mls::MLSError;
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, ChannelD1QuarantineRecord, ChannelNotificationMode,
-    ChannelRosterLeaf, ChannelVerificationProgress, CreateInviteLinkInput, DeviceRevocationReport,
-    InviteLinkInfo, InviteLinkModeDto, InviteLinkPreviewInfo, JoinRequestInfo,
-    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, PaginatedRosterPage,
-    ParsedInviteLinkDto, PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo,
+    CachedChannelArchiveToken, CatbirdMlsClient, CatbirdMlsClientConfig, ChannelArchiveFlushReport,
+    ChannelArchiveIndexerConfig, ChannelD1QuarantineRecord, ChannelEraStateDto,
+    ChannelHistoryVisibilityDto, ChannelNotificationMode, ChannelRosterLeaf, ChannelScrollbackPage,
+    ChannelVerificationProgress, CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo,
+    InviteLinkModeDto, InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus,
+    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OtcPairingPollOutcome, OwnJoinRequestInfo, PaginatedRosterPage, ParsedInviteLinkDto,
+    PartridgeV2GoldenVectorReport, PasskeyBundleView, PeerRepinProposalInfo, PendingOtcSessionInfo,
     PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
     RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
     UploadedConversationAttachment, WitnessCrossCheckReport, account_did_hash_hex, invite_link,
-    normalize_account_did, parse_invite_link_url,
+    normalize_account_did, parse_invite_link_url, verify_partridge_v2_golden_vectors_json,
 };
 use catbird_mls::groups::lifecycle::MemberRole;
 use catbird_mls::metadata::{
@@ -37,12 +39,14 @@ use catbird_mls::metadata::{
 };
 use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
 use catbird_mls::workspaces::{
-    CategoryRecordDto, ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput,
-    CreateWorkspaceInput, EnableChannelsInput, JoinChannelInput, JoinedGroupWithoutChannels,
-    MlsSessionRouting, PostPolicyRejectionRecord, SessionIdentityContext,
-    UpdateChannelCategoryInput, WorkspaceClient, WorkspaceDriftReport, WorkspaceHostTransport,
-    WorkspaceSummary, guard_against_group_did_mls_enrollment, require_personal_mls_identity,
-    resolve_mls_actor_identity,
+    CHANNEL_COLLECTION, CategoryRecordDto, ChannelAuthOutageState, ChannelReconciliationOutcome,
+    ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput,
+    JoinChannelInput, JoinChannelOd1cInput, JoinedGroupWithoutChannels, MlsSessionRouting,
+    PostPolicyRejectionRecord, SPACES_UNSUPPORTED_BY_PDS_MESSAGE, SessionIdentityContext,
+    SetWorkspaceBindingResult, UpdateChannelCategoryInput, WorkspaceClient, WorkspaceDriftReport,
+    WorkspaceHostTransport, WorkspaceSummary, guard_against_group_did_mls_enrollment,
+    require_personal_mls_identity, resolve_mls_actor_identity,
+    strip_static_invite_secret_from_channel_record,
 };
 use petrel::identity::{DidDocument, ServiceKind};
 use petrel_core::{AtUri, Did, SpaceRef};
@@ -3961,6 +3965,15 @@ impl DesktopMlsManager {
         for w in &workspaces {
             reachable_groups.insert(w.group_did.clone());
             let _ = client.cache_workspace_host_hint(&w.group_did, &w.host_origin, &w.host_did);
+            if w.config.archive_indexer_did.is_some() {
+                for ch in &w.channels {
+                    let _ = client.set_channel_archive_indexer_config(
+                        &ch.conversation_id,
+                        w.config.archive_indexer_did.clone(),
+                        None,
+                    );
+                }
+            }
         }
         for g in &groups_without_channels {
             reachable_groups.insert(g.group_did.clone());
@@ -4045,7 +4058,7 @@ impl DesktopMlsManager {
         input: CreateChannelInput,
     ) -> Result<ChannelRecordDto, String> {
         let (_client, ws) = self.open_workspace_client(did)?;
-        ws.create_channel(input).map_err(|e| e.to_string())
+        ws.create_channel(input).map_err(format_mls_error)
     }
 
     /// Join a workspace `#channel` using its `{ inviteLinkId, inviteSecret }` Space record.
@@ -4055,7 +4068,7 @@ impl DesktopMlsManager {
         input: JoinChannelInput,
     ) -> Result<RedeemInviteLinkResult, String> {
         let (_client, ws) = self.open_workspace_client(did)?;
-        ws.join_channel(input).map_err(|e| e.to_string())
+        ws.join_channel(input).map_err(format_mls_error)
     }
 
     /// Create a sidebar `blue.catbird.chat.category` in `blue.catbird.chat.workspace/self`.
@@ -4601,12 +4614,406 @@ impl DesktopMlsManager {
         let client = self.open_or_get_client(&actor_did)?;
         client
             .cleanup_dormant_channel_leaves(conversation_id, max_removals)
-            .map_err(|e| e.to_string())
+            .map_err(format_mls_error)
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Partridge v2 O(1) Channel Archives, 1-Request Scrollback & Era State
+    // -----------------------------------------------------------------------
+
+    /// Read a channel's deterministic Partridge v2 archive era state.
+    pub fn get_channel_era_state(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelEraStateDto, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_era_state(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Read a channel's Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`).
+    pub fn get_channel_history_visibility(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelHistoryVisibilityDto, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_history_visibility(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Update a channel's Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`)
+    /// locally, and when workspace Space coordinates are supplied also update the channel's
+    /// `blue.catbird.chat.channel` Space record via `getGroupAuth` (stripping static `inviteSecret`
+    /// if OD-1C enforcement is active).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_channel_history_visibility(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        visibility: ChannelHistoryVisibilityDto,
+        space_update: Option<(&str, &str, &str, &str, &str)>,
+    ) -> Result<ChannelEraStateDto, String> {
+        let (client, ws) = self.open_workspace_client(did)?;
+        if let Some((group_did, host_origin, host_did, channel_space_uri, channel_rkey)) =
+            space_update
+        {
+            let ht = ws.host_transport();
+            let recs = ht
+                .read_channels_in_space(host_origin, host_did, group_did, channel_space_uri)
+                .map_err(format_mls_error)?;
+            if let Some((_, mut rec)) = recs.into_iter().find(|(rk, _)| rk == channel_rkey) {
+                rec.history_visibility = visibility.to_workspace_record();
+                let od1c_on = client.is_od1c_enforcement_enabled().unwrap_or(false)
+                    || client
+                        .is_channel_od1c_enabled(conversation_id)
+                        .unwrap_or(false);
+                let _ = strip_static_invite_secret_from_channel_record(&mut rec, od1c_on);
+                let grant = ht
+                    .get_group_auth(host_origin, host_did, group_did, channel_space_uri)
+                    .map_err(format_mls_error)?;
+                let val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                ht.put_space_record_as_group(
+                    &grant,
+                    channel_space_uri,
+                    CHANNEL_COLLECTION,
+                    channel_rkey,
+                    &val,
+                )
+                .map_err(format_mls_error)?;
+            }
+        }
+        client
+            .set_channel_history_visibility(conversation_id, visibility)
+            .map_err(format_mls_error)
+    }
+
+    /// Configure the standalone Partridge v2 Archive Indexer target (`archiveIndexerDid` /
+    /// optional endpoint override) for `conversation_id`.
+    pub fn set_channel_archive_indexer_config(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        archive_indexer_did: Option<String>,
+        archive_indexer_endpoint: Option<String>,
+    ) -> Result<(), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_channel_archive_indexer_config(
+                conversation_id,
+                archive_indexer_did,
+                archive_indexer_endpoint,
+            )
+            .map_err(format_mls_error)
+    }
+
+    /// Read the configured standalone Archive Indexer target for `conversation_id`.
+    pub fn get_channel_archive_indexer_config(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelArchiveIndexerConfig, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_archive_indexer_config(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Mint or return a cached `<300s` `blue.catbird.chat.getChannelArchiveToken` membership JWT.
+    pub fn get_channel_archive_token(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        generation: u64,
+        archive_indexer_did: Option<&str>,
+    ) -> Result<CachedChannelArchiveToken, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_archive_token(conversation_id, generation, archive_indexer_did)
+            .map_err(format_mls_error)
+    }
+
+    /// Trigger an explicit signed `eraRoll: true` commit for `conversation_id`.
+    pub fn request_channel_era_roll(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelEraStateDto, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .request_channel_era_roll(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Flush pending Partridge v2 channel archive batches to per-era owner shards + Archive Indexer.
+    pub fn flush_channel_archive_v2(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelArchiveFlushReport, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .flush_channel_archive_v2(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Flush sharded `blue.catbird.partridge.channelKeyring` records to `OwnerMailbox`.
+    pub fn flush_channel_keyring_to_mailbox(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        force: bool,
+    ) -> Result<u32, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .flush_channel_keyring_to_mailbox(conversation_id, force)
+            .map_err(format_mls_error)
+    }
+
+    /// Restore sharded `blue.catbird.partridge.channelKeyring` records from `OwnerMailbox`.
+    pub fn restore_channel_keyring_from_mailbox(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<u32, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .restore_channel_keyring_from_mailbox(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Fetch 1 page of verified Partridge v2 channel scrollback (`ArchiveIndexer` 1-request path
+    /// with transparent `PerEraOwnerShards` fallback on `seq` gaps, tamper rejection, or 503 outage).
+    pub fn fetch_channel_scrollback_page(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        era_id: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<ChannelScrollbackPage, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .fetch_channel_scrollback_page(conversation_id, before_seq, after_seq, era_id, limit)
+            .map_err(format_mls_error)
+    }
+
+    /// Cross-language verification against `labyrinth/vectors/partridge_v2_channel_eras.json`.
+    pub fn verify_partridge_v2_golden_vectors(
+        vectors_json: &str,
+    ) -> Result<PartridgeV2GoldenVectorReport, String> {
+        verify_partridge_v2_golden_vectors_json(vectors_json).map_err(format_mls_error)
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 4 OD-1C Server-Side Delegation-Token Enforcement & Outage Signaling
+    // -----------------------------------------------------------------------
+
+    /// Enable or disable global `OD-1C` delegation-token enforcement on this desktop client.
+    pub fn set_od1c_enforcement_enabled(&self, did: &str, enabled: bool) -> Result<(), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_od1c_enforcement_enabled(enabled)
+            .map_err(format_mls_error)
+    }
+
+    /// Returns whether global `OD-1C` delegation-token enforcement is enabled on this client.
+    pub fn is_od1c_enforcement_enabled(&self, did: &str) -> Result<bool, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .is_od1c_enforcement_enabled()
+            .map_err(format_mls_error)
+    }
+
+    /// Enable or disable per-channel `OD-1C` delegation-token enforcement for `conversation_id`.
+    pub fn set_channel_od1c_enabled(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_channel_od1c_enabled(conversation_id, enabled)
+            .map_err(format_mls_error)
+    }
+
+    /// Returns whether `OD-1C` delegation-token enforcement is active for `conversation_id`.
+    pub fn is_channel_od1c_enabled(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<bool, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .is_channel_od1c_enabled(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Admin-signed `setWorkspaceBinding` transition registering `(groupDid, channelSpaceUri)`
+    /// on `mls-ds` (fails closed with `PublicReadSpaceForbidden` if the Space has `publicRead: true`).
+    pub fn set_workspace_binding(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        binding: WorkspaceBinding,
+    ) -> Result<SetWorkspaceBindingResult, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .set_workspace_binding(conversation_id, binding)
+            .map_err(format_mls_error)
+    }
+
+    /// Linkless OD-1C channel admission or `approvalRequired` knock keyed by
+    /// `(conversationId, requesterDid)` without requiring any static `inviteSecret`.
+    pub fn join_channel_with_delegation(
+        &self,
+        did: &str,
+        input: JoinChannelOd1cInput,
+    ) -> Result<RedeemInviteLinkResult, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.join_channel_od1c(input).map_err(format_mls_error)
+    }
+
+    /// Mint a single-use `com.atproto.space.getDelegationToken` JWT for `channel_space_uri`.
+    pub fn mint_channel_delegation_token(
+        &self,
+        did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+    ) -> Result<String, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .mint_channel_delegation_token(channel_space_uri, group_did)
+            .map_err(format_mls_error)
+    }
+
+    /// Strip any legacy static `inviteSecret` from a channel's `blue.catbird.chat.channel` Space
+    /// record and migrate `joinAccess` to `#delegationAccess` (`Task W4-2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn strip_channel_invite_secret(
+        &self,
+        did: &str,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+    ) -> Result<ChannelRecordDto, String> {
+        let (_client, ws) = self.open_workspace_client(did)?;
+        ws.strip_channel_invite_secret(
+            group_did,
+            host_origin,
+            host_did,
+            channel_space_uri,
+            channel_rkey,
+        )
+        .map_err(format_mls_error)
+    }
+
+    /// Read non-blocking Policy B stale-allow outage banner state for `conversation_id`.
+    pub fn get_channel_auth_outage_state(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelAuthOutageState, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_channel_auth_outage_state(conversation_id)
+            .map_err(format_mls_error)
+    }
+
+    /// Read non-blocking Policy B stale-allow outage banner state for `channel_space_uri`.
+    pub fn get_space_auth_outage_state(
+        &self,
+        did: &str,
+        channel_space_uri: &str,
+    ) -> Result<ChannelAuthOutageState, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .get_space_auth_outage_state(channel_space_uri)
+            .map_err(format_mls_error)
+    }
+
+    /// List all currently active Policy B stale-allow outages across workspace Spaces.
+    pub fn list_active_channel_auth_outages(
+        &self,
+        did: &str,
+    ) -> Result<Vec<ChannelAuthOutageState>, String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        let client = self.open_or_get_client(&actor_did)?;
+        client
+            .list_active_channel_auth_outages()
+            .map_err(format_mls_error)
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+fn format_mls_error(err: MLSError) -> String {
+    match err {
+        MLSError::SpacesUnsupportedByPds { pds_endpoint, .. } => {
+            if pds_endpoint.trim().is_empty() {
+                format!("SpacesUnsupportedByPds: {SPACES_UNSUPPORTED_BY_PDS_MESSAGE}")
+            } else {
+                format!(
+                    "SpacesUnsupportedByPds ({pds_endpoint}): {SPACES_UNSUPPORTED_BY_PDS_MESSAGE}"
+                )
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Returns `true` when `err` indicates a legacy third-party PDS lacking
+/// `com.atproto.space.getDelegationToken` support (`Task W4-2`).
+pub fn is_spaces_unsupported_error(err: &str) -> bool {
+    err.contains("SpacesUnsupportedByPds")
+        || err.contains("does not support ATProto Spaces delegation tokens")
+}
+
+/// Produce clean user-facing copy for workspace/channel errors, stripping internal recovery
+/// prefixes and surfacing the clear legacy-PDS explanation for `SpacesUnsupportedByPds`.
+pub fn format_channel_error_for_display(err: &str) -> String {
+    let stripped = err
+        .strip_prefix("catmos-recovery:")
+        .and_then(|rest| rest.split_once(':').map(|(_, msg)| msg))
+        .unwrap_or(err)
+        .trim();
+    if is_spaces_unsupported_error(stripped) {
+        return SPACES_UNSUPPORTED_BY_PDS_MESSAGE.to_string();
+    }
+    if stripped.contains("PublicReadSpaceForbidden") {
+        return "Channel Space has publicRead enabled and cannot be bound under OD-1C. Make the Space private first.".to_string();
+    }
+    if stripped.contains("ChannelAccessDenied") {
+        return "Access to this workspace channel was denied by the workspace host.".to_string();
+    }
+    stripped.to_string()
 }
 
 /// Returns `true` when an error returned by `getConversationRoster` indicates HTTP `409 SnapshotChanged`
@@ -7178,6 +7585,795 @@ mod workspace_tests {
         assert!(
             mgr.list_channel_d1_quarantined_entries(alice, cid)
                 .expect("quarantined entries")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn desktop_mls_wave3_partridge_v2_golden_vectors_and_tamper_rejection() {
+        let vectors_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../labyrinth/vectors/partridge_v2_channel_eras.json");
+        let vectors_json = std::fs::read_to_string(&vectors_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read golden vectors at {}: {e}",
+                vectors_path.display()
+            )
+        });
+
+        let report = DesktopMlsManager::verify_partridge_v2_golden_vectors(&vectors_json)
+            .expect("Partridge v2 golden vectors must verify cleanly");
+        assert_eq!(report.schema_version, 1);
+        assert!(
+            report.checks_passed >= 15,
+            "expected >=15 golden checks, got {}",
+            report.checks_passed
+        );
+        assert!(!report.era0_space_uri.is_empty());
+        assert!(!report.mode_a_mek_id_hex.is_empty());
+        assert!(!report.mode_b_mek_id_hex.is_empty());
+        assert_eq!(report.selected_witnesses.len(), 2);
+
+        // Negative tamper check: modifying a single hex digit in the golden ciphertext fails closed.
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&vectors_json).expect("parse golden vectors json");
+        let hex_field = parsed["eraLink"]["ciphertextHex"]
+            .as_str()
+            .expect("eraLink.ciphertextHex present")
+            .to_string();
+        let mut tampered_bytes: Vec<u8> = hex_field.into_bytes();
+        tampered_bytes[0] = if tampered_bytes[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        parsed["eraLink"]["ciphertextHex"] =
+            serde_json::Value::String(String::from_utf8(tampered_bytes).unwrap());
+        let tampered_json = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            DesktopMlsManager::verify_partridge_v2_golden_vectors(&tampered_json).is_err(),
+            "tampered Partridge v2 golden vector must fail closed"
+        );
+    }
+
+    type TestDeviceKeyMap = HashMap<(String, String), Vec<u8>>;
+
+    struct Wave34ReceiptSigner<'a> {
+        receipt_key: &'a p256::ecdsa::SigningKey,
+        receipt_kid: &'a str,
+        ds_did: &'a str,
+    }
+
+    impl<'a> Wave34ReceiptSigner<'a> {
+        fn sign_control_receipt(
+            &self,
+            device_keys: &TestDeviceKeyMap,
+            cid: &str,
+            seq: i64,
+            signed_req: &serde_json::Value,
+            coords: &serde_json::Value,
+        ) -> serde_json::Value {
+            use base64::engine::general_purpose::STANDARD;
+            use catbird_mls::chat_v2::transcript::SignedMutationKind;
+            use catbird_mls::client::chat_wire;
+            use labyrinth::protocol::receipt::{SequencerReceiptPayload, sign_sequencer_receipt};
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let received_at = chrono::DateTime::from_timestamp_millis(now_ms)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string();
+            let body = &signed_req["body"];
+            let actor_did = body["actorDid"].as_str().unwrap();
+            let actor_dev = body["actorDeviceId"].as_str().unwrap();
+            let kind = SignedMutationKind::from_type_id(body["$type"].as_str().unwrap()).unwrap();
+            let pk = device_keys
+                .get(&(actor_did.to_owned(), actor_dev.to_owned()))
+                .expect("enrolled actor key");
+            let (_, request_digest) =
+                chat_wire::verify_signed_mutation_body_and_digest(signed_req, kind, pk)
+                    .expect("valid control mutation");
+            let entry_id = body["transitionId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
+            let group_id = chat_wire::json_bytes(&coords["groupId"]).unwrap();
+            let epoch = coords["epoch"].as_u64().unwrap_or(0);
+            let generation = coords["generation"].as_u64().unwrap_or(0);
+            let payload = SequencerReceiptPayload {
+                sequencer_did: self.ds_did.to_owned(),
+                conversation_id: cid.to_owned(),
+                group_id,
+                epoch,
+                sender_device_did_url: format!("{actor_did}#{actor_dev}"),
+                entry_id: entry_id.clone(),
+                archive_commitment: request_digest,
+                seq: seq as u64,
+                issued_at_ms: now_ms,
+            };
+            let signed =
+                sign_sequencer_receipt(self.receipt_key, self.receipt_kid, &payload).unwrap();
+            serde_json::json!({
+                "entryId": entry_id,
+                "receivedAt": received_at,
+                "receipt": {
+                    "$type": "blue.catbird.chat.defs#sequencerReceipt",
+                    "sequencerDid": signed.payload.sequencer_did,
+                    "kid": signed.key_id,
+                    "conversationId": signed.payload.conversation_id,
+                    "groupId": coords["groupId"],
+                    "generation": generation,
+                    "epoch": signed.payload.epoch,
+                    "seq": signed.payload.seq,
+                    "entryId": signed.payload.entry_id,
+                    "messageId": entry_id,
+                    "archiveCommitment": { "$bytes": STANDARD.encode(signed.payload.archive_commitment) },
+                    "issuedAtMs": signed.payload.issued_at_ms,
+                    "senderDid": actor_did,
+                    "senderDeviceId": actor_dev,
+                    "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                }
+            })
+        }
+    }
+
+    fn wave34_ds_did_doc(
+        receipt_key: &p256::ecdsa::SigningKey,
+        receipt_kid: &str,
+        ds_did: &str,
+        ds_url: &str,
+    ) -> serde_json::Value {
+        let compressed = receipt_key
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        let mut prefixed = Vec::with_capacity(2 + compressed.len());
+        prefixed.extend_from_slice(&[0x80, 0x24]);
+        prefixed.extend_from_slice(&compressed);
+        let pub_mb = multibase::encode(multibase::Base::Base58Btc, &prefixed);
+        serde_json::json!({
+            "id": ds_did,
+            "verificationMethod": [{
+                "id": receipt_kid,
+                "type": "Multikey",
+                "controller": ds_did,
+                "publicKeyMultibase": pub_mb,
+            }],
+            "service": [{
+                "id": "#atproto_mls",
+                "type": "AtprotoMlsDeliveryService",
+                "serviceEndpoint": ds_url,
+            }]
+        })
+    }
+
+    #[test]
+    fn desktop_mls_wave3_history_visibility_indexer_config_scrollback_fallback_and_keyring() {
+        use catbird_mls::ChannelScrollbackSource;
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:alicewthreeaaaaaaaaaaaaa";
+        let cid = "22222222-2222-4222-8222-222222222222";
+        let ds_did = super::tests::LIVE_DS_DID;
+        let ds_url = super::tests::LIVE_DS_URL;
+        let receipt_key =
+            p256::ecdsa::SigningKey::from_bytes(&[0x43u8; 32].into()).expect("test p256 key");
+        let receipt_kid = format!("{ds_did}#mls-receipt-1");
+        let device_keys: Arc<Mutex<TestDeviceKeyMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let device_keys_ref = Arc::clone(&device_keys);
+
+        let indexer_503 = Arc::new(AtomicBool::new(false));
+        let indexer_503_ref = Arc::clone(&indexer_503);
+        let indexer_calls = Arc::new(AtomicUsize::new(0));
+        let indexer_calls_ref = Arc::clone(&indexer_calls);
+
+        struct ClosureTransport {
+            handler: Box<
+                dyn Fn(PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> + Send + Sync,
+            >,
+        }
+        impl PlatformTransport for ClosureTransport {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                (self.handler)(request)
+            }
+            fn connect_realtime_stream(
+                &self,
+                _home_ds_endpoint: String,
+                _cursor_seq: Option<i64>,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+        let json_resp = |status: u16, body: serde_json::Value| PlatformHttpResponse {
+            status,
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+
+        let fallback = super::tests::FaultableLiveTransport::new(alice);
+        let tx: Arc<dyn PlatformTransport> = Arc::new(ClosureTransport {
+            handler: Box::new(move |req| {
+                let url = req.url.as_str();
+                if url.contains("/.well-known/did.json") {
+                    return Ok(json_resp(
+                        200,
+                        wave34_ds_did_doc(&receipt_key, &receipt_kid, ds_did, ds_url),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.enrollDevice") {
+                    if let Some(raw_body) = req.body.as_deref()
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw_body)
+                    {
+                        let b = &val["signedRequest"]["body"];
+                        let dev = b["deviceId"].as_str().unwrap_or_default().to_owned();
+                        if let Ok(pk_raw) =
+                            catbird_mls::client::chat_wire::json_bytes(&b["signaturePublicKey"])
+                        {
+                            device_keys_ref
+                                .lock()
+                                .unwrap()
+                                .insert((alice.to_owned(), dev), pk_raw);
+                        }
+                    }
+                    return fallback.execute_http(req);
+                }
+                if url.contains("blue.catbird.chat.createConversation") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let signed_req = &body["signedRequest"];
+                    let convo_id = signed_req["body"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let next_coords = &signed_req["body"]["next"];
+                    let keys = device_keys_ref.lock().unwrap();
+                    let rc = Wave34ReceiptSigner {
+                        receipt_key: &receipt_key,
+                        receipt_kid: &receipt_kid,
+                        ds_did,
+                    }
+                    .sign_control_receipt(
+                        &keys,
+                        &convo_id,
+                        1,
+                        signed_req,
+                        next_coords,
+                    );
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "outcome": "created",
+                            "conversationId": convo_id,
+                            "coordinates": next_coords,
+                            "entry": {
+                                "$type": "blue.catbird.chat.defs#creationEntry",
+                                "entryId": rc["entryId"],
+                                "conversationId": convo_id,
+                                "seq": 1,
+                                "signedRequest": signed_req,
+                                "sequencerReceipt": rc["receipt"],
+                                "receivedAt": rc["receivedAt"],
+                            }
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.getChannelArchiveToken") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "token": "mock.archive.jwt",
+                            "sequencerDid": ds_did,
+                            "kid": "k1",
+                            "audience": "did:web:archive.catbird.blue",
+                            "expiresAt": "2099-01-01T00:05:00Z"
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.partridge.getChannelArchivePage") {
+                    indexer_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    if indexer_503_ref.load(Ordering::SeqCst) {
+                        return Ok(json_resp(
+                            503,
+                            serde_json::json!({
+                                "error": "ServiceUnavailable",
+                                "message": "archive indexer offline"
+                            }),
+                        ));
+                    }
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "conversationId": cid,
+                            "generation": 0,
+                            "entries": [],
+                            "hasMore": false
+                        }),
+                    ));
+                }
+                fallback.execute_http(req)
+            }),
+        });
+
+        let mgr = DesktopMlsManager::new_with_live_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            super::tests::LIVE_PDS_URL,
+            super::tests::LIVE_DS_URL,
+            super::tests::LIVE_DS_DID,
+        );
+        mgr.enable_and_enroll(alice, None).expect("enroll alice");
+        mgr.open_or_get_client(alice)
+            .expect("client")
+            .create_group(cid, ds_did, vec![], Some("general".to_string()), None)
+            .expect("seed channel conversation");
+
+        // 1. historyVisibility round-trip across Shared, RollingDays(30), FromJoin
+        let era_rolling = mgr
+            .set_channel_history_visibility(
+                alice,
+                cid,
+                ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 },
+                None,
+            )
+            .expect("set rollingDays");
+        assert_eq!(
+            era_rolling.history_visibility,
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 }
+        );
+        assert_eq!(
+            mgr.get_channel_history_visibility(alice, cid).expect("get"),
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 }
+        );
+        let era_join = mgr
+            .set_channel_history_visibility(alice, cid, ChannelHistoryVisibilityDto::FromJoin, None)
+            .expect("set fromJoin");
+        assert_eq!(
+            era_join.history_visibility,
+            ChannelHistoryVisibilityDto::FromJoin
+        );
+        let era_shared = mgr
+            .set_channel_history_visibility(alice, cid, ChannelHistoryVisibilityDto::Shared, None)
+            .expect("set shared");
+        assert_eq!(
+            era_shared.history_visibility,
+            ChannelHistoryVisibilityDto::Shared
+        );
+
+        // 2. Archive Indexer config persists and serves 1-request scrollback page
+        mgr.set_channel_archive_indexer_config(
+            alice,
+            cid,
+            Some("did:web:archive.catbird.blue".to_string()),
+            Some("https://archive.catbird.blue".to_string()),
+        )
+        .expect("set indexer config");
+        let cfg = mgr
+            .get_channel_archive_indexer_config(alice, cid)
+            .expect("get indexer config");
+        assert_eq!(
+            cfg.archive_indexer_did.as_deref(),
+            Some("did:web:archive.catbird.blue")
+        );
+        assert_eq!(
+            cfg.archive_indexer_endpoint.as_deref(),
+            Some("https://archive.catbird.blue")
+        );
+
+        let page_ok = mgr
+            .fetch_channel_scrollback_page(alice, cid, None, None, None, Some(25))
+            .expect("1-request ArchiveIndexer scrollback");
+        assert_eq!(page_ok.source, ChannelScrollbackSource::ArchiveIndexer);
+        assert_eq!(indexer_calls.load(Ordering::SeqCst), 1);
+
+        // 3. When Archive Indexer returns 503, transparently falls back to PerEraOwnerShards!
+        indexer_503.store(true, Ordering::SeqCst);
+        let page_fallback = mgr
+            .fetch_channel_scrollback_page(alice, cid, None, None, None, Some(25))
+            .expect("transparent shard fallback on 503");
+        assert_eq!(
+            page_fallback.source,
+            ChannelScrollbackSource::PerEraOwnerShards
+        );
+        assert!(page_fallback.fallback_reason.is_some());
+
+        // 4. Partridge v2 flush writes ZERO blue.catbird.partridge.mek records; keyring hooks succeed.
+        let flush = mgr
+            .flush_channel_archive_v2(alice, cid)
+            .expect("flush archive v2");
+        assert_eq!(flush.mek_records_written, 0);
+        let _flushed_kr = mgr
+            .flush_channel_keyring_to_mailbox(alice, cid, true)
+            .expect("flush keyring");
+        let _restored_kr = mgr
+            .restore_channel_keyring_from_mailbox(alice, cid)
+            .expect("restore keyring");
+    }
+
+    #[test]
+    fn desktop_mls_wave4_od1c_enforcement_binding_errors_and_outage() {
+        use base64::engine::general_purpose::STANDARD;
+        use catbird_mls::chat_v2::transcript::SignedMutationKind;
+        use catbird_mls::client::RedeemInviteLinkOutcomeDto;
+        use catbird_mls::client::chat_wire;
+        use catbird_mls::{ChannelHistoryPolicy, is_legacy_pds_spaces_unsupported};
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:alicewfouraaaaaaaaaaaaaa";
+        let group_did = "did:plc:grpwfouraaaaaaaaaaaaaaaa";
+        let cid = "33333333-3333-4333-8333-333333333333";
+        let space_uri = format!("at:space/{group_did}/blue.catbird.chat.channels/default");
+        let ds_did = super::tests::LIVE_DS_DID;
+        let ds_url = super::tests::LIVE_DS_URL;
+        let receipt_key =
+            p256::ecdsa::SigningKey::from_bytes(&[0x44u8; 32].into()).expect("test p256 key");
+        let receipt_kid = format!("{ds_did}#mls-receipt-1");
+        let device_keys: Arc<Mutex<TestDeviceKeyMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let device_keys_ref = Arc::clone(&device_keys);
+        let next_seq = Arc::new(AtomicUsize::new(0));
+        let next_seq_ref = Arc::clone(&next_seq);
+
+        let public_read_mode = Arc::new(AtomicBool::new(false));
+        let public_read_ref = Arc::clone(&public_read_mode);
+        let legacy_pds_404 = Arc::new(AtomicBool::new(false));
+        let legacy_pds_ref = Arc::clone(&legacy_pds_404);
+        let last_transition_kind = Arc::new(Mutex::new(String::new()));
+        let last_transition_ref = Arc::clone(&last_transition_kind);
+        let last_join_body = Arc::new(Mutex::new(serde_json::Value::Null));
+        let last_join_ref = Arc::clone(&last_join_body);
+
+        struct ClosureTransport {
+            handler: Box<
+                dyn Fn(PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> + Send + Sync,
+            >,
+        }
+        impl PlatformTransport for ClosureTransport {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                (self.handler)(request)
+            }
+            fn connect_realtime_stream(
+                &self,
+                _home_ds_endpoint: String,
+                _cursor_seq: Option<i64>,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+        let json_resp = |status: u16, body: serde_json::Value| PlatformHttpResponse {
+            status,
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            }],
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+
+        let fallback = super::tests::FaultableLiveTransport::new(alice);
+        let tx: Arc<dyn PlatformTransport> = Arc::new(ClosureTransport {
+            handler: Box::new(move |req| {
+                let url = req.url.as_str();
+                if url.contains("/.well-known/did.json") {
+                    return Ok(json_resp(
+                        200,
+                        wave34_ds_did_doc(&receipt_key, &receipt_kid, ds_did, ds_url),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.enrollDevice") {
+                    if let Some(raw_body) = req.body.as_deref()
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw_body)
+                    {
+                        let b = &val["signedRequest"]["body"];
+                        let dev = b["deviceId"].as_str().unwrap_or_default().to_owned();
+                        if let Ok(pk_raw) = chat_wire::json_bytes(&b["signaturePublicKey"]) {
+                            device_keys_ref
+                                .lock()
+                                .unwrap()
+                                .insert((alice.to_owned(), dev), pk_raw);
+                        }
+                    }
+                    return fallback.execute_http(req);
+                }
+                if url.contains("blue.catbird.chat.createConversation") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let signed_req = &body["signedRequest"];
+                    let convo_id = signed_req["body"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let seq = (next_seq_ref.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                    let next_coords = &signed_req["body"]["next"];
+                    let keys = device_keys_ref.lock().unwrap();
+                    let rc = Wave34ReceiptSigner {
+                        receipt_key: &receipt_key,
+                        receipt_kid: &receipt_kid,
+                        ds_did,
+                    }
+                    .sign_control_receipt(
+                        &keys,
+                        &convo_id,
+                        seq,
+                        signed_req,
+                        next_coords,
+                    );
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "outcome": "created",
+                            "conversationId": convo_id,
+                            "coordinates": next_coords,
+                            "entry": {
+                                "$type": "blue.catbird.chat.defs#creationEntry",
+                                "entryId": rc["entryId"],
+                                "conversationId": convo_id,
+                                "seq": seq,
+                                "signedRequest": signed_req,
+                                "sequencerReceipt": rc["receipt"],
+                                "receivedAt": rc["receivedAt"],
+                            }
+                        }),
+                    ));
+                }
+                if url.contains("com.atproto.server.getServiceAuth") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({ "token": "mock.service.jwt" }),
+                    ));
+                }
+                if url.contains("com.atproto.space.getDelegationToken") {
+                    if legacy_pds_ref.load(Ordering::SeqCst) {
+                        return Ok(json_resp(
+                            404,
+                            serde_json::json!({
+                                "error": "MethodNotFound",
+                                "message": "com.atproto.space.getDelegationToken not found"
+                            }),
+                        ));
+                    }
+                    // Build a structurally valid 3-part `atproto-space-delegation+jwt`.
+                    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(r##"{"alg":"ES256","typ":"atproto-space-delegation+jwt","kid":"#atproto"}"##);
+                    let claims = serde_json::json!({
+                        "iss": alice,
+                        "sub": format!("at:space/{group_did}/blue.catbird.chat.channels/default"),
+                        "aud": format!("{group_did}#atproto_pds"),
+                        "exp": 4_102_444_800i64,
+                        "jti": "jti-test-1"
+                    });
+                    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(serde_json::to_vec(&claims).unwrap());
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({ "token": format!("{hdr}.{pay}.sig") }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.submitTransition") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let signed_req = &body["signedRequest"];
+                    let kind = signed_req["body"]["$type"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    *last_transition_ref.lock().unwrap() = kind;
+                    if public_read_ref.load(Ordering::SeqCst) {
+                        return Ok(json_resp(
+                            400,
+                            serde_json::json!({
+                                "error": "PublicReadSpaceForbidden",
+                                "message": "channel Space must not allow publicRead"
+                            }),
+                        ));
+                    }
+                    let convo_id = signed_req["body"]["prior"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let next_coords = &signed_req["body"]["next"];
+                    let seq = (next_seq_ref.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                    let keys = device_keys_ref.lock().unwrap();
+                    let rc = Wave34ReceiptSigner {
+                        receipt_key: &receipt_key,
+                        receipt_kid: &receipt_kid,
+                        ds_did,
+                    }
+                    .sign_control_receipt(
+                        &keys,
+                        &convo_id,
+                        seq,
+                        signed_req,
+                        next_coords,
+                    );
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "coordinates": next_coords,
+                            "entry": {
+                                "$type": "blue.catbird.chat.defs#setWorkspaceBindingEntry",
+                                "entryId": rc["entryId"],
+                                "conversationId": convo_id,
+                                "seq": seq,
+                                "signedRequest": signed_req,
+                                "sequencerReceipt": rc["receipt"],
+                                "receivedAt": rc["receivedAt"],
+                            }
+                        }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.requestChannelJoin")
+                    || url.contains("blue.catbird.chat.redeemInviteLink")
+                {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    *last_join_ref.lock().unwrap() = body.clone();
+                    let signed_req = &body["signedRequest"];
+                    let req_did = signed_req["body"]["actorDid"].as_str().unwrap();
+                    let req_dev = signed_req["body"]["actorDeviceId"].as_str().unwrap();
+                    let keys = device_keys_ref.lock().unwrap();
+                    let pk = keys
+                        .get(&(req_did.to_owned(), req_dev.to_owned()))
+                        .expect("requester key");
+                    let (_, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                        signed_req,
+                        SignedMutationKind::InviteLinkRedemption,
+                        pk,
+                    )
+                    .expect("valid redemption signature");
+                    let now_rfc = "2026-12-28T00:00:00.000Z";
+                    let exp_rfc = "2027-01-04T00:00:00.000Z";
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "outcome": "joinRequested",
+                            "conversationId": cid,
+                            "joinRequest": {
+                                "joinRequestId": "66666666-6666-4666-8666-666666666666",
+                                "conversationId": cid,
+                                "requesterDid": req_did,
+                                "requesterDeviceId": req_dev,
+                                "recoveryRequestId": signed_req["body"]["recoveryRequestId"],
+                                "keyPackageRef": { "$bytes": signed_req["body"]["keyPackageRef"] },
+                                "redemptionDigest": { "$bytes": STANDARD.encode(digest) },
+                                "signedRedemption": signed_req,
+                                "status": "pending",
+                                "requestedAt": now_rfc,
+                                "expiresAt": exp_rfc,
+                            }
+                        }),
+                    ));
+                }
+                fallback.execute_http(req)
+            }),
+        });
+
+        let mgr = DesktopMlsManager::new_with_live_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            super::tests::LIVE_PDS_URL,
+            super::tests::LIVE_DS_URL,
+            super::tests::LIVE_DS_DID,
+        );
+        mgr.enable_and_enroll(alice, None).expect("enroll alice");
+        mgr.open_or_get_client(alice)
+            .expect("client")
+            .create_group(cid, ds_did, vec![], Some("general".to_string()), None)
+            .expect("seed channel conversation");
+
+        // 1. Global + per-channel OD-1C toggles persist cleanly.
+        assert!(!mgr.is_od1c_enforcement_enabled(alice).unwrap());
+        mgr.set_od1c_enforcement_enabled(alice, true).unwrap();
+        assert!(mgr.is_od1c_enforcement_enabled(alice).unwrap());
+        mgr.set_channel_od1c_enabled(alice, cid, true).unwrap();
+        assert!(mgr.is_channel_od1c_enabled(alice, cid).unwrap());
+
+        // 2. Legacy PDS detection distinguishes 404/MethodNotFound from 400 InvalidRequest.
+        assert!(is_legacy_pds_spaces_unsupported(404, b"{}"));
+        assert!(is_legacy_pds_spaces_unsupported(
+            400,
+            br#"{"error":"MethodNotFound"}"#
+        ));
+        assert!(!is_legacy_pds_spaces_unsupported(
+            400,
+            br#"{"error":"InvalidRequest"}"#
+        ));
+        assert!(!is_legacy_pds_spaces_unsupported(429, b"{}"));
+
+        // 3. Legacy PDS 404 surfaces clear SpacesUnsupportedByPds message!
+        legacy_pds_404.store(true, Ordering::SeqCst);
+        let legacy_err = mgr
+            .mint_channel_delegation_token(alice, &space_uri, group_did)
+            .expect_err("legacy PDS 404 must fail with SpacesUnsupportedByPds");
+        assert!(
+            is_spaces_unsupported_error(&legacy_err),
+            "expected SpacesUnsupportedByPds error, got: {legacy_err}"
+        );
+        assert!(format_channel_error_for_display(&legacy_err).contains("Spaces delegation"));
+        legacy_pds_404.store(false, Ordering::SeqCst);
+
+        // 4. setWorkspaceBinding fails closed on PublicReadSpaceForbidden, succeeds otherwise.
+        let binding = WorkspaceBinding {
+            group_did: group_did.to_string(),
+            channel_space_uri: space_uri.clone(),
+            channel_rkey: "general".to_string(),
+            channel_mode: "mls".to_string(),
+            history_policy: ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        public_read_mode.store(true, Ordering::SeqCst);
+        let forbidden = mgr
+            .set_workspace_binding(alice, cid, binding.clone())
+            .expect_err("publicRead Space must be rejected");
+        assert!(
+            forbidden.contains("PublicReadSpaceForbidden"),
+            "expected PublicReadSpaceForbidden, got: {forbidden}"
+        );
+        public_read_mode.store(false, Ordering::SeqCst);
+
+        let bound = mgr
+            .set_workspace_binding(alice, cid, binding)
+            .expect("setWorkspaceBinding succeeds");
+        assert_eq!(bound.conversation_id, cid);
+        assert_eq!(bound.seq, 2);
+        assert_eq!(bound.state_version, 1);
+        assert_eq!(
+            last_transition_kind.lock().unwrap().as_str(),
+            "blue.catbird.chat.defs#setWorkspaceBindingBody"
+        );
+
+        // 5. Linkless OD-1C approvalRequired knock sends NO inviteSecret and returns JoinRequested!
+        let join_res = mgr
+            .join_channel_with_delegation(
+                alice,
+                JoinChannelOd1cInput {
+                    group_did: group_did.to_string(),
+                    host_origin: "https://groups.catbird.blue".to_string(),
+                    host_did: "did:web:groups.catbird.blue".to_string(),
+                    channel_space_uri: space_uri.clone(),
+                    channel_rkey: "general".to_string(),
+                    conversation_id: cid.to_string(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    approval_required: true,
+                },
+            )
+            .expect("OD-1C approvalRequired knock");
+        assert_eq!(join_res.outcome, RedeemInviteLinkOutcomeDto::JoinRequested);
+        let join_body = last_join_body.lock().unwrap().clone();
+        assert!(
+            join_body.get("inviteSecret").is_none(),
+            "OD-1C join must NOT send static inviteSecret: {join_body}"
+        );
+        assert!(
+            join_body.get("delegationToken").is_some(),
+            "OD-1C join must send delegationToken: {join_body}"
+        );
+        assert_eq!(
+            join_body.get("approvalRequired").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // 6. Default Policy B outage state is inactive before any stale-allow signal.
+        let outage = mgr
+            .get_channel_auth_outage_state(alice, cid)
+            .expect("outage state");
+        assert!(!outage.active);
+        assert!(
+            mgr.list_active_channel_auth_outages(alice)
+                .unwrap()
                 .is_empty()
         );
     }

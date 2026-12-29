@@ -8,10 +8,13 @@
 use std::collections::{HashMap, HashSet};
 
 use catmos_desktop_core::{
-    CategoryRecordDto, ChannelNotificationMode, ChannelRecordDto, ChannelVerificationProgress,
-    Conversation, DEFAULT_WORKSPACE_HOST_ORIGIN, JoinChannelInput, JoinedGroupWithoutChannels,
-    MemberRole, WorkspaceBindingStatus, WorkspaceDiscoverySnapshot, WorkspaceDriftReport,
-    WorkspaceHostIssue, WorkspaceSummary,
+    CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE, CategoryRecordDto, ChannelArchiveFlushReport,
+    ChannelAuthOutageState, ChannelEraStateDto, ChannelHistoryPolicy, ChannelHistoryVisibilityDto,
+    ChannelNotificationMode, ChannelRecordDto, ChannelScrollbackPage, ChannelScrollbackSource,
+    ChannelVerificationProgress, Conversation, DEFAULT_WORKSPACE_HOST_ORIGIN, JoinChannelInput,
+    JoinChannelOd1cInput, JoinedGroupWithoutChannels, MemberRole, WorkspaceBinding,
+    WorkspaceBindingStatus, WorkspaceDiscoverySnapshot, WorkspaceDriftReport, WorkspaceHostIssue,
+    WorkspaceSummary, format_channel_error_for_display,
 };
 use gpui::{App, Context};
 
@@ -231,6 +234,97 @@ pub const fn channel_notification_mode_label(mode: ChannelNotificationMode) -> &
     }
 }
 
+/// Human-readable label for a Partridge v2 [`ChannelHistoryVisibilityDto`].
+pub fn format_history_visibility_label(visibility: ChannelHistoryVisibilityDto) -> String {
+    match visibility {
+        ChannelHistoryVisibilityDto::Shared => "Shared (unlimited)".to_string(),
+        ChannelHistoryVisibilityDto::RollingDays { rolling_days } => {
+            format!("Rolling ({rolling_days}d)")
+        }
+        ChannelHistoryVisibilityDto::FromJoin => "From join".to_string(),
+    }
+}
+
+/// Human-readable badge + tooltip description for [`ChannelScrollbackSource`].
+pub const fn format_scrollback_source_summary(
+    source: ChannelScrollbackSource,
+) -> (&'static str, &'static str) {
+    match source {
+        ChannelScrollbackSource::ArchiveIndexer => (
+            "Archive Indexer (1-req)",
+            "Loaded in 1 request from Archive Indexer and verified locally (AEAD + I13 + Ed25519 + D-1).",
+        ),
+        ChannelScrollbackSource::IndexerWithShardFallback => (
+            "Indexer + Shard Fallback",
+            "Archive Indexer had gaps or rejected items; missing messages were recovered from per-era owner shards.",
+        ),
+        ChannelScrollbackSource::PerEraOwnerShards => (
+            "Per-Era Owner Shards",
+            "Served directly from verified per-era owner Space shards (Archive Indexer unconfigured or unavailable).",
+        ),
+    }
+}
+
+/// Format the non-blocking Policy B stale-allow outage banner (`Task W4-2`, Review Focus #4).
+///
+/// Returns `Some((headline, detail))` ONLY when `outage.active == true`. Crucially returns `None`
+/// on `429 RateLimitExceeded` backoff (`active == false`), which MUST NEVER activate stale-allow.
+pub fn format_channel_auth_outage_banner(
+    outage: &ChannelAuthOutageState,
+    now_ms: i64,
+) -> Option<(String, String)> {
+    if !outage.active {
+        return None;
+    }
+    let headline = if let Some(expires_at) = outage.stale_grace_expires_at {
+        let remaining_ms = expires_at.saturating_sub(now_ms);
+        if remaining_ms > 0 {
+            let mins = ((remaining_ms + 59_999) / 60_000).max(1);
+            format!("Workspace host unreachable · {mins}m send grace")
+        } else {
+            "Workspace host unreachable · grace window expiring".to_string()
+        }
+    } else {
+        "Workspace host unreachable · 15m send grace".to_string()
+    };
+    let detail = outage
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE)
+        .to_string();
+    Some((headline, detail))
+}
+
+/// Cached Partridge v2 scrollback telemetry surfaced in the channel inspector (`Task W3-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelScrollbackStatus {
+    pub source: ChannelScrollbackSource,
+    pub last_loaded_count: usize,
+    pub rejected_item_count: u32,
+    pub fallback_reason: Option<String>,
+    pub recovered_era_links: u32,
+    pub witness_recovered_count: u32,
+    pub has_more: bool,
+    pub next_before_seq: Option<u64>,
+}
+
+impl ChannelScrollbackStatus {
+    pub fn from_page(page: &ChannelScrollbackPage) -> Self {
+        Self {
+            source: page.source,
+            last_loaded_count: page.messages.len(),
+            rejected_item_count: page.rejected_item_count,
+            fallback_reason: page.fallback_reason.clone(),
+            recovered_era_links: page.recovered_era_links,
+            witness_recovered_count: page.witness_recovered_count,
+            has_more: page.has_more,
+            next_before_seq: page.next_before_seq,
+        }
+    }
+}
+
 /// Reactive GPUI store for Atmosphere Group Workspaces & `#channels`.
 #[derive(Debug)]
 pub struct WorkspaceStore {
@@ -253,6 +347,26 @@ pub struct WorkspaceStore {
     pub verifying_d1_conversations: HashSet<String>,
     /// Channel conversation ID whose push notification mode update is currently in flight.
     pub updating_notification_mode_for: Option<String>,
+    /// Per-channel Partridge v2 archive era state (`Wave 3`).
+    pub channel_era_states: HashMap<String, ChannelEraStateDto>,
+    /// Per-channel Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`).
+    pub channel_history_visibility: HashMap<String, ChannelHistoryVisibilityDto>,
+    /// Per-channel latest 1-request Archive Indexer / shard-fallback scrollback status (`Wave 3`).
+    pub channel_scrollback_status: HashMap<String, ChannelScrollbackStatus>,
+    /// Channels currently fetching a Partridge v2 scrollback page.
+    pub loading_scrollback_conversations: HashSet<String>,
+    /// Channels currently flushing Partridge v2 archive batches / `channelKeyring`.
+    pub flushing_archive_conversations: HashSet<String>,
+    /// Latest Partridge v2 flush report per channel.
+    pub last_archive_flush_reports: HashMap<String, ChannelArchiveFlushReport>,
+    /// Channel conversation ID whose `historyVisibility` update is currently in flight.
+    pub updating_history_visibility_for: Option<String>,
+    /// Whether global Wave 4 `OD-1C` delegation-token enforcement is enabled on this client.
+    pub od1c_enforcement_enabled: bool,
+    /// Per-channel Policy B stale-allow outage banner state (`Wave 4`, non-blocking).
+    pub channel_auth_outages: HashMap<String, ChannelAuthOutageState>,
+    /// Channel conversation ID currently stripping legacy static `inviteSecret` or binding Space.
+    pub updating_od1c_for: Option<String>,
     /// When signed in with `Session.member != nil` (`"Acting as @group via @member"`),
     /// stores `(group_did, approving_member_did)`.
     pub active_group_session: Option<(String, String)>,
@@ -296,6 +410,16 @@ impl WorkspaceStore {
             channel_notification_modes: HashMap::new(),
             verifying_d1_conversations: HashSet::new(),
             updating_notification_mode_for: None,
+            channel_era_states: HashMap::new(),
+            channel_history_visibility: HashMap::new(),
+            channel_scrollback_status: HashMap::new(),
+            loading_scrollback_conversations: HashSet::new(),
+            flushing_archive_conversations: HashSet::new(),
+            last_archive_flush_reports: HashMap::new(),
+            updating_history_visibility_for: None,
+            od1c_enforcement_enabled: false,
+            channel_auth_outages: HashMap::new(),
+            updating_od1c_for: None,
             active_group_session: None,
             group_session_chat_state: GroupSessionChatState::Ready,
             loading: false,
@@ -856,6 +980,179 @@ impl WorkspaceStore {
         self.verifying_d1_conversations.contains(conversation_id)
     }
 
+    pub fn set_channel_era_state(
+        &mut self,
+        conversation_id: String,
+        state: ChannelEraStateDto,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel_history_visibility
+            .insert(conversation_id.clone(), state.history_visibility);
+        self.channel_era_states.insert(conversation_id, state);
+        cx.notify();
+    }
+
+    pub fn era_state_for(&self, conversation_id: &str) -> Option<&ChannelEraStateDto> {
+        self.channel_era_states.get(conversation_id)
+    }
+
+    pub fn set_channel_history_visibility(
+        &mut self,
+        conversation_id: String,
+        visibility: ChannelHistoryVisibilityDto,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel_history_visibility
+            .insert(conversation_id.clone(), visibility);
+        if let Some(era) = self.channel_era_states.get_mut(&conversation_id) {
+            era.history_visibility = visibility;
+        }
+        let (policy, rolling_days) = match visibility {
+            ChannelHistoryVisibilityDto::Shared => (ChannelHistoryPolicy::Shared, None),
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days } => {
+                (ChannelHistoryPolicy::Shared, Some(rolling_days))
+            }
+            ChannelHistoryVisibilityDto::FromJoin => (ChannelHistoryPolicy::FromJoin, None),
+        };
+        for ws in &mut self.workspaces {
+            for ch in &mut ws.channels {
+                if ch.conversation_id == conversation_id {
+                    ch.history_policy = policy;
+                    ch.rolling_days = rolling_days;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn effective_history_visibility(
+        &self,
+        conversation_id: &str,
+    ) -> ChannelHistoryVisibilityDto {
+        if let Some(&vis) = self.channel_history_visibility.get(conversation_id) {
+            return vis;
+        }
+        if let Some((_, ch)) = self.workspace_for_conversation(conversation_id) {
+            return ChannelHistoryVisibilityDto::from_history_policy(
+                ch.history_policy,
+                ch.rolling_days,
+            );
+        }
+        ChannelHistoryVisibilityDto::Shared
+    }
+
+    pub fn set_updating_history_visibility(
+        &mut self,
+        conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating_history_visibility_for = conversation_id;
+        cx.notify();
+    }
+
+    pub fn set_channel_scrollback_status(
+        &mut self,
+        conversation_id: String,
+        status: ChannelScrollbackStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel_scrollback_status
+            .insert(conversation_id, status);
+        cx.notify();
+    }
+
+    pub fn scrollback_status_for(&self, conversation_id: &str) -> Option<&ChannelScrollbackStatus> {
+        self.channel_scrollback_status.get(conversation_id)
+    }
+
+    pub fn set_scrollback_loading(
+        &mut self,
+        conversation_id: String,
+        loading: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if loading {
+            self.loading_scrollback_conversations
+                .insert(conversation_id);
+        } else {
+            self.loading_scrollback_conversations
+                .remove(&conversation_id);
+        }
+        cx.notify();
+    }
+
+    pub fn is_loading_scrollback(&self, conversation_id: &str) -> bool {
+        self.loading_scrollback_conversations
+            .contains(conversation_id)
+    }
+
+    pub fn set_archive_flushing(
+        &mut self,
+        conversation_id: String,
+        flushing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if flushing {
+            self.flushing_archive_conversations.insert(conversation_id);
+        } else {
+            self.flushing_archive_conversations.remove(&conversation_id);
+        }
+        cx.notify();
+    }
+
+    pub fn is_flushing_archive(&self, conversation_id: &str) -> bool {
+        self.flushing_archive_conversations
+            .contains(conversation_id)
+    }
+
+    pub fn set_last_archive_flush_report(
+        &mut self,
+        conversation_id: String,
+        report: ChannelArchiveFlushReport,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_archive_flush_reports
+            .insert(conversation_id, report);
+        cx.notify();
+    }
+
+    pub fn last_archive_flush_report_for(
+        &self,
+        conversation_id: &str,
+    ) -> Option<&ChannelArchiveFlushReport> {
+        self.last_archive_flush_reports.get(conversation_id)
+    }
+
+    pub fn set_od1c_enforcement_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.od1c_enforcement_enabled != enabled {
+            self.od1c_enforcement_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn set_channel_auth_outage(
+        &mut self,
+        conversation_id: String,
+        outage: ChannelAuthOutageState,
+        cx: &mut Context<Self>,
+    ) {
+        if outage.active || outage.retry_after_seconds.is_some() {
+            self.channel_auth_outages.insert(conversation_id, outage);
+        } else {
+            self.channel_auth_outages.remove(&conversation_id);
+        }
+        cx.notify();
+    }
+
+    pub fn auth_outage_for(&self, conversation_id: &str) -> Option<&ChannelAuthOutageState> {
+        self.channel_auth_outages.get(conversation_id)
+    }
+
+    pub fn set_updating_od1c(&mut self, conversation_id: Option<String>, cx: &mut Context<Self>) {
+        self.updating_od1c_for = conversation_id;
+        cx.notify();
+    }
+
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.selection = WorkspaceSelection::DirectMessages;
         self.workspaces.clear();
@@ -871,6 +1168,16 @@ impl WorkspaceStore {
         self.channel_notification_modes.clear();
         self.verifying_d1_conversations.clear();
         self.updating_notification_mode_for = None;
+        self.channel_era_states.clear();
+        self.channel_history_visibility.clear();
+        self.channel_scrollback_status.clear();
+        self.loading_scrollback_conversations.clear();
+        self.flushing_archive_conversations.clear();
+        self.last_archive_flush_reports.clear();
+        self.updating_history_visibility_for = None;
+        self.od1c_enforcement_enabled = false;
+        self.channel_auth_outages.clear();
+        self.updating_od1c_for = None;
         self.active_group_session = None;
         self.group_session_chat_state = GroupSessionChatState::Ready;
         self.loading = false;
@@ -1071,7 +1378,8 @@ pub fn select_channel_and_load(group_did: String, conversation_id: String, cx: &
         }
         check_selected_channel_drift(conversation_id.clone(), cx);
         refresh_channel_verification_progress(conversation_id.clone(), true, cx);
-        refresh_channel_notification_mode(conversation_id, cx);
+        refresh_channel_notification_mode(conversation_id.clone(), cx);
+        refresh_channel_archive_and_auth_state(conversation_id, cx);
     }
 }
 
@@ -1137,7 +1445,8 @@ pub fn walk_channel_selection(delta: isize, cx: &mut App) {
             .is_some();
         if is_channel {
             refresh_channel_verification_progress(target_id.clone(), true, cx);
-            refresh_channel_notification_mode(target_id, cx);
+            refresh_channel_notification_mode(target_id.clone(), cx);
+            refresh_channel_archive_and_auth_state(target_id, cx);
         }
     }
 }
@@ -1356,7 +1665,663 @@ pub fn update_channel_notification_mode(
     .detach();
 }
 
-/// Joins an unjoined workspace `#channel` via its Space `{ inviteLinkId, inviteSecret }` record.
+/// Loads Wave 3 Partridge v2 era/visibility state and Wave 4 OD-1C enforcement + Policy B
+/// stale-allow outage state for `conversation_id` (`ctl #2`: zero traffic before opt-in or in demo).
+pub fn refresh_channel_archive_and_auth_state(conversation_id: String, cx: &mut App) {
+    if DemoMode::is_active(cx) {
+        return;
+    }
+    let stores = AppStores::global(cx).clone();
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let cid = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        let era = engine.get_channel_era_state(cid.clone()).await.ok();
+        let vis = engine
+            .get_channel_history_visibility(cid.clone())
+            .await
+            .ok();
+        let outage = engine.get_channel_auth_outage_state(cid).await.ok();
+        let od1c = engine.is_od1c_enforcement_enabled().await.ok();
+        (era, vis, outage, od1c)
+    });
+
+    cx.spawn(async move |cx| {
+        if let Ok((era, vis, outage, od1c)) = task.await {
+            cx.update(|cx| {
+                workspaces_entity.update(cx, |ws, cx| {
+                    if let Some(enabled) = od1c {
+                        ws.set_od1c_enforcement_enabled(enabled, cx);
+                    }
+                    if let Some(era_state) = era {
+                        ws.set_channel_era_state(conversation_id.clone(), era_state, cx);
+                    } else if let Some(visibility) = vis {
+                        ws.set_channel_history_visibility(conversation_id.clone(), visibility, cx);
+                    }
+                    if let Some(outage_state) = outage {
+                        ws.set_channel_auth_outage(conversation_id, outage_state, cx);
+                    }
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+/// Refreshes Policy B stale-allow outage state for `conversation_id` (called after channel sends
+/// and on banner retry so the non-blocking outage banner appears/clears promptly).
+pub fn refresh_channel_auth_outage(conversation_id: String, cx: &mut App) {
+    if DemoMode::is_active(cx) {
+        return;
+    }
+    let stores = AppStores::global(cx).clone();
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let cid = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine.get_channel_auth_outage_state(cid).await
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(outage)) = task.await {
+            cx.update(|cx| {
+                workspaces_entity.update(cx, |ws, cx| {
+                    ws.set_channel_auth_outage(conversation_id, outage, cx);
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+/// Fetches 1 page of verified Partridge v2 channel scrollback (`ArchiveIndexer` 1-request path
+/// with transparent `PerEraOwnerShards` fallback) and prepends the messages into `MessageStore`.
+pub fn load_channel_scrollback_page(
+    conversation_id: String,
+    before_seq: Option<u64>,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    if DemoMode::is_active(cx) {
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_channel_scrollback_status(
+                conversation_id.clone(),
+                ChannelScrollbackStatus {
+                    source: ChannelScrollbackSource::ArchiveIndexer,
+                    last_loaded_count: 0,
+                    rejected_item_count: 0,
+                    fallback_reason: None,
+                    recovered_era_links: 0,
+                    witness_recovered_count: 0,
+                    has_more: false,
+                    next_before_seq: None,
+                },
+                cx,
+            );
+        });
+        return;
+    }
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    if stores
+        .workspaces
+        .read(cx)
+        .is_loading_scrollback(&conversation_id)
+    {
+        return;
+    }
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_scrollback_loading(conversation_id.clone(), true, cx);
+    });
+
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let messages_entity = stores.messages.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .fetch_channel_scrollback_page(cid_for_task, before_seq, None, None, Some(50))
+            .await
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.set_scrollback_loading(conversation_id.clone(), false, cx);
+            });
+            match outcome {
+                Ok(Ok((older_msgs, page))) => {
+                    let status = ChannelScrollbackStatus::from_page(&page);
+                    let has_more = page.has_more;
+                    let loaded = older_msgs.len();
+                    let (source_label, _) = format_scrollback_source_summary(page.source);
+                    workspaces_entity.update(cx, |ws, cx| {
+                        ws.set_channel_scrollback_status(conversation_id.clone(), status, cx);
+                    });
+                    messages_entity.update(cx, |store, cx| {
+                        store.prepend_older_messages(&conversation_id, older_msgs, has_more, cx);
+                    });
+                    if loaded > 0 {
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!("Loaded {loaded} archived messages via {source_label}."),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = format_channel_error_for_display(&err);
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            format!("Channel scrollback failed: {msg}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+                Err(join_err) => {
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            format!("Channel scrollback cancelled: {join_err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Updates a channel's Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`)
+/// both locally and in its `blue.catbird.chat.channel` Space record when known.
+pub fn update_channel_history_visibility(
+    conversation_id: String,
+    visibility: ChannelHistoryVisibilityDto,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    let prev = stores
+        .workspaces
+        .read(cx)
+        .effective_history_visibility(&conversation_id);
+    let space_update = stores
+        .workspaces
+        .read(cx)
+        .workspace_for_conversation(&conversation_id)
+        .map(|(ws, ch)| {
+            (
+                ws.group_did.clone(),
+                ws.host_origin.clone(),
+                ws.host_did.clone(),
+                ch.space_uri.clone(),
+                ch.rkey.clone(),
+            )
+        });
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_channel_history_visibility(conversation_id.clone(), visibility, cx);
+    });
+
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast(
+                format!(
+                    "Channel history visibility set to {}.",
+                    format_history_visibility_label(visibility)
+                ),
+                ToastKind::Info,
+                cx,
+            );
+        });
+        return;
+    }
+
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_updating_history_visibility(Some(conversation_id.clone()), cx);
+    });
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .set_channel_history_visibility(cid_for_task, visibility, space_update)
+            .await
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.set_updating_history_visibility(None, cx);
+                match outcome {
+                    Ok(Ok(era_state)) => {
+                        let confirmed = era_state.history_visibility;
+                        ws.set_channel_era_state(conversation_id.clone(), era_state, cx);
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!(
+                                    "History visibility updated: {}.",
+                                    format_history_visibility_label(confirmed)
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        ws.set_channel_history_visibility(conversation_id.clone(), prev, cx);
+                        let msg = format_channel_error_for_display(&err);
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!("Failed to update history visibility: {msg}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(join_err) => {
+                        ws.set_channel_history_visibility(conversation_id.clone(), prev, cx);
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!("History visibility update cancelled: {join_err}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+/// Flushes Partridge v2 channel archive batches to per-era owner shards + Archive Indexer,
+/// followed by flushing `blue.catbird.partridge.channelKeyring` to `OwnerMailbox`.
+pub fn flush_channel_archive_and_keyring(
+    conversation_id: String,
+    force_keyring: bool,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast(
+                "Partridge v2 channel archive & keyring flushed (demo).",
+                ToastKind::Success,
+                cx,
+            );
+        });
+        return;
+    }
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    if stores
+        .workspaces
+        .read(cx)
+        .is_flushing_archive(&conversation_id)
+    {
+        return;
+    }
+
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_archive_flushing(conversation_id.clone(), true, cx);
+    });
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        let report = engine
+            .flush_channel_archive_v2(cid_for_task.clone())
+            .await?;
+        let keyring_flushed = engine
+            .flush_channel_keyring_to_mailbox(cid_for_task, force_keyring)
+            .await
+            .unwrap_or(0);
+        Ok::<_, String>((report, keyring_flushed))
+    });
+
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| {
+                ws.set_archive_flushing(conversation_id.clone(), false, cx);
+                match outcome {
+                    Ok(Ok((report, keyring_flushed))) => {
+                        let summary = format!(
+                            "Flushed era {} ({} items, {} shard / {} indexer batches, {} keyring entries).",
+                            report.era_id,
+                            report.items_archived,
+                            report.batches_written_to_shard,
+                            report.batches_pushed_to_indexer,
+                            report.keyring_entries_flushed.max(keyring_flushed),
+                        );
+                        ws.set_last_archive_flush_report(conversation_id.clone(), report, cx);
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(summary, ToastKind::Success, cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format_channel_error_for_display(&err);
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!("Channel archive flush failed: {msg}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(join_err) => {
+                        ui_entity.update(cx, |u, cx| {
+                            u.push_toast(
+                                format!("Channel archive flush cancelled: {join_err}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+/// Restores sharded `blue.catbird.partridge.channelKeyring` records for `conversation_id` from
+/// `OwnerMailbox` and refreshes era state.
+pub fn restore_channel_keyring(conversation_id: String, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast("Channel keyring restored (demo).", ToastKind::Info, cx);
+        });
+        return;
+    }
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    let engine = stores.engine.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .restore_channel_keyring_from_mailbox(cid_for_task)
+            .await
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| match outcome {
+            Ok(Ok(count)) => {
+                refresh_channel_archive_and_auth_state(conversation_id, cx);
+                ui_entity.update(cx, |u, cx| {
+                    u.push_toast(
+                        format!("Restored {count} channel keyring entries from mailbox."),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+            }
+            Ok(Err(err)) => {
+                let msg = format_channel_error_for_display(&err);
+                ui_entity.update(cx, |u, cx| {
+                    u.push_toast(
+                        format!("Channel keyring restore failed: {msg}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            Err(_) => {}
+        });
+    })
+    .detach();
+}
+
+/// Toggles global Wave 4 `OD-1C` delegation-token enforcement on this client.
+pub fn set_od1c_enforcement(enabled: bool, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    let prev = stores.workspaces.read(cx).od1c_enforcement_enabled;
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_od1c_enforcement_enabled(enabled, cx);
+    });
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast(
+                if enabled {
+                    "OD-1C delegation-token enforcement enabled (demo)."
+                } else {
+                    "OD-1C delegation-token enforcement disabled (demo)."
+                },
+                ToastKind::Info,
+                cx,
+            );
+        });
+        return;
+    }
+    let Some(did) = effective_mls_did(cx) else {
+        return;
+    };
+    if !stores.engine.mls_manager().is_opted_in(&did) {
+        return;
+    }
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let task = runtime::spawn(cx, async move {
+        engine.set_od1c_enforcement_enabled(enabled).await
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| match outcome {
+            Ok(Ok(())) => {
+                ui_entity.update(cx, |u, cx| {
+                    u.push_toast(
+                        if enabled {
+                            "OD-1C delegation-token enforcement enabled."
+                        } else {
+                            "OD-1C delegation-token enforcement disabled."
+                        },
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+            }
+            Ok(Err(err)) => {
+                workspaces_entity.update(cx, |ws, cx| ws.set_od1c_enforcement_enabled(prev, cx));
+                let msg = format_channel_error_for_display(&err);
+                ui_entity.update(cx, |u, cx| {
+                    u.push_toast(
+                        format!("Could not update OD-1C setting: {msg}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            Err(_) => {
+                workspaces_entity.update(cx, |ws, cx| ws.set_od1c_enforcement_enabled(prev, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Admin action: register `(groupDid, channelSpaceUri)` on `mls-ds` via `setWorkspaceBinding`.
+pub fn register_channel_workspace_binding(
+    conversation_id: String,
+    binding: WorkspaceBinding,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast(
+                "Workspace binding registered (demo).",
+                ToastKind::Success,
+                cx,
+            );
+        });
+        return;
+    }
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_updating_od1c(Some(conversation_id.clone()), cx);
+    });
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let cid_for_task = conversation_id.clone();
+    let task = runtime::spawn(cx, async move {
+        engine.set_workspace_binding(cid_for_task, binding).await
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| ws.set_updating_od1c(None, cx));
+            match outcome {
+                Ok(Ok(res)) => {
+                    refresh_channel_archive_and_auth_state(conversation_id, cx);
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            format!(
+                                "Registered OD-1C workspace binding (state v{}, seq {}).",
+                                res.state_version, res.seq
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                }
+                Ok(Err(err)) => {
+                    let msg = format_channel_error_for_display(&err);
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            format!("Workspace binding failed: {msg}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {}
+            }
+        });
+    })
+    .detach();
+}
+
+/// Admin action: strip static `inviteSecret` from a channel's Space record (`Task W4-2`).
+pub fn strip_channel_invite_secret_action(
+    group_did: String,
+    host_origin: String,
+    host_did: String,
+    channel_space_uri: String,
+    channel_rkey: String,
+    conversation_id: String,
+    cx: &mut App,
+) {
+    let stores = AppStores::global(cx).clone();
+    if DemoMode::is_active(cx) {
+        stores.ui.update(cx, |u, cx| {
+            u.push_toast(
+                "Static inviteSecret stripped for OD-1C (demo).",
+                ToastKind::Success,
+                cx,
+            );
+        });
+        return;
+    }
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_updating_od1c(Some(conversation_id.clone()), cx);
+    });
+    let engine = stores.engine.clone();
+    let workspaces_entity = stores.workspaces.clone();
+    let ui_entity = stores.ui.clone();
+    let gdid_for_update = group_did.clone();
+    let task = runtime::spawn(cx, async move {
+        engine
+            .strip_channel_invite_secret(
+                group_did,
+                host_origin,
+                host_did,
+                channel_space_uri,
+                channel_rkey,
+            )
+            .await
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            workspaces_entity.update(cx, |ws, cx| ws.set_updating_od1c(None, cx));
+            match outcome {
+                Ok(Ok(updated)) => {
+                    workspaces_entity.update(cx, |ws, cx| {
+                        ws.upsert_channel(&gdid_for_update, updated, cx);
+                    });
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            "Stripped static inviteSecret; channel now uses OD-1C delegation tokens.",
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                }
+                Ok(Err(err)) => {
+                    let msg = format_channel_error_for_display(&err);
+                    ui_entity.update(cx, |u, cx| {
+                        u.push_toast(
+                            format!("Failed to strip inviteSecret: {msg}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {}
+            }
+        });
+    })
+    .detach();
+}
+
+/// Joins an unjoined workspace `#channel` via OD-1C delegation token (linkless open join or
+/// `approvalRequired` knock when OD-1C is active or `inviteSecret` has been stripped) or via its
+/// legacy OD-1A Space `{ inviteLinkId, inviteSecret }` record.
 pub fn join_workspace_channel(
     group_did: String,
     host_origin: String,
@@ -1381,58 +2346,74 @@ pub fn join_workspace_channel(
         return;
     }
 
-    let (Some(invite_link_id), Some(invite_secret)) = (
-        channel.invite_link_id.clone(),
-        channel.invite_secret.clone(),
-    ) else {
-        stores.ui.update(cx, |ui, cx| {
-            ui.push_toast(
-                format!("#{ch_name} does not advertise an invite link yet."),
-                ToastKind::Warning,
-                cx,
-            );
-        });
-        return;
-    };
+    let od1c_enabled = stores.workspaces.read(cx).od1c_enforcement_enabled;
+    let use_od1c_linkless =
+        od1c_enabled || channel.invite_link_id.is_none() || channel.invite_secret.is_none();
+    let approval_required = channel.invite_mode.as_deref() == Some("approvalRequired")
+        || is_role_gated_channel(&channel);
 
     stores.workspaces.update(cx, |ws, cx| {
         ws.set_joining_channel(Some(convo_id.clone()), cx);
     });
 
-    let input = JoinChannelInput {
-        group_did: group_did.clone(),
-        host_origin,
-        host_did,
-        channel_space_uri: channel.space_uri.clone(),
-        channel_rkey: channel.rkey.clone(),
-        conversation_id: convo_id.clone(),
-        sequencer_did: channel.sequencer_did.clone(),
-        invite_link_id,
-        invite_secret,
-    };
-
     let engine = stores.engine.clone();
     let workspaces_entity = stores.workspaces.clone();
     let ui_entity = stores.ui.clone();
-    let task = runtime::spawn(cx, async move { engine.join_channel(input).await });
+    let task = if use_od1c_linkless {
+        let input = JoinChannelOd1cInput {
+            group_did: group_did.clone(),
+            host_origin,
+            host_did,
+            channel_space_uri: channel.space_uri.clone(),
+            channel_rkey: channel.rkey.clone(),
+            conversation_id: convo_id.clone(),
+            sequencer_did: channel.sequencer_did.clone(),
+            approval_required,
+        };
+        runtime::spawn(cx, async move {
+            engine.join_channel_with_delegation(input).await
+        })
+    } else {
+        let input = JoinChannelInput {
+            group_did: group_did.clone(),
+            host_origin,
+            host_did,
+            channel_space_uri: channel.space_uri.clone(),
+            channel_rkey: channel.rkey.clone(),
+            conversation_id: convo_id.clone(),
+            sequencer_did: channel.sequencer_did.clone(),
+            invite_link_id: channel.invite_link_id.clone().unwrap_or_default(),
+            invite_secret: channel.invite_secret.clone().unwrap_or_default(),
+        };
+        runtime::spawn(cx, async move { engine.join_channel(input).await })
+    };
 
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
             workspaces_entity.update(cx, |ws, cx| ws.set_joining_channel(None, cx));
             match result {
-                Ok(Ok(_)) => {
+                Ok(Ok(redeem)) => {
                     refresh_conversations(cx);
                     refresh_workspaces(cx);
                     select_channel_and_load(group_did, convo_id, cx);
+                    let toast_msg = if matches!(
+                        redeem.outcome,
+                        catmos_desktop_core::catbird_mls::client::RedeemInviteLinkOutcomeDto::JoinRequested
+                    ) {
+                        format!("Join request sent for #{ch_name} (awaiting approval)")
+                    } else {
+                        format!("Joined #{ch_name}")
+                    };
                     ui_entity.update(cx, |ui, cx| {
-                        ui.push_toast(format!("Joined #{ch_name}"), ToastKind::Success, cx);
+                        ui.push_toast(toast_msg, ToastKind::Success, cx);
                     });
                 }
                 Ok(Err(err)) => {
+                    let msg = format_channel_error_for_display(&err);
                     ui_entity.update(cx, |ui, cx| {
                         ui.push_toast(
-                            format!("Could not join #{ch_name}: {err}"),
+                            format!("Could not join #{ch_name}: {msg}"),
                             ToastKind::Error,
                             cx,
                         );
@@ -1749,5 +2730,88 @@ mod tests {
         assert_eq!(short, "Verify alert (1)");
         assert!(detail.contains("1 failed"));
         assert!(detail.contains("2 quarantined"));
+    }
+
+    #[test]
+    fn wave3_and_wave4_formatters_cover_history_visibility_scrollback_sources_and_policy_b_outage()
+    {
+        assert_eq!(
+            format_history_visibility_label(ChannelHistoryVisibilityDto::Shared),
+            "Shared (unlimited)"
+        );
+        assert_eq!(
+            format_history_visibility_label(ChannelHistoryVisibilityDto::RollingDays {
+                rolling_days: 30
+            }),
+            "Rolling (30d)"
+        );
+        assert_eq!(
+            format_history_visibility_label(ChannelHistoryVisibilityDto::FromJoin),
+            "From join"
+        );
+
+        let (lbl_idx, _) =
+            format_scrollback_source_summary(ChannelScrollbackSource::ArchiveIndexer);
+        assert_eq!(lbl_idx, "Archive Indexer (1-req)");
+        let (lbl_fb, _) =
+            format_scrollback_source_summary(ChannelScrollbackSource::IndexerWithShardFallback);
+        assert_eq!(lbl_fb, "Indexer + Shard Fallback");
+        let (lbl_sh, _) =
+            format_scrollback_source_summary(ChannelScrollbackSource::PerEraOwnerShards);
+        assert_eq!(lbl_sh, "Per-Era Owner Shards");
+
+        let page = ChannelScrollbackPage {
+            conversation_id: "ch-1".to_string(),
+            generation: 1,
+            messages: Vec::new(),
+            source: ChannelScrollbackSource::IndexerWithShardFallback,
+            next_before_seq: Some(42),
+            next_after_seq: None,
+            has_more: true,
+            rejected_item_count: 1,
+            fallback_reason: Some("indexer 503".to_string()),
+            recovered_era_links: 2,
+            witness_recovered_count: 1,
+        };
+        let status = ChannelScrollbackStatus::from_page(&page);
+        assert_eq!(
+            status.source,
+            ChannelScrollbackSource::IndexerWithShardFallback
+        );
+        assert_eq!(status.rejected_item_count, 1);
+        assert_eq!(status.fallback_reason.as_deref(), Some("indexer 503"));
+        assert_eq!(status.next_before_seq, Some(42));
+
+        // 429 Retry-After (active == false) MUST NEVER surface a stale-allow banner.
+        let rate_limited = ChannelAuthOutageState {
+            active: false,
+            group_did: Some("did:plc:grp1".to_string()),
+            channel_space_uri: None,
+            stale_grace_expires_at: None,
+            retry_after_seconds: Some(30),
+            message: Some("too many requests".to_string()),
+        };
+        assert!(format_channel_auth_outage_banner(&rate_limited, 1_000_000).is_none());
+
+        // Active stale-allow grace displays remaining minutes clearly.
+        let active_outage = ChannelAuthOutageState {
+            active: true,
+            group_did: Some("did:plc:grp1".to_string()),
+            channel_space_uri: Some(
+                "at:space/did:plc:grp1/blue.catbird.chat.channels/default".to_string(),
+            ),
+            stale_grace_expires_at: Some(1_000_000 + 480_000),
+            retry_after_seconds: None,
+            message: None,
+        };
+        let (headline, detail) =
+            format_channel_auth_outage_banner(&active_outage, 1_000_000).expect("active banner");
+        assert!(headline.contains("8m"));
+        assert!(detail.contains("grace window"));
+
+        // Expired grace window switches headline cleanly.
+        let (expired_headline, _) =
+            format_channel_auth_outage_banner(&active_outage, 2_000_000).expect("expired banner");
+        assert!(expired_headline.contains("grace window expiring"));
     }
 }

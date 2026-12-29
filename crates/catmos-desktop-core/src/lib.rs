@@ -26,14 +26,21 @@ pub mod types;
 pub use catbird_mls;
 pub use catbird_mls::groups::lifecycle::MemberRole;
 pub use catbird_mls::{
-    CategoryRecordDto, ChannelD1QuarantineRecord, ChannelHistoryPolicy, ChannelMessageRow,
+    CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE, CachedChannelArchiveToken, CategoryRecordDto,
+    ChannelArchiveFlushReport, ChannelArchiveIndexerConfig, ChannelAuthOutageState,
+    ChannelD1QuarantineRecord, ChannelDelegationErrorKind, ChannelDelegationLeaseRecord,
+    ChannelEraStateDto, ChannelHistoryPolicy, ChannelHistoryVisibilityDto, ChannelMessageRow,
     ChannelNotificationMode, ChannelPostPolicy, ChannelReconciliationOutcome, ChannelRecordDto,
-    ChannelRosterLeaf, ChannelRosterParticipant, ChannelVerificationProgress, CreateChannelInput,
-    CreateWorkspaceInput, EnableChannelsInput, GroupRosterReconciler, JoinChannelInput,
-    JoinedGroupWithoutChannels, MlsSessionRouting, PaginatedRosterPage, PostPolicyRejectionRecord,
-    SessionIdentityContext, UpdateChannelCategoryInput, WorkspaceBinding, WorkspaceBindingStatus,
-    WorkspaceClient, WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate,
-    WorkspaceSummary,
+    ChannelRosterLeaf, ChannelRosterParticipant, ChannelScrollbackPage, ChannelScrollbackSource,
+    ChannelVerificationProgress, CreateChannelInput, CreateWorkspaceInput,
+    DelegationRefreshSlotAcquisition, EnableChannelsInput, GroupRosterReconciler, JoinChannelInput,
+    JoinChannelOd1cInput, JoinedGroupWithoutChannels, MlsSessionRouting, PaginatedRosterPage,
+    PartridgeV2GoldenVectorReport, PostPolicyRejectionRecord, SPACES_UNSUPPORTED_BY_PDS_MESSAGE,
+    SessionIdentityContext, SetWorkspaceBindingResult, UpdateChannelCategoryInput,
+    VerifiedChannelArchiveMessage, WorkspaceBinding, WorkspaceBindingStatus, WorkspaceClient,
+    WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate, WorkspaceSummary,
+    is_legacy_pds_spaces_unsupported, strip_static_invite_secret_from_channel_record,
+    verify_partridge_v2_golden_vectors_json,
 };
 pub use chat_payload::ReactionRef;
 pub use events::{DesktopEvent, platform_change_kind};
@@ -55,7 +62,8 @@ pub use media_voice::{
 };
 pub use mls::{
     DesktopChangeObserver, DesktopKeyStore, DesktopMlsManager, DesktopTransport,
-    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary, is_snapshot_changed_error,
+    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary, format_channel_error_for_display,
+    is_snapshot_changed_error, is_spaces_unsupported_error,
 };
 pub use prefs::{DesktopPreferences, PrefsStore};
 pub use realtime::{

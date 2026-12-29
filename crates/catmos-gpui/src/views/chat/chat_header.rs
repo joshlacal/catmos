@@ -16,8 +16,10 @@ use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::workspaces::{
-    D1BadgeTone, format_d1_verification_summary, is_role_gated_channel, reconcile_channel_drift,
-    refresh_channel_notification_mode, refresh_channel_verification_progress, refresh_workspaces,
+    D1BadgeTone, format_channel_auth_outage_banner, format_d1_verification_summary,
+    is_role_gated_channel, reconcile_channel_drift, refresh_channel_archive_and_auth_state,
+    refresh_channel_auth_outage, refresh_channel_notification_mode,
+    refresh_channel_verification_progress, refresh_workspaces,
 };
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
@@ -739,6 +741,7 @@ impl ChatHeaderView {
         {
             refresh_channel_verification_progress(convo.id.clone(), true, cx);
             refresh_channel_notification_mode(convo.id.clone(), cx);
+            refresh_channel_archive_and_auth_state(convo.id.clone(), cx);
         }
 
         let Some(own_did) = stores.auth.read(cx).current_did().map(normalize_did) else {
@@ -864,6 +867,7 @@ impl Render for ChatHeaderView {
                 ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
             let d1_progress = ws_store.verification_progress_for(&convo.id).cloned();
             let d1_quarantined = ws_store.d1_quarantined_count_for(&convo.id);
+            let auth_outage = ws_store.auth_outage_for(&convo.id).cloned();
             (
                 matched,
                 binding_status,
@@ -871,6 +875,7 @@ impl Render for ChatHeaderView {
                 reconciling,
                 d1_progress,
                 d1_quarantined,
+                auth_outage,
             )
         };
         let (
@@ -880,6 +885,7 @@ impl Render for ChatHeaderView {
             is_reconciling,
             d1_progress,
             d1_quarantined,
+            auth_outage,
         ) = ws_channel_ctx;
         let post_policy = ws_channel_pair
             .as_ref()
@@ -1060,6 +1066,80 @@ impl Render for ChatHeaderView {
             ),
             _ => None,
         };
+
+        // Non-blocking Policy B stale-allow outage banner (`Task W4-2`, Review Focus #4).
+        // Never activates on 429 Retry-After (`active == false`); messages keep sending during grace.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let outage_banner: Option<gpui::AnyElement> = auth_outage
+            .as_ref()
+            .and_then(|outage| format_channel_auth_outage_banner(outage, now_ms))
+            .map(|(headline, detail)| {
+                let cid_retry = convo.id.clone();
+                div()
+                    .id("workspace-banner-auth-outage")
+                    .debug_selector(|| "workspace-banner-auth-outage".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space_3())
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_b_1()
+                    .border_color(with_alpha(c.warning, 0.38))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(catmos_icon(CatmosIcon::WifiOff, 14.0, c.warning))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(c.text_secondary)
+                                            .truncate()
+                                            .child(detail),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-banner-auth-outage-retry")
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .on_click(move |_ev, _w, cx| {
+                                refresh_channel_auth_outage(cid_retry.clone(), cx);
+                                refresh_workspaces(cx);
+                            })
+                            .child("Check host"),
+                    )
+                    .into_any_element()
+            });
 
         let caller_can_reconcile = match ws_channel_pair.as_ref() {
             Some((ws, _)) => matches!(
@@ -1533,6 +1613,7 @@ impl Render for ChatHeaderView {
                     ),
             )
             .when_some(status_banner, |el, banner| el.child(banner))
+            .when_some(outage_banner, |el, banner| el.child(banner))
             .when_some(drift_banner, |el, banner| el.child(banner))
             .when(has_quarantine, |el| {
                 el.child(self.quarantine_banner.clone())
@@ -1723,5 +1804,128 @@ mod tests {
                 "D-1 verification badge must render in channel header"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn chat_header_renders_non_blocking_policy_b_outage_banner_only_when_active(
+        cx: &mut TestAppContext,
+    ) {
+        use catmos_desktop_core::ChannelAuthOutageState;
+
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "ch-outage".to_string(),
+                        group_id: "g-outage".to_string(),
+                        display_name: "#ops".to_string(),
+                        description: None,
+                        members: vec!["did:plc:alice0000000000000000000".to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: None,
+                        post_policy: None,
+                    }],
+                    cx,
+                );
+                c.select(Some("ch-outage".to_string()), cx);
+            });
+            stores
+        });
+
+        let (_header, visual_cx) = cx.add_window_view(ChatHeaderView::new);
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "outage banner must stay hidden when no outage is active"
+        );
+
+        // Policy B Review Focus #4 invariant: 429 RateLimitExceeded sets retry_after_seconds
+        // with active == false and MUST NEVER display the stale-allow outage banner.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState {
+                        active: false,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: None,
+                        stale_grace_expires_at: None,
+                        retry_after_seconds: Some(45),
+                        message: Some("rate limited".to_string()),
+                    },
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "429 Retry-After (active=false) must NOT render Policy B stale-allow banner"
+        );
+
+        // Active Policy B stale-allow grace renders the non-blocking banner.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState {
+                        active: true,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: Some(
+                            "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default"
+                                .to_string(),
+                        ),
+                        stale_grace_expires_at: Some(
+                            chrono::Utc::now().timestamp_millis() + 720_000,
+                        ),
+                        retry_after_seconds: None,
+                        message: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_some(),
+            "active Policy B stale-allow outage must render non-blocking banner in ChatHeaderView"
+        );
+
+        // Clearing outage hides the banner cleanly.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState::default(),
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "clearing outage must hide the Policy B stale-allow banner"
+        );
     }
 }

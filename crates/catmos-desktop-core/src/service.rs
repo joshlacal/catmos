@@ -3552,6 +3552,459 @@ impl DesktopEngine {
         .map_err(|e| format!("task join error: {e}"))?
         .map_err(actionable_error)
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Partridge v2 O(1) Channel Archives, 1-Request Scrollback & Keyring
+    // -----------------------------------------------------------------------
+
+    pub async fn get_channel_era_state(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelEraStateDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before reading channel era state",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.get_channel_era_state(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn get_channel_history_visibility(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelHistoryVisibilityDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelHistoryVisibilityDto::Shared);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_channel_history_visibility(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn set_channel_history_visibility(
+        &self,
+        conversation_id: String,
+        visibility: catbird_mls::ChannelHistoryVisibilityDto,
+        space_update: Option<(String, String, String, String, String)>,
+    ) -> DesktopResult<catbird_mls::ChannelEraStateDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before updating channel history visibility",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            let borrowed = space_update.as_ref().map(|(g, ho, hd, sp, rk)| {
+                (
+                    g.as_str(),
+                    ho.as_str(),
+                    hd.as_str(),
+                    sp.as_str(),
+                    rk.as_str(),
+                )
+            });
+            mgr.set_channel_history_visibility(&did, &conversation_id, visibility, borrowed)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn set_channel_archive_indexer_config(
+        &self,
+        conversation_id: String,
+        archive_indexer_did: Option<String>,
+        archive_indexer_endpoint: Option<String>,
+    ) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.set_channel_archive_indexer_config(
+                &did,
+                &conversation_id,
+                archive_indexer_did,
+                archive_indexer_endpoint,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn get_channel_archive_indexer_config(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelArchiveIndexerConfig> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelArchiveIndexerConfig::default());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_channel_archive_indexer_config(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn request_channel_era_roll(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelEraStateDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before rolling channel archive era",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.request_channel_era_roll(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn flush_channel_archive_v2(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelArchiveFlushReport> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before flushing channel archive",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.flush_channel_archive_v2(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn flush_channel_keyring_to_mailbox(
+        &self,
+        conversation_id: String,
+        force: bool,
+    ) -> DesktopResult<u32> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(0);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.flush_channel_keyring_to_mailbox(&did, &conversation_id, force)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn restore_channel_keyring_from_mailbox(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<u32> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(0);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.restore_channel_keyring_from_mailbox(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    /// Fetch 1-request Partridge v2 scrollback from the Archive Indexer (with transparent per-era
+    /// owner-shard fallback) and return both the converted displayable UI messages and the raw
+    /// [`catbird_mls::ChannelScrollbackPage`] metadata (source, fallback reason, rejected count).
+    pub async fn fetch_channel_scrollback_page(
+        &self,
+        conversation_id: String,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        era_id: Option<u64>,
+        limit: Option<u32>,
+    ) -> DesktopResult<(Vec<Message>, catbird_mls::ChannelScrollbackPage)> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before fetching channel scrollback",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let own_did = did.clone();
+        let (page, blocked_dids) = tokio::task::spawn_blocking(move || {
+            let page = mgr.fetch_channel_scrollback_page(
+                &did,
+                &conversation_id,
+                before_seq,
+                after_seq,
+                era_id,
+                limit,
+            )?;
+            let blocked = mgr.list_local_blocked_dids(&did).unwrap_or_default();
+            Ok::<_, String>((page, blocked))
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)?;
+
+        let blocked_set: std::collections::HashSet<String> = blocked_dids
+            .into_iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .collect();
+        let own_norm = own_did.trim().to_ascii_lowercase();
+        let mut messages: Vec<Message> = page
+            .messages
+            .iter()
+            .filter(|m| crate::mls::is_displayable_message_payload(&m.plaintext_json))
+            .map(|m| {
+                let row = catbird_mls::storage::MessageRow {
+                    message_id: m.message_id.clone(),
+                    conversation_id: m.conversation_id.clone(),
+                    group_id: Vec::new(),
+                    seq: i64::try_from(m.seq).unwrap_or(i64::MAX),
+                    epoch: i64::try_from(m.epoch).unwrap_or(0),
+                    sender_did: m.sender_did.clone(),
+                    sender_device_id: m.sender_device_id.clone(),
+                    plaintext_json: m.plaintext_json.clone(),
+                    created_at_ms: i64::try_from(m.timestamp_ms).unwrap_or(0),
+                    is_own: m.sender_did.trim().to_ascii_lowercase() == own_norm,
+                };
+                let mut ui_msg = ui_message_from_row(row);
+                ui_msg.collapsed_by_local_block =
+                    blocked_set.contains(&m.sender_did.trim().to_ascii_lowercase());
+                ui_msg
+            })
+            .collect();
+        messages.sort_by_key(|m| m.sequence_number);
+        Ok((messages, page))
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 4 OD-1C Delegation-Token Enforcement, Binding & Outage State
+    // -----------------------------------------------------------------------
+
+    pub async fn set_od1c_enforcement_enabled(&self, enabled: bool) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before configuring OD-1C enforcement",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.set_od1c_enforcement_enabled(&did, enabled))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn is_od1c_enforcement_enabled(&self) -> DesktopResult<bool> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(false);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.is_od1c_enforcement_enabled(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn set_channel_od1c_enabled(
+        &self,
+        conversation_id: String,
+        enabled: bool,
+    ) -> DesktopResult<()> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before configuring channel OD-1C enforcement",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.set_channel_od1c_enabled(&did, &conversation_id, enabled)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn is_channel_od1c_enabled(&self, conversation_id: String) -> DesktopResult<bool> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(false);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.is_channel_od1c_enabled(&did, &conversation_id))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
+
+    pub async fn set_workspace_binding(
+        &self,
+        conversation_id: String,
+        binding: catbird_mls::WorkspaceBinding,
+    ) -> DesktopResult<catbird_mls::SetWorkspaceBindingResult> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before registering a channel workspace binding",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let convo_for_event = conversation_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            mgr.set_workspace_binding(&did, &conversation_id, binding)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)?;
+        self.emit(DesktopEvent::RefreshGroup {
+            conversation_id: convo_for_event,
+        });
+        Ok(res)
+    }
+
+    pub async fn join_channel_with_delegation(
+        &self,
+        input: catbird_mls::JoinChannelOd1cInput,
+    ) -> DesktopResult<catbird_mls::client::RedeemInviteLinkResult> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before joining channels",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        let res =
+            tokio::task::spawn_blocking(move || mgr.join_channel_with_delegation(&did, input))
+                .await
+                .map_err(|e| format!("task join error: {e}"))?
+                .map_err(actionable_error)?;
+        self.emit(DesktopEvent::PlatformChange(
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+        ));
+        Ok(res)
+    }
+
+    pub async fn mint_channel_delegation_token(
+        &self,
+        channel_space_uri: String,
+        group_did: String,
+    ) -> DesktopResult<String> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before minting channel delegation tokens",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.mint_channel_delegation_token(&did, &channel_space_uri, &group_did)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn strip_channel_invite_secret(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        channel_rkey: String,
+    ) -> DesktopResult<catbird_mls::ChannelRecordDto> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Err(actionable_error(
+                "Enable encrypted chat before updating channel records",
+            ));
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.strip_channel_invite_secret(
+                &did,
+                &group_did,
+                &host_origin,
+                &host_did,
+                &channel_space_uri,
+                &channel_rkey,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn get_channel_auth_outage_state(
+        &self,
+        conversation_id: String,
+    ) -> DesktopResult<catbird_mls::ChannelAuthOutageState> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelAuthOutageState::default());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_channel_auth_outage_state(&did, &conversation_id)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn get_space_auth_outage_state(
+        &self,
+        channel_space_uri: String,
+    ) -> DesktopResult<catbird_mls::ChannelAuthOutageState> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(catbird_mls::ChannelAuthOutageState::default());
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            mgr.get_space_auth_outage_state(&did, &channel_space_uri)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
+    }
+
+    pub async fn list_active_channel_auth_outages(
+        &self,
+    ) -> DesktopResult<Vec<catbird_mls::ChannelAuthOutageState>> {
+        let did = self.require_authenticated_did()?;
+        if !self.mls_manager.is_opted_in(&did) {
+            return Ok(vec![]);
+        }
+        let mgr = self.mls_manager.clone();
+        tokio::task::spawn_blocking(move || mgr.list_active_channel_auth_outages(&did))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(actionable_error)
+    }
 }
 
 const PUBLIC_APPVIEW: &str = "https://public.api.bsky.app";

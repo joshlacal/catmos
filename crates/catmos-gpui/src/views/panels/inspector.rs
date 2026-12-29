@@ -9,8 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use catmos_desktop_core::{
-    ChannelHistoryPolicy, ChannelNotificationMode, ChannelPostPolicy, Conversation, GroupMember,
-    MemberRole, PaginatedRosterPage, QuarantineStateView, SearchResult, WorkspaceBindingStatus,
+    ChannelHistoryVisibilityDto, ChannelNotificationMode, ChannelPostPolicy,
+    ChannelScrollbackSource, Conversation, GroupMember, MemberRole, PaginatedRosterPage,
+    QuarantineStateView, SearchResult, WorkspaceBinding, WorkspaceBindingStatus,
     is_snapshot_changed_error,
 };
 use gpui::{
@@ -29,8 +30,13 @@ use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
 use crate::state::ui::{ToastKind, WORKSPACE_RAIL_WIDTH};
 use crate::state::workspaces::{
-    D1BadgeTone, format_d1_verification_summary, is_byo_workspace_host, reconcile_channel_drift,
+    D1BadgeTone, flush_channel_archive_and_keyring, format_channel_auth_outage_banner,
+    format_d1_verification_summary, format_history_visibility_label,
+    format_scrollback_source_summary, is_byo_workspace_host, load_channel_scrollback_page,
+    reconcile_channel_drift, refresh_channel_archive_and_auth_state,
     refresh_channel_notification_mode, refresh_channel_verification_progress,
+    register_channel_workspace_binding, restore_channel_keyring, set_od1c_enforcement,
+    strip_channel_invite_secret_action, update_channel_history_visibility,
     update_channel_notification_mode, workspace_host_label,
 };
 use crate::theme::CatbirdTheme;
@@ -625,6 +631,7 @@ impl ConversationInspectorView {
             if allow_fetch && is_channel {
                 refresh_channel_verification_progress(cid.clone(), true, cx);
                 refresh_channel_notification_mode(cid.clone(), cx);
+                refresh_channel_archive_and_auth_state(cid.clone(), cx);
             }
             if convo.is_group {
                 if allow_fetch {
@@ -3759,10 +3766,51 @@ impl Render for ConversationInspectorView {
             let drift = ws_store.drift_report_for(&convo.id).cloned();
             let reconciling =
                 ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
-            (channel_match, binding_status, drift, reconciling)
+            let era_state = ws_store.era_state_for(&convo.id).cloned();
+            let history_visibility = ws_store.effective_history_visibility(&convo.id);
+            let history_updating =
+                ws_store.updating_history_visibility_for.as_deref() == Some(convo.id.as_str());
+            let scrollback_status = ws_store.scrollback_status_for(&convo.id).cloned();
+            let scrollback_loading = ws_store.is_loading_scrollback(&convo.id);
+            let archive_flushing = ws_store.is_flushing_archive(&convo.id);
+            let last_flush_report = ws_store.last_archive_flush_report_for(&convo.id).cloned();
+            let od1c_enabled = ws_store.od1c_enforcement_enabled;
+            let od1c_updating = ws_store.updating_od1c_for.as_deref() == Some(convo.id.as_str());
+            let auth_outage = ws_store.auth_outage_for(&convo.id).cloned();
+            (
+                channel_match,
+                binding_status,
+                drift,
+                reconciling,
+                era_state,
+                history_visibility,
+                history_updating,
+                scrollback_status,
+                scrollback_loading,
+                archive_flushing,
+                last_flush_report,
+                od1c_enabled,
+                od1c_updating,
+                auth_outage,
+            )
         };
         if ws_channel_info.0.is_some() || convo.workspace_binding.is_some() {
-            let (channel_match, binding_status, drift, reconciling) = ws_channel_info;
+            let (
+                channel_match,
+                binding_status,
+                drift,
+                reconciling,
+                era_state,
+                history_visibility,
+                history_updating,
+                scrollback_status,
+                scrollback_loading,
+                archive_flushing,
+                last_flush_report,
+                od1c_enabled,
+                od1c_updating,
+                auth_outage,
+            ) = ws_channel_info;
             let (ws_name, ws_handle, group_did, host_origin, host_did, can_manage_ws, channel_dto) =
                 if let Some((name, handle, gdid, origin, hdid, manage, ch)) = channel_match {
                     (name, Some(handle), gdid, origin, hdid, manage, Some(ch))
@@ -3790,10 +3838,7 @@ impl Render for ConversationInspectorView {
                 ChannelPostPolicy::ModeratorsAndAdmins => "Moderators & admins only",
                 ChannelPostPolicy::AdminsOnly => "Admins only",
             };
-            let history_label = channel_dto.as_ref().map(|ch| match ch.history_policy {
-                ChannelHistoryPolicy::Shared => "Shared channel history",
-                ChannelHistoryPolicy::FromJoin => "New messages from join",
-            });
+            let history_label = Some(format_history_visibility_label(history_visibility));
             let (status_label, status_color) = match binding_status {
                 Some(WorkspaceBindingStatus::Verified) => {
                     ("Verified two-way binding", c.encryption_shield)
@@ -4012,6 +4057,541 @@ impl Render for ConversationInspectorView {
             }
 
             scroll_body = scroll_body.child(ws_card);
+
+            // Wave 3: Partridge v2 Archive Scrollback Source, Era State & History Visibility Settings
+            let cid_hist_shared = convo.id.clone();
+            let cid_hist_rolling = convo.id.clone();
+            let cid_hist_join = convo.id.clone();
+            let cid_load_archive = convo.id.clone();
+            let cid_flush_archive = convo.id.clone();
+            let cid_restore_keyring = convo.id.clone();
+            let hist_options = [
+                (
+                    "inspector-history-shared",
+                    "Shared",
+                    ChannelHistoryVisibilityDto::Shared,
+                    cid_hist_shared,
+                ),
+                (
+                    "inspector-history-rolling-30d",
+                    "30d Rolling",
+                    ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 },
+                    cid_hist_rolling,
+                ),
+                (
+                    "inspector-history-from-join",
+                    "From join",
+                    ChannelHistoryVisibilityDto::FromJoin,
+                    cid_hist_join,
+                ),
+            ];
+            let mut archive_card = div()
+                .id("inspector-channel-archive-card")
+                .debug_selector(|| "inspector-channel-archive-card".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(CatmosIcon::Archive, 14.0, c.accent_text))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("Channel archive & history"),
+                                ),
+                        )
+                        .when(history_updating, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(c.text_secondary)
+                                    .child("Saving…"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("inspector-history-visibility-picker")
+                        .debug_selector(|| "inspector-history-visibility-picker".into())
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .children(hist_options.into_iter().map(|(id, label, vis, cid)| {
+                            let active = matches!(
+                                (history_visibility, vis),
+                                (
+                                    ChannelHistoryVisibilityDto::Shared,
+                                    ChannelHistoryVisibilityDto::Shared
+                                ) | (
+                                    ChannelHistoryVisibilityDto::RollingDays { .. },
+                                    ChannelHistoryVisibilityDto::RollingDays { .. }
+                                ) | (
+                                    ChannelHistoryVisibilityDto::FromJoin,
+                                    ChannelHistoryVisibilityDto::FromJoin
+                                )
+                            );
+                            div()
+                                .id(id)
+                                .debug_selector(move || id.to_string())
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_h(px(32.0))
+                                .px(px(6.0))
+                                .rounded(theme.radius_sm())
+                                .border_1()
+                                .border_color(if active {
+                                    with_alpha(c.accent, 0.45)
+                                } else {
+                                    hairline
+                                })
+                                .bg(if active {
+                                    active_glass
+                                } else {
+                                    theme.floating_pill_bg()
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    c.accent_text
+                                } else {
+                                    c.text_primary
+                                })
+                                .cursor_pointer()
+                                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                                .on_click(move |_ev, _w, cx| {
+                                    update_channel_history_visibility(cid.clone(), vis, cx);
+                                })
+                                .child(label)
+                        })),
+                );
+
+            if let Some(ref era) = era_state {
+                archive_card = archive_card.child(
+                    div()
+                        .id("inspector-channel-era-state")
+                        .debug_selector(|| "inspector-channel-era-state".into())
+                        .text_size(px(11.0))
+                        .text_color(if era.era_archive_unavailable {
+                            c.warning
+                        } else {
+                            c.text_secondary
+                        })
+                        .child(format!(
+                            "Partridge v2 · Era {} (epoch {}, {} known era{}{})",
+                            era.era_id,
+                            era.opening_epoch,
+                            era.known_era_count,
+                            if era.known_era_count == 1 { "" } else { "s" },
+                            if era.era_archive_unavailable {
+                                " · unavailable"
+                            } else {
+                                ""
+                            }
+                        )),
+                );
+            }
+
+            if let Some(ref sb) = scrollback_status {
+                let (source_label, source_tip) = format_scrollback_source_summary(sb.source);
+                let (badge_fg, badge_bg) = match sb.source {
+                    ChannelScrollbackSource::ArchiveIndexer => {
+                        (c.encryption_shield, with_alpha(c.encryption_shield, 0.14))
+                    }
+                    ChannelScrollbackSource::IndexerWithShardFallback => {
+                        (c.warning, with_alpha(c.warning, 0.15))
+                    }
+                    ChannelScrollbackSource::PerEraOwnerShards => {
+                        (c.accent_text, with_alpha(c.accent, 0.14))
+                    }
+                };
+                archive_card = archive_card.child(
+                    div()
+                        .id("inspector-scrollback-source-badge")
+                        .debug_selector(|| "inspector-scrollback-source-badge".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(badge_bg)
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(source_tip).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(format!("Scrollback source: {source_label}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c.text_secondary)
+                                .child(format!(
+                                    "{} verified · {} rejected · {} witness-recovered",
+                                    sb.last_loaded_count,
+                                    sb.rejected_item_count,
+                                    sb.witness_recovered_count
+                                )),
+                        )
+                        .when_some(sb.fallback_reason.clone(), |el, reason| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(c.warning)
+                                    .child(format!("Fallback: {reason}")),
+                            )
+                        }),
+                );
+            }
+
+            if let Some(ref report) = last_flush_report {
+                archive_card = archive_card.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c.text_secondary)
+                        .child(format!(
+                            "Last flush: era {} · {} items · {} shard / {} indexer batches",
+                            report.era_id,
+                            report.items_archived,
+                            report.batches_written_to_shard,
+                            report.batches_pushed_to_indexer
+                        )),
+                );
+            }
+
+            archive_card = archive_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("inspector-load-scrollback-btn")
+                            .debug_selector(|| "inspector-load-scrollback-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                let before = AppStores::global(cx)
+                                    .messages
+                                    .read(cx)
+                                    .messages_for(&cid_load_archive)
+                                    .first()
+                                    .map(|m| m.sequence_number)
+                                    .filter(|seq| *seq > 0);
+                                load_channel_scrollback_page(cid_load_archive.clone(), before, cx);
+                            })
+                            .child(if scrollback_loading {
+                                "Loading…"
+                            } else {
+                                "Load Archive"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-flush-archive-btn")
+                            .debug_selector(|| "inspector-flush-archive-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                flush_channel_archive_and_keyring(
+                                    cid_flush_archive.clone(),
+                                    true,
+                                    cx,
+                                );
+                            })
+                            .child(if archive_flushing {
+                                "Flushing…"
+                            } else {
+                                "Flush Archive"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-restore-keyring-btn")
+                            .debug_selector(|| "inspector-restore-keyring-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                restore_channel_keyring(cid_restore_keyring.clone(), cx);
+                            })
+                            .child("Restore Keyring"),
+                    ),
+            );
+            scroll_body = scroll_body.child(archive_card);
+
+            // Wave 4: OD-1C Delegation-Token Enforcement, Binding Registration & Stale-Allow Status
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let outage_summary = auth_outage
+                .as_ref()
+                .and_then(|o| format_channel_auth_outage_banner(o, now_ms));
+            let has_legacy_secret = channel_dto
+                .as_ref()
+                .is_some_and(|ch| ch.invite_secret.is_some());
+            let binding_for_action = convo.workspace_binding.clone().or_else(|| {
+                channel_dto.as_ref().map(|ch| WorkspaceBinding {
+                    group_did: group_did.clone(),
+                    channel_space_uri: ch.space_uri.clone(),
+                    channel_rkey: ch.rkey.clone(),
+                    channel_mode: ch.channel_mode.clone(),
+                    history_policy: ch.history_policy,
+                    post_policy: ch.post_policy,
+                    predecessor_conversation_id: None,
+                })
+            });
+            let cid_bind = convo.id.clone();
+            let cid_strip = convo.id.clone();
+            let strip_args = channel_dto.as_ref().map(|ch| {
+                (
+                    group_did.clone(),
+                    host_origin.clone(),
+                    host_did.clone(),
+                    ch.space_uri.clone(),
+                    ch.rkey.clone(),
+                )
+            });
+
+            let mut od1c_card = div()
+                .id("inspector-od1c-card")
+                .debug_selector(|| "inspector-od1c-card".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(
+                                    CatmosIcon::ShieldCheck,
+                                    14.0,
+                                    if od1c_enabled {
+                                        c.encryption_shield
+                                    } else {
+                                        c.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("OD-1C Delegation Auth"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-od1c-toggle")
+                                .debug_selector(|| "inspector-od1c-toggle".into())
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(theme.radius_pill())
+                                .bg(if od1c_enabled {
+                                    with_alpha(c.encryption_shield, 0.16)
+                                } else {
+                                    theme.floating_pill_bg()
+                                })
+                                .border_1()
+                                .border_color(if od1c_enabled {
+                                    with_alpha(c.encryption_shield, 0.4)
+                                } else {
+                                    hairline
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if od1c_enabled {
+                                    c.encryption_shield
+                                } else {
+                                    c.text_secondary
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_ev, _w, cx| {
+                                    set_od1c_enforcement(!od1c_enabled, cx);
+                                })
+                                .child(if od1c_enabled { "Enabled" } else { "Off (OD-1A)" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c.text_secondary)
+                        .child(if od1c_enabled {
+                            "Single-use ATProto Space delegation tokens enforce channel membership; static inviteSecret is stripped."
+                        } else {
+                            "Enable OD-1C to require server-verified Space delegation tokens and strip static inviteSecret."
+                        }),
+                );
+
+            if let Some((headline, detail)) = outage_summary {
+                od1c_card = od1c_card.child(
+                    div()
+                        .id("inspector-od1c-outage-notice")
+                        .debug_selector(|| "inspector-od1c-outage-notice".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(with_alpha(c.warning, 0.14))
+                        .border_1()
+                        .border_color(with_alpha(c.warning, 0.35))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.warning)
+                                .child(headline),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c.text_secondary)
+                                .child(detail),
+                        ),
+                );
+            }
+
+            if can_reconcile && (binding_for_action.is_some() || has_legacy_secret) {
+                od1c_card = od1c_card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .when_some(binding_for_action, |el, binding| {
+                            el.child(
+                                div()
+                                    .id("inspector-od1c-set-binding")
+                                    .debug_selector(|| "inspector-od1c-set-binding".into())
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.floating_pill_bg())
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_ev, _w, cx| {
+                                        if !od1c_updating {
+                                            register_channel_workspace_binding(
+                                                cid_bind.clone(),
+                                                binding.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .child(if od1c_updating {
+                                        "Updating…"
+                                    } else {
+                                        "Register Binding"
+                                    }),
+                            )
+                        })
+                        .when(has_legacy_secret, |el| {
+                            el.when_some(strip_args, |el, (gd, ho, hd, sp, rk)| {
+                                el.child(
+                                    div()
+                                        .id("inspector-od1c-strip-secret")
+                                        .debug_selector(|| "inspector-od1c-strip-secret".into())
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(with_alpha(c.warning, 0.16))
+                                        .border_1()
+                                        .border_color(with_alpha(c.warning, 0.35))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.warning)
+                                        .cursor_pointer()
+                                        .on_click(move |_ev, _w, cx| {
+                                            if !od1c_updating && !ho.is_empty() {
+                                                strip_channel_invite_secret_action(
+                                                    gd.clone(),
+                                                    ho.clone(),
+                                                    hd.clone(),
+                                                    sp.clone(),
+                                                    rk.clone(),
+                                                    cid_strip.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                        .child("Strip inviteSecret"),
+                                )
+                            })
+                        }),
+                );
+            }
+            scroll_body = scroll_body.child(od1c_card);
         }
 
         // Per-channel notification mode picker (`all | mentions | muted`, default `mentions` >50 members)
@@ -4951,6 +5531,163 @@ mod tests {
                 .debug_bounds("inspector-roster-snapshot-restarted")
                 .is_some(),
             "SnapshotChanged restart banner must render"
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_renders_wave3_archive_visibility_scrollback_source_and_wave4_od1c_controls(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::state::workspaces::ChannelScrollbackStatus;
+        use catmos_desktop_core::{
+            ChannelAuthOutageState, ChannelEraStateDto, ChannelHistoryPolicy, WorkspaceBinding,
+        };
+
+        cx.executor().allow_parking();
+        let _engine = seed_inspector_stores(cx);
+        let alice = "did:plc:alice0000000000000000001";
+
+        cx.update(|cx| {
+            let stores = AppStores::global(cx).clone();
+            stores.conversations.update(cx, |convos, cx| {
+                convos.set_conversations(
+                    vec![Conversation {
+                        id: "convo-channel-w34".to_string(),
+                        group_id: "channel-grp-w34".to_string(),
+                        display_name: "#archive-ops".to_string(),
+                        description: Some("Wave 3+4 inspector channel".to_string()),
+                        members: vec![alice.to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: Some(WorkspaceBinding {
+                            group_did: "did:plc:grp000000000000000000001".to_string(),
+                            channel_space_uri: "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default".to_string(),
+                            channel_rkey: "3lcharchive01".to_string(),
+                            channel_mode: "mls".to_string(),
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            predecessor_conversation_id: None,
+                        }),
+                        post_policy: Some(ChannelPostPolicy::AllMembers),
+                    }],
+                    cx,
+                );
+                convos.select(Some("convo-channel-w34".to_string()), cx);
+            });
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_od1c_enforcement_enabled(true, cx);
+                ws.set_channel_era_state(
+                    "convo-channel-w34".to_string(),
+                    ChannelEraStateDto {
+                        conversation_id: "convo-channel-w34".to_string(),
+                        generation: 1,
+                        era_id: 2,
+                        opening_epoch: 18,
+                        history_visibility: ChannelHistoryVisibilityDto::RollingDays {
+                            rolling_days: 30,
+                        },
+                        known_era_count: 3,
+                        known_mode_a_epoch_count: 0,
+                        era_archive_unavailable: false,
+                    },
+                    cx,
+                );
+                ws.set_channel_scrollback_status(
+                    "convo-channel-w34".to_string(),
+                    ChannelScrollbackStatus {
+                        source: ChannelScrollbackSource::ArchiveIndexer,
+                        last_loaded_count: 25,
+                        rejected_item_count: 0,
+                        fallback_reason: None,
+                        recovered_era_links: 2,
+                        witness_recovered_count: 1,
+                        has_more: true,
+                        next_before_seq: Some(100),
+                    },
+                    cx,
+                );
+                ws.set_channel_auth_outage(
+                    "convo-channel-w34".to_string(),
+                    ChannelAuthOutageState {
+                        active: true,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: Some(
+                            "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default"
+                                .to_string(),
+                        ),
+                        stale_grace_expires_at: Some(chrono::Utc::now().timestamp_millis() + 600_000),
+                        retry_after_seconds: None,
+                        message: None,
+                    },
+                    cx,
+                );
+            });
+        });
+
+        let (_view, visual_cx) = cx.add_window_view(|window, cx| {
+            ConversationInspectorView::new_with_auto_load(window, cx, false)
+        });
+        visual_cx.refresh().unwrap();
+
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-channel-archive-card")
+                .is_some(),
+            "Wave 3 channel archive card must render in inspector"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-history-visibility-picker")
+                .is_some(),
+            "Wave 3 historyVisibility picker must render"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-scrollback-source-badge")
+                .is_some(),
+            "Wave 3 scrollback source indicator must render"
+        );
+        assert!(
+            visual_cx.debug_bounds("inspector-od1c-card").is_some(),
+            "Wave 4 OD-1C auth card must render"
+        );
+        assert!(
+            visual_cx.debug_bounds("inspector-od1c-toggle").is_some(),
+            "Wave 4 OD-1C toggle must render"
+        );
+
+        // Verify transparent shard fallback source state renders cleanly too.
+        visual_cx.update(|_window, cx| {
+            AppStores::global(cx)
+                .workspaces
+                .clone()
+                .update(cx, |ws, cx| {
+                    ws.set_channel_scrollback_status(
+                        "convo-channel-w34".to_string(),
+                        ChannelScrollbackStatus {
+                            source: ChannelScrollbackSource::IndexerWithShardFallback,
+                            last_loaded_count: 14,
+                            rejected_item_count: 1,
+                            fallback_reason: Some("seq gap at 88".to_string()),
+                            recovered_era_links: 1,
+                            witness_recovered_count: 2,
+                            has_more: false,
+                            next_before_seq: None,
+                        },
+                        cx,
+                    );
+                });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-scrollback-source-badge")
+                .is_some(),
+            "scrollback source badge must remain rendered after shard fallback"
         );
     }
 }

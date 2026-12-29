@@ -1447,15 +1447,18 @@ impl ComposerView {
                 view.sending = false;
                 match outcome {
                     Ok(Ok(msg)) => {
+                        let sent_cid = msg.conversation_id.clone();
                         convos_entity.update(cx, |c, cx| {
                             c.apply_incoming_message(&msg, true, cx);
                         });
                         messages_entity.update(cx, |m, cx| m.upsert_message(msg, cx));
+                        crate::state::workspaces::refresh_channel_auth_outage(sent_cid, cx);
                     }
                     Ok(Err(err)) => {
-                        view.error = Some(err.clone());
+                        let friendly = catmos_desktop_core::format_channel_error_for_display(&err);
+                        view.error = Some(friendly.clone());
                         ui_entity.update(cx, |u, cx| {
-                            u.push_toast(format!("Send failed: {err}"), ToastKind::Error, cx);
+                            u.push_toast(format!("Send failed: {friendly}"), ToastKind::Error, cx);
                         });
                     }
                     Err(join_err) => {

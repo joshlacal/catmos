@@ -9,11 +9,11 @@
 //! 3. **Join Workspace**: Join an Atmosphere Group workspace by handle, DID, or invite AT-URI.
 
 use catmos_desktop_core::{
-    CategoryRecordDto, ChannelHistoryPolicy, ChannelPostPolicy, ChannelRecordDto,
-    CreateChannelInput, CreateWorkspaceInput, DEFAULT_WORKSPACE_HOST_DID,
+    CategoryRecordDto, ChannelHistoryPolicy, ChannelHistoryVisibilityDto, ChannelPostPolicy,
+    ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput, DEFAULT_WORKSPACE_HOST_DID,
     DEFAULT_WORKSPACE_HOST_ORIGIN, DesktopMlsManager, EnableChannelsInput, JoinWorkspaceInput,
     JoinedGroupWithoutChannels, MemberRole, WorkspaceBindingStatus, WorkspaceConfigDto,
-    WorkspaceSummary,
+    WorkspaceSummary, format_channel_error_for_display,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -366,7 +366,7 @@ impl WorkspaceModalView {
                         });
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(err);
+                        this.error = Some(format_channel_error_for_display(&err));
                         cx.notify();
                     }
                     Err(join_err) => {
@@ -508,7 +508,7 @@ impl WorkspaceModalView {
                         });
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(err);
+                        this.error = Some(format_channel_error_for_display(&err));
                         cx.notify();
                     }
                     Err(join_err) => {
@@ -588,7 +588,7 @@ impl WorkspaceModalView {
                         });
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(err);
+                        this.error = Some(format_channel_error_for_display(&err));
                         cx.notify();
                     }
                     Err(join_err) => {
@@ -1462,9 +1462,10 @@ pub struct CreateChannelModalView {
     tab: ChannelCreateTab,
     name_input: Entity<InputState>,
     topic_input: Entity<InputState>,
+    rolling_days_input: Entity<InputState>,
     selected_category_rkey: Option<String>,
     post_policy: ChannelPostPolicy,
-    history_policy: ChannelHistoryPolicy,
+    history_visibility: ChannelHistoryVisibilityDto,
     role_gated: bool,
     allow_moderators_read: bool,
     category_name_input: Entity<InputState>,
@@ -1486,6 +1487,11 @@ impl CreateChannelModalView {
         let topic_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("What is this channel for? (optional)")
         });
+        let rolling_days_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("30");
+            state.set_value("30", window, cx);
+            state
+        });
         let category_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Engineering"));
         let default_cat = AppStores::global(cx)
@@ -1500,15 +1506,55 @@ impl CreateChannelModalView {
             tab: ChannelCreateTab::Channel,
             name_input,
             topic_input,
+            rolling_days_input,
             selected_category_rkey: default_cat,
             post_policy: ChannelPostPolicy::AllMembers,
-            history_policy: ChannelHistoryPolicy::Shared,
+            history_visibility: ChannelHistoryVisibilityDto::Shared,
             role_gated: false,
             allow_moderators_read: true,
             category_name_input,
             category_collapsed_default: false,
             busy: false,
             error: None,
+        }
+    }
+
+    pub fn history_visibility(&self) -> ChannelHistoryVisibilityDto {
+        self.history_visibility
+    }
+
+    pub fn set_history_visibility(
+        &mut self,
+        visibility: ChannelHistoryVisibilityDto,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_visibility = visibility;
+        self.error = None;
+        cx.notify();
+    }
+
+    pub fn resolve_history_params(
+        &self,
+        cx: &App,
+    ) -> Result<(ChannelHistoryPolicy, Option<u32>), String> {
+        match self.history_visibility {
+            ChannelHistoryVisibilityDto::Shared => Ok((ChannelHistoryPolicy::Shared, None)),
+            ChannelHistoryVisibilityDto::FromJoin => Ok((ChannelHistoryPolicy::FromJoin, None)),
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days } => {
+                let raw = self.rolling_days_input.read(cx).value().trim().to_string();
+                let parsed = if raw.is_empty() {
+                    rolling_days
+                } else {
+                    raw.parse::<u32>().map_err(|_| {
+                        "Rolling history days must be a positive whole number (e.g. 30)."
+                            .to_string()
+                    })?
+                };
+                if parsed == 0 {
+                    return Err("Rolling history days must be at least 1 day.".to_string());
+                }
+                Ok((ChannelHistoryPolicy::Shared, Some(parsed)))
+            }
         }
     }
 
@@ -1565,6 +1611,19 @@ impl CreateChannelModalView {
             Vec::new()
         };
 
+        let (history_policy, rolling_days) = match self.resolve_history_params(cx) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let od1c_active = AppStores::global(cx)
+            .workspaces
+            .read(cx)
+            .od1c_enforcement_enabled;
+
         if DemoMode::is_active(cx) {
             let cid = uuid::Uuid::new_v4().hyphenated().to_string();
             let skey = if self.role_gated {
@@ -1585,10 +1644,10 @@ impl CreateChannelModalView {
                 name: clean_name.clone(),
                 topic,
                 order,
-                history_policy: self.history_policy,
-                rolling_days: None,
+                history_policy,
+                rolling_days,
                 post_policy: self.post_policy,
-                invite_link_id: Some("demo-ch".to_string()),
+                invite_link_id: (!od1c_active).then(|| "demo-ch".to_string()),
                 invite_secret: None,
                 invite_mode: Some(if self.role_gated {
                     "approvalRequired".to_string()
@@ -1620,8 +1679,8 @@ impl CreateChannelModalView {
             name: clean_name.clone(),
             topic,
             order,
-            history_policy: self.history_policy,
-            rolling_days: None,
+            history_policy,
+            rolling_days,
             post_policy: self.post_policy,
             unlisted: self.role_gated,
             allowed_roles,
@@ -1656,7 +1715,7 @@ impl CreateChannelModalView {
                         });
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(err);
+                        this.error = Some(format_channel_error_for_display(&err));
                         cx.notify();
                     }
                     Err(join_err) => {
@@ -1751,7 +1810,7 @@ impl CreateChannelModalView {
                         });
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(err);
+                        this.error = Some(format_channel_error_for_display(&err));
                         cx.notify();
                     }
                     Err(join_err) => {
@@ -1901,6 +1960,134 @@ impl Render for CreateChannelModalView {
                                         }))
                                         .child(lbl)
                                 })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("create-channel-history-visibility")
+                        .debug_selector(|| "create-channel-history-visibility".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_secondary)
+                                .child("History Visibility (historyVisibility)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .children([
+                                    (
+                                        "ch-hist-shared",
+                                        ChannelHistoryVisibilityDto::Shared,
+                                        "Shared",
+                                    ),
+                                    (
+                                        "ch-hist-rolling",
+                                        ChannelHistoryVisibilityDto::RollingDays {
+                                            rolling_days: 30,
+                                        },
+                                        "Rolling days",
+                                    ),
+                                    (
+                                        "ch-hist-from-join",
+                                        ChannelHistoryVisibilityDto::FromJoin,
+                                        "From join",
+                                    ),
+                                ]
+                                .into_iter()
+                                .map(|(id, vis, lbl)| {
+                                    let active = matches!(
+                                        (self.history_visibility, vis),
+                                        (
+                                            ChannelHistoryVisibilityDto::Shared,
+                                            ChannelHistoryVisibilityDto::Shared
+                                        ) | (
+                                            ChannelHistoryVisibilityDto::RollingDays { .. },
+                                            ChannelHistoryVisibilityDto::RollingDays { .. }
+                                        ) | (
+                                            ChannelHistoryVisibilityDto::FromJoin,
+                                            ChannelHistoryVisibilityDto::FromJoin
+                                        )
+                                    );
+                                    div()
+                                        .id(id)
+                                        .debug_selector(move || id.to_string())
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(if active { c.accent_soft } else { c.bg_surface })
+                                        .border_1()
+                                        .border_color(if active { c.accent } else { hairline })
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(if active {
+                                            c.accent_text
+                                        } else {
+                                            c.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.set_history_visibility(vis, cx);
+                                        }))
+                                        .child(lbl)
+                                })),
+                        )
+                        .when(
+                            matches!(
+                                self.history_visibility,
+                                ChannelHistoryVisibilityDto::RollingDays { .. }
+                            ),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("create-channel-rolling-days-row")
+                                        .debug_selector(|| {
+                                            "create-channel-rolling-days-row".into()
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(theme.space_2())
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(c.text_secondary)
+                                                .child("Rolling window (days):"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(96.0))
+                                                .child(Input::new(&self.rolling_days_input)),
+                                        ),
+                                )
+                            },
+                        )
+                        .when(
+                            AppStores::global(cx)
+                                .workspaces
+                                .read(cx)
+                                .od1c_enforcement_enabled,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("create-channel-od1c-note")
+                                        .debug_selector(|| "create-channel-od1c-note".into())
+                                        .text_size(px(11.0))
+                                        .text_color(c.accent_text)
+                                        .child(
+                                            "OD-1C active: static inviteSecret is stripped automatically; members join via ATProto Space delegation tokens.",
+                                        ),
+                                )
+                            },
                         ),
                 )
                 .child(
@@ -2152,5 +2339,91 @@ impl Render for CreateChannelModalView {
                     })
                     .child(form),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_desktop_core::{BrowserOpener, DesktopEngine, DesktopPreferences};
+    use gpui::{TestAppContext, WindowAppearance};
+    use std::sync::Arc;
+
+    struct NoopBrowser;
+    impl BrowserOpener for NoopBrowser {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    async fn create_channel_modal_history_visibility_modes_and_validation(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+
+        cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_od1c_enforcement_enabled(true, cx);
+            });
+        });
+
+        let (modal, visual_cx) = cx.add_window_view(CreateChannelModalView::new);
+        visual_cx.refresh().unwrap();
+
+        assert!(
+            visual_cx
+                .debug_bounds("create-channel-history-visibility")
+                .is_some(),
+            "historyVisibility selector must render in CreateChannelModalView"
+        );
+
+        modal.update_in(visual_cx, |view, window, cx| {
+            assert_eq!(
+                view.history_visibility(),
+                ChannelHistoryVisibilityDto::Shared
+            );
+            assert_eq!(
+                view.resolve_history_params(cx).expect("shared"),
+                (ChannelHistoryPolicy::Shared, None)
+            );
+
+            // Switch to FromJoin
+            view.set_history_visibility(ChannelHistoryVisibilityDto::FromJoin, cx);
+            assert_eq!(
+                view.resolve_history_params(cx).expect("fromJoin"),
+                (ChannelHistoryPolicy::FromJoin, None)
+            );
+
+            // Switch to RollingDays (default 30) and custom 14d
+            view.set_history_visibility(
+                ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 },
+                cx,
+            );
+            assert_eq!(
+                view.resolve_history_params(cx).expect("rolling 30d"),
+                (ChannelHistoryPolicy::Shared, Some(30))
+            );
+            view.rolling_days_input
+                .update(cx, |input, cx| input.set_value("14", window, cx));
+            assert_eq!(
+                view.resolve_history_params(cx).expect("rolling 14d"),
+                (ChannelHistoryPolicy::Shared, Some(14))
+            );
+
+            // Reject 0 and non-numeric rolling days
+            view.rolling_days_input
+                .update(cx, |input, cx| input.set_value("0", window, cx));
+            assert!(view.resolve_history_params(cx).is_err());
+
+            view.rolling_days_input
+                .update(cx, |input, cx| input.set_value("abc", window, cx));
+            assert!(view.resolve_history_params(cx).is_err());
+        });
+        visual_cx.refresh().unwrap();
     }
 }

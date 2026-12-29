@@ -63,6 +63,9 @@ pub(crate) fn classify_error(error: &str) -> RecoveryCategory {
         || lower.contains("device revoked")
         || lower.contains("not a member")
         || lower.contains("not_member")
+        || lower.contains("channelaccessdenied")
+        || lower.contains("spacesunsupportedbypds")
+        || lower.contains("publicreadspaceforbidden")
     {
         return RecoveryCategory::AccessEnded;
     }
@@ -76,6 +79,7 @@ pub(crate) fn classify_error(error: &str) -> RecoveryCategory {
         || lower.contains("rebind")
         || lower.contains("403")
         || lower.contains("forbidden")
+        || lower.contains("delegationtokenrejected")
         || lower.contains("not wired")
         || lower.contains("canonical subscription ticket transport is unavailable")
         || lower.contains("requires the shared signed")
