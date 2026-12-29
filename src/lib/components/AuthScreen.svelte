@@ -371,7 +371,6 @@
 		padding: max(var(--space-4), env(safe-area-inset-top, 0px)) var(--space-5)
 			max(var(--space-6), env(safe-area-inset-bottom, 0px));
 		background: var(--bg-app);
-		overflow-y: auto;
 	}
 
 	.auth-topbar {
@@ -394,7 +393,7 @@
 	.auth-center {
 		flex: 1;
 		display: flex;
-		align-items: center;
+		align-items: safe center;
 		justify-content: center;
 		padding-block: var(--space-6);
 	}
@@ -501,7 +500,7 @@
 		min-block-size: 2.75rem;
 		padding: var(--space-2) var(--space-3);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);

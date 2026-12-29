@@ -801,7 +801,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);

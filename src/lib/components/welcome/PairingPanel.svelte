@@ -115,15 +115,20 @@
 				/>
 			</div>
 		{/if}
-		<p class="pair-code" aria-label="Your pairing code: {offer.code.split('').join(' ')}">
-			{formatPairingCode(offer.code)}
+		<p class="pair-code">
+			<span aria-hidden="true">{formatPairingCode(offer.code)}</span>
+			<span class="visually-hidden">Your pairing code: {offer.code.split('').join(' ')}</span>
 		</p>
 		{#if offer.sessionIdHex}
 			<div class="pair-session">
-				<span class="wl-note" id="pair-session-label">Pairing link</span>
-				<code class="pair-session-id" aria-labelledby="pair-session-label">
-					{offer.pairingUri || offer.sessionIdHex}
-				</code>
+				<dl class="pair-session-meta">
+					<dt class="wl-note">Pairing link</dt>
+					<dd class="pair-session-value">
+						<code class="pair-session-id">
+							{offer.pairingUri || offer.sessionIdHex}
+						</code>
+					</dd>
+				</dl>
 				<button
 					type="button"
 					class="catmos-btn-secondary"
@@ -181,9 +186,22 @@
 		align-items: center;
 		gap: var(--space-2);
 	}
-	.pair-session-id {
+	.pair-session-meta {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
 		flex: 1 1 12rem;
 		min-width: 0;
+		margin: 0;
+	}
+	.pair-session-value {
+		flex: 1 1 12rem;
+		min-width: 0;
+		margin: 0;
+	}
+	.pair-session-id {
+		display: block;
 		overflow-wrap: anywhere;
 		font-size: 0.8125rem;
 		user-select: all;

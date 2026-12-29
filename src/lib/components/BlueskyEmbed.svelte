@@ -221,19 +221,27 @@
 			{/if}
 			<div class="bsky-stats">
 				{#if post.replyCount}
-					<span class="bsky-stat tabular-nums" aria-label={`${post.replyCount} replies`}>
+					<span class="bsky-stat tabular-nums">
 						<Icon name="reply" size={13} />
-						<span>{formatCount(post.replyCount)}</span>
+						<span aria-hidden="true">{formatCount(post.replyCount)}</span>
+						<span class="visually-hidden">
+							{post.replyCount}
+							{post.replyCount === 1 ? 'reply' : 'replies'}
+						</span>
 					</span>
 				{/if}
 				{#if post.repostCount}
-					<span class="bsky-stat tabular-nums" aria-label={`${post.repostCount} reposts`}>
+					<span class="bsky-stat tabular-nums">
 						<Icon name="refresh" size={13} />
-						<span>{formatCount(post.repostCount)}</span>
+						<span aria-hidden="true">{formatCount(post.repostCount)}</span>
+						<span class="visually-hidden">
+							{post.repostCount}
+							{post.repostCount === 1 ? 'repost' : 'reposts'}
+						</span>
 					</span>
 				{/if}
 				{#if post.likeCount}
-					<span class="bsky-stat tabular-nums" aria-label={`${post.likeCount} likes`}>
+					<span class="bsky-stat tabular-nums">
 						<svg
 							width="13"
 							height="13"
@@ -250,7 +258,11 @@
 								d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"
 							/>
 						</svg>
-						<span>{formatCount(post.likeCount)}</span>
+						<span aria-hidden="true">{formatCount(post.likeCount)}</span>
+						<span class="visually-hidden">
+							{post.likeCount}
+							{post.likeCount === 1 ? 'like' : 'likes'}
+						</span>
 					</span>
 				{/if}
 			</div>
