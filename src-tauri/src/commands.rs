@@ -1755,19 +1755,35 @@ pub async fn get_profiles(
     let (auth, _) = require_session(&state)?;
     // Public profile data: sent without the account's credentials.
     let client = auth.public_client(PUBLIC_APPVIEW)?;
+    let actor_chunks: Vec<Vec<petrel_core::AtIdentifier>> = dids
+        .chunks(PROFILES_PER_REQUEST)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|did| {
+                    petrel_core::AtIdentifier::parse(did.as_str())
+                        .map_err(|e| format!("invalid actor `{did}`: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    const PROFILE_CHUNK_CONCURRENCY: usize = 3;
     let mut profiles = Vec::with_capacity(dids.len());
-    for chunk in dids.chunks(PROFILES_PER_REQUEST) {
-        let actors = chunk
-            .iter()
-            .map(|did| {
-                petrel_core::AtIdentifier::parse(did.as_str())
-                    .map_err(|e| format!("invalid actor `{did}`: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let output = client
-            .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
-            .await
-            .map_err(|e| format!("Profile fetch failed: {e}"))?;
+    let mut chunk_stream = futures_util::stream::iter(actor_chunks.into_iter().map(|actors| {
+        let client = &client;
+        async move {
+            client
+                .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
+                .await
+                .map_err(|e| format!("Profile fetch failed: {e}"))
+        }
+    }))
+    .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+    use futures_util::StreamExt;
+    while let Some(chunk_res) = chunk_stream.next().await {
+        let output = chunk_res?;
         profiles.extend(output.profiles.into_iter().map(|p| ProfileView {
             did: p.did.to_string(),
             handle: p.handle.to_string(),

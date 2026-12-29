@@ -4,6 +4,7 @@ import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.
 import { controlPayloadPreview } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
 import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
+import { getBlockCacheActiveDid, getBlockCacheSessionGeneration } from '#lib/block-cache.ts';
 import { userFacingError } from '#lib/scope-refusal.ts';
 import { inviteLinksUi } from './invite-links.ts';
 import { preferences } from './preferences.ts';
@@ -292,6 +293,8 @@ function createConversationsStore() {
 		},
 		reset() {
 			loadRevision += 1;
+			reconcileGeneration += 1;
+			inFlightReconcile = null;
 			set({ items: [], selectedId: null, loading: false, error: null });
 		}
 	};
@@ -361,15 +364,24 @@ export async function unblockUser(targetDid: string): Promise<number> {
 	return deleteBlock(bare);
 }
 
-export async function reconcileBlockedConversations(): Promise<number> {
-	let blocked: Set<string>;
-	try {
-		blocked = await listOwnBlocks();
-	} catch (e) {
-		console.warn('[catmos] block reconciliation skipped: listOwnBlocks failed', e);
-		return 0;
-	}
-	if (blocked.size === 0) return 0;
+let reconcileGeneration = 0;
+let inFlightReconcile: {
+	activeDid: string;
+	blockSessionGen: number;
+	storeResetGen: number;
+	promise: Promise<number>;
+} | null = null;
+const leavingConversationIds = new Set<string>();
+
+function resolveActiveReconcileAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(api.readBrowserAuth()?.did) || null);
+}
+
+async function leaveConversationsContainingBlocked(
+	blocked: Set<string>,
+	isSameSession: () => boolean
+): Promise<number> {
+	if (blocked.size === 0 || !isSameSession()) return 0;
 
 	const state = get(conversations);
 	const toLeave = state.items.filter((c) =>
@@ -378,15 +390,70 @@ export async function reconcileBlockedConversations(): Promise<number> {
 
 	let leftCount = 0;
 	for (const convo of toLeave) {
+		if (!isSameSession()) break;
+		if (leavingConversationIds.has(convo.id)) continue;
+		if (!get(conversations).items.some((item) => item.id === convo.id)) continue;
+		leavingConversationIds.add(convo.id);
 		try {
 			await conversations.leaveConversation(convo.id);
 			leftCount += 1;
 		} catch (e) {
 			console.warn(`[catmos] reconcile leave ${convo.id} failed`, e);
+		} finally {
+			leavingConversationIds.delete(convo.id);
 		}
 	}
 	if (leftCount > 0) {
 		console.info(`[catmos] Reconciled: left ${leftCount} group(s) containing blocked users`);
 	}
 	return leftCount;
+}
+
+export async function reconcileBlockedConversations(): Promise<number> {
+	const activeDid = resolveActiveReconcileAccountDid();
+	if (!activeDid) return 0;
+
+	const blockSessionGen = getBlockCacheSessionGeneration();
+	const storeResetGen = reconcileGeneration;
+
+	if (
+		inFlightReconcile &&
+		inFlightReconcile.activeDid === activeDid &&
+		inFlightReconcile.blockSessionGen === blockSessionGen &&
+		inFlightReconcile.storeResetGen === storeResetGen
+	) {
+		return inFlightReconcile.promise;
+	}
+
+	const isSameSession = () =>
+		storeResetGen === reconcileGeneration &&
+		blockSessionGen === getBlockCacheSessionGeneration() &&
+		resolveActiveReconcileAccountDid() === activeDid;
+
+	const promise = (async () => {
+		let liveBlocked: Set<string>;
+		try {
+			// Always confirm the current account's live block list before any automatic leave
+			// so a user unblocked on another device never causes an unintended group leave.
+			liveBlocked = await listOwnBlocks({ forceRefresh: true });
+		} catch (e) {
+			console.warn('[catmos] block reconciliation skipped: live block refresh failed', e);
+			return 0;
+		}
+
+		if (!isSameSession()) {
+			return 0;
+		}
+
+		return leaveConversationsContainingBlocked(liveBlocked, isSameSession);
+	})();
+
+	inFlightReconcile = { activeDid, blockSessionGen, storeResetGen, promise };
+	try {
+		return await promise;
+	} finally {
+		if (inFlightReconcile?.promise === promise) {
+			inFlightReconcile = null;
+		}
+	}
 }
