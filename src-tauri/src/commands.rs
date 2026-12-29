@@ -288,6 +288,50 @@ fn require_session(state: &AppState) -> Result<(Arc<DesktopAuth>, String), Strin
     Ok((state.auth()?, did))
 }
 
+/// Requires an active in-memory desktop session DID (without falling back to
+/// the OS keyring `user_did` entry) and returns its normalized form.
+fn require_active_session_did(state: &AppState) -> Result<String, String> {
+    let raw_session_did = state
+        .current_did()
+        .filter(|did| !did.trim().is_empty())
+        .ok_or_else(|| "Not authenticated".to_string())?;
+    catbird_mls::client::normalize_account_did(&raw_session_did)
+        .map_err(|e| format!("Invalid active session DID: {e}"))
+}
+
+/// Verifies an active in-memory session exists and that `requested_did`
+/// normalizes to the active session DID. Returns the verified normalized DID.
+fn require_session_did(state: &AppState, requested_did: &str) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    let requested = catbird_mls::client::normalize_account_did(requested_did)
+        .map_err(|e| format!("Invalid account DID: {e}"))?;
+    if requested != session_did {
+        return Err(
+            "Unauthorized: requested account DID does not match the active session".to_string(),
+        );
+    }
+    Ok(session_did)
+}
+
+/// Verifies an active in-memory session exists and, when `requested_did` is
+/// provided and non-blank, that it normalizes to the active session DID.
+fn require_optional_session_did(
+    state: &AppState,
+    requested_did: Option<&str>,
+) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    if let Some(raw_requested) = requested_did.map(str::trim).filter(|d| !d.is_empty()) {
+        let requested = catbird_mls::client::normalize_account_did(raw_requested)
+            .map_err(|e| format!("Invalid account DID: {e}"))?;
+        if requested != session_did {
+            return Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            );
+        }
+    }
+    Ok(session_did)
+}
+
 fn fallback_text_and_type_from_value(val: &serde_json::Value, raw: &str) -> (String, String) {
     let msg_type = val
         .get("messageType")
@@ -603,11 +647,25 @@ pub struct AuthResponse {
     pub granted_scopes: Vec<String>,
 }
 
-fn clear_saved_session_credentials() {
-    for key in ["session_id", "user_did", "chat_dpop_jkt"] {
-        if let Ok(entry) = crate::native_keyring::entry("catmos", key) {
+const SAVED_SESSION_CREDENTIAL_KEYS: [&str; 3] = ["session_id", "user_did", "chat_dpop_jkt"];
+
+trait SessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str);
+}
+
+struct NativeSessionCredentialStore;
+
+impl SessionCredentialStore for NativeSessionCredentialStore {
+    fn delete_credential(&self, service: &str, key: &str) {
+        if let Ok(entry) = crate::native_keyring::entry(service, key) {
             let _ = entry.delete_credential();
         }
+    }
+}
+
+fn clear_saved_session_credentials_in(store: &dyn SessionCredentialStore) {
+    for key in SAVED_SESSION_CREDENTIAL_KEYS {
+        store.delete_credential("catmos", key);
     }
 }
 
@@ -998,6 +1056,7 @@ pub async fn labyrinth_sync_backfill(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<catbird_mls::client::LabyrinthBackupStatus>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         match mgr.restore_archived_conversations(&did) {
@@ -1028,6 +1087,7 @@ pub async fn labyrinth_restore_archived_conversations(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<crate::mls::LabyrinthArchiveRestoreSummary, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let summary = tokio::task::spawn_blocking(move || mgr.restore_archived_conversations(&did))
         .await
@@ -1048,6 +1108,7 @@ pub async fn labyrinth_restore_conversation_history(
     did: String,
     conversation_id: String,
 ) -> Result<u32, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let cid = conversation_id.trim().to_string();
     let count = tokio::task::spawn_blocking(move || {
@@ -1097,11 +1158,19 @@ async fn activate_session(
     }
 }
 
-fn sign_out_locally(state: &AppState) {
+fn clear_in_memory_session_state(state: &AppState) {
     state.mls_manager.set_account_did(None);
     state.mls_manager.set_account_auth(None);
     state.clear_session_auth();
-    clear_saved_session_credentials();
+}
+
+fn sign_out_locally_with_store(state: &AppState, credential_store: &dyn SessionCredentialStore) {
+    clear_in_memory_session_state(state);
+    clear_saved_session_credentials_in(credential_store);
+}
+
+fn sign_out_locally(state: &AppState) {
+    sign_out_locally_with_store(state, &NativeSessionCredentialStore);
 }
 
 #[tauri::command]
@@ -1171,10 +1240,7 @@ pub async fn retire_current_device(
     state: State<'_, AppState>,
     did: Option<String>,
 ) -> Result<(), String> {
-    let target_did = match did.filter(|d| !d.trim().is_empty()) {
-        Some(d) => d,
-        None => require_authenticated_did(&state)?,
-    };
+    let target_did = require_optional_session_did(&state, did.as_deref())?;
     if !state.mls_manager.is_opted_in(&target_did) {
         return Ok(());
     }
@@ -1193,10 +1259,7 @@ pub async fn delete_account_data(
     state: State<'_, AppState>,
     did: Option<String>,
 ) -> Result<(), String> {
-    let target_did = match did.filter(|d| !d.trim().is_empty()) {
-        Some(d) => d,
-        None => require_authenticated_did(&state)?,
-    };
+    let target_did = require_optional_session_did(&state, did.as_deref())?;
     if state.mls_manager.is_opted_in(&target_did) {
         let mgr = state.mls_manager.clone();
         let did_for_delete = target_did.clone();
@@ -2477,6 +2540,7 @@ pub async fn labyrinth_enable_and_enroll(
     did: String,
     granted_scopes: Option<Vec<String>>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_enroll = did.clone();
     let status =
@@ -2494,6 +2558,7 @@ pub async fn labyrinth_status(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<catbird_mls::client::LabyrinthBackupStatus>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.status(&did))
         .await
@@ -2505,6 +2570,7 @@ pub async fn labyrinth_current_device_id(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Option<String>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.current_device_id(&did))
         .await
@@ -2516,6 +2582,7 @@ pub async fn labyrinth_setup_recovery_code(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<String, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.setup_recovery_code(&did))
         .await
@@ -2528,6 +2595,7 @@ pub async fn labyrinth_restore_recovery_code(
     did: String,
     recovery_code_input: String,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_restore = did.clone();
     let status = tokio::task::spawn_blocking(move || {
@@ -2564,6 +2632,7 @@ pub async fn labyrinth_register_passkey_prf(
     prf_output32: Vec<u8>,
     rp_id: Option<String>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.register_passkey_prf(&did, credential_id, prf_output32, rp_id)
@@ -2578,6 +2647,7 @@ pub async fn list_passkey_bundles_for_rp_id(
     did: String,
     rp_id: String,
 ) -> Result<Vec<catbird_mls::client::PasskeyBundleView>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_passkey_bundles_for_rp_id(&did, rp_id))
         .await
@@ -2591,6 +2661,7 @@ pub async fn labyrinth_restore_passkey_prf(
     credential_id: Vec<u8>,
     prf_output32: Vec<u8>,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_restore = did.clone();
     let status = tokio::task::spawn_blocking(move || {
@@ -2624,6 +2695,7 @@ pub async fn labyrinth_is_device_pending_approval(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<bool, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.is_device_pending_approval(&did))
         .await
@@ -2636,6 +2708,7 @@ pub async fn labyrinth_approve_device(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::LabyrinthBackupStatus, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.approve_device(&did, &target_device_id)?;
@@ -2651,6 +2724,7 @@ pub async fn labyrinth_list_devices(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::RegisteredDeviceInfo>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_devices(&did))
         .await
@@ -2663,6 +2737,7 @@ pub async fn labyrinth_revoke_device(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::LabyrinthRevocationOutcome, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.revoke_device(&did, &target_device_id))
         .await
@@ -2675,6 +2750,7 @@ pub async fn labyrinth_revoke_device_live(
     did: String,
     target_device_id: String,
 ) -> Result<catbird_mls::client::DeviceRevocationReport, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.revoke_device_live(&did, &target_device_id))
         .await
@@ -2686,6 +2762,7 @@ pub async fn labyrinth_initiate_otc(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<catbird_mls::client::OtcPairingOffer, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.initiate_otc(&did))
         .await
@@ -2698,6 +2775,7 @@ pub async fn labyrinth_start_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcInitiatedSession, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.start_otc(&did, &six_digit_code))
         .await
@@ -2711,6 +2789,7 @@ pub async fn labyrinth_respond_otc(
     session_id_hex: String,
     six_digit_code: Option<String>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.respond_otc(&did, &session_id_hex, six_digit_code.as_deref())
@@ -2725,6 +2804,7 @@ pub async fn labyrinth_complete_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcPairingCompletion, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_otc = did.clone();
     let completion = tokio::task::spawn_blocking(move || {
@@ -2759,6 +2839,7 @@ pub async fn labyrinth_verify_and_reindex_history(
     did: String,
     conversation_id: String,
 ) -> Result<u32, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.verify_and_reindex_history(&did, &conversation_id))
         .await
@@ -2771,6 +2852,7 @@ pub async fn labyrinth_get_read_state(
     did: String,
     conversation_id: String,
 ) -> Result<Option<catbird_mls::client::MailboxReadStateRecord>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.get_read_state(&did, &conversation_id))
         .await
@@ -2784,6 +2866,7 @@ pub async fn labyrinth_advance_read_state(
     conversation_id: String,
     candidate_seq: u64,
 ) -> Result<catbird_mls::client::MailboxReadStateRecord, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || {
         mgr.advance_read_state(&did, &conversation_id, candidate_seq)
@@ -2797,6 +2880,7 @@ pub async fn labyrinth_list_read_states(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::MailboxReadStateRecord>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_read_states(&did))
         .await
@@ -2962,6 +3046,7 @@ pub async fn start_otc_with_generated_code(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<catbird_mls::client::OtcInitiatedPairing, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.start_otc_with_generated_code(&did))
         .await
@@ -2974,6 +3059,7 @@ pub async fn poll_otc(
     did: String,
     six_digit_code: String,
 ) -> Result<catbird_mls::client::OtcPairingPollOutcome, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let did_for_poll = did.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -3004,6 +3090,7 @@ pub async fn list_pending_otc(
     state: State<'_, AppState>,
     did: String,
 ) -> Result<Vec<catbird_mls::client::PendingOtcSessionInfo>, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.list_pending_otc(&did))
         .await
@@ -3012,6 +3099,7 @@ pub async fn list_pending_otc(
 
 #[tauri::command]
 pub async fn cancel_otc(state: State<'_, AppState>, did: String) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.cancel_otc(&did))
         .await
@@ -3024,6 +3112,7 @@ pub async fn propose_peer_repin(
     did: String,
     peer_did: String,
 ) -> Result<catbird_mls::client::PeerRepinProposalInfo, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.propose_peer_repin(&did, &peer_did))
         .await
@@ -3037,6 +3126,7 @@ pub async fn repin_peer(
     peer_did: String,
     confirmed_head: Vec<u8>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.repin_peer(&did, &peer_did, confirmed_head))
         .await
@@ -3049,6 +3139,7 @@ pub async fn set_witness_endpoint(
     did: String,
     endpoint: Option<String>,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.set_witness_endpoint(&did, endpoint))
         .await
@@ -3061,6 +3152,7 @@ pub async fn cross_check_witness(
     did: String,
     target_did: Option<String>,
 ) -> Result<catbird_mls::client::WitnessCrossCheckReport, String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     let target = target_did.unwrap_or_else(|| did.clone());
     tokio::task::spawn_blocking(move || mgr.cross_check_witness(&did, &target))
@@ -3074,6 +3166,7 @@ pub async fn store_own_admission_proof(
     did: String,
     proof_json: String,
 ) -> Result<(), String> {
+    let did = require_session_did(&state, &did)?;
     let mgr = state.mls_manager.clone();
     tokio::task::spawn_blocking(move || mgr.store_own_admission_proof(&did, &proof_json))
         .await
@@ -4261,6 +4354,182 @@ mod login_flow_tests {
         )
         .await;
         assert!(matches!(ended, Ok(Ok(_))));
+    }
+}
+
+#[cfg(test)]
+mod session_did_binding_tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{
+        require_optional_session_did, require_session_did, sign_out_locally_with_store,
+        SessionCredentialStore,
+    };
+    use crate::mls::TauriMlsManager;
+    use crate::AppState;
+
+    struct DisposableSessionCredentialStore {
+        entries: RefCell<HashMap<(String, String), String>>,
+        deleted: RefCell<Vec<(String, String)>>,
+    }
+
+    impl DisposableSessionCredentialStore {
+        fn with_entries(entries: &[(&str, &str, &str)]) -> Self {
+            let map = entries
+                .iter()
+                .map(|(service, key, value)| {
+                    (
+                        ((*service).to_string(), (*key).to_string()),
+                        (*value).to_string(),
+                    )
+                })
+                .collect();
+            Self {
+                entries: RefCell::new(map),
+                deleted: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn contains(&self, service: &str, key: &str) -> bool {
+            self.entries
+                .borrow()
+                .contains_key(&(service.to_string(), key.to_string()))
+        }
+
+        fn deleted_keys(&self) -> Vec<(String, String)> {
+            self.deleted.borrow().clone()
+        }
+    }
+
+    impl SessionCredentialStore for DisposableSessionCredentialStore {
+        fn delete_credential(&self, service: &str, key: &str) {
+            let entry_key = (service.to_string(), key.to_string());
+            self.entries.borrow_mut().remove(&entry_key);
+            self.deleted.borrow_mut().push(entry_key);
+        }
+    }
+
+    #[test]
+    fn require_session_did_rejects_unauthenticated_and_mismatched_dids_without_keyring_fallback() {
+        let native_calls_before = crate::native_keyring::call_count();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+                .with_session_did_binding(),
+        );
+        let state = AppState::new_for_testing(tmp.path().to_path_buf(), mgr);
+
+        let alice_mixed = "did:web:Alice.Example";
+        let alice_norm = "did:web:alice.example";
+        let bob = "did:plc:catmoscmdbob000000000001";
+
+        // No active in-memory session -> must reject without falling back to OS keyring.
+        assert_eq!(
+            require_session_did(&state, alice_mixed).unwrap_err(),
+            "Not authenticated"
+        );
+        assert_eq!(
+            require_optional_session_did(&state, None).unwrap_err(),
+            "Not authenticated"
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some(alice_mixed)).unwrap_err(),
+            "Not authenticated"
+        );
+
+        // Activate Alice's session.
+        state.set_session_did(alice_mixed.to_string());
+
+        // Matching DID (including did:web case normalization) succeeds.
+        assert_eq!(
+            require_session_did(&state, "did:web:ALICE.EXAMPLE").unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, None).unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some("   ")).unwrap(),
+            alice_norm
+        );
+        assert_eq!(
+            require_optional_session_did(&state, Some("did:web:ALICE.EXAMPLE")).unwrap(),
+            alice_norm
+        );
+
+        // Mismatched or blank/invalid DIDs are rejected.
+        let mismatch = require_session_did(&state, bob).unwrap_err();
+        assert!(mismatch.contains("Unauthorized"), "unexpected: {mismatch}");
+        assert!(require_session_did(&state, "   ").is_err());
+
+        let opt_mismatch = require_optional_session_did(&state, Some(bob)).unwrap_err();
+        assert!(
+            opt_mismatch.contains("Unauthorized"),
+            "unexpected: {opt_mismatch}"
+        );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "session DID checks must not touch the native credential store"
+        );
+    }
+
+    #[test]
+    fn sign_out_locally_clears_session_did_and_cached_mls_clients() {
+        let native_calls_before = crate::native_keyring::call_count();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+                .with_session_did_binding(),
+        );
+        let state = AppState::new_for_testing(tmp.path().to_path_buf(), Arc::clone(&mgr));
+        let alice = "did:plc:catmossignoutalice000001";
+        let store = DisposableSessionCredentialStore::with_entries(&[
+            ("catmos", "session_id", "sess-1"),
+            ("catmos", "user_did", alice),
+            ("catmos", "chat_dpop_jkt", "jkt-1"),
+            ("catmos", "unrelated_key", "keep-me"),
+        ]);
+
+        state.set_session_did(alice.to_string());
+        mgr.set_account_did(Some(alice.to_string()));
+        mgr.open_or_get_client(alice)
+            .expect("open active session client");
+        assert_eq!(mgr.cached_client_count(), 1);
+
+        sign_out_locally_with_store(&state, &store);
+
+        assert_eq!(state.current_did(), None);
+        assert_eq!(mgr.cached_client_count(), 0);
+        assert_eq!(
+            require_session_did(&state, alice).unwrap_err(),
+            "Not authenticated"
+        );
+        let err = mgr
+            .open_or_get_client(alice)
+            .err()
+            .expect("signed-out manager must reject open_or_get_client");
+        assert!(err.contains("Not authenticated"), "unexpected: {err}");
+        assert!(!store.contains("catmos", "session_id"));
+        assert!(!store.contains("catmos", "user_did"));
+        assert!(!store.contains("catmos", "chat_dpop_jkt"));
+        assert!(store.contains("catmos", "unrelated_key"));
+        assert_eq!(
+            store.deleted_keys(),
+            vec![
+                ("catmos".to_string(), "session_id".to_string()),
+                ("catmos".to_string(), "user_did".to_string()),
+                ("catmos".to_string(), "chat_dpop_jkt".to_string()),
+            ]
+        );
+        assert_eq!(
+            crate::native_keyring::call_count(),
+            native_calls_before,
+            "unit test must not touch the native credential store"
+        );
     }
 }
 

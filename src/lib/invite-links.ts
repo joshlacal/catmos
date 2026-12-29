@@ -709,6 +709,7 @@ export function resolveOAuthCallbackDestination(
 		const savedReturn = storage.getItem(OAUTH_RETURN_TO_KEY);
 		storage.removeItem(OAUTH_RETURN_TO_KEY);
 		if (
+			savedReturn === '/' ||
 			savedReturn === '/join' ||
 			savedReturn === '/welcome' ||
 			savedReturn === '/settings/backup'
