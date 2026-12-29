@@ -50,6 +50,15 @@ export type {
 	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 import { createReplenishGate } from './key-package-replenish.ts';
+import {
+	buildPartridgeEpochRoot,
+	clearPendingQrHandoff,
+	consumePendingQrHandoffForDid,
+	deriveProvisionalDeviceIdentity,
+	extractApprovalSignature,
+	isBackupUnlockedForHandoff,
+	isCompletePartridgeAppHandoff
+} from './qr-handoff.ts';
 
 import type {
 	Conversation,
@@ -1192,8 +1201,9 @@ export function clearBrowserAuth(): void {
 	}
 }
 
-/** Abandons a pending desktop sign-in, so finishing it in the browser signs no one in. */
+/** Abandons a pending sign-in, scrubbing any pending QR handoff so finishing it signs no one in. */
 export async function cancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		return tauriInvoke('cancel_login');
 	}
@@ -1518,6 +1528,7 @@ export interface AccountCleanupOptions {
 
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	_lastWarmSendAuthMs = 0;
+	await clearPendingQrHandoff();
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
 	// Sign-out retires and wipes this device, so the enrolled marker no longer describes it.
 	forgetChatEnrollment(stripDidFragment(getChatEnrollment().did || readBrowserAuth()?.did || ''));
@@ -2773,6 +2784,7 @@ export interface QrRendezvousScannedView {
 
 export interface QrRendezvousConfirmView {
 	channelUrl: string;
+	handoffSent: boolean;
 }
 
 export interface LabyrinthBackupStatusView {
@@ -3390,6 +3402,8 @@ async function runEnrollment(
 		const existing = await getLabyrinthStatus(accountDid);
 		check();
 		if (existing) {
+			await applyPendingQrHandoff(accountDid);
+			check();
 			backfillWelcomeIfEstablished(accountDid, true);
 			return publishEnrollment(await classifyEnrollment(accountDid, false));
 		}
@@ -3399,6 +3413,8 @@ async function runEnrollment(
 		if (stop) return publishEnrollment(stop);
 		publishEnrollment({ did: accountDid, state: 'enrolling' });
 		await enableMlsAndEnroll(accountDid, true, scopes);
+		check();
+		await applyPendingQrHandoff(accountDid);
 		check();
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
@@ -3430,6 +3446,8 @@ async function runEnrollment(
 		if (!resetForGeneration) {
 			setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 			void resumePendingDeviceRecord(accountDid, scopes);
+			await applyPendingQrHandoff(accountDid);
+			check();
 			const owed = await deviceRecordPending(accountDid);
 			check();
 			const result = await classifyEnrollment(accountDid, owed);
@@ -3453,6 +3471,8 @@ async function runEnrollment(
 	check();
 	// enableMlsAndEnroll opens the client but skips what a reload does: finish it here.
 	await activateWebClient(accountDid, check);
+	await applyPendingQrHandoff(accountDid);
+	check();
 	const result = await classifyEnrollment(accountDid, owed);
 	check();
 	return publishEnrollment(result);
@@ -3956,6 +3976,113 @@ export async function storeOwnAdmissionProof(did: string, proofJson: string): Pr
 	await callWorker((w) => w.storeOwnAdmissionProof(proofJson), { did });
 }
 
+export async function signSiblingLeafApproval(
+	did: string,
+	targetDeviceId: string,
+	targetSignaturePublicKey: Uint8Array,
+	targetAuthGeneration: number
+): Promise<string> {
+	if (isTauri) {
+		return tauriInvoke<string>('sign_sibling_leaf_approval', {
+			did,
+			targetDeviceId,
+			targetSignaturePublicKey: Array.from(targetSignaturePublicKey),
+			targetAuthGeneration
+		});
+	}
+	return callWorker(
+		(w) =>
+			w.signSiblingLeafApproval(targetDeviceId, targetSignaturePublicKey, targetAuthGeneration),
+		{ did }
+	);
+}
+
+/**
+ * Constructs a complete `PartridgeAppHandoff` bound to the new device's QR rendezvous
+ * provisional key (`requestedJkt`) when this approving device has an active, unlocked backup.
+ * Returns `null` if backup is locked, pending approval, or unavailable.
+ */
+export async function buildQrPartridgeHandoff(
+	did: string,
+	requestedJkt: string
+): Promise<PartridgeAppHandoffView | null> {
+	const accountDid = normalizeAccountDid(did);
+	const status = await getLabyrinthStatus(accountDid).catch(() => null);
+	const pendingApproval = await isLabyrinthDevicePendingApproval(accountDid).catch(() => false);
+	if (!isBackupUnlockedForHandoff(status, pendingApproval) || !status) {
+		return null;
+	}
+	const { deviceId, signaturePublicKey } = await deriveProvisionalDeviceIdentity(requestedJkt);
+	const authGeneration = Math.max(1, Number(status.epoch_seq ?? 1));
+	const siblingLeafCertJson = await signSiblingLeafApproval(
+		accountDid,
+		deviceId,
+		signaturePublicKey,
+		authGeneration
+	);
+	if (!siblingLeafCertJson?.trim()) {
+		return null;
+	}
+	const siblingApproveSig = await extractApprovalSignature(siblingLeafCertJson);
+	const partridgeEpochRoot = buildPartridgeEpochRoot(status, requestedJkt);
+	const handoff: PartridgeAppHandoffView = {
+		partridge_epoch_root: partridgeEpochRoot,
+		sibling_approve_sig: siblingApproveSig,
+		sibling_leaf_cert_json: siblingLeafCertJson.trim()
+	};
+	return isCompletePartridgeAppHandoff(handoff) ? handoff : null;
+}
+
+export type ApplyPendingQrHandoffOutcome =
+	| { applied: true; did: string }
+	| { applied: false; reason: 'none' | 'expired' | 'did_mismatch' | 'error' };
+
+/**
+ * Consumes any pending post-OAuth QR backup handoff for `accountDid`, verifying an exact DID
+ * match and TTL before storing the admission proof and unlocking backup state. Always scrubs
+ * the stored handoff immediately and never throws so standard Bluesky OAuth sign-in / `/welcome`
+ * restore is never blocked.
+ */
+export async function applyPendingQrHandoff(
+	accountDid: string
+): Promise<ApplyPendingQrHandoffOutcome> {
+	const consumed = await consumePendingQrHandoffForDid(accountDid, { isTauri });
+	if (consumed.status !== 'matched') {
+		if (consumed.status === 'did_mismatch') {
+			console.warn('[catmos] Discarded pending QR backup handoff due to DID mismatch after OAuth.');
+		} else if (consumed.status === 'expired') {
+			console.warn('[catmos] Discarded expired pending QR backup handoff after OAuth.');
+		}
+		return { applied: false, reason: consumed.status };
+	}
+	try {
+		await storeOwnAdmissionProof(accountDid, consumed.handoff.appHandoff.sibling_leaf_cert_json);
+		if (isTauri) {
+			await tauriInvoke('labyrinth_sync_backfill', { did: accountDid }).catch((err) => {
+				console.warn('[catmos] Post-QR desktop backup unlock sync failed; continuing:', err);
+			});
+		} else {
+			await callWorker(
+				async (w) => {
+					await w.enableLabyrinthLive();
+					await w.syncUnified().catch(() => 0);
+				},
+				{ did: accountDid }
+			).catch((err) => {
+				console.warn('[catmos] Post-QR web backup unlock failed; continuing:', err);
+			});
+		}
+		return { applied: true, did: consumed.handoff.did };
+	} catch (err) {
+		console.warn(
+			'[catmos] Could not apply pending QR backup handoff; falling back to standard restore:',
+			err
+		);
+		await clearPendingQrHandoff();
+		return { applied: false, reason: 'error' };
+	}
+}
+
 interface WebQrInitiatorSession {
 	channelUrl: string;
 	lastEtag: string;
@@ -4115,6 +4242,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 }
 
 export async function qrRendezvousCancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		await tauriInvoke('qr_rendezvous_cancel_login');
 		return;
@@ -4182,12 +4310,19 @@ export async function qrRendezvousConfirmHandoff(
 	enteredCheckCode: string,
 	handoff?: Partial<PartridgeAppHandoffView>
 ): Promise<QrRendezvousConfirmView> {
+	const completeHandoff = isCompletePartridgeAppHandoff(handoff)
+		? {
+				partridge_epoch_root: handoff.partridge_epoch_root.trim(),
+				sibling_approve_sig: handoff.sibling_approve_sig.trim(),
+				sibling_leaf_cert_json: handoff.sibling_leaf_cert_json.trim()
+			}
+		: null;
 	if (isTauri) {
 		return tauriInvoke('qr_rendezvous_confirm_handoff', {
 			enteredCheckCode,
-			partridgeEpochRoot: handoff?.partridge_epoch_root ?? null,
-			siblingApproveSig: handoff?.sibling_approve_sig ?? null,
-			siblingLeafCertJson: handoff?.sibling_leaf_cert_json ?? null
+			partridgeEpochRoot: completeHandoff?.partridge_epoch_root ?? null,
+			siblingApproveSig: completeHandoff?.sibling_approve_sig ?? null,
+			siblingLeafCertJson: completeHandoff?.sibling_leaf_cert_json ?? null
 		});
 	}
 	const active = _webQrResponder;
@@ -4209,12 +4344,7 @@ export async function qrRendezvousConfirmHandoff(
 		token_endpoint: null,
 		delegated_auth_code: null,
 		scope: null,
-		app_handoff:
-			handoff?.partridge_epoch_root &&
-			handoff?.sibling_approve_sig &&
-			handoff?.sibling_leaf_cert_json
-				? handoff
-				: null
+		app_handoff: completeHandoff
 	};
 	let sealed: Uint8Array;
 	try {
@@ -4237,7 +4367,8 @@ export async function qrRendezvousConfirmHandoff(
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
-		channelUrl: active.channelUrl
+		channelUrl: active.channelUrl,
+		handoffSent: completeHandoff !== null
 	};
 }
 

@@ -42,6 +42,7 @@ pub struct QrRendezvousScannedView {
 #[serde(rename_all = "camelCase")]
 pub struct QrRendezvousConfirmView {
     pub channel_url: String,
+    pub handoff_sent: bool,
 }
 
 fn generate_rendezvous_binding_nonce() -> Result<String, String> {
@@ -404,6 +405,7 @@ pub async fn qr_rendezvous_confirm_handoff(
         _ => None,
     };
 
+    let handoff_sent = app_handoff.is_some();
     let bundle = catbird_mls::client::RendezvousHandoffBundle {
         v: 1,
         did,
@@ -439,7 +441,10 @@ pub async fn qr_rendezvous_confirm_handoff(
     .await?
     .map_err(|e| format!("Could not deliver encrypted QR handoff: {e}"))?;
 
-    Ok(QrRendezvousConfirmView { channel_url })
+    Ok(QrRendezvousConfirmView {
+        channel_url,
+        handoff_sent,
+    })
 }
 
 #[tauri::command]
@@ -533,5 +538,19 @@ mod tests {
                 .map(|h| h.partridge_epoch_root.as_str()),
             Some("root-b64")
         );
+
+        let confirm_with_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: opened.app_handoff.is_some(),
+        };
+        let serialized = serde_json::to_value(&confirm_with_handoff).expect("serialize confirm");
+        assert_eq!(serialized["handoffSent"], serde_json::json!(true));
+        let confirm_without_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: false,
+        };
+        let serialized_none =
+            serde_json::to_value(&confirm_without_handoff).expect("serialize confirm");
+        assert_eq!(serialized_none["handoffSent"], serde_json::json!(false));
     }
 }

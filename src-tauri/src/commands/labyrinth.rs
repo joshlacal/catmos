@@ -514,6 +514,29 @@ pub async fn store_own_admission_proof(
     .await
 }
 
+#[tauri::command]
+pub async fn sign_sibling_leaf_approval(
+    state: State<'_, AppState>,
+    did: String,
+    target_device_id: String,
+    target_signature_public_key: Vec<u8>,
+    target_auth_generation: i64,
+) -> Result<String, String> {
+    let (_auth, session_did) = require_session(&state)?;
+    if !session_did.eq_ignore_ascii_case(did.trim()) {
+        return Err("Signed-in account does not match approval DID".to_string());
+    }
+    with_mls(&state, move |mgr| {
+        mgr.sign_sibling_leaf_approval(
+            &did,
+            &target_device_id,
+            &target_signature_public_key,
+            target_auth_generation,
+        )
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::classify_pds_spaces_probe_response;
