@@ -9,8 +9,15 @@ import {
 	crossCheckWitness,
 	getCurrentLabyrinthDeviceId,
 	listRegisteredLabyrinthDevices,
+	type LabyrinthDeviceMetadataView,
 	type WitnessCrossCheckReportView
 } from '#lib/wasm.ts';
+
+export interface SecurityAlertsRefreshSnapshot {
+	currentDeviceId?: string | null;
+	devices?: readonly LabyrinthDeviceMetadataView[];
+	witnessReport?: WitnessCrossCheckReportView | null;
+}
 
 export type PeerSecurityNoticeKind =
 	'peer_device_added' | 'peer_key_changed' | 'unexpected_own_leaf' | 'witness_anomaly';
@@ -65,6 +72,7 @@ function nextNoticeId(prefix: string): string {
 
 function createSecurityAlertsStore() {
 	const { subscribe, set, update } = writable<SecurityAlertsState>(createInitialState());
+	const inFlightRefreshes = new Map<string, { promise: Promise<void>; token: symbol }>();
 
 	function appendConversationNotice(
 		state: SecurityAlertsState,
@@ -88,30 +96,54 @@ function createSecurityAlertsStore() {
 	return {
 		subscribe,
 
-		async refreshDevicesAndWitness(did: string): Promise<void> {
+		refreshDevicesAndWitness(did: string, snapshot?: SecurityAlertsRefreshSnapshot): Promise<void> {
 			const cleanDid = did.trim();
-			if (!cleanDid) return;
-			try {
-				const [currentId, rawDevices, witnessReport] = await Promise.all([
-					getCurrentLabyrinthDeviceId(cleanDid).catch(() => null),
-					listRegisteredLabyrinthDevices(cleanDid).catch(() => []),
-					crossCheckWitness(cleanDid).catch(() => null)
-				]);
-				const normalized = normalizeLabyrinthDeviceList({ devices: rawDevices }, currentId);
-				const alertDevices = getSecurityAlertDevices(normalized);
-				update((state) => ({
-					...state,
-					accountDid: cleanDid,
-					alertDevices,
-					witnessReport:
-						witnessReport && witnessReport.witness_available && witnessReport.anomalies_detected
-							? witnessReport
-							: null,
-					lastCheckedAt: new Date().toISOString()
-				}));
-			} catch {
-				// Keep last known alerts if refresh fails offline.
-			}
+			if (!cleanDid) return Promise.resolve();
+			const existing = inFlightRefreshes.get(cleanDid);
+			if (existing) return existing.promise;
+
+			const hasCurrentDeviceId = snapshot !== undefined && snapshot.currentDeviceId !== undefined;
+			const hasDevices = snapshot !== undefined && snapshot.devices !== undefined;
+			const hasWitnessReport = snapshot !== undefined && snapshot.witnessReport !== undefined;
+
+			const token = Symbol();
+			const promise: Promise<void> = (async () => {
+				try {
+					const [currentId, rawDevices, witnessReport] = await Promise.all([
+						hasCurrentDeviceId
+							? Promise.resolve(snapshot.currentDeviceId ?? null)
+							: getCurrentLabyrinthDeviceId(cleanDid).catch(() => null),
+						hasDevices
+							? Promise.resolve(snapshot.devices ?? [])
+							: listRegisteredLabyrinthDevices(cleanDid).catch(() => []),
+						hasWitnessReport
+							? Promise.resolve(snapshot.witnessReport ?? null)
+							: crossCheckWitness(cleanDid).catch(() => null)
+					]);
+					if (inFlightRefreshes.get(cleanDid)?.token !== token) return;
+					const normalized = normalizeLabyrinthDeviceList({ devices: rawDevices }, currentId);
+					const alertDevices = getSecurityAlertDevices(normalized);
+					update((state) => ({
+						...state,
+						accountDid: cleanDid,
+						alertDevices,
+						witnessReport:
+							witnessReport && witnessReport.witness_available && witnessReport.anomalies_detected
+								? witnessReport
+								: null,
+						lastCheckedAt: new Date().toISOString()
+					}));
+				} catch {
+					// Keep last known alerts if refresh fails offline.
+				} finally {
+					if (inFlightRefreshes.get(cleanDid)?.token === token) {
+						inFlightRefreshes.delete(cleanDid);
+					}
+				}
+			})();
+
+			inFlightRefreshes.set(cleanDid, { promise, token });
+			return promise;
 		},
 
 		applyPlatformChangeEvent(
@@ -270,6 +302,7 @@ function createSecurityAlertsStore() {
 		},
 
 		reset(): void {
+			inFlightRefreshes.clear();
 			set(createInitialState());
 		}
 	};
