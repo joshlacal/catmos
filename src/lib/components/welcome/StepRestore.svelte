@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { tick } from 'svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import { focusAfterTick, useAutoFocus } from '#lib/utils/focus.ts';
 	import PairingPanel from './PairingPanel.svelte';
 	import {
 		checkMatchingPasskeyBundlesForRestore,
@@ -34,7 +34,10 @@
 	let code = $state('');
 	let passkeyRpChecked = $state(false);
 	let hasMatchingRpPasskey = $state(false);
-	let cancelResetBtn = $state<HTMLButtonElement | null>(null);
+	let pairChoiceBtn = $state<HTMLButtonElement | null>(null);
+	let codeChoiceBtn = $state<HTMLButtonElement | null>(null);
+	let resetChoiceBtn = $state<HTMLButtonElement | null>(null);
+	let stepEl = $state<HTMLDivElement | null>(null);
 
 	$effect(() => {
 		const activeDid = did;
@@ -85,15 +88,24 @@
 	}
 
 	function goto(next: Mode) {
+		const previous = mode;
 		mode = next;
 		error = '';
-		if (next === 'reset') {
-			void tick().then(() => cancelResetBtn?.focus());
+		if (next === 'choose' && previous !== 'choose') {
+			void focusAfterTick(() => {
+				if (previous === 'pair')
+					return pairChoiceBtn ?? stepEl?.querySelector<HTMLElement>('[data-step-heading]');
+				if (previous === 'code')
+					return codeChoiceBtn ?? stepEl?.querySelector<HTMLElement>('[data-step-heading]');
+				if (previous === 'reset')
+					return resetChoiceBtn ?? stepEl?.querySelector<HTMLElement>('[data-step-heading]');
+				return stepEl?.querySelector<HTMLElement>('[data-step-heading]');
+			});
 		}
 	}
 </script>
 
-<div class="wl-step wl-rise">
+<div bind:this={stepEl} class="wl-step wl-rise">
 	<div class="wl-head">
 		{#if approverAvailable}
 			<h1 class="wl-title" tabindex="-1" data-step-heading>Approve this device</h1>
@@ -125,7 +137,13 @@
 	{#if mode === 'choose'}
 		<div class="wl-actions">
 			{#if approverAvailable}
-				<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('pair')}>
+				<button
+					bind:this={pairChoiceBtn}
+					type="button"
+					class="wl-choice"
+					disabled={busy}
+					onclick={() => goto('pair')}
+				>
 					<Icon name="users" size={18} />
 					<span>Approve from another device<small>Pair with a device you already use</small></span>
 					<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
@@ -148,13 +166,20 @@
 					from another device or your 40-character recovery code.
 				</p>
 			{/if}
-			<button type="button" class="wl-choice" disabled={busy} onclick={() => goto('code')}>
+			<button
+				bind:this={codeChoiceBtn}
+				type="button"
+				class="wl-choice"
+				disabled={busy}
+				onclick={() => goto('code')}
+			>
 				<Icon name="lock" size={18} />
 				<span>Enter recovery code<small>The 40-character code you saved</small></span>
 				<Icon name="chevron-right" size={16} class="wl-choice-chevron" />
 			</button>
 			{#if !approverAvailable && onResetAccount}
 				<button
+					bind:this={resetChoiceBtn}
 					type="button"
 					class="wl-choice"
 					disabled={busy}
@@ -194,6 +219,7 @@
 				<input
 					id="welcome-recovery-code"
 					class="wl-input"
+					use:useAutoFocus
 					bind:value={code}
 					autocomplete="off"
 					autocapitalize="characters"
@@ -242,9 +268,9 @@
 					{busyKind === 'reset' ? 'Deleting…' : 'Delete data and start fresh'}
 				</button>
 				<button
-					bind:this={cancelResetBtn}
 					type="button"
 					class="catmos-btn-secondary"
+					use:useAutoFocus
 					disabled={busy}
 					data-testid="restore-reset-cancel-btn"
 					onclick={() => goto('choose')}

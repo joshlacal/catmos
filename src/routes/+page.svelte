@@ -64,6 +64,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
@@ -97,6 +98,7 @@
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
 	let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
+	let prevSidebarCollapsed: boolean | undefined;
 	const bootstrappedGroupIds = new Set<string>();
 
 	const currentConversation = $derived($selectedConversation);
@@ -799,6 +801,33 @@
 			highlightClearTimer = setTimeout(() => {
 				setHighlightMessageId(null);
 			}, 2600);
+		}
+	});
+
+	// Keep keyboard focus out of the hidden sidebar pane on collapse and return it on expand
+	$effect(() => {
+		const collapsed = $ui.sidebarCollapsed;
+		if (prevSidebarCollapsed === undefined) {
+			prevSidebarCollapsed = collapsed;
+			return;
+		}
+		if (collapsed === prevSidebarCollapsed) return;
+		prevSidebarCollapsed = collapsed;
+
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement;
+		if (collapsed) {
+			if (!active || active === document.body || active.closest('.sidebar-pane')) {
+				void focusAfterTick(() =>
+					document.querySelector<HTMLElement>('.desktop-expand-btn, .expand-sidebar-btn')
+				);
+			}
+		} else if (
+			!active ||
+			active === document.body ||
+			active.closest('.desktop-expand-btn, .expand-sidebar-btn')
+		) {
+			void focusAfterTick('.sidebar-collapse-btn');
 		}
 	});
 
