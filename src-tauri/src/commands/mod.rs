@@ -194,6 +194,50 @@ pub(crate) fn require_session(state: &AppState) -> Result<(Arc<DesktopAuth>, Str
     Ok((state.auth()?, did))
 }
 
+/// Requires an active in-memory desktop session DID (without falling back to
+/// the OS keyring `user_did` entry) and returns its normalized form.
+fn require_active_session_did(state: &AppState) -> Result<String, String> {
+    let raw_session_did = state
+        .current_did()
+        .filter(|did| !did.trim().is_empty())
+        .ok_or_else(|| "Not authenticated".to_string())?;
+    catbird_mls::client::normalize_account_did(&raw_session_did)
+        .map_err(|e| format!("Invalid active session DID: {e}"))
+}
+
+/// Verifies an active in-memory session exists and that `requested_did`
+/// normalizes to the active session DID. Returns the verified normalized DID.
+pub(crate) fn require_session_did(state: &AppState, requested_did: &str) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    let requested = catbird_mls::client::normalize_account_did(requested_did)
+        .map_err(|e| format!("Invalid account DID: {e}"))?;
+    if requested != session_did {
+        return Err(
+            "Unauthorized: requested account DID does not match the active session".to_string(),
+        );
+    }
+    Ok(session_did)
+}
+
+/// Verifies an active in-memory session exists and, when `requested_did` is
+/// provided and non-blank, that it normalizes to the active session DID.
+pub(crate) fn require_optional_session_did(
+    state: &AppState,
+    requested_did: Option<&str>,
+) -> Result<String, String> {
+    let session_did = require_active_session_did(state)?;
+    if let Some(raw_requested) = requested_did.map(str::trim).filter(|d| !d.is_empty()) {
+        let requested = catbird_mls::client::normalize_account_did(raw_requested)
+            .map_err(|e| format!("Invalid account DID: {e}"))?;
+        if requested != session_did {
+            return Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            );
+        }
+    }
+    Ok(session_did)
+}
+
 pub(crate) fn rfc3339_from_ms(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .unwrap_or_else(chrono::Utc::now)

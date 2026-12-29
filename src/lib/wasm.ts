@@ -86,7 +86,12 @@ import type {
 import { wrap, proxy, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
-import { normalizeAccountDid, stripDidFragment } from './did.ts';
+import {
+	isSameAccountDid,
+	normalizeAccountDid,
+	stripDidFragment,
+	tryNormalizeAccountDid
+} from './did.ts';
 import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
@@ -1302,21 +1307,40 @@ export function parseDesktopSignIn(payload: unknown): AuthState {
 	};
 }
 
+export const IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR =
+	'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+
+export interface CompleteOAuthRedirectOptions {
+	expectedDid?: string | null;
+}
+
 /**
  * Complete direct Petrel CAB OAuth browser callback (`/auth/callback?code=...&state=...&iss=...`).
  * Respects `ctl #2`: zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
  * until explicit opt-in.
  */
-export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthState> {
+export async function completeOAuthRedirect(
+	callbackUrl: string,
+	options?: CompleteOAuthRedirectOptions
+): Promise<AuthState> {
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
+	const expectedDid = options?.expectedDid
+		? tryNormalizeAccountDid(options.expectedDid) || null
+		: null;
 	const signedIn = await callWorker(
-		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		(w) =>
+			expectedDid
+				? w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig(), expectedDid)
+				: w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
 		{ mode: 'raw' }
 	);
-	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
+	if (expectedDid && !isSameAccountDid(did, expectedDid)) {
+		throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+	}
+	_restoreAuthOnNextOpen = false;
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
@@ -2018,12 +2042,17 @@ export async function sendImage(
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2127,11 +2156,15 @@ export async function getImageAttachment(
 	}, signal);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
