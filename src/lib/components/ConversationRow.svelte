@@ -181,12 +181,11 @@
 				{/if}
 
 				{#if hasUnread}
-					<span
-						class="unread-badge tabular-nums"
-						class:unread-badge--muted={muted}
-						aria-label={`${conversation.unreadCount} unread`}
-					>
-						{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+					<span class="unread-badge tabular-nums" class:unread-badge--muted={muted}>
+						<span aria-hidden="true">
+							{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+						</span>
+						<span class="visually-hidden"> {conversation.unreadCount} unread</span>
 					</span>
 				{/if}
 			</span>

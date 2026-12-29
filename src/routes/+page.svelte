@@ -64,6 +64,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
@@ -97,6 +98,7 @@
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
 	let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
+	let prevSidebarCollapsed: boolean | undefined;
 
 	const currentConversation = $derived($selectedConversation);
 	const signedInDid = $derived($auth.user?.did);
@@ -767,6 +769,33 @@
 		}
 	});
 
+	// Keep keyboard focus out of the hidden sidebar pane on collapse and return it on expand
+	$effect(() => {
+		const collapsed = $ui.sidebarCollapsed;
+		if (prevSidebarCollapsed === undefined) {
+			prevSidebarCollapsed = collapsed;
+			return;
+		}
+		if (collapsed === prevSidebarCollapsed) return;
+		prevSidebarCollapsed = collapsed;
+
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement;
+		if (collapsed) {
+			if (!active || active === document.body || active.closest('.sidebar-pane')) {
+				void focusAfterTick(() =>
+					document.querySelector<HTMLElement>('.desktop-expand-btn, .expand-sidebar-btn')
+				);
+			}
+		} else if (
+			!active ||
+			active === document.body ||
+			active.closest('.desktop-expand-btn, .expand-sidebar-btn')
+		) {
+			void focusAfterTick('.sidebar-collapse-btn');
+		}
+	});
+
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
@@ -926,11 +955,11 @@
 								type="button"
 								class="catmos-btn-ghost expand-sidebar-btn"
 								onclick={toggleSidebar}
-								aria-label="Show sidebar"
 								title={`Show sidebar (${formatShortcut('B')})`}
 							>
 								<Icon name="sidebar" size={18} />
 								<span>Conversations</span>
+								<span class="visually-hidden"> sidebar</span>
 							</button>
 						</div>
 					{/if}
@@ -1042,7 +1071,7 @@
 	.app-shell {
 		display: flex;
 		block-size: 100dvh;
-		inline-size: 100vw;
+		inline-size: 100%;
 		overflow: hidden;
 		background: var(--bg-app);
 	}

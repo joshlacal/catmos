@@ -3055,6 +3055,31 @@ pub async fn store_own_admission_proof(
         .map_err(|e| format!("task join error: {e}"))?
 }
 
+#[tauri::command]
+pub async fn sign_sibling_leaf_approval(
+    state: State<'_, AppState>,
+    did: String,
+    target_device_id: String,
+    target_signature_public_key: Vec<u8>,
+    target_auth_generation: i64,
+) -> Result<String, String> {
+    let (_auth, session_did) = require_session(&state)?;
+    if !session_did.eq_ignore_ascii_case(did.trim()) {
+        return Err("Signed-in account does not match approval DID".to_string());
+    }
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        mgr.sign_sibling_leaf_approval(
+            &did,
+            &target_device_id,
+            &target_signature_public_key,
+            target_auth_generation,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrRendezvousStartView {
@@ -3091,6 +3116,7 @@ pub struct QrRendezvousScannedView {
 #[serde(rename_all = "camelCase")]
 pub struct QrRendezvousConfirmView {
     pub channel_url: String,
+    pub handoff_sent: bool,
 }
 
 fn generate_rendezvous_binding_nonce() -> Result<String, String> {
@@ -3481,6 +3507,7 @@ pub async fn qr_rendezvous_confirm_handoff(
         _ => None,
     };
 
+    let handoff_sent = app_handoff.is_some();
     let bundle = catbird_mls::client::RendezvousHandoffBundle {
         v: 1,
         did,
@@ -3525,7 +3552,10 @@ pub async fn qr_rendezvous_confirm_handoff(
     .map_err(|e| format!("task join error: {e}"))?
     .map_err(|e| format!("Could not deliver encrypted QR handoff: {e}"))?;
 
-    Ok(QrRendezvousConfirmView { channel_url })
+    Ok(QrRendezvousConfirmView {
+        channel_url,
+        handoff_sent,
+    })
 }
 
 #[tauri::command]
@@ -4110,6 +4140,20 @@ mod tests {
                 .map(|h| h.partridge_epoch_root.as_str()),
             Some("root-b64")
         );
+
+        let confirm_with_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: opened.app_handoff.is_some(),
+        };
+        let serialized = serde_json::to_value(&confirm_with_handoff).expect("serialize confirm");
+        assert_eq!(serialized["handoffSent"], serde_json::json!(true));
+        let confirm_without_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: false,
+        };
+        let serialized_none =
+            serde_json::to_value(&confirm_without_handoff).expect("serialize confirm");
+        assert_eq!(serialized_none["handoffSent"], serde_json::json!(false));
     }
 }
 
