@@ -58,6 +58,7 @@
 		resolveLabyrinthPasskeyRpId,
 		setMlsOptedInForDid
 	} from '#lib/labyrinth-ui.ts';
+	import { cleanRecoveryCode } from '#lib/components/welcome/welcome-flow.ts';
 	import BackupStatusSection from './BackupStatusSection.svelte';
 	import BackupProtectionSection from './BackupProtectionSection.svelte';
 	import {
@@ -374,7 +375,8 @@
 
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
 		event.preventDefault();
-		if (!restoreCodeInput.trim()) return;
+		const cleanedCode = cleanRecoveryCode(restoreCodeInput);
+		if (!cleanedCode) return;
 		const session = accountSession;
 		busy = true;
 		busyLabel = 'Restoring your history from your recovery code. This can take a few seconds…';
@@ -382,7 +384,7 @@
 		statusBanner = null;
 		try {
 			const did = requireAuthenticatedDid();
-			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, restoreCodeInput.trim());
+			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, cleanedCode);
 			if (!(await applyAccountStatus(did, session, nextStatus))) return;
 			await refreshDeviceIdentityAndStatus(did);
 			await refreshChatEnrollment(did);
