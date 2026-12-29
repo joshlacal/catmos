@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -36,6 +37,21 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		const syncScript = pkg.scripts?.['sync:wasm-types'] ?? '';
 		assert.ok(syncScript.includes('../catbird-mls-web/pkg/catbird_mls_web.d.ts'));
 		assert.ok(syncScript.includes('src/lib/types/catbird-mls-web.d.ts'));
+
+		const qualifiedInputs = JSON.parse(
+			fs.readFileSync(path.join(CATMOS_ROOT, 'scripts/qualified-inputs.json'), 'utf8')
+		) as { sha256?: Record<string, string> };
+		const expectedDigest = qualifiedInputs.sha256?.['../catbird-mls-web/pkg/catbird_mls_web.d.ts'];
+		assert.ok(expectedDigest, 'scripts/qualified-inputs.json must pin catbird_mls_web.d.ts sha256');
+		const actualDigest = crypto
+			.createHash('sha256')
+			.update(fs.readFileSync(fallbackPath))
+			.digest('hex');
+		assert.equal(
+			actualDigest,
+			expectedDigest,
+			'src/lib/types/catbird-mls-web.d.ts must match the qualified catbird_mls_web.d.ts digest'
+		);
 	});
 
 	it('verifies fallback declaration digest in scripts/verify-qualified-inputs.py', () => {
