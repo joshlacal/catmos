@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import {
 		cleanRecoveryCode,
 		groupRecoveryCode,
@@ -62,7 +63,7 @@
 		{/each}
 	</ol>
 	<div class="wl-row">
-		<button type="button" class="catmos-btn-secondary" onclick={copy}>
+		<button type="button" class="catmos-btn-secondary" use:useAutoFocus onclick={copy}>
 			<Icon name="copy" size={16} /> Copy
 		</button>
 		<button type="button" class="catmos-btn-secondary" onclick={download}>

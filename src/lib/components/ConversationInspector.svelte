@@ -60,10 +60,12 @@
 		useDialogLightDismiss,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { positionPopoverFallback, useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import FieldError from './FieldError.svelte';
 	import GroupInviteSettings from './GroupInviteSettings.svelte';
 	import Icon from './Icon.svelte';
 	import UserSearch from './UserSearch.svelte';
@@ -410,17 +412,21 @@
 	}
 
 	// Group metadata edit handlers
+	let editToggleBtn = $state<HTMLButtonElement | null>(null);
+
 	function startEditMetadata() {
 		editName = conversation.displayName;
 		editDescription = conversation.description ?? '';
 		metadataError = null;
 		editingMetadata = true;
+		void focusAfterTick(() => editNameInput);
 	}
 
 	function cancelEditMetadata() {
 		if (savingMetadata) return;
 		editingMetadata = false;
 		metadataError = null;
+		void focusAfterTick(() => editToggleBtn);
 	}
 
 	async function handleSaveMetadata(event: SubmitEvent) {
@@ -447,6 +453,7 @@
 			});
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
+			void focusAfterTick(() => editToggleBtn);
 		} catch (err) {
 			console.warn('[catmos] Failed to update group details:', err);
 			metadataError = describeChatError(err, 'Could not update group details.').message;
@@ -1061,7 +1068,12 @@
 					</div>
 
 					{#if conversation.isGroup && isCurrentUserAdmin}
-						<button type="button" class="edit-toggle-btn" onclick={startEditMetadata}>
+						<button
+							bind:this={editToggleBtn}
+							type="button"
+							class="edit-toggle-btn"
+							onclick={startEditMetadata}
+						>
 							<Icon name="edit" size={15} />
 							<span>Edit</span>
 						</button>
@@ -1081,6 +1093,7 @@
 							maxlength="100"
 							required
 							aria-invalid={metadataError ? 'true' : 'false'}
+							aria-describedby={metadataError ? 'inspector-group-name-error' : undefined}
 							bind:value={editName}
 							disabled={savingMetadata}
 						/>
@@ -1098,9 +1111,11 @@
 							disabled={savingMetadata}></textarea>
 					</div>
 
-					{#if metadataError}
-						<p class="inline-error" role="alert">{metadataError}</p>
-					{/if}
+					<FieldError
+						id="inspector-group-name-error"
+						message={metadataError}
+						class="inline-error"
+					/>
 
 					<div class="metadata-actions">
 						<button
@@ -1407,10 +1422,11 @@
 										id={popoverId}
 										popover="auto"
 										class="catmos-popover member-popover"
+										aria-label={`Actions for ${displayName}`}
 										data-anchored="true"
 										data-placement="bottom-end"
 										style={`position-anchor: ${anchorName};`}
-										use:useRovingMenu
+										use:useRovingMenu={{ role: 'menu', orientation: 'vertical' }}
 										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
 									>
 										{#if isCurrentUserAdmin}
@@ -1758,15 +1774,17 @@
 				bind:selected={addMemberSelection}
 				inputId="inspector-add-members-search"
 				excludeDids={existingMemberDids}
+				invalid={Boolean(addMembersError)}
+				describedBy={addMembersError ? 'inspector-add-members-error' : undefined}
 			/>
 		</div>
 
-		{#if addMembersError}
-			<div class="modal-error" role="alert">
-				<Icon name="alert-triangle" size={16} />
-				<span>{addMembersError}</span>
-			</div>
-		{/if}
+		<FieldError
+			id="inspector-add-members-error"
+			message={addMembersError}
+			class="modal-error"
+			showIcon={true}
+		/>
 
 		<div class="modal-actions">
 			<button
@@ -1981,7 +1999,7 @@
 		opacity: 0.6;
 	}
 
-	.inline-error {
+	.metadata-form :global(.inline-error) {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
 	}

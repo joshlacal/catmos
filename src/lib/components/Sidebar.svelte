@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import * as api from '#lib/wasm.ts';
 	import type { Conversation, ProfileView } from '#lib/wasm.ts';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
@@ -15,7 +16,12 @@
 		closeWithReset,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
-	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import {
+		announce,
+		announceStatus,
+		cancelStatusAnnouncement,
+		showToast
+	} from '#lib/utils/announcer.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -198,6 +204,34 @@
 	});
 
 	const hasActiveFilters = $derived(filterQuery.trim().length > 0 || activeFilter !== 'all');
+
+	const filterEmptyMessage = $derived.by(() => {
+		if (filterQuery.trim()) return `No conversations match "${filterQuery.trim()}"`;
+		if (activeFilter === 'unread') return 'No unread conversations';
+		if (activeFilter === 'direct') return 'No direct messages';
+		if (activeFilter === 'requests') return 'No incoming message requests';
+		return 'No group conversations';
+	});
+
+	$effect(() => {
+		if ($conversations.loading && $conversations.items.length === 0) {
+			announceStatus('sidebar-status', 'Loading conversations...', { delayMs: 250 });
+			return;
+		}
+		if (hasActiveFilters && filteredConversations.length === 0) {
+			announceStatus('sidebar-status', filterEmptyMessage, { delayMs: 250 });
+			return;
+		}
+		if ($conversations.items.length === 0 && !$conversations.error) {
+			announceStatus('sidebar-status', 'No conversations yet.', { delayMs: 250 });
+			return;
+		}
+		cancelStatusAnnouncement('sidebar-status');
+	});
+
+	onDestroy(() => {
+		cancelStatusAnnouncement('sidebar-status');
+	});
 
 	const leavingConvoTitle = $derived(leavingConvo ? resolveConvoTitle(leavingConvo) : '');
 
@@ -524,19 +558,7 @@
 			</div>
 		{:else if hasActiveFilters}
 			<div class="sidebar-state">
-				<p class="state-title">
-					{#if filterQuery.trim()}
-						No conversations match "{filterQuery.trim()}"
-					{:else if activeFilter === 'unread'}
-						No unread conversations
-					{:else if activeFilter === 'direct'}
-						No direct messages
-					{:else if activeFilter === 'requests'}
-						No incoming message requests
-					{:else}
-						No group conversations
-					{/if}
-				</p>
+				<p class="state-title">{filterEmptyMessage}</p>
 				<button type="button" class="catmos-btn-secondary state-cta" onclick={clearFilters}>
 					Clear filter
 				</button>
@@ -668,6 +690,7 @@
 	.sidebar-header {
 		min-block-size: var(--header-height);
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-2);
@@ -700,7 +723,6 @@
 		letter-spacing: -0.02em;
 		color: var(--text-primary);
 		line-height: 1;
-		white-space: nowrap;
 	}
 
 	.sidebar-banner {
@@ -811,7 +833,7 @@
 		display: flex;
 		align-items: center;
 		background: var(--bg-surface);
-		border: 1px solid transparent;
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-full);
 		transition:
 			border-color var(--dur-fast) var(--ease-out),
@@ -870,12 +892,18 @@
 	}
 
 	.filter-segmented {
-		width: 100%;
+		display: flex;
+		flex-wrap: wrap;
+		inline-size: 100%;
+		max-inline-size: 100%;
 		border-color: transparent;
+		border-radius: var(--radius-lg);
 	}
 
 	.filter-segmented label {
-		padding-inline: var(--space-2);
+		flex: 1 0 auto;
+		min-inline-size: 0;
+		padding-inline: 0.375rem;
 		font-size: var(--text-xs);
 		min-block-size: max(1.75rem, var(--touch-min));
 	}

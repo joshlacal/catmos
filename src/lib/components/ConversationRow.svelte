@@ -101,8 +101,6 @@
 					positionPopoverFallback(popoverEl, triggerEl, 'bottom-end', 6);
 				}
 			}
-			const firstBtn = popoverEl.querySelector<HTMLButtonElement>('button:not([disabled])');
-			firstBtn?.focus({ preventScroll: true });
 		} else {
 			menuOpen = false;
 			openedAtPoint = false;
@@ -181,12 +179,11 @@
 				{/if}
 
 				{#if hasUnread}
-					<span
-						class="unread-badge tabular-nums"
-						class:unread-badge--muted={muted}
-						aria-label={`${conversation.unreadCount} unread`}
-					>
-						{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+					<span class="unread-badge tabular-nums" class:unread-badge--muted={muted}>
+						<span aria-hidden="true">
+							{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+						</span>
+						<span class="visually-hidden"> {conversation.unreadCount} unread</span>
 					</span>
 				{/if}
 			</span>
@@ -210,11 +207,12 @@
 		id={menuId}
 		class="catmos-popover convo-menu"
 		popover="auto"
+		aria-label={`Actions for ${displayName}`}
 		data-anchored={anchored ? 'true' : undefined}
 		data-placement="bottom-end"
 		style={anchored ? `position-anchor: ${anchorName};` : undefined}
 		ontoggle={handleMenuToggle}
-		use:useRovingMenu={{ orientation: 'vertical', loop: true }}
+		use:useRovingMenu={{ role: 'menu', orientation: 'vertical', loop: true }}
 	>
 		{#if hasUnread}
 			<button
@@ -250,7 +248,8 @@
 			<Icon name="info" size={15} />
 			<span>Conversation details</span>
 		</button>
-		<hr class="convo-menu-sep" />
+		<!-- svelte-ignore a11y_no_redundant_roles -->
+		<hr class="convo-menu-sep" role="separator" />
 		<button
 			type="button"
 			class="convo-menu-item convo-menu-item--danger"

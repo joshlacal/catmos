@@ -445,9 +445,6 @@
 		syncPopoverOpenState();
 		if (toggleEvent.newState === 'open' && reactPopoverEl && reactTriggerEl) {
 			positionPopoverFallback(reactPopoverEl, reactTriggerEl, reactPlacement, 6);
-			requestAnimationFrame(() => {
-				reactPopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
 		}
 	}
 
@@ -461,9 +458,6 @@
 				clearManualPopoverPosition(morePopoverEl);
 				positionPopoverFallback(morePopoverEl, moreTriggerEl, morePlacement, 6);
 			}
-			requestAnimationFrame(() => {
-				morePopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
 		} else if (toggleEvent.newState === 'closed') {
 			moreOpenedAtPoint = false;
 			clearManualPopoverPosition(morePopoverEl);
@@ -633,10 +627,10 @@
 							type="button"
 							class="reply-quote"
 							onclick={() => jumpToMessage(replyRef.messageId)}
-							aria-label={`Jump to quoted message from ${replySenderName}`}
 						>
 							<span class="reply-quote-sender">{replySenderName}</span>
 							<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
+							<span class="visually-hidden"> — Jump to quoted message</span>
 						</button>
 					{/if}
 
@@ -760,7 +754,7 @@
 								</span>
 							{:else if message.status === 'read'}
 								<span class="delivery-icon read">
-									<Icon name="check-double" size={14} label="Read" />
+									<Icon name="check-double-read" size={14} label="Read" />
 								</span>
 							{/if}
 						{/if}
@@ -796,11 +790,12 @@
 						id={reactPopoverId}
 						popover="auto"
 						class="catmos-popover quick-react-popover"
+						aria-label="Quick reactions"
 						data-anchored="true"
 						data-placement={reactPlacement}
 						style={`position-anchor: ${reactAnchorName};`}
 						ontoggle={handleReactToggle}
-						use:useRovingMenu={{ orientation: 'horizontal' }}
+						use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
 					>
 						{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 							{@const reacted = hasReacted(emoji)}
@@ -833,19 +828,30 @@
 						id={morePopoverId}
 						popover="auto"
 						class="catmos-popover more-menu-popover"
+						aria-label="Message actions"
 						data-anchored="true"
 						data-placement={morePlacement}
 						style={`position-anchor: ${moreAnchorName};`}
 						ontoggle={handleMoreToggle}
-						use:useRovingMenu={{ orientation: 'vertical' }}
+						use:useRovingMenu={{
+							role: 'menu',
+							orientation: 'vertical',
+							horizontalGroupSelector: '.more-quick-react'
+						}}
 					>
-						<div class="more-quick-react" role="group" aria-label="Quick reactions">
+						<div
+							class="more-quick-react"
+							role="group"
+							aria-label="Quick reactions"
+							data-roving-orientation="horizontal"
+						>
 							{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
 								{@const reacted = hasReacted(emoji)}
 								<button
 									type="button"
+									role="menuitemcheckbox"
 									class="more-emoji-btn"
-									aria-pressed={reacted}
+									aria-checked={reacted}
 									onclick={() => toggleQuickReaction(emoji)}
 									aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
 								>
@@ -1522,7 +1528,7 @@
 		background: var(--bg-hover);
 	}
 
-	.more-emoji-btn[aria-pressed='true'] {
+	.more-emoji-btn[aria-checked='true'] {
 		background: var(--bg-selected);
 	}
 
