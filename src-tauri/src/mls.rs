@@ -1301,8 +1301,11 @@ pub struct TauriMlsManager {
     keystore: Arc<TauriKeyStore>,
     transport: Arc<TauriTransport>,
     observer: Arc<TauriChangeObserver>,
+    active_session_did: RwLock<Option<String>>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    #[cfg(test)]
+    enforce_session_did_binding: bool,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1475,8 +1478,11 @@ impl TauriMlsManager {
             keystore: Arc::new(TauriKeyStore::new_os_keyring()),
             transport,
             observer: Arc::new(TauriChangeObserver::new()),
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            enforce_session_did_binding: true,
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1489,11 +1495,23 @@ impl TauriMlsManager {
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
             observer: Arc::new(TauriChangeObserver::new()),
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
+            enforce_session_did_binding: false,
             live_test_transport: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_session_did_binding(mut self) -> Self {
+        self.enforce_session_did_binding = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_client_count(&self) -> usize {
+        self.clients.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -1509,8 +1527,10 @@ impl TauriMlsManager {
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(None)),
             observer: Arc::new(TauriChangeObserver::new()),
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            enforce_session_did_binding: false,
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1535,6 +1555,9 @@ impl TauriMlsManager {
             None => {
                 self.transport.set_account_auth(None);
                 self.transport.set_pds_endpoint("");
+                if let Ok(mut clients) = self.clients.lock() {
+                    clients.clear();
+                }
                 if let Ok(mut wm) = self.read_state_watermarks.lock() {
                     wm.clear();
                 }
@@ -1563,7 +1586,33 @@ impl TauriMlsManager {
     }
 
     pub fn set_account_did(&self, did: Option<String>) {
-        self.transport.set_account_did(did);
+        let normalized = did.and_then(|d| {
+            let bare = d.split('#').next().unwrap_or(&d);
+            normalize_account_did(bare).ok()
+        });
+        if let Ok(mut guard) = self.active_session_did.write() {
+            *guard = normalized.clone();
+        }
+        self.transport.set_account_did(normalized);
+    }
+
+    fn verify_active_session_did(&self, normalized_did: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if !self.enforce_session_did_binding {
+            return Ok(());
+        }
+        let active = self
+            .active_session_did
+            .read()
+            .map_err(|_| "MLS session state lock poisoned".to_string())?
+            .clone();
+        match active {
+            None => Err("Not authenticated".to_string()),
+            Some(session_did) if session_did != normalized_did => Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            ),
+            Some(_) => Ok(()),
+        }
     }
 
     fn opt_in_marker_path(&self, did: &str) -> Result<PathBuf, String> {
@@ -1614,6 +1663,7 @@ impl TauriMlsManager {
 
     pub fn open_or_get_client(&self, did: &str) -> Result<Arc<CatbirdMlsClient>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
 
         let mut guard = self
@@ -1633,7 +1683,6 @@ impl TauriMlsManager {
 
         self.transport
             .configure_endpoints(&pds_endpoint, &home_ds_endpoint, &home_ds_did);
-        self.transport.set_account_did(Some(normalized.clone()));
 
         #[cfg(test)]
         if let Some((ref live_tx, ref pds_url, ref ds_url, ref ds_did)) = self.live_test_transport {
@@ -1868,6 +1917,7 @@ impl TauriMlsManager {
 
     pub fn current_device_id(&self, did: &str) -> Result<Option<String>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
         let path = self
             .data_dir
@@ -2600,6 +2650,68 @@ impl TauriMlsManager {
     pub fn flush_labyrinth_queue(&self, did: &str) -> Result<u32, String> {
         let client = self.open_or_get_client(did)?;
         client.flush_labyrinth_queue().map_err(|e| e.to_string())
+    }
+
+    /// Lists conversation rows without fetching per-conversation members,
+    /// metadata, or preview messages. Used by desktop search so names are
+    /// resolved lazily only for conversations that produce a hit.
+    pub fn list_conversations_lean(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<catbird_mls::storage::ConversationRow>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_conversations(None, limit)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Resolves a conversation's display name lazily (metadata title -> row
+    /// title -> member DIDs -> sender DIDs from already-loaded messages ->
+    /// conversation_id). Intended to be called only when a conversation has at
+    /// least one search hit.
+    pub fn resolve_conversation_name(
+        &self,
+        did: &str,
+        row: &catbird_mls::storage::ConversationRow,
+        fallback_msgs: &[catbird_mls::storage::MessageRow],
+    ) -> String {
+        if let Ok(client) = self.open_or_get_client(did) {
+            if let Some(title) = client
+                .get_group_metadata(&row.conversation_id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.title)
+                .filter(|t| !t.trim().is_empty())
+            {
+                return title;
+            }
+            if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                return title.to_string();
+            }
+            let mut members = client
+                .list_members(&row.conversation_id)
+                .unwrap_or_default();
+            if members.is_empty() && !fallback_msgs.is_empty() {
+                let mut seen = BTreeSet::new();
+                for msg in fallback_msgs.iter().take(50) {
+                    let sender = msg.sender_did.trim();
+                    if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                        members.push(sender.to_owned());
+                    }
+                }
+                let self_did = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+                if !self_did.is_empty() && seen.insert(self_did.clone()) {
+                    members.push(self_did);
+                }
+            }
+            if !members.is_empty() {
+                return members.join(", ");
+            }
+        } else if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            return title.to_string();
+        }
+        row.conversation_id.clone()
     }
 
     #[allow(clippy::type_complexity)]
@@ -4765,5 +4877,141 @@ mod attachment_locator_tests {
             "admin",
         )
         .expect("active admin promoting active member should validate");
+    }
+}
+
+#[cfg(test)]
+mod session_did_binding_tests {
+    use super::*;
+
+    #[test]
+    fn open_or_get_client_enforces_active_session_did_and_preserves_transport_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice_mixed = "did:web:Alice.Example";
+        let alice_norm = "did:web:alice.example";
+        let bob = "did:plc:catmossessionbob00000001";
+
+        // No active session -> rejected before opening client or mutating transport.
+        let unauth = mgr
+            .open_or_get_client(alice_mixed)
+            .err()
+            .expect("unauthenticated open_or_get_client must fail");
+        assert!(
+            unauth.contains("Not authenticated"),
+            "unexpected error: {unauth}"
+        );
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        // Activate Alice's session -> normalized DID stored in manager and transport.
+        mgr.set_account_did(Some(alice_mixed.to_string()));
+        assert_eq!(
+            mgr.active_session_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Cross-account request -> rejected without opening DB or overwriting transport DID.
+        let cross = mgr
+            .open_or_get_client(bob)
+            .err()
+            .expect("non-session DID must be rejected");
+        assert!(cross.contains("Unauthorized"), "unexpected error: {cross}");
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Active session DID (even with different did:web host casing) -> succeeds.
+        mgr.open_or_get_client("did:web:ALICE.EXAMPLE")
+            .expect("active session DID must succeed");
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Sign-out clears cached clients, active_session_did, and transport DID.
+        mgr.set_account_did(None);
+        mgr.set_account_auth(None);
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert!(mgr.read_state_watermarks.lock().unwrap().is_empty());
+        assert_eq!(mgr.active_session_did.read().unwrap().as_deref(), None);
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        let after_signout = mgr
+            .open_or_get_client(alice_norm)
+            .err()
+            .expect("signed-out open_or_get_client must fail");
+        assert!(
+            after_signout.contains("Not authenticated"),
+            "unexpected error: {after_signout}"
+        );
+    }
+
+    #[test]
+    fn session_bound_manager_rejects_cross_account_labyrinth_partridge_and_lifecycle_calls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice = "did:plc:catmossessionalice000001";
+        let bob = "did:plc:catmossessionbob00000002";
+
+        mgr.set_account_did(Some(alice.to_string()));
+        mgr.enable_and_enroll(alice, None)
+            .expect("alice enroll succeeds");
+
+        // Mark Bob opted-in on disk to simulate another local account on the same device.
+        mgr.set_opted_in(bob, true).expect("mark bob opted in");
+
+        // Labyrinth, backfill, Partridge, and lifecycle calls targeting Bob must all fail.
+        assert!(mgr.status(bob).is_err());
+        assert!(mgr.current_device_id(bob).is_err());
+        assert!(mgr.list_devices(bob).is_err());
+        assert!(mgr.list_read_states(bob).is_err());
+        assert!(mgr.restore_archived_conversations(bob).is_err());
+        assert!(mgr.list_pending_otc(bob).is_err());
+        assert!(mgr
+            .set_witness_endpoint(bob, Some("https://evil.example".to_string()))
+            .is_err());
+        assert!(mgr.retire_current_device(bob).is_err());
+        assert!(mgr.delete_account_data(bob).is_err());
+
+        // Only Alice's client was ever opened, and transport identity stayed bound to Alice.
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice)
+        );
+
+        // Active session calls for Alice pass authorization and execute for the signed-in account.
+        assert!(mgr.status(alice).expect("alice status").is_some());
+        assert!(mgr
+            .current_device_id(alice)
+            .expect("alice device id")
+            .is_some());
+        assert!(!mgr
+            .setup_recovery_code(alice)
+            .expect("alice recovery code")
+            .is_empty());
+        assert!(mgr.list_pending_otc(alice).is_ok());
+        assert!(mgr.set_witness_endpoint(alice, None).is_ok());
+        for (name, res) in [
+            ("list_devices", mgr.list_devices(alice).map(|_| ())),
+            ("list_read_states", mgr.list_read_states(alice).map(|_| ())),
+        ] {
+            if let Err(err) = res {
+                assert!(
+                    !err.contains("Unauthorized") && !err.contains("Not authenticated"),
+                    "active session {name} must not fail authorization: {err}"
+                );
+            }
+        }
     }
 }

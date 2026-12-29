@@ -136,6 +136,29 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 		await bootDemo(page, '/?demo=inbox');
 
 		const voicePlayer = page.locator('.voice-wrapper').first();
+		for (let attempt = 0; attempt < 25; attempt += 1) {
+			if ((await voicePlayer.count()) > 0) {
+				await voicePlayer.scrollIntoViewIfNeeded();
+				break;
+			}
+			const moved = await page.evaluate(() => {
+				const scroller = document.querySelector<HTMLElement>('.message-list');
+				if (!scroller) return false;
+				const step = Math.max(180, Math.floor(scroller.clientHeight * 0.6));
+				const prev = scroller.scrollTop;
+				const next = Math.max(0, prev - step);
+				if (next === prev) return false;
+				scroller.scrollTop = next;
+				return true;
+			});
+			await page.evaluate(
+				() =>
+					new Promise<void>((resolve) =>
+						requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+					)
+			);
+			if (!moved) break;
+		}
 		await expect(voicePlayer).toBeVisible();
 
 		const speedBtn = voicePlayer.locator('.speed-btn');

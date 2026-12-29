@@ -10,6 +10,7 @@ mod native_keyring;
 mod recovery;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
@@ -70,6 +71,9 @@ pub struct AppState {
     /// a new sign-in, Cancel, or sign-out. A flow only finishes, emits or
     /// activates its account while the generation it started with is current.
     pub(crate) login_generation: tokio::sync::watch::Sender<u64>,
+    /// Monotonically incremented whenever a new desktop message search begins
+    /// so superseded background scans abort early between conversations.
+    pub(crate) search_generation: Arc<AtomicU64>,
     /// Held while a flow checks that it is current and activates its account,
     /// and while Cancel or sign-out invalidates it, so the two cannot interleave.
     pub(crate) login_gate: Mutex<()>,
@@ -106,6 +110,28 @@ impl AppState {
 
     pub(crate) fn current_did(&self) -> Option<String> {
         self.session_did.read().ok().and_then(|g| g.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_testing(
+        data_dir: std::path::PathBuf,
+        mls_manager: Arc<mls::TauriMlsManager>,
+    ) -> Self {
+        Self {
+            mls_manager,
+            session_did: RwLock::new(None),
+            auth: std::sync::Mutex::new(None),
+            ws_handles: Arc::new(Mutex::new(HashMap::new())),
+            kp_monitor: Mutex::new(None),
+            sync_loop: Mutex::new(None),
+            data_dir,
+            login_generation: tokio::sync::watch::Sender::new(0),
+            search_generation: Arc::new(AtomicU64::new(0)),
+            login_gate: Mutex::new(()),
+            login_completion: Mutex::new(()),
+            qr_initiator: Mutex::new(None),
+            qr_responder: Mutex::new(None),
+        }
     }
 
     /// The desktop OAuth client. Fails, without signing anyone out, while
@@ -150,6 +176,7 @@ pub fn run() {
         sync_loop: Mutex::new(None),
         data_dir,
         login_generation: tokio::sync::watch::Sender::new(0),
+        search_generation: Arc::new(AtomicU64::new(0)),
         login_gate: Mutex::new(()),
         login_completion: Mutex::new(()),
         qr_initiator: Mutex::new(None),

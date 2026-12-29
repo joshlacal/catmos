@@ -1,15 +1,17 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob } from '#lib/wasm.ts';
+	import { fetchAndDecryptBlob, withAttachmentFetchSlot } from '#lib/wasm.ts';
 	import {
-		MAX_WAVEFORM_READ_SAMPLES,
 		decodeBase64Bytes,
-		normalizeWaveform
+		isSafeAttachmentBlobId,
+		MAX_IMAGE_ATTACHMENT_BYTES,
+		MAX_WAVEFORM_READ_SAMPLES,
+		normalizeWaveform,
+		sanitizeAudioMime
 	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import {
-		DEFAULT_VOICE_MIME,
 		buildVoiceDownloadFilename,
 		nextVoicePlaybackRate,
 		shouldUseOpusFallback,
@@ -41,12 +43,14 @@
 	let fallbackInFlight = false;
 	let activeGeneration = 0;
 	let destroyed = false;
+	let fetchAbortController: AbortController | null = null;
 
 	interface AttachmentSnapshot {
 		gen: number;
 		blobId: string;
 		sha256: string;
 		mime: string;
+		declaredSize: number;
 		directUrl: string | null;
 		inlineLocalBytes: Uint8Array | null;
 		keyBytes: Uint8Array;
@@ -65,12 +69,8 @@
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {
-		const record = audio as unknown as Record<string, unknown>;
-		if (typeof record.localUrl === 'string' && record.localUrl.length > 0) {
-			return record.localUrl;
-		}
-		if (audio.blobId && (audio.blobId.startsWith('data:') || audio.blobId.startsWith('blob:'))) {
-			return audio.blobId;
+		if (typeof audio.localUrl === 'string' && audio.localUrl.length > 0) {
+			return audio.localUrl;
 		}
 		return null;
 	});
@@ -105,7 +105,7 @@
 		].join('\0')
 	);
 
-	let canPlay = $derived(Boolean(directUrl || audio.blobId));
+	let canPlay = $derived(Boolean(directUrl || isSafeAttachmentBlobId(audio.blobId)));
 
 	function isCurrentGeneration(gen: number): boolean {
 		return !destroyed && gen === activeGeneration;
@@ -126,6 +126,10 @@
 
 	function teardownAudio() {
 		activeGeneration += 1;
+		if (fetchAbortController) {
+			fetchAbortController.abort();
+			fetchAbortController = null;
+		}
 		if (audioElement) {
 			disposeAudioElement(audioElement);
 			audioElement = null;
@@ -164,7 +168,7 @@
 	}
 
 	function resolvedMime(): string {
-		return audio.contentType?.trim() || DEFAULT_VOICE_MIME;
+		return sanitizeAudioMime(audio.contentType);
 	}
 
 	function snapshotAttachment(gen: number): AttachmentSnapshot {
@@ -173,6 +177,7 @@
 			blobId: audio.blobId,
 			sha256: audio.sha256,
 			mime: resolvedMime(),
+			declaredSize: Number(audio.size ?? 0),
 			directUrl,
 			inlineLocalBytes,
 			keyBytes: resolveBytes(audio.key, audio.keyB64),
@@ -203,17 +208,41 @@
 		if (snapshot.directUrl) {
 			throw new Error('Local audio bytes are unavailable for fallback decoding');
 		}
-		const bytes = await fetchAndDecryptBlob(
-			snapshot.blobId,
-			snapshot.keyBytes,
-			snapshot.ivBytes,
-			snapshot.sha256
-		);
-		if (!isCurrentGeneration(snapshot.gen)) {
-			return null;
+		if (!isSafeAttachmentBlobId(snapshot.blobId)) {
+			throw new Error('Invalid audio attachment locator');
 		}
-		decryptedBytes = bytes;
-		return bytes;
+		if (
+			Number.isFinite(snapshot.declaredSize) &&
+			snapshot.declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64
+		) {
+			throw new Error(
+				`Audio attachment exceeds maximum allowed size (${snapshot.declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+			);
+		}
+		const controller = new AbortController();
+		fetchAbortController = controller;
+		try {
+			const bytes = await withAttachmentFetchSlot(async () => {
+				return fetchAndDecryptBlob(
+					snapshot.blobId,
+					snapshot.keyBytes,
+					snapshot.ivBytes,
+					snapshot.sha256,
+					Number.isFinite(snapshot.declaredSize) && snapshot.declaredSize > 0
+						? snapshot.declaredSize
+						: undefined
+				);
+			}, controller.signal);
+			if (controller.signal.aborted || !isCurrentGeneration(snapshot.gen)) {
+				return null;
+			}
+			decryptedBytes = bytes;
+			return bytes;
+		} finally {
+			if (fetchAbortController === controller) {
+				fetchAbortController = null;
+			}
+		}
 	}
 
 	function bindAudioElement(srcUrl: string, gen: number): HTMLAudioElement | null {

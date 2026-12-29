@@ -855,7 +855,8 @@
 		const blob = new Blob([payload.data as BlobPart], { type: payload.contentType });
 		const previewUrl = createTrackedObjectUrl(blob);
 		const audio: AudioAttachment & { localBytes?: Uint8Array } = {
-			blobId: previewUrl,
+			blobId: '',
+			localUrl: previewUrl,
 			key: new Uint8Array(),
 			iv: new Uint8Array(),
 			sha256: '',

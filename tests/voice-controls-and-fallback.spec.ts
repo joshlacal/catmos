@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import { sanitizeAudioMime } from '../src/lib/message-embed.ts';
 import {
 	DEFAULT_VOICE_MIME,
 	VOICE_PLAYBACK_RATES,
@@ -168,9 +169,10 @@ describe('Voice MIME priority selection and empty-MIME defaults', () => {
 
 	it('defaults missing voice MIME types to audio/mp4 across frontend, worker, and Tauri', () => {
 		assert.equal(DEFAULT_VOICE_MIME, 'audio/mp4');
+		assert.equal(sanitizeAudioMime(''), 'audio/mp4');
 
 		const worker = readRepoFile('src/lib/mls-worker.ts');
-		assert.match(worker, /const mime = contentType \|\| 'audio\/mp4';/);
+		assert.match(worker, /const mime = sanitizeAudioMime\(contentType\);/);
 		assert.doesNotMatch(worker, /contentType \|\| 'audio\/webm;codecs=opus'/);
 
 		const commands = readRepoFile('src-tauri/src/commands.rs');
@@ -180,7 +182,11 @@ describe('Voice MIME priority selection and empty-MIME defaults', () => {
 		assert.match(store, /contentType = 'audio\/mp4'/);
 
 		const embed = readRepoFile('src/lib/message-embed.ts');
-		assert.match(embed, /contentType: str\(d, 'audio\/mp4', 'content_type', 'contentType'\)/);
+		assert.match(embed, /const DEFAULT_SAFE_AUDIO_MIME = 'audio\/mp4';/);
+		assert.match(
+			embed,
+			/contentType: sanitizeAudioMime\(\s*str\(d, DEFAULT_SAFE_AUDIO_MIME, 'content_type', 'contentType'\)\s*\)/
+		);
 	});
 });
 
