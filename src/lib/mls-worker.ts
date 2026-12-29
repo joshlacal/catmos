@@ -445,10 +445,15 @@ function didTargetRoomAccountForApplied(
 	client: wasm.WasmMlsClient,
 	conversationId: string,
 	applied: number,
-	beforeSeq: number | undefined,
-	beforeLastId: string | undefined
+	beforeSeq: number | undefined
 ): boolean {
-	if (beforeSeq === undefined || !Number.isFinite(applied) || applied <= 0) {
+	if (
+		beforeSeq === undefined ||
+		!Number.isFinite(beforeSeq) ||
+		beforeSeq < 0 ||
+		!Number.isFinite(applied) ||
+		applied <= 0
+	) {
 		return false;
 	}
 	const limit = Math.min(Math.max(20, Math.trunc(applied)), MAX_WORKER_MESSAGE_WINDOW_LIMIT);
@@ -464,9 +469,10 @@ function didTargetRoomAccountForApplied(
 			if (!msgId || seen.has(msgId)) continue;
 			seen.add(msgId);
 			const seq = Math.max(0, Number(row?.seq ?? 0));
+			// Only strictly higher positive sequence numbers prove the row was newly applied
+			// after `beforeSeq`. Historical `seq === 0` rows lack a pre-sync watermark, so
+			// fall back to conservative unscoped reconciliation when proof is missing.
 			if (seq > beforeSeq) {
-				observedNew += 1;
-			} else if (seq === 0 && msgId !== beforeLastId) {
 				observedNew += 1;
 			}
 		}
@@ -748,10 +754,8 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 		targeted && conversationId && knownConversationIds.has(conversationId)
 	);
 	let beforeTargetSeq: number | undefined;
-	let beforeTargetLastId: string | undefined;
 	if (targetedKnownRoom) {
 		beforeTargetSeq = roomHighWaterSeq.get(conversationId!);
-		beforeTargetLastId = roomLastMessageId.get(conversationId!);
 		if (beforeTargetSeq === undefined) {
 			try {
 				const latestRows =
@@ -759,8 +763,10 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 				if (latestRows.length > 0) {
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					const latest = latestRows[0] as any;
-					beforeTargetSeq = Math.max(0, Number(latest?.seq ?? 0));
-					beforeTargetLastId = String(latest?.message_id ?? '') || undefined;
+					const latestSeq = Math.max(0, Number(latest?.seq ?? 0));
+					if (latestSeq > 0) {
+						beforeTargetSeq = latestSeq;
+					}
 				} else {
 					beforeTargetSeq = 0;
 				}
@@ -806,13 +812,7 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 			if (
 				targetedKnownRoom &&
 				applied !== undefined &&
-				didTargetRoomAccountForApplied(
-					client,
-					conversationId!,
-					applied,
-					beforeTargetSeq,
-					beforeTargetLastId
-				)
+				didTargetRoomAccountForApplied(client, conversationId!, applied, beforeTargetSeq)
 			) {
 				notifyStorageChanges(client, conversationId);
 			} else if (beforeWatermarks) {

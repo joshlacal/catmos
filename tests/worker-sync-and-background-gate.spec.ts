@@ -71,6 +71,20 @@ describe('Scoped worker sync scans and gated background refreshes', () => {
 				}
 			]);
 		}
+		// Include an existing zero-sequence history row in room-3 so retired-room fallback
+		// reconciliation cannot mistake pre-existing seq=0 rows for newly applied messages.
+		messagesByRoom.get('room-3')!.push({
+			message_id: 'room-3-legacy-m0',
+			conversation_id: 'room-3',
+			seq: 0,
+			sender_did: 'did:plc:alice',
+			plaintext_json: JSON.stringify({
+				messageType: 'text',
+				text: 'legacy zero-seq history in room-3'
+			}),
+			created_at_ms: 1_699_999_000_000,
+			is_own: false
+		});
 
 		const mockClient = {
 			accountDid: () => 'did:plc:multiroom1',
@@ -444,15 +458,62 @@ describe('Scoped worker sync scans and gated background refreshes', () => {
 			last_seq: 6
 		};
 		await workerApi.fetchNewMessages('room-3');
+		assert.equal(
+			listConversationsCalls,
+			1,
+			'multi-room fallback with existing zero-seq history must still trigger unscoped listConversations diff'
+		);
 		assert.deepEqual(
 			receivedEvents,
 			[{ type: 'messagesChanged' }],
 			'multi-room fallback where target accounts for fewer than applied entries must emit unscoped messagesChanged'
 		);
 		assert.deepEqual(
-			receivedMessages.map((m) => m.id).sort(),
+			receivedMessages
+				.filter((m) => m.sequenceNumber > 0)
+				.map((m) => m.id)
+				.sort(),
 			['room-23-m6', 'room-3-m6'],
 			'both the target room and sibling room messages must reach the listener'
+		);
+
+		// 10. Known active room with existing zero-seq history still uses scoped fast path when
+		// its newly applied sequenced messages account for `applied`.
+		syncConversationApplied = 1;
+		listConversationsCalls = 0;
+		listMessagesCalls.length = 0;
+		receivedEvents.length = 0;
+		receivedMessages.length = 0;
+		room3Rows.unshift({
+			message_id: 'room-3-m7',
+			conversation_id: 'room-3',
+			seq: 7,
+			sender_did: 'did:plc:judy',
+			plaintext_json: JSON.stringify({ messageType: 'text', text: 'active room fast path msg' }),
+			created_at_ms: 1_700_016_000_000,
+			is_own: false
+		});
+		roomRows[3] = {
+			...roomRows[3],
+			updated_at_ms: 1_700_016_000_000,
+			unread_count: 2,
+			last_seq: 7
+		};
+		await workerApi.fetchNewMessages('room-3');
+		assert.equal(
+			listConversationsCalls,
+			0,
+			'known active room fast path must not trigger an unscoped listConversations scan'
+		);
+		assert.ok(
+			listMessagesCalls.every((c) => c.cid === 'room-3'),
+			`known active room fast path must only read room-3; saw ${JSON.stringify(listMessagesCalls)}`
+		);
+		assert.deepEqual(receivedEvents, [{ type: 'messagesChanged', conversationId: 'room-3' }]);
+		assert.deepEqual(
+			receivedMessages.map((m) => m.id),
+			['room-3-m7'],
+			'known active room fast path must emit the newly applied message'
 		);
 	});
 
