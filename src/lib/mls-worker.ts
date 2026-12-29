@@ -12,6 +12,7 @@ import {
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
+import { isSameAccountDid } from './did.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -787,11 +788,15 @@ const api = {
 	// client; `clientLifecycle` keeps them from interleaving at await points (I-B QA fix).
 	oauthCompleteLogin: (
 		callbackUrl: string,
-		config?: BrowserOAuthConfig
+		config?: BrowserOAuthConfig,
+		expectedDid?: string
 	): Promise<BrowserSignedInAccount> =>
 		clientLifecycle(async () => {
 			const client = await ensurePetrelAuthClient(config);
 			const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
+			if (expectedDid && !isSameAccountDid(result.did, expectedDid)) {
+				return result;
+			}
 			activeOAuthDid = result.did;
 			activeOAuthPds = result.pds;
 			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {

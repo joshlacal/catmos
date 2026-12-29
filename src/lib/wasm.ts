@@ -90,7 +90,12 @@ import type {
 import { wrap, proxy, transfer, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
-import { normalizeAccountDid, stripDidFragment } from './did.ts';
+import {
+	isSameAccountDid,
+	normalizeAccountDid,
+	stripDidFragment,
+	tryNormalizeAccountDid
+} from './did.ts';
 import { mediaCache } from './media-cache.ts';
 import {
 	accountDidHashHex,
@@ -1332,21 +1337,40 @@ export function parseDesktopSignIn(payload: unknown): AuthState {
 	};
 }
 
+export const IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR =
+	'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+
+export interface CompleteOAuthRedirectOptions {
+	expectedDid?: string | null;
+}
+
 /**
  * Complete direct Petrel CAB OAuth browser callback (`/auth/callback?code=...&state=...&iss=...`).
  * Respects `ctl #2`: zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
  * until explicit opt-in.
  */
-export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthState> {
+export async function completeOAuthRedirect(
+	callbackUrl: string,
+	options?: CompleteOAuthRedirectOptions
+): Promise<AuthState> {
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
+	const expectedDid = options?.expectedDid
+		? tryNormalizeAccountDid(options.expectedDid) || null
+		: null;
 	const signedIn = await callWorker(
-		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		(w) =>
+			expectedDid
+				? w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig(), expectedDid)
+				: w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
 		{ mode: 'raw' }
 	);
-	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
+	if (expectedDid && !isSameAccountDid(did, expectedDid)) {
+		throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+	}
+	_restoreAuthOnNextOpen = false;
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
