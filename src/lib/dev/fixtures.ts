@@ -1627,9 +1627,6 @@ export function createDemoWorkerFactory(
 			return { title: updated.name ?? '', description: updated.description ?? '' };
 		},
 
-		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null,
-
 		// Group invite links & join requests
 		parseInviteLinkUrl: async (rawUrlOrFragment: string): Promise<ParsedInviteLink> => {
 			const parsed = decodeInviteLinkInput(rawUrlOrFragment);
