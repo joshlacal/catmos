@@ -113,10 +113,11 @@ test.describe('Interactive chat workspace flows', () => {
 		await input.fill(unsentDraft);
 
 		// Open More actions on the first sent message and click Edit
+		const messageActionsMenu = page.getByRole('menu', { name: 'Message actions' });
 		const firstRow = page.locator('article.message-row', { hasText: originalText }).first();
 		await firstRow.hover();
 		await firstRow.getByRole('button', { name: 'More message actions' }).click();
-		await firstRow.getByRole('menuitem', { name: 'Edit' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
 
 		// Editing banner appears and composer is pre-filled with original text
 		const editBanner = composerRegion.getByRole('region', { name: 'Editing message' });
@@ -131,7 +132,7 @@ test.describe('Interactive chat workspace flows', () => {
 		// Re-enter edit mode, save updated text, verify (edited) indicator and draft restoration
 		await firstRow.hover();
 		await firstRow.getByRole('button', { name: 'More message actions' }).click();
-		await firstRow.getByRole('menuitem', { name: 'Edit' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
 		await expect(editBanner).toBeVisible();
 
 		const editedText = 'Updated message after editing';
@@ -147,7 +148,7 @@ test.describe('Interactive chat workspace flows', () => {
 		// Delete for everyone via confirmation dialog -> replaced with deleted placeholder
 		await editedRow.hover();
 		await editedRow.getByRole('button', { name: 'More message actions' }).click();
-		await editedRow.getByRole('menuitem', { name: 'Delete' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Delete' }).click();
 
 		const deleteDialog = page.locator(
 			'dialog[open][aria-labelledby="delete-message-dialog-title"]'
@@ -162,7 +163,7 @@ test.describe('Interactive chat workspace flows', () => {
 		const secondRow = page.locator('article.message-row', { hasText: secondText }).first();
 		await secondRow.hover();
 		await secondRow.getByRole('button', { name: 'More message actions' }).click();
-		await secondRow.getByRole('menuitem', { name: 'Delete' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Delete' }).click();
 		await expect(deleteDialog).toBeVisible();
 		await deleteDialog.getByRole('button', { name: 'Delete for me' }).click();
 		await expect(deleteDialog).toHaveCount(0);
@@ -286,6 +287,30 @@ test.describe('Interactive chat workspace flows', () => {
 
 		await expect(paletteDialog).toHaveCount(0);
 		await expect(page.locator('.chat-header .chat-title')).toHaveText('Maya Lin');
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('lazily mounts and opens the shared conversation row action menu on demand', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const sharedMenu = page.locator('.convo-menu');
+		await expect(sharedMenu).toHaveCount(0);
+
+		const firstMoreBtn = page.locator('.convo-row .convo-more-btn').first();
+		await expect(firstMoreBtn).toBeVisible();
+		await firstMoreBtn.click();
+
+		await expect(sharedMenu).toHaveCount(1);
+		await expect(sharedMenu).toBeVisible();
+		await expect(sharedMenu.locator('.convo-menu-item').first()).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(sharedMenu).toHaveCount(0);
+		await expect(firstMoreBtn).toBeFocused();
 
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);

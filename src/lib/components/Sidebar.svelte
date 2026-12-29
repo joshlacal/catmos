@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
+	import { get } from 'svelte/store';
 	import * as api from '#lib/wasm.ts';
 	import type { Conversation, ProfileView } from '#lib/wasm.ts';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
@@ -8,14 +9,20 @@
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
-	import { drafts } from '#lib/stores/drafts.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
 	import { preferences, togglePin, toggleMute } from '#lib/stores/preferences.ts';
+	import { computeFixedWindow } from '#lib/virtual-window.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
+	import {
+		positionPopoverAtPoint,
+		positionPopoverFallback,
+		supportsAnchorPositioning,
+		useRovingMenu
+	} from '#lib/utils/popover.ts';
 	import {
 		announce,
 		announceStatus,
@@ -26,8 +33,12 @@
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import BrandMark from './BrandMark.svelte';
-	import ConversationRow from './ConversationRow.svelte';
+	import ConversationRow, { type ConversationMenuRequest } from './ConversationRow.svelte';
 	import type { SettingsTab } from '#lib/stores/ui.ts';
+
+	const CONVO_ROW_GAP_PX = 2;
+	const CONVO_OVERSCAN_ROWS = 6;
+	const ACTIVE_CONVO_ANCHOR = '--catmos-active-convo-popover';
 
 	type ConvoFilter = 'all' | 'unread' | 'direct' | 'groups' | 'requests';
 
@@ -56,6 +67,21 @@
 	let leaving = $state(false);
 	let leaveError = $state('');
 	let leaveDialogEl: HTMLDialogElement | null = $state(null);
+
+	// Virtual conversation list state
+	let navScrollEl: HTMLElement | undefined = $state();
+	let navViewportHeight = $state(600);
+	let navScrollTop = $state(0);
+	let navScrollRafId: number | null = null;
+	const estimatedRowHeight = $derived(
+		($preferences.density === 'compact' ? 54 : 62) + CONVO_ROW_GAP_PX
+	);
+
+	// Shared lazy conversation actions popover
+	let activeConvoMenu = $state<ConversationMenuRequest | null>(null);
+	let convoMenuEl: HTMLDivElement | null = $state(null);
+	let activeConvoAnchorEl: HTMLElement | null = null;
+	let suppressConvoFocusRestore = false;
 
 	const PROTECT_DISMISS_KEY = 'catmos.protectReminderDismissed';
 	let protectDismissed = $state(readProtectDismissed());
@@ -157,22 +183,24 @@
 		return false;
 	}
 
-	function parseTimeMs(iso?: string): number {
-		if (!iso) return 0;
-		const ms = Date.parse(iso);
-		return Number.isFinite(ms) ? ms : 0;
-	}
-
 	const pinnedSet = $derived(new Set($preferences.pinnedIds));
 
+	// conversations.items is maintained pre-sorted by recency in conversations.ts;
+	// partition pinned-first in O(N) without duplicate Date.parse sorting.
 	const sortedConversations = $derived.by(() => {
+		const items = $conversations.items;
 		const pinned = pinnedSet;
-		return [...$conversations.items].sort((a, b) => {
-			const aPinned = pinned.has(a.id);
-			const bPinned = pinned.has(b.id);
-			if (aPinned !== bPinned) return aPinned ? -1 : 1;
-			return parseTimeMs(b.lastMessageAt) - parseTimeMs(a.lastMessageAt);
-		});
+		if (pinned.size === 0) return items;
+		const pinnedItems: Conversation[] = [];
+		const unpinnedItems: Conversation[] = [];
+		for (const item of items) {
+			if (pinned.has(item.id)) {
+				pinnedItems.push(item);
+			} else {
+				unpinnedItems.push(item);
+			}
+		}
+		return pinnedItems.length > 0 ? [...pinnedItems, ...unpinnedItems] : items;
 	});
 
 	const filteredConversations = $derived.by(() => {
@@ -229,18 +257,173 @@
 		cancelStatusAnnouncement('sidebar-status');
 	});
 
-	onDestroy(() => {
-		cancelStatusAnnouncement('sidebar-status');
+	const convoWindow = $derived(
+		computeFixedWindow(
+			filteredConversations.length,
+			estimatedRowHeight,
+			navScrollTop,
+			navViewportHeight,
+			CONVO_OVERSCAN_ROWS
+		)
+	);
+
+	const visibleConversations = $derived(
+		filteredConversations.slice(convoWindow.startIndex, convoWindow.endIndex)
+	);
+
+	// Track conversation nav viewport height via ResizeObserver
+	$effect(() => {
+		const el = navScrollEl;
+		if (!el || typeof ResizeObserver === 'undefined') return;
+		const observer = new ResizeObserver((entries) => {
+			const entry = entries[0];
+			if (!entry) return;
+			const next = Math.round(entry.contentRect.height);
+			if (next > 0 && next !== navViewportHeight) {
+				navViewportHeight = next;
+			}
+		});
+		observer.observe(el);
+		return () => observer.disconnect();
 	});
+
+	function handleNavScroll() {
+		if (navScrollRafId !== null) return;
+		if (typeof requestAnimationFrame !== 'function') {
+			if (navScrollEl) navScrollTop = navScrollEl.scrollTop;
+			return;
+		}
+		navScrollRafId = requestAnimationFrame(() => {
+			navScrollRafId = null;
+			if (navScrollEl) {
+				navScrollTop = navScrollEl.scrollTop;
+			}
+		});
+	}
+
+	// Shared lazy conversation menu popover helpers
+	function clearConvoAnchor() {
+		if (activeConvoAnchorEl) {
+			activeConvoAnchorEl.style.removeProperty('anchor-name');
+			activeConvoAnchorEl = null;
+		}
+	}
+
+	function resetConvoMenuPosition(el: HTMLElement | null) {
+		if (!el) return;
+		el.style.removeProperty('position');
+		el.style.removeProperty('inset');
+		el.style.removeProperty('margin');
+		el.style.removeProperty('left');
+		el.style.removeProperty('top');
+	}
+
+	function closeConvoMenu(restoreFocus = false) {
+		suppressConvoFocusRestore = !restoreFocus;
+		try {
+			if (
+				convoMenuEl &&
+				typeof convoMenuEl.hidePopover === 'function' &&
+				convoMenuEl.matches(':popover-open')
+			) {
+				convoMenuEl.hidePopover();
+				return;
+			}
+		} catch {
+			// Ignore if Popover API unavailable
+		}
+		clearConvoAnchor();
+		activeConvoMenu = null;
+		suppressConvoFocusRestore = false;
+	}
+
+	async function handleOpenConvoMenu(req: ConversationMenuRequest) {
+		const isSameTrigger =
+			activeConvoMenu !== null &&
+			activeConvoMenu.conversation.id === req.conversation.id &&
+			!req.point &&
+			!activeConvoMenu.point;
+
+		if (isSameTrigger) {
+			closeConvoMenu(true);
+			return;
+		}
+
+		clearConvoAnchor();
+		activeConvoMenu = req;
+		suppressConvoFocusRestore = false;
+		await tick();
+
+		const el = convoMenuEl;
+		if (!el || typeof el.showPopover !== 'function') return;
+
+		resetConvoMenuPosition(el);
+		if (!req.point && req.triggerEl && supportsAnchorPositioning()) {
+			req.triggerEl.style.setProperty('anchor-name', ACTIVE_CONVO_ANCHOR);
+			activeConvoAnchorEl = req.triggerEl;
+		}
+
+		try {
+			if (!el.matches(':popover-open')) {
+				el.showPopover();
+			}
+		} catch {
+			clearConvoAnchor();
+			activeConvoMenu = null;
+			return;
+		}
+
+		if (req.point) {
+			positionPopoverAtPoint(el, req.point.x, req.point.y);
+		} else if (req.triggerEl) {
+			positionPopoverFallback(el, req.triggerEl, 'bottom-end', 6);
+		}
+
+		requestAnimationFrame(() => {
+			convoMenuEl?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus({
+				preventScroll: true
+			});
+		});
+	}
+
+	function handleConvoMenuToggle(event: Event) {
+		const toggleEvent = event as ToggleEvent;
+		if (toggleEvent.newState !== 'closed') return;
+		const triggerToRestore = activeConvoMenu?.triggerEl ?? null;
+		const shouldRestore = !suppressConvoFocusRestore;
+		clearConvoAnchor();
+		resetConvoMenuPosition(convoMenuEl);
+		activeConvoMenu = null;
+		suppressConvoFocusRestore = false;
+		if (
+			shouldRestore &&
+			triggerToRestore &&
+			triggerToRestore.isConnected &&
+			typeof document !== 'undefined' &&
+			(document.activeElement === document.body ||
+				document.activeElement === document.documentElement ||
+				document.activeElement === null ||
+				Boolean(convoMenuEl?.contains(document.activeElement)))
+		) {
+			triggerToRestore.focus({ preventScroll: true });
+		}
+	}
+
+	function runConvoMenuAction(action: () => void, restoreFocus = true) {
+		closeConvoMenu(restoreFocus);
+		action();
+	}
 
 	const leavingConvoTitle = $derived(leavingConvo ? resolveConvoTitle(leavingConvo) : '');
 
-	function getTypingNames(convoId: string): string[] {
-		const dids = ($messages.typingByConversation.get(convoId) ?? []).filter(
-			(did) => !isSameAccountDid(did, $auth.user?.did)
-		);
-		return dids.map((did) => resolveProfileName($profiles.cache, did));
-	}
+	onDestroy(() => {
+		cancelStatusAnnouncement('sidebar-status');
+		if (navScrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(navScrollRafId);
+			navScrollRafId = null;
+		}
+		clearConvoAnchor();
+	});
 
 	function clearFilters() {
 		filterQuery = '';
@@ -258,7 +441,7 @@
 
 	function handleMarkRead(convoId: string) {
 		conversations.markConversationRead(convoId);
-		const list = $messages.byConversation.get(convoId);
+		const list = get(messages).byConversation.get(convoId);
 		const latestId = list && list.length > 0 ? list[list.length - 1].id : '';
 		api.updateCursor(convoId, latestId).catch(() => {});
 		announce('Conversation marked as read');
@@ -520,31 +703,40 @@
 		</div>
 	{/if}
 
-	<nav class="conversations-nav" aria-label="Conversation list">
+	<nav
+		bind:this={navScrollEl}
+		class="conversations-nav"
+		aria-label="Conversation list"
+		onscroll={handleNavScroll}
+	>
 		{#if $conversations.loading && $conversations.items.length === 0}
 			<div class="sidebar-state">
 				<progress class="catmos-progress" aria-label="Loading conversations"></progress>
 				<p class="state-desc">Loading conversations...</p>
 			</div>
 		{:else if filteredConversations.length > 0}
-			<ul role="list" class="conversations-list">
-				{#each filteredConversations as convo (convo.id)}
+			<ul
+				role="list"
+				class="conversations-list"
+				style:padding-block-start={convoWindow.topSpacerPx > 0
+					? `${convoWindow.topSpacerPx}px`
+					: undefined}
+				style:padding-block-end={convoWindow.bottomSpacerPx > 0
+					? `${convoWindow.bottomSpacerPx}px`
+					: undefined}
+			>
+				{#each visibleConversations as convo (convo.id)}
 					<ConversationRow
 						conversation={convo}
 						selected={$conversations.selectedId === convo.id}
 						pinned={pinnedSet.has(convo.id)}
 						muted={isConvoMuted(convo, $preferences.mutedIds)}
 						quarantined={Boolean($quarantine[convo.id])}
-						typingNames={getTypingNames(convo.id)}
-						draftText={$drafts.get(convo.id) ?? ''}
+						menuOpen={activeConvoMenu?.conversation.id === convo.id}
 						otherProfile={getOtherProfile(convo)}
 						displayName={resolveConvoTitle(convo)}
 						onSelect={handleSelect}
-						onMarkRead={handleMarkRead}
-						onTogglePin={handleTogglePin}
-						onToggleMute={handleToggleMute}
-						onOpenDetails={handleOpenDetails}
-						onRequestLeave={handleRequestLeave}
+						onOpenMenu={(req) => void handleOpenConvoMenu(req)}
 					/>
 				{/each}
 			</ul>
@@ -618,6 +810,68 @@
 		</div>
 	</footer>
 </aside>
+
+{#if activeConvoMenu}
+	{@const menuConvo = activeConvoMenu.conversation}
+	{@const menuPinned = activeConvoMenu.pinned}
+	{@const menuMuted = activeConvoMenu.muted}
+	<div
+		bind:this={convoMenuEl}
+		class="catmos-popover convo-menu"
+		popover="auto"
+		aria-label={`Actions for ${resolveConvoTitle(menuConvo)}`}
+		data-anchored={activeConvoMenu.point ? undefined : 'true'}
+		data-placement="bottom-end"
+		style={activeConvoMenu.point ? undefined : `position-anchor: ${ACTIVE_CONVO_ANCHOR};`}
+		ontoggle={handleConvoMenuToggle}
+		use:useRovingMenu={{ role: 'menu', orientation: 'vertical', loop: true }}
+	>
+		{#if menuConvo.unreadCount > 0}
+			<button
+				type="button"
+				class="convo-menu-item"
+				onclick={() => runConvoMenuAction(() => handleMarkRead(menuConvo.id))}
+			>
+				<Icon name="check" size={15} />
+				<span>Mark as read</span>
+			</button>
+		{/if}
+		<button
+			type="button"
+			class="convo-menu-item"
+			onclick={() => runConvoMenuAction(() => handleTogglePin(menuConvo.id))}
+		>
+			<Icon name="pin" size={15} />
+			<span>{menuPinned ? 'Unpin' : 'Pin'}</span>
+		</button>
+		<button
+			type="button"
+			class="convo-menu-item"
+			onclick={() => runConvoMenuAction(() => handleToggleMute(menuConvo.id))}
+		>
+			<Icon name={menuMuted ? 'bell' : 'bell-off'} size={15} />
+			<span>{menuMuted ? 'Unmute' : 'Mute'}</span>
+		</button>
+		<button
+			type="button"
+			class="convo-menu-item"
+			onclick={() => runConvoMenuAction(() => handleOpenDetails(menuConvo.id), false)}
+		>
+			<Icon name="info" size={15} />
+			<span>Conversation details</span>
+		</button>
+		<!-- svelte-ignore a11y_no_redundant_roles -->
+		<hr class="convo-menu-sep" role="separator" />
+		<button
+			type="button"
+			class="convo-menu-item convo-menu-item--danger"
+			onclick={() => runConvoMenuAction(() => handleRequestLeave(menuConvo), false)}
+		>
+			<Icon name="log-out" size={15} />
+			<span>Leave conversation</span>
+		</button>
+	</div>
+{/if}
 
 <dialog
 	bind:this={leaveDialogEl}
@@ -951,6 +1205,50 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+	}
+
+	.convo-menu:popover-open {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.convo-menu-item {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		width: 100%;
+		min-block-size: max(2.25rem, var(--touch-min));
+		padding-inline: var(--space-3);
+		padding-block: var(--space-1);
+		border-radius: var(--radius-xs);
+		font-size: var(--text-sm);
+		font-weight: 500;
+		color: var(--text-primary);
+		text-align: start;
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			color var(--dur-fast) var(--ease-out);
+	}
+
+	.convo-menu-item:hover,
+	.convo-menu-item:focus-visible {
+		background: var(--bg-hover);
+	}
+
+	.convo-menu-item--danger {
+		color: var(--danger-text);
+	}
+
+	.convo-menu-item--danger:hover,
+	.convo-menu-item--danger:focus-visible {
+		background: var(--danger-bg);
+	}
+
+	.convo-menu-sep {
+		border: none;
+		border-block-start: 1px solid var(--border);
+		margin-block: var(--space-1);
 	}
 
 	.sidebar-state {

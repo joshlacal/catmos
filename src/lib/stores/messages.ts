@@ -1,4 +1,4 @@
-import { get, writable } from 'svelte/store';
+import { get, writable, type Readable } from 'svelte/store';
 import type {
 	Message,
 	AudioAttachment,
@@ -23,6 +23,111 @@ export interface MessagesStore {
 }
 
 const DEFAULT_PAGE_SIZE = 50;
+const EMPTY_TYPING_DIDS: string[] = [];
+
+type TypingSubscriber = (dids: string[]) => void;
+
+function createTypingStore() {
+	const map = new Map<string, string[]>();
+	const mapStore = writable<Map<string, string[]>>(new Map());
+	const roomSubscribers = new Map<string, Set<TypingSubscriber>>();
+
+	function notifyRoom(cid: string) {
+		const subs = roomSubscribers.get(cid);
+		if (!subs || subs.size === 0) return;
+		const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+		for (const run of subs) {
+			run(dids);
+		}
+	}
+
+	function notifyAllRooms() {
+		for (const [cid, subs] of roomSubscribers) {
+			const dids = map.get(cid) ?? EMPTY_TYPING_DIDS;
+			for (const run of subs) {
+				run(dids);
+			}
+		}
+	}
+
+	function applyTyping(event: TypingEvent) {
+		const accountDidStr = stripDidFragment(event.senderDid);
+		if (!accountDidStr) return;
+
+		const existing = map.get(event.conversationId) ?? EMPTY_TYPING_DIDS;
+		const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
+
+		if (event.isTyping) {
+			if (!next.includes(accountDidStr)) {
+				next.push(accountDidStr);
+			}
+		} else {
+			for (let i = next.length - 1; i >= 0; i -= 1) {
+				if (next[i] === accountDidStr) next.splice(i, 1);
+			}
+		}
+
+		// Skip notification if the typing set for this room is unchanged
+		if (next.length === existing.length && next.every((did, i) => did === existing[i])) {
+			return;
+		}
+
+		if (next.length > 0) {
+			map.set(event.conversationId, next);
+		} else {
+			map.delete(event.conversationId);
+		}
+
+		mapStore.set(new Map(map));
+		notifyRoom(event.conversationId);
+	}
+
+	function clear() {
+		if (map.size === 0) return;
+		map.clear();
+		mapStore.set(new Map());
+		notifyAllRooms();
+	}
+
+	function forConversation(conversationId: string): Readable<string[]> {
+		return {
+			subscribe(run: TypingSubscriber) {
+				run(map.get(conversationId) ?? EMPTY_TYPING_DIDS);
+				let subs = roomSubscribers.get(conversationId);
+				if (!subs) {
+					subs = new Set();
+					roomSubscribers.set(conversationId, subs);
+				}
+				subs.add(run);
+				return () => {
+					const current = roomSubscribers.get(conversationId);
+					if (!current) return;
+					current.delete(run);
+					if (current.size === 0) {
+						roomSubscribers.delete(conversationId);
+					}
+				};
+			}
+		};
+	}
+
+	return {
+		subscribe: mapStore.subscribe,
+		forConversation,
+		applyTyping,
+		clear
+	};
+}
+
+const typingStore = createTypingStore();
+
+export const typingByConversation: Readable<Map<string, string[]>> = {
+	subscribe: typingStore.subscribe
+};
+
+export function typingFor(conversationId: string): Readable<string[]> {
+	return typingStore.forConversation(conversationId);
+}
 
 interface RetryAction {
 	kind: 'text' | 'image' | 'voice';
@@ -284,6 +389,7 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			typingStore.clear();
 			store.set(createInitialState());
 		},
 		setConversationMessages(cid: string, rows: Message[], hasMore = false) {
@@ -552,31 +658,7 @@ function createMessagesStore() {
 			});
 		},
 		applyTyping(event: TypingEvent) {
-			const accountDidStr = stripDidFragment(event.senderDid);
-			if (!accountDidStr) return;
-			update((s) => {
-				const typingByConversation = new Map(s.typingByConversation);
-				const existing = typingByConversation.get(event.conversationId) ?? [];
-				const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);
-
-				if (event.isTyping) {
-					if (!next.includes(accountDidStr)) {
-						next.push(accountDidStr);
-					}
-				} else {
-					for (let i = next.length - 1; i >= 0; i -= 1) {
-						if (next[i] === accountDidStr) next.splice(i, 1);
-					}
-				}
-
-				if (next.length > 0) {
-					typingByConversation.set(event.conversationId, next);
-				} else {
-					typingByConversation.delete(event.conversationId);
-				}
-
-				return { ...s, typingByConversation };
-			});
+			typingStore.applyTyping(event);
 		},
 		reset() {
 			session = Symbol();
@@ -585,6 +667,7 @@ function createMessagesStore() {
 			inFlightLocalSameTick.clear();
 			pendingLocalRerun.clear();
 			retryPayloads.clear();
+			typingStore.clear();
 			store.set(createInitialState());
 		}
 	};
