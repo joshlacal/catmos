@@ -73,7 +73,7 @@
 				openSettings('devices');
 				break;
 			case 'access-ended':
-				await conversations.load();
+				await conversations.load({ forceSync: true });
 				break;
 			case 'rejoin':
 			case 'retry':

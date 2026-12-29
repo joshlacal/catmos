@@ -2042,12 +2042,17 @@ export async function sendImage(
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2151,11 +2156,15 @@ export async function getImageAttachment(
 	}, signal);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
