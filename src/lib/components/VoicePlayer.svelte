@@ -39,6 +39,19 @@
 	let decryptedBytes: Uint8Array | null = null;
 	let usedFallback = false;
 	let fallbackInFlight = false;
+	let activeGeneration = 0;
+	let destroyed = false;
+
+	interface AttachmentSnapshot {
+		gen: number;
+		blobId: string;
+		sha256: string;
+		mime: string;
+		directUrl: string | null;
+		inlineLocalBytes: Uint8Array | null;
+		keyBytes: Uint8Array;
+		ivBytes: Uint8Array;
+	}
 
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
@@ -70,16 +83,51 @@
 		return null;
 	});
 
+	function bytesSignature(raw: Uint8Array | number[] | undefined, b64?: string): string {
+		if (b64) return `b64:${b64}`;
+		if (raw instanceof Uint8Array && raw.byteLength > 0) {
+			return `u8:${raw.byteLength}:${raw.join(',')}`;
+		}
+		if (Array.isArray(raw) && raw.length > 0) {
+			return `arr:${raw.length}:${raw.join(',')}`;
+		}
+		return '';
+	}
+
+	let attachmentIdentity = $derived(
+		[
+			audio.blobId ?? '',
+			audio.sha256 ?? '',
+			audio.contentType ?? '',
+			directUrl ?? '',
+			bytesSignature(audio.key, audio.keyB64),
+			bytesSignature(audio.iv, audio.ivB64)
+		].join('\0')
+	);
+
 	let canPlay = $derived(Boolean(directUrl || audio.blobId));
 
+	function isCurrentGeneration(gen: number): boolean {
+		return !destroyed && gen === activeGeneration;
+	}
+
+	function disposeAudioElement(el: HTMLAudioElement) {
+		try {
+			el.pause();
+		} catch {
+			// Ignore pause errors on partially initialized or synthetic audio elements
+		}
+		el.ontimeupdate = null;
+		el.onloadedmetadata = null;
+		el.onended = null;
+		el.onerror = null;
+		el.src = '';
+	}
+
 	function teardownAudio() {
+		activeGeneration += 1;
 		if (audioElement) {
-			audioElement.pause();
-			audioElement.ontimeupdate = null;
-			audioElement.onloadedmetadata = null;
-			audioElement.onended = null;
-			audioElement.onerror = null;
-			audioElement.src = '';
+			disposeAudioElement(audioElement);
 			audioElement = null;
 		}
 		if (createdObjectUrl) {
@@ -91,11 +139,12 @@
 		fallbackInFlight = false;
 		isPlaying = false;
 		isLoading = false;
+		isDownloading = false;
 	}
 
 	$effect(() => {
-		void audio.blobId;
-		void directUrl;
+		void attachmentIdentity;
+		void inlineLocalBytes;
 		teardownAudio();
 		progress = 0;
 		currentTimeMs = 0;
@@ -118,40 +167,63 @@
 		return audio.contentType?.trim() || DEFAULT_VOICE_MIME;
 	}
 
-	async function loadAudioBytes(): Promise<Uint8Array> {
+	function snapshotAttachment(gen: number): AttachmentSnapshot {
+		return {
+			gen,
+			blobId: audio.blobId,
+			sha256: audio.sha256,
+			mime: resolvedMime(),
+			directUrl,
+			inlineLocalBytes,
+			keyBytes: resolveBytes(audio.key, audio.keyB64),
+			ivBytes: resolveBytes(audio.iv, audio.ivB64)
+		};
+	}
+
+	async function loadAudioBytes(snapshot: AttachmentSnapshot): Promise<Uint8Array | null> {
+		if (!isCurrentGeneration(snapshot.gen)) return null;
 		if (decryptedBytes) return decryptedBytes;
-		if (inlineLocalBytes && inlineLocalBytes.byteLength > 0) {
-			decryptedBytes = inlineLocalBytes;
-			return inlineLocalBytes;
+		if (snapshot.inlineLocalBytes && snapshot.inlineLocalBytes.byteLength > 0) {
+			decryptedBytes = snapshot.inlineLocalBytes;
+			return snapshot.inlineLocalBytes;
 		}
-		if (directUrl && directUrl.startsWith('data:')) {
-			const commaIdx = directUrl.indexOf(',');
+		if (snapshot.directUrl && snapshot.directUrl.startsWith('data:')) {
+			const commaIdx = snapshot.directUrl.indexOf(',');
 			if (commaIdx !== -1) {
-				const meta = directUrl.slice(0, commaIdx);
-				const payload = directUrl.slice(commaIdx + 1);
+				const meta = snapshot.directUrl.slice(0, commaIdx);
+				const payload = snapshot.directUrl.slice(commaIdx + 1);
 				const bytes = meta.includes(';base64')
 					? decodeBase64Bytes(payload)
 					: new TextEncoder().encode(decodeURIComponent(payload));
+				if (!isCurrentGeneration(snapshot.gen)) return null;
 				decryptedBytes = bytes;
 				return bytes;
 			}
 		}
-		if (directUrl) {
+		if (snapshot.directUrl) {
 			throw new Error('Local audio bytes are unavailable for fallback decoding');
 		}
-		const keyBytes = resolveBytes(audio.key, audio.keyB64);
-		const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-		const bytes = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
+		const bytes = await fetchAndDecryptBlob(
+			snapshot.blobId,
+			snapshot.keyBytes,
+			snapshot.ivBytes,
+			snapshot.sha256
+		);
+		if (!isCurrentGeneration(snapshot.gen)) {
+			return null;
+		}
 		decryptedBytes = bytes;
 		return bytes;
 	}
 
-	function bindAudioElement(srcUrl: string, mime: string): HTMLAudioElement {
+	function bindAudioElement(srcUrl: string, gen: number): HTMLAudioElement | null {
+		if (!isCurrentGeneration(gen)) return null;
 		const el = new Audio(srcUrl);
 		el.preload = 'metadata';
 		el.playbackRate = playbackRate;
 
 		el.onloadedmetadata = () => {
+			if (!isCurrentGeneration(gen) || audioElement !== el) return;
 			if (Number.isFinite(el.duration) && el.duration > 0) {
 				measuredDurationMs = Math.round(el.duration * 1000);
 				if (progress > 0 && progress < 1) {
@@ -161,6 +233,7 @@
 		};
 
 		el.ontimeupdate = () => {
+			if (!isCurrentGeneration(gen) || audioElement !== el) return;
 			if (Number.isFinite(el.duration) && el.duration > 0) {
 				progress = Math.min(1, Math.max(0, el.currentTime / el.duration));
 				currentTimeMs = Math.round(el.currentTime * 1000);
@@ -168,14 +241,16 @@
 		};
 
 		el.onended = () => {
+			if (!isCurrentGeneration(gen) || audioElement !== el) return;
 			isPlaying = false;
 			progress = 0;
 			currentTimeMs = 0;
 		};
 
 		el.onerror = () => {
+			if (!isCurrentGeneration(gen) || audioElement !== el) return;
 			if (!usedFallback && !fallbackInFlight) {
-				void activateFallbackAudio(mime, true);
+				void activateFallbackAudio(snapshotAttachment(gen), true);
 				return;
 			}
 			isPlaying = false;
@@ -186,80 +261,129 @@
 		return el;
 	}
 
-	async function buildFallbackAudioElement(mime: string): Promise<HTMLAudioElement> {
+	async function buildFallbackAudioElement(
+		snapshot: AttachmentSnapshot
+	): Promise<HTMLAudioElement | null> {
+		if (!isCurrentGeneration(snapshot.gen)) return null;
 		usedFallback = true;
-		const rawBytes = await loadAudioBytes();
+		const rawBytes = await loadAudioBytes(snapshot);
+		if (!rawBytes || !isCurrentGeneration(snapshot.gen)) {
+			return null;
+		}
 		const { decodeOpusToWav } = await import('#lib/voice-opus-fallback.ts');
-		const decoded = await decodeOpusToWav(rawBytes, mime);
+		if (!isCurrentGeneration(snapshot.gen)) {
+			return null;
+		}
+		const decoded = await decodeOpusToWav(rawBytes, snapshot.mime);
+		if (!isCurrentGeneration(snapshot.gen)) {
+			return null;
+		}
 
 		if (audioElement) {
-			audioElement.pause();
-			audioElement.ontimeupdate = null;
-			audioElement.onloadedmetadata = null;
-			audioElement.onended = null;
-			audioElement.onerror = null;
-			audioElement.src = '';
+			disposeAudioElement(audioElement);
 			audioElement = null;
 		}
 		if (createdObjectUrl) {
 			URL.revokeObjectURL(createdObjectUrl);
 			createdObjectUrl = null;
 		}
-		createdObjectUrl = URL.createObjectURL(decoded.blob);
-		return bindAudioElement(createdObjectUrl, 'audio/wav');
+		const fallbackUrl = URL.createObjectURL(decoded.blob);
+		if (!isCurrentGeneration(snapshot.gen)) {
+			URL.revokeObjectURL(fallbackUrl);
+			return null;
+		}
+		createdObjectUrl = fallbackUrl;
+		const el = bindAudioElement(fallbackUrl, snapshot.gen);
+		if (!el) {
+			URL.revokeObjectURL(fallbackUrl);
+			if (createdObjectUrl === fallbackUrl) {
+				createdObjectUrl = null;
+			}
+			return null;
+		}
+		return el;
 	}
 
 	async function activateFallbackAudio(
-		mime: string,
+		snapshot: AttachmentSnapshot,
 		autoPlay: boolean
 	): Promise<HTMLAudioElement | null> {
-		if (fallbackInFlight) return null;
+		if (!isCurrentGeneration(snapshot.gen) || fallbackInFlight) return null;
 		fallbackInFlight = true;
 		isLoading = true;
 		playbackError = null;
 		try {
-			const el = await buildFallbackAudioElement(mime);
+			const el = await buildFallbackAudioElement(snapshot);
+			if (!el || !isCurrentGeneration(snapshot.gen)) {
+				if (el) disposeAudioElement(el);
+				return null;
+			}
+			el.playbackRate = playbackRate;
 			if (progress > 0 && progress < 1 && Number.isFinite(el.duration) && el.duration > 0) {
 				el.currentTime = el.duration * progress;
 			}
 			if (autoPlay) {
 				await el.play();
+				if (!isCurrentGeneration(snapshot.gen) || audioElement !== el) {
+					disposeAudioElement(el);
+					return null;
+				}
 				isPlaying = true;
 			}
 			return el;
 		} catch (err) {
+			if (!isCurrentGeneration(snapshot.gen)) {
+				return null;
+			}
 			console.error('[catmos] Voice WASM fallback playback failed:', err);
 			playbackError = 'Could not play voice message.';
 			isPlaying = false;
 			return null;
 		} finally {
-			fallbackInFlight = false;
-			isLoading = false;
+			if (isCurrentGeneration(snapshot.gen)) {
+				fallbackInFlight = false;
+				isLoading = false;
+			}
 		}
 	}
 
-	async function ensureAudioElement(): Promise<HTMLAudioElement> {
+	async function ensureAudioElement(
+		snapshot: AttachmentSnapshot
+	): Promise<HTMLAudioElement | null> {
+		if (!isCurrentGeneration(snapshot.gen)) return null;
 		if (audioElement) return audioElement;
 
-		const mime = resolvedMime();
 		const probe = typeof Audio !== 'undefined' ? new Audio() : null;
-		if (shouldUseOpusFallback(probe, mime)) {
-			return buildFallbackAudioElement(mime);
+		if (shouldUseOpusFallback(probe, snapshot.mime)) {
+			return buildFallbackAudioElement(snapshot);
 		}
 
-		let srcUrl = directUrl;
+		let srcUrl = snapshot.directUrl;
 		if (!srcUrl) {
-			const decrypted = await loadAudioBytes();
-			const blob = new Blob([decrypted as BlobPart], { type: mime });
-			createdObjectUrl = URL.createObjectURL(blob);
-			srcUrl = createdObjectUrl;
+			const decrypted = await loadAudioBytes(snapshot);
+			if (!decrypted || !isCurrentGeneration(snapshot.gen)) {
+				return null;
+			}
+			const blob = new Blob([decrypted as BlobPart], { type: snapshot.mime });
+			const objectUrl = URL.createObjectURL(blob);
+			if (!isCurrentGeneration(snapshot.gen)) {
+				URL.revokeObjectURL(objectUrl);
+				return null;
+			}
+			if (createdObjectUrl) {
+				URL.revokeObjectURL(createdObjectUrl);
+			}
+			createdObjectUrl = objectUrl;
+			srcUrl = objectUrl;
 		}
 
-		return bindAudioElement(srcUrl, mime);
+		return bindAudioElement(srcUrl, snapshot.gen);
 	}
 
 	async function togglePlayback() {
-		if (!canPlay) return;
+		if (!canPlay || isLoading) return;
+		const gen = activeGeneration;
+		const snapshot = snapshotAttachment(gen);
 		playbackError = null;
 
 		if (isPlaying && audioElement) {
@@ -270,16 +394,27 @@
 
 		isLoading = true;
 		try {
-			const el = await ensureAudioElement();
+			const el = await ensureAudioElement(snapshot);
+			if (!el || !isCurrentGeneration(gen)) {
+				if (el) disposeAudioElement(el);
+				return;
+			}
 			el.playbackRate = playbackRate;
 			if (progress > 0 && progress < 1 && Number.isFinite(el.duration) && el.duration > 0) {
 				el.currentTime = el.duration * progress;
 			}
 			await el.play();
+			if (!isCurrentGeneration(gen) || audioElement !== el) {
+				disposeAudioElement(el);
+				return;
+			}
 			isPlaying = true;
 		} catch (err) {
+			if (!isCurrentGeneration(gen)) {
+				return;
+			}
 			if (!usedFallback && !fallbackInFlight) {
-				const fallbackEl = await activateFallbackAudio(resolvedMime(), true);
+				const fallbackEl = await activateFallbackAudio(snapshot, true);
 				if (fallbackEl) {
 					return;
 				}
@@ -289,7 +424,9 @@
 				isPlaying = false;
 			}
 		} finally {
-			isLoading = false;
+			if (isCurrentGeneration(gen)) {
+				isLoading = false;
+			}
 		}
 	}
 
@@ -302,23 +439,33 @@
 
 	async function downloadVoice() {
 		if (!canPlay || isDownloading) return;
+		const gen = activeGeneration;
+		const snapshot = snapshotAttachment(gen);
 		playbackError = null;
 		isDownloading = true;
 		try {
-			const mime = resolvedMime();
 			let downloadUrl: string;
 			let shouldRevoke = false;
-			if (directUrl && !inlineLocalBytes) {
-				downloadUrl = directUrl;
+			if (snapshot.directUrl && !snapshot.inlineLocalBytes) {
+				downloadUrl = snapshot.directUrl;
 			} else {
-				const bytes = await loadAudioBytes();
-				const blob = new Blob([bytes as BlobPart], { type: mime });
+				const bytes = await loadAudioBytes(snapshot);
+				if (!bytes || !isCurrentGeneration(gen)) {
+					return;
+				}
+				const blob = new Blob([bytes as BlobPart], { type: snapshot.mime });
 				downloadUrl = URL.createObjectURL(blob);
 				shouldRevoke = true;
 			}
+			if (!isCurrentGeneration(gen)) {
+				if (shouldRevoke) {
+					URL.revokeObjectURL(downloadUrl);
+				}
+				return;
+			}
 			const link = document.createElement('a');
 			link.href = downloadUrl;
-			link.download = buildVoiceDownloadFilename(mime, audio.blobId);
+			link.download = buildVoiceDownloadFilename(snapshot.mime, snapshot.blobId);
 			link.rel = 'noopener';
 			link.style.display = 'none';
 			document.body.appendChild(link);
@@ -328,10 +475,15 @@
 				setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
 			}
 		} catch (err) {
+			if (!isCurrentGeneration(gen)) {
+				return;
+			}
 			console.error('[catmos] Voice download failed:', err);
 			playbackError = 'Could not download voice message.';
 		} finally {
-			isDownloading = false;
+			if (isCurrentGeneration(gen)) {
+				isDownloading = false;
+			}
 		}
 	}
 
@@ -346,6 +498,7 @@
 	}
 
 	onDestroy(() => {
+		destroyed = true;
 		teardownAudio();
 	});
 </script>
