@@ -12,6 +12,7 @@ import {
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
+import { isSameAccountDid } from './did.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -70,7 +71,7 @@ const subscriptions = new Map<
 	string,
 	{
 		client: wasm.WasmMlsClient;
-		storageChanged(conversationId?: string): void;
+		storageChanged(changedIds?: string[]): void;
 		isWsOpen(): boolean;
 		close(): void;
 	}
@@ -416,12 +417,17 @@ const plain = normalizeWasmValue;
 const lastAdvancedReadSeq = new Map<string, number>();
 const inFlightReadSeq = new Map<string, number>();
 const roomHighWaterSeq = new Map<string, number>();
+const roomLastMessageId = new Map<string, string>();
+const MAX_WORKER_MESSAGE_WINDOW_LIMIT = 500;
 
-function recordRoomHighWaterSeq(convoId: string, seq: number) {
+function recordRoomHighWaterSeq(convoId: string, seq: number, lastId?: string) {
 	if (!convoId || !Number.isFinite(seq) || seq < 0) return;
 	const prev = roomHighWaterSeq.get(convoId) ?? -1;
 	if (seq > prev) {
 		roomHighWaterSeq.set(convoId, seq);
+		if (lastId) roomLastMessageId.set(convoId, lastId);
+	} else if (seq === prev && lastId && !roomLastMessageId.has(convoId)) {
+		roomLastMessageId.set(convoId, lastId);
 	}
 }
 
@@ -429,6 +435,59 @@ function resetReadStateWatermarks() {
 	lastAdvancedReadSeq.clear();
 	inFlightReadSeq.clear();
 	roomHighWaterSeq.clear();
+	roomLastMessageId.clear();
+}
+
+function clampMessageLimit(limit?: number): number {
+	const parsed = typeof limit === 'number' && Number.isFinite(limit) ? Math.trunc(limit) : 50;
+	return Math.max(1, Math.min(MAX_WORKER_MESSAGE_WINDOW_LIMIT, parsed));
+}
+
+interface RoomWatermark {
+	seq: number;
+	lastId: string;
+}
+
+function captureRoomWatermarks(
+	client: wasm.WasmMlsClient,
+	extraRoomId?: string
+): Map<string, RoomWatermark> {
+	const roomIds = new Set<string>();
+	if (extraRoomId && extraRoomId !== '*') roomIds.add(extraRoomId);
+	for (const cid of roomHighWaterSeq.keys()) {
+		if (cid && cid !== '*') roomIds.add(cid);
+	}
+	for (const subId of subscriptions.keys()) {
+		if (subId && subId !== '*') roomIds.add(subId);
+	}
+	try {
+		const rooms =
+			(plain(client.listConversations(null, 100)) as { conversation_id?: string }[]) ?? [];
+		for (const room of rooms) {
+			if (room?.conversation_id) roomIds.add(String(room.conversation_id));
+		}
+	} catch {
+		// Ignore local listing errors during watermark capture
+	}
+
+	const watermarks = new Map<string, RoomWatermark>();
+	for (const cid of roomIds) {
+		try {
+			const latestRows = (plain(client.listMessages(cid, null, 1)) as unknown[]) ?? [];
+			if (latestRows.length > 0) {
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				const latest = latestRows[0] as any;
+				const seq = Math.max(0, Number(latest?.seq ?? 0));
+				const lastId = String(latest?.message_id ?? '');
+				watermarks.set(cid, { seq, lastId });
+			} else {
+				watermarks.set(cid, { seq: 0, lastId: '' });
+			}
+		} catch {
+			// Ignore per-room read errors
+		}
+	}
+	return watermarks;
 }
 
 function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
@@ -604,12 +663,20 @@ function requireUnified(): wasm.WasmMlsClient {
 	return unifiedClient;
 }
 
-function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: string) {
+function notifyStorageChanges(client: wasm.WasmMlsClient, changed?: string | string[]) {
 	if (unifiedClient !== client) return;
+	const normalized =
+		typeof changed === 'string'
+			? changed
+				? [changed]
+				: undefined
+			: Array.isArray(changed) && changed.length > 0
+				? changed
+				: undefined;
 	for (const sub of subscriptions.values()) {
 		if (sub.client !== client) continue;
 		try {
-			sub.storageChanged(conversationId);
+			sub.storageChanged(normalized);
 		} catch (error) {
 			console.warn('[catmos] subscription storage read warning:', error);
 		}
@@ -619,6 +686,7 @@ function notifyStorageChanges(client: wasm.WasmMlsClient, conversationId?: strin
 const syncAccount = createInventoryPoll();
 
 async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string, periodic = false) {
+	const beforeWatermarks = captureRoomWatermarks(client, conversationId);
 	let applied: number | undefined;
 	try {
 		applied =
@@ -629,7 +697,30 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 	} finally {
 		// A rejected sync can still have committed a deletion or an earlier room's entries.
 		// Targeted sync can also fall back to a full account sync inside WASM.
-		if (applied === undefined || applied > 0) notifyStorageChanges(client);
+		if (applied === undefined || applied > 0) {
+			const afterWatermarks = captureRoomWatermarks(client, conversationId);
+			const changedIds: string[] = [];
+			for (const [cid, after] of afterWatermarks) {
+				const prev = beforeWatermarks.get(cid);
+				recordRoomHighWaterSeq(cid, after.seq, after.lastId || undefined);
+				if (!prev || after.seq !== prev.seq || after.lastId !== prev.lastId) {
+					changedIds.push(cid);
+				}
+			}
+			for (const cid of beforeWatermarks.keys()) {
+				if (!afterWatermarks.has(cid)) {
+					changedIds.push(cid);
+				}
+			}
+			if (changedIds.length > 0) {
+				notifyStorageChanges(client, changedIds);
+			} else if (conversationId) {
+				notifyStorageChanges(client, [conversationId]);
+			} else {
+				// Out-of-order lower-seq arrival or mid-history deletion when applied > 0 / error.
+				notifyStorageChanges(client);
+			}
+		}
 	}
 }
 
@@ -697,11 +788,15 @@ const api = {
 	// client; `clientLifecycle` keeps them from interleaving at await points (I-B QA fix).
 	oauthCompleteLogin: (
 		callbackUrl: string,
-		config?: BrowserOAuthConfig
+		config?: BrowserOAuthConfig,
+		expectedDid?: string
 	): Promise<BrowserSignedInAccount> =>
 		clientLifecycle(async () => {
 			const client = await ensurePetrelAuthClient(config);
 			const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
+			if (expectedDid && !isSameAccountDid(result.did, expectedDid)) {
+				return result;
+			}
 			activeOAuthDid = result.did;
 			activeOAuthPds = result.pds;
 			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
@@ -1017,15 +1112,18 @@ const api = {
 		client.flushLabyrinthQueue().catch(() => {});
 		return mapMessageRowToUi(row);
 	},
-	getMessages: async (convoId: string, before?: string, markRead = true) => {
+	getMessages: async (convoId: string, before?: string, markRead = true, limit = 50) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		const beforeSeq = before && /^\d+$/.test(before) ? BigInt(before) : null;
-		const rows = (plain(unifiedClient.listMessages(convoId, beforeSeq, 50)) as unknown[]) ?? [];
+		const boundedLimit = clampMessageLimit(limit);
+		const rows =
+			(plain(unifiedClient.listMessages(convoId, beforeSeq, boundedLimit)) as unknown[]) ?? [];
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
-		if (!before) recordRoomHighWaterSeq(convoId, maxSeq);
+		const latestMsg = mapped.length > 0 ? mapped[mapped.length - 1] : null;
+		const maxSeq = latestMsg ? latestMsg.sequenceNumber : 0;
+		if (!before) recordRoomHighWaterSeq(convoId, maxSeq, latestMsg?.id);
 		if (markRead && !before) bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -1060,7 +1158,7 @@ const api = {
 		const mime = sanitizeRasterImageMime(contentType);
 		return `data:${mime};base64,${encodeBase64Bytes(bytes)}`;
 	},
-	fetchNewMessages: async (convoId: string) => {
+	fetchNewMessages: async (convoId: string, limit = 50) => {
 		await wasmReady;
 		if (!unifiedClient) return [];
 		try {
@@ -1068,11 +1166,14 @@ const api = {
 		} catch (e) {
 			console.warn('[catmos] fetchNewMessages sync warning:', e);
 		}
-		const rows = (plain(unifiedClient.listMessages(convoId, null, 50)) as unknown[]) ?? [];
+		const boundedLimit = clampMessageLimit(limit);
+		const rows =
+			(plain(unifiedClient.listMessages(convoId, null, boundedLimit)) as unknown[]) ?? [];
 		const mapped = rows.map((r) => mapMessageRowToUi(r, true));
 		mapped.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-		const maxSeq = mapped.length > 0 ? mapped[mapped.length - 1].sequenceNumber : 0;
-		recordRoomHighWaterSeq(convoId, maxSeq);
+		const latestMsg = mapped.length > 0 ? mapped[mapped.length - 1] : null;
+		const maxSeq = latestMsg ? latestMsg.sequenceNumber : 0;
+		recordRoomHighWaterSeq(convoId, maxSeq, latestMsg?.id);
 		bestEffortAdvanceReadState(convoId, maxSeq);
 		return mapped;
 	},
@@ -1330,22 +1431,29 @@ const api = {
 			}
 		};
 
-		const storageChanged = (changedId?: string) => {
+		const storageChanged = (changedIds?: string[]) => {
+			if (changedIds && changedIds.length > 0) {
+				const relevant =
+					convoId !== '*' ? (changedIds.includes(convoId) ? [convoId] : []) : changedIds;
+				if (relevant.length === 0) return;
+				try {
+					emitUnseenMessages(relevant);
+				} finally {
+					for (const cid of relevant) {
+						onEvent({ type: 'messagesChanged', conversationId: cid });
+					}
+				}
+				return;
+			}
 			try {
 				if (convoId !== '*') {
-					if (!changedId || changedId === convoId) emitUnseenMessages([convoId]);
-				} else if (changedId) {
-					emitUnseenMessages([changedId]);
+					emitUnseenMessages([convoId]);
 				} else {
 					const rooms = plain(client.listConversations(null, 100)) as { conversation_id: string }[];
 					emitUnseenMessages(rooms.map((room) => room.conversation_id).filter(Boolean));
 				}
 			} finally {
-				onEvent(
-					changedId
-						? { type: 'messagesChanged', conversationId: changedId }
-						: { type: 'messagesChanged' }
-				);
+				onEvent({ type: 'messagesChanged' });
 			}
 		};
 
