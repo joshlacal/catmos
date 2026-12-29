@@ -659,7 +659,7 @@
 			<button
 				type="button"
 				class="catmos-btn-secondary retry-btn"
-				onclick={() => conversations.load()}
+				onclick={() => conversations.load({ forceSync: true })}
 			>
 				Retry
 			</button>

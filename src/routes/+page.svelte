@@ -265,8 +265,13 @@
 					const incoming = msg as Message;
 					const convoId = incoming.conversationId;
 					if (!convoId) return;
-					lastOnMessageAtByConvo.set(convoId, Date.now());
-					void messages.refreshLocal(convoId);
+					const selectedId = get(conversations).selectedId;
+					const isSelected = selectedId === convoId;
+					const isCached = get(messages).byConversation.has(convoId);
+					if (isSelected || isCached) {
+						lastOnMessageAtByConvo.set(convoId, Date.now());
+						void messages.refreshLocal(convoId);
+					}
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
 					conversations.applyMessageActivity(convoId, {
@@ -315,7 +320,11 @@
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
 							if (!justRefreshed) {
-								void messages.refreshLocal(changedId);
+								if (changedId === selectedId) {
+									void messages.refreshLocal(changedId);
+								} else if (get(messages).byConversation.has(changedId)) {
+									messages.markRoomDirty(changedId);
+								}
 							}
 						} else if (selectedId) {
 							void messages.refreshCached(selectedId);
@@ -414,7 +423,7 @@
 		if (checkingWelcome) return;
 		checkingWelcome = true;
 		try {
-			await conversations.load();
+			await conversations.load({ forceSync: true });
 		} finally {
 			checkingWelcome = false;
 		}
@@ -422,7 +431,7 @@
 
 	async function handleQuarantineReset(convoId: string) {
 		await quarantine.refresh(convoId);
-		await conversations.load();
+		await conversations.load({ forceSync: true });
 		await messages.fetchFromServer(convoId);
 	}
 
@@ -593,7 +602,7 @@
 
 		listenForEvent<GroupResetEvent>('mls:group-reset', (payload) => {
 			console.log('[catmos] Group reset event:', payload);
-			conversations.load();
+			conversations.load({ forceSync: true });
 			if (get(conversations).selectedId === payload.convoId) {
 				messages.fetchFromServer(payload.convoId);
 			}
@@ -727,7 +736,9 @@
 			if (!demo) {
 				void api.warmSendServiceAuth(selectedId);
 			}
-			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
+			const wsConnected = get(connection).state === 'connected';
+			const shouldFetch = !demo && messages.shouldFetchFromServer(selectedId, wsConnected);
+			const serverCatchup = shouldFetch ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
 			if (!active || switchToken !== activeSwitchToken) return;
 			await serverCatchup;
