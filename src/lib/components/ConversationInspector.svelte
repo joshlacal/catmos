@@ -13,12 +13,12 @@
 		confirmManualReset,
 		demoteMember,
 		getGroupMembers,
-		getRuntimeCapabilities,
 		listOwnBlocks,
 		promoteMember,
 		removeGroupMember,
 		reportSpam,
 		resetGroup,
+		runtimeCapabilities,
 		updateGroupMetadata,
 		type Conversation,
 		type GroupMember,
@@ -32,6 +32,14 @@
 		stripDidFragment
 	} from '#lib/did.ts';
 	import { describeChatError } from '#lib/chat-errors.ts';
+	import {
+		canDemoteMember,
+		canPromoteMember,
+		executeLeaveWithHandoff,
+		getLeaveHandoffState,
+		isActiveAdmin,
+		isPendingMember
+	} from '#lib/role-handoff.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import {
@@ -52,6 +60,7 @@
 		useDialogLightDismiss,
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { positionPopoverFallback, useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
@@ -139,6 +148,10 @@
 	let pendingConfirm = $state<PendingConfirm | null>(null);
 	let confirmBusy = $state(false);
 	let confirmError = $state<string | null>(null);
+	let confirmNotice = $state<string | null>(null);
+	let selectedSuccessorDid = $state('');
+	let handoffPromotedDid = $state<string | null>(null);
+	let handoffPromotedName = $state<string | null>(null);
 
 	// Report spam dialog state
 	let reportTarget = $state<{ did: string; name: string } | null>(null);
@@ -159,10 +172,6 @@
 		return {
 			destroy() {}
 		};
-	}
-
-	function isAdminRole(role: string | undefined): boolean {
-		return Boolean(role && role.toLowerCase().includes('admin'));
 	}
 
 	function formatQuarantineSince(sinceMs: number): string {
@@ -218,7 +227,7 @@
 	}
 
 	// Reactive derived values from stores
-	const capabilities = $derived(getRuntimeCapabilities());
+	const capabilities = $derived($runtimeCapabilities);
 	const myDid = $derived(stripDidFragment($auth.user?.did));
 
 	const otherDmDid = $derived.by(() => {
@@ -264,8 +273,15 @@
 	let membersForConversation = $state<string | null>(null);
 	const isCurrentUserAdmin = $derived.by(() => {
 		if (!conversation.isGroup || !myDid || membersForConversation !== conversation.id) return false;
-		return members.some((m) => isSameAccountDid(m.did, myDid) && isAdminRole(m.role));
+		return members.some((m) => isSameAccountDid(m.did, myDid) && isActiveAdmin(m));
 	});
+	const leaveHandoffState = $derived(
+		getLeaveHandoffState({
+			isGroup: conversation.isGroup,
+			members: membersForConversation === conversation.id ? members : [],
+			viewerDid: myDid
+		})
+	);
 
 	$effect(() => {
 		onInviteAdminChange?.(isCurrentUserAdmin ? conversation.id : null);
@@ -334,6 +350,10 @@
 		actionError = null;
 		addMemberSelection = [];
 		addMembersError = null;
+		confirmNotice = null;
+		selectedSuccessorDid = '';
+		handoffPromotedDid = null;
+		handoffPromotedName = null;
 
 		if (confirmDialog?.open && !confirmBusy) {
 			closeWithReset(confirmDialog);
@@ -379,7 +399,9 @@
 		}
 
 		const parts = [identityLabel];
-		if (isAdminRole(member.role)) {
+		if (isPendingMember(member)) {
+			parts.push('Pending');
+		} else if (isActiveAdmin(member)) {
 			parts.push('Admin');
 		}
 		if (isSameAccountDid(member.did, myDid)) {
@@ -389,17 +411,21 @@
 	}
 
 	// Group metadata edit handlers
+	let editToggleBtn = $state<HTMLButtonElement | null>(null);
+
 	function startEditMetadata() {
 		editName = conversation.displayName;
 		editDescription = conversation.description ?? '';
 		metadataError = null;
 		editingMetadata = true;
+		void focusAfterTick(() => editNameInput);
 	}
 
 	function cancelEditMetadata() {
 		if (savingMetadata) return;
 		editingMetadata = false;
 		metadataError = null;
+		void focusAfterTick(() => editToggleBtn);
 	}
 
 	async function handleSaveMetadata(event: SubmitEvent) {
@@ -426,6 +452,7 @@
 			});
 			editingMetadata = false;
 			showToast({ message: 'Group details updated.', tone: 'success' });
+			void focusAfterTick(() => editToggleBtn);
 		} catch (err) {
 			console.warn('[catmos] Failed to update group details:', err);
 			metadataError = describeChatError(err, 'Could not update group details.').message;
@@ -534,6 +561,28 @@
 		if ((confirm.kind === 'promote' || confirm.kind === 'demote') && !capabilities.roleManagement) {
 			return;
 		}
+		if (confirm.kind === 'promote' && confirm.did) {
+			const target = members.find((m) => isSameAccountDid(m.did, confirm.did));
+			if (!target || !canPromoteMember(members, target, myDid)) {
+				actionError =
+					target && isPendingMember(target)
+						? 'Pending members must join the group before they can be promoted to admin.'
+						: 'Only active group admins can promote active members.';
+				announce(actionError, 'assertive');
+				return;
+			}
+		}
+		if (confirm.kind === 'demote' && confirm.did) {
+			const target = members.find((m) => isSameAccountDid(m.did, confirm.did));
+			const check = target
+				? canDemoteMember(members, target, myDid)
+				: { allowed: false, reason: 'This member is no longer in the group.' };
+			if (!check.allowed) {
+				actionError = check.reason ?? 'This group must keep at least one active admin.';
+				announce(actionError, 'assertive');
+				return;
+			}
+		}
 		if (confirm.kind === 'reset-encryption' && !canResetEncryption) {
 			return;
 		}
@@ -542,6 +591,17 @@
 				...confirm,
 				affectedCount: affectedConversationsFor(confirm.did).length
 			};
+		}
+		handoffPromotedDid = null;
+		handoffPromotedName = null;
+		confirmNotice = null;
+		if (confirm.kind === 'leave' && leaveHandoffState.needsHandoff) {
+			const firstCandidate = leaveHandoffState.eligibleSuccessors[0];
+			selectedSuccessorDid = firstCandidate
+				? stripDidFragment(firstCandidate.did) || firstCandidate.did
+				: '';
+		} else {
+			selectedSuccessorDid = '';
 		}
 		pendingConfirm = confirm;
 		confirmError = null;
@@ -553,6 +613,7 @@
 	function cancelConfirm() {
 		if (confirmBusy) return;
 		confirmError = null;
+		confirmNotice = null;
 		closeWithReset(confirmDialog, 'cancel');
 	}
 
@@ -563,6 +624,10 @@
 		if (!confirmBusy) {
 			pendingConfirm = null;
 			confirmError = null;
+			confirmNotice = null;
+			selectedSuccessorDid = '';
+			handoffPromotedDid = null;
+			handoffPromotedName = null;
 		}
 	}
 
@@ -619,6 +684,41 @@
 					danger: false
 				};
 			case 'leave':
+				if (handoffPromotedName) {
+					return {
+						title: 'Finish leaving this group?',
+						description: `${handoffPromotedName} is now an admin. Retry leaving to exit the group without promoting anyone else.`,
+						actionLabel: 'Retry leaving group',
+						danger: true
+					};
+				}
+				if (leaveHandoffState.needsHandoff) {
+					if (!capabilities.roleManagement) {
+						return {
+							title: 'Promote another admin before leaving',
+							description:
+								'You are the only active admin in this group. Role management is not available in this browser build yet—promote another active member to admin on desktop before leaving.',
+							actionLabel: 'Leave group',
+							danger: true
+						};
+					}
+					if (leaveHandoffState.hasOnlyPendingOthers) {
+						return {
+							title: 'Cannot leave this group yet',
+							description:
+								'You are the only active admin, and all other members are still pending. Wait for someone to join or remove pending invitations before leaving.',
+							actionLabel: 'Leave group',
+							danger: true
+						};
+					}
+					return {
+						title: 'Choose a new admin before leaving',
+						description:
+							'You are the only active admin in this group. Select an active member to promote to admin, then you will leave the group.',
+						actionLabel: 'Promote and leave',
+						danger: true
+					};
+				}
 				return {
 					title: conversation.isGroup ? 'Leave this group?' : 'Leave this conversation?',
 					description: conversation.isGroup
@@ -653,11 +753,31 @@
 		try {
 			const targetDid = did ? stripDidFragment(did) || did : undefined;
 			if (kind === 'promote' && targetDid) {
+				if (!capabilities.roleManagement) {
+					throw new Error('Role management is not available in this browser build yet.');
+				}
+				const target = members.find((m) => isSameAccountDid(m.did, targetDid));
+				if (!target || !canPromoteMember(members, target, myDid)) {
+					throw new Error('PendingParticipantRoleChangeForbidden');
+				}
 				await promoteMember(targetConvoId, targetDid);
 				closeWithReset(confirmDialog, 'confirmed');
 				await loadMembers(targetConvoId);
 				showToast({ message: `${name} is now an admin.`, tone: 'success' });
 			} else if (kind === 'demote' && targetDid) {
+				if (!capabilities.roleManagement) {
+					throw new Error('Role management is not available in this browser build yet.');
+				}
+				const target = members.find((m) => isSameAccountDid(m.did, targetDid));
+				const check = target
+					? canDemoteMember(members, target, myDid)
+					: { allowed: false, reason: 'This member is no longer in the group.' };
+				if (!check.allowed) {
+					confirmError = check.reason ?? 'This group must keep at least one active admin.';
+					actionError = confirmError;
+					announce(confirmError, 'assertive');
+					return;
+				}
 				await demoteMember(targetConvoId, targetDid);
 				closeWithReset(confirmDialog, 'confirmed');
 				await loadMembers(targetConvoId);
@@ -688,14 +808,81 @@
 				closeWithReset(confirmDialog, 'confirmed');
 				showToast({ message: `Unblocked ${name}.`, tone: 'info' });
 			} else if (kind === 'leave') {
-				await conversations.leaveConversation(targetConvoId);
-				closeWithReset(confirmDialog, 'confirmed');
-				showToast({
-					message: conversation.isGroup ? 'Left group.' : 'Left conversation.',
-					tone: 'info'
+				const needsPromoteStep = leaveHandoffState.needsHandoff && !handoffPromotedDid;
+				if (needsPromoteStep) {
+					if (!capabilities.roleManagement || leaveHandoffState.hasOnlyPendingOthers) {
+						confirmError = 'Promote another active member to admin before leaving this group.';
+						actionError = confirmError;
+						announce(confirmError, 'assertive');
+						return;
+					}
+					if (!selectedSuccessorDid) {
+						confirmError = 'Select an active member to promote to admin before leaving.';
+						actionError = confirmError;
+						announce(confirmError, 'assertive');
+						return;
+					}
+				}
+
+				const successorDidForStep = needsPromoteStep ? selectedSuccessorDid : null;
+				const successorLabel = successorDidForStep
+					? resolveProfileName($profiles.cache, successorDidForStep)
+					: handoffPromotedName;
+
+				const outcome = await executeLeaveWithHandoff({
+					conversationId: targetConvoId,
+					successorDid: successorDidForStep,
+					alreadyPromotedDid: handoffPromotedDid,
+					promote: promoteMember,
+					leave: (id) => conversations.leaveConversation(id),
+					onPromoted: async () => {
+						await loadMembers(targetConvoId);
+					}
 				});
-				onLeftConversation?.(targetConvoId);
-				onClose();
+
+				if (outcome.status === 'left') {
+					closeWithReset(confirmDialog, 'confirmed');
+					showToast({
+						message:
+							outcome.promotedDid && successorLabel
+								? `Promoted ${successorLabel} to admin and left group.`
+								: conversation.isGroup
+									? 'Left group.'
+									: 'Left conversation.',
+						tone: 'info'
+					});
+					onLeftConversation?.(targetConvoId);
+					onClose();
+				} else if (outcome.status === 'promote_failed') {
+					const resolvedMessage = describeChatError(
+						outcome.error,
+						'Could not promote the selected member to admin.'
+					).message;
+					confirmError = resolvedMessage;
+					actionError = resolvedMessage;
+					announce(resolvedMessage, 'assertive');
+				} else if (outcome.status === 'leave_failed_after_promote') {
+					const promotedName =
+						successorLabel || resolveProfileName($profiles.cache, outcome.promotedDid);
+					handoffPromotedDid = outcome.promotedDid;
+					handoffPromotedName = promotedName;
+					confirmNotice = `${promotedName} is now an admin. Retry leaving to exit without promoting anyone else.`;
+					const resolvedMessage = describeChatError(
+						outcome.error,
+						'Could not finish leaving the group. You can retry leaving now.'
+					).message;
+					confirmError = resolvedMessage;
+					actionError = resolvedMessage;
+					announce(`${confirmNotice} ${resolvedMessage}`, 'assertive');
+				} else {
+					const resolvedMessage = describeChatError(
+						outcome.error,
+						'Could not leave the conversation.'
+					).message;
+					confirmError = resolvedMessage;
+					actionError = resolvedMessage;
+					announce(resolvedMessage, 'assertive');
+				}
 			} else if (kind === 'reset-encryption') {
 				if (activeQuarantine) {
 					await confirmManualReset(targetConvoId);
@@ -880,7 +1067,12 @@
 					</div>
 
 					{#if conversation.isGroup && isCurrentUserAdmin}
-						<button type="button" class="edit-toggle-btn" onclick={startEditMetadata}>
+						<button
+							bind:this={editToggleBtn}
+							type="button"
+							class="edit-toggle-btn"
+							onclick={startEditMetadata}
+						>
 							<Icon name="edit" size={15} />
 							<span>Edit</span>
 						</button>
@@ -1188,7 +1380,8 @@
 							{@const profile = accountDid ? $profiles.cache.get(accountDid) : undefined}
 							{@const displayName = resolveProfileName($profiles.cache, member.did)}
 							{@const subtitle = memberSubtitle(member)}
-							{@const memberIsAdmin = isAdminRole(member.role)}
+							{@const memberIsPending = isPendingMember(member)}
+							{@const memberIsAdmin = isActiveAdmin(member)}
 							{@const isSelf = isSameAccountDid(member.did, myDid)}
 							{@const memberBlocked = blockedSet.has(accountDid || member.did)}
 							{@const popoverId = `inspector-member-menu-${isModal ? 'modal' : 'aside'}-${idx}`}
@@ -1233,7 +1426,7 @@
 										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
 									>
 										{#if isCurrentUserAdmin}
-											{#if capabilities.roleManagement}
+											{#if capabilities.roleManagement && !memberIsPending}
 												{#if memberIsAdmin}
 													<button
 														type="button"
@@ -1425,6 +1618,32 @@
 		<h1 id="inspector-confirm-title" class="modal-title">{confirmCopy.title}</h1>
 		<p class="modal-description">{confirmCopy.description}</p>
 
+		{#if pendingConfirm?.kind === 'leave' && leaveHandoffState.needsHandoff && !handoffPromotedDid && capabilities.roleManagement && leaveHandoffState.eligibleSuccessors.length > 0}
+			<div class="field-group">
+				<label class="field-label" for="inspector-leave-successor">New group admin</label>
+				<select
+					id="inspector-leave-successor"
+					class="field-select"
+					data-testid="leave-successor-select"
+					bind:value={selectedSuccessorDid}
+					disabled={confirmBusy}
+				>
+					{#each leaveHandoffState.eligibleSuccessors as candidate (candidate.did)}
+						{@const candidateDid = stripDidFragment(candidate.did) || candidate.did}
+						{@const candidateName = resolveProfileName($profiles.cache, candidate.did)}
+						<option value={candidateDid}>{candidateName}</option>
+					{/each}
+				</select>
+			</div>
+		{/if}
+
+		{#if confirmNotice}
+			<div class="modal-notice" role="status">
+				<Icon name="shield" size={16} />
+				<span>{confirmNotice}</span>
+			</div>
+		{/if}
+
 		{#if confirmBusy}
 			<div class="modal-busy">
 				<progress class="catmos-progress" aria-label="Working"></progress>
@@ -1452,7 +1671,15 @@
 			<button
 				type="button"
 				class={confirmCopy.danger ? 'catmos-btn-danger' : 'catmos-btn-primary'}
-				disabled={confirmBusy}
+				disabled={confirmBusy ||
+					((pendingConfirm?.kind === 'promote' || pendingConfirm?.kind === 'demote') &&
+						!capabilities.roleManagement) ||
+					(pendingConfirm?.kind === 'leave' &&
+						leaveHandoffState.needsHandoff &&
+						!handoffPromotedDid &&
+						(leaveHandoffState.hasOnlyPendingOthers ||
+							!capabilities.roleManagement ||
+							!selectedSuccessorDid))}
 				onclick={executeConfirm}
 			>
 				{confirmBusy ? 'Working...' : confirmCopy.actionLabel}
@@ -2340,6 +2567,36 @@
 		color: var(--danger-text);
 		font-size: var(--text-sm);
 		line-height: 1.4;
+	}
+
+	.modal-notice {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		border-radius: var(--radius-sm);
+		background: var(--bg-subtle);
+		border: 1px solid var(--border);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		line-height: 1.4;
+	}
+
+	.field-select {
+		inline-size: 100%;
+		min-block-size: max(2.5rem, var(--touch-min));
+		padding-inline: var(--space-3);
+		padding-block: var(--space-2);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		background: var(--bg-input);
+		color: var(--text-primary);
+		font-size: var(--text-body);
+	}
+
+	.field-select:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 
 	.modal-actions {
