@@ -2,8 +2,19 @@
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
 	import { fetchAndDecryptBlob } from '#lib/wasm.ts';
-	import { decodeBase64Bytes } from '#lib/message-embed.ts';
+	import {
+		MAX_WAVEFORM_READ_SAMPLES,
+		decodeBase64Bytes,
+		normalizeWaveform
+	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
+	import {
+		DEFAULT_VOICE_MIME,
+		buildVoiceDownloadFilename,
+		nextVoicePlaybackRate,
+		shouldUseOpusFallback,
+		type VoicePlaybackRate
+	} from '#lib/voice-audio.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -16,15 +27,18 @@
 
 	let isPlaying = $state(false);
 	let isLoading = $state(false);
+	let isDownloading = $state(false);
 	let progress = $state(0);
 	let currentTimeMs = $state(0);
 	let measuredDurationMs = $state<number | null>(null);
+	let playbackRate = $state<VoicePlaybackRate>(1);
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
 	let createdObjectUrl: string | null = null;
-
-	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
+	let decryptedBytes: Uint8Array | null = null;
+	let usedFallback = false;
+	let fallbackInFlight = false;
 
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
@@ -48,6 +62,14 @@
 		return null;
 	});
 
+	let inlineLocalBytes = $derived.by(() => {
+		const record = audio as unknown as Record<string, unknown>;
+		if (record.localBytes instanceof Uint8Array && record.localBytes.byteLength > 0) {
+			return record.localBytes;
+		}
+		return null;
+	});
+
 	let canPlay = $derived(Boolean(directUrl || audio.blobId));
 
 	function teardownAudio() {
@@ -64,6 +86,9 @@
 			URL.revokeObjectURL(createdObjectUrl);
 			createdObjectUrl = null;
 		}
+		decryptedBytes = null;
+		usedFallback = false;
+		fallbackInFlight = false;
 		isPlaying = false;
 		isLoading = false;
 	}
@@ -75,6 +100,7 @@
 		progress = 0;
 		currentTimeMs = 0;
 		measuredDurationMs = null;
+		playbackRate = 1;
 		playbackError = null;
 
 		return () => {
@@ -88,22 +114,42 @@
 		return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
 	}
 
-	async function ensureAudioElement(): Promise<HTMLAudioElement> {
-		if (audioElement) return audioElement;
+	function resolvedMime(): string {
+		return audio.contentType?.trim() || DEFAULT_VOICE_MIME;
+	}
 
-		let srcUrl = directUrl;
-		if (!srcUrl) {
-			const keyBytes = resolveBytes(audio.key, audio.keyB64);
-			const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-			const decrypted = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
-			const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
-			const blob = new Blob([decrypted as BlobPart], { type: mime });
-			createdObjectUrl = URL.createObjectURL(blob);
-			srcUrl = createdObjectUrl;
+	async function loadAudioBytes(): Promise<Uint8Array> {
+		if (decryptedBytes) return decryptedBytes;
+		if (inlineLocalBytes && inlineLocalBytes.byteLength > 0) {
+			decryptedBytes = inlineLocalBytes;
+			return inlineLocalBytes;
 		}
+		if (directUrl && directUrl.startsWith('data:')) {
+			const commaIdx = directUrl.indexOf(',');
+			if (commaIdx !== -1) {
+				const meta = directUrl.slice(0, commaIdx);
+				const payload = directUrl.slice(commaIdx + 1);
+				const bytes = meta.includes(';base64')
+					? decodeBase64Bytes(payload)
+					: new TextEncoder().encode(decodeURIComponent(payload));
+				decryptedBytes = bytes;
+				return bytes;
+			}
+		}
+		if (directUrl) {
+			throw new Error('Local audio bytes are unavailable for fallback decoding');
+		}
+		const keyBytes = resolveBytes(audio.key, audio.keyB64);
+		const ivBytes = resolveBytes(audio.iv, audio.ivB64);
+		const bytes = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
+		decryptedBytes = bytes;
+		return bytes;
+	}
 
+	function bindAudioElement(srcUrl: string, mime: string): HTMLAudioElement {
 		const el = new Audio(srcUrl);
 		el.preload = 'metadata';
+		el.playbackRate = playbackRate;
 
 		el.onloadedmetadata = () => {
 			if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -128,12 +174,88 @@
 		};
 
 		el.onerror = () => {
+			if (!usedFallback && !fallbackInFlight) {
+				void activateFallbackAudio(mime, true);
+				return;
+			}
 			isPlaying = false;
 			playbackError = 'Could not play voice message.';
 		};
 
 		audioElement = el;
 		return el;
+	}
+
+	async function buildFallbackAudioElement(mime: string): Promise<HTMLAudioElement> {
+		usedFallback = true;
+		const rawBytes = await loadAudioBytes();
+		const { decodeOpusToWav } = await import('#lib/voice-opus-fallback.ts');
+		const decoded = await decodeOpusToWav(rawBytes, mime);
+
+		if (audioElement) {
+			audioElement.pause();
+			audioElement.ontimeupdate = null;
+			audioElement.onloadedmetadata = null;
+			audioElement.onended = null;
+			audioElement.onerror = null;
+			audioElement.src = '';
+			audioElement = null;
+		}
+		if (createdObjectUrl) {
+			URL.revokeObjectURL(createdObjectUrl);
+			createdObjectUrl = null;
+		}
+		createdObjectUrl = URL.createObjectURL(decoded.blob);
+		return bindAudioElement(createdObjectUrl, 'audio/wav');
+	}
+
+	async function activateFallbackAudio(
+		mime: string,
+		autoPlay: boolean
+	): Promise<HTMLAudioElement | null> {
+		if (fallbackInFlight) return null;
+		fallbackInFlight = true;
+		isLoading = true;
+		playbackError = null;
+		try {
+			const el = await buildFallbackAudioElement(mime);
+			if (progress > 0 && progress < 1 && Number.isFinite(el.duration) && el.duration > 0) {
+				el.currentTime = el.duration * progress;
+			}
+			if (autoPlay) {
+				await el.play();
+				isPlaying = true;
+			}
+			return el;
+		} catch (err) {
+			console.error('[catmos] Voice WASM fallback playback failed:', err);
+			playbackError = 'Could not play voice message.';
+			isPlaying = false;
+			return null;
+		} finally {
+			fallbackInFlight = false;
+			isLoading = false;
+		}
+	}
+
+	async function ensureAudioElement(): Promise<HTMLAudioElement> {
+		if (audioElement) return audioElement;
+
+		const mime = resolvedMime();
+		const probe = typeof Audio !== 'undefined' ? new Audio() : null;
+		if (shouldUseOpusFallback(probe, mime)) {
+			return buildFallbackAudioElement(mime);
+		}
+
+		let srcUrl = directUrl;
+		if (!srcUrl) {
+			const decrypted = await loadAudioBytes();
+			const blob = new Blob([decrypted as BlobPart], { type: mime });
+			createdObjectUrl = URL.createObjectURL(blob);
+			srcUrl = createdObjectUrl;
+		}
+
+		return bindAudioElement(srcUrl, mime);
 	}
 
 	async function togglePlayback() {
@@ -149,17 +271,67 @@
 		isLoading = true;
 		try {
 			const el = await ensureAudioElement();
+			el.playbackRate = playbackRate;
 			if (progress > 0 && progress < 1 && Number.isFinite(el.duration) && el.duration > 0) {
 				el.currentTime = el.duration * progress;
 			}
 			await el.play();
 			isPlaying = true;
 		} catch (err) {
-			console.error('[catmos] Voice playback failed:', err);
-			playbackError = 'Could not play voice message.';
-			isPlaying = false;
+			if (!usedFallback && !fallbackInFlight) {
+				const fallbackEl = await activateFallbackAudio(resolvedMime(), true);
+				if (fallbackEl) {
+					return;
+				}
+			} else {
+				console.error('[catmos] Voice playback failed:', err);
+				playbackError = 'Could not play voice message.';
+				isPlaying = false;
+			}
 		} finally {
 			isLoading = false;
+		}
+	}
+
+	function cyclePlaybackRate() {
+		playbackRate = nextVoicePlaybackRate(playbackRate);
+		if (audioElement) {
+			audioElement.playbackRate = playbackRate;
+		}
+	}
+
+	async function downloadVoice() {
+		if (!canPlay || isDownloading) return;
+		playbackError = null;
+		isDownloading = true;
+		try {
+			const mime = resolvedMime();
+			let downloadUrl: string;
+			let shouldRevoke = false;
+			if (directUrl && !inlineLocalBytes) {
+				downloadUrl = directUrl;
+			} else {
+				const bytes = await loadAudioBytes();
+				const blob = new Blob([bytes as BlobPart], { type: mime });
+				downloadUrl = URL.createObjectURL(blob);
+				shouldRevoke = true;
+			}
+			const link = document.createElement('a');
+			link.href = downloadUrl;
+			link.download = buildVoiceDownloadFilename(mime, audio.blobId);
+			link.rel = 'noopener';
+			link.style.display = 'none';
+			document.body.appendChild(link);
+			link.click();
+			link.remove();
+			if (shouldRevoke) {
+				setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+			}
+		} catch (err) {
+			console.error('[catmos] Voice download failed:', err);
+			playbackError = 'Could not download voice message.';
+		} finally {
+			isDownloading = false;
 		}
 	}
 
@@ -226,6 +398,30 @@
 		<span class="duration tabular-nums">
 			{formatDuration(isPlaying || currentTimeMs > 0 ? currentTimeMs : totalDurationMs)}
 		</span>
+
+		<div class="voice-actions">
+			<button
+				type="button"
+				class="voice-action-btn speed-btn tabular-nums"
+				onclick={cyclePlaybackRate}
+				disabled={!canPlay}
+				aria-label={`Playback speed ${playbackRate}x`}
+				title="Change playback speed"
+			>
+				{playbackRate}x
+			</button>
+
+			<button
+				type="button"
+				class="voice-action-btn download-btn"
+				onclick={downloadVoice}
+				disabled={isDownloading || !canPlay}
+				aria-label="Download voice message"
+				title="Download voice message"
+			>
+				<Icon name="download" size={14} />
+			</button>
+		</div>
 	</div>
 
 	{#if playbackError}
@@ -383,6 +579,55 @@
 
 	.own .duration {
 		color: var(--text-on-bubble-own-muted);
+	}
+
+	.voice-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		flex-shrink: 0;
+	}
+
+	.voice-action-btn {
+		min-inline-size: max(2rem, var(--touch-min));
+		min-block-size: max(2rem, var(--touch-min));
+		padding-inline: var(--space-2);
+		border-radius: var(--radius-full);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-primary);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		flex-shrink: 0;
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			opacity var(--dur-fast) var(--ease-out);
+	}
+
+	.voice-action-btn:hover:not(:disabled) {
+		background: var(--bg-active);
+	}
+
+	.voice-action-btn:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
+	}
+
+	.own .voice-action-btn {
+		background: var(--own-embed-bg);
+		border-color: transparent;
+		color: var(--text-on-bubble-own);
+	}
+
+	.own .voice-action-btn:hover:not(:disabled) {
+		background: var(--own-embed-bg-hover);
+	}
+
+	.download-btn {
+		padding-inline: 0;
 	}
 
 	.voice-error {

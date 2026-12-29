@@ -1759,7 +1759,7 @@ const api = {
 			);
 		}
 		const client = requireUnified();
-		const mime = contentType || 'audio/webm;codecs=opus';
+		const mime = contentType || 'audio/mp4';
 		const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 		const uploaded = await client.uploadConversationAttachment(convoId, audioData, mime);
 		const msgId = crypto.randomUUID().toLowerCase();

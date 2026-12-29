@@ -1342,7 +1342,7 @@ pub async fn send_voice(
     let bounded_waveform = normalize_waveform(&waveform, MAX_WAVEFORM_SEND_SAMPLES);
     let mime = content_type
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "audio/webm;codecs=opus".to_string());
+        .unwrap_or_else(|| "audio/mp4".to_string());
     log_catmos!(
         " send_voice (Space attachment): bytes={} duration_ms={}",
         audio_data.len(),

@@ -445,7 +445,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 					keyB64,
 					ivB64,
 					sha256: str(d, '', 'sha256'),
-					contentType: str(d, 'audio/webm;codecs=opus', 'content_type', 'contentType'),
+					contentType: str(d, 'audio/mp4', 'content_type', 'contentType'),
 					size: num(d, 'size'),
 					durationMs: num(d, 'duration_ms', 'durationMs'),
 					waveform: normalizeWaveform(waveformRaw, MAX_WAVEFORM_READ_SAMPLES),
