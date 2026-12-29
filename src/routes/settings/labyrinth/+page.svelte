@@ -8,4 +8,8 @@
 	});
 </script>
 
+<svelte:head>
+	<title>Encrypted backup · Catbird Chat</title>
+</svelte:head>
+
 <p class="redirect">Taking you to your encrypted backup…</p>

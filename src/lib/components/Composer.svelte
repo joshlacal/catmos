@@ -9,6 +9,7 @@
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { profiles } from '#lib/stores/profiles.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import {
 		applyMentionSelection,
 		buildLocalMentionCandidates,
@@ -73,6 +74,8 @@
 
 	let formEl: HTMLFormElement | undefined = $state();
 	let inputEl: HTMLTextAreaElement | undefined = $state();
+	let voiceTriggerEl: HTMLButtonElement | undefined = $state();
+	let pendingVoiceSendBtn: HTMLButtonElement | undefined = $state();
 	let fileInputEl: HTMLInputElement | undefined = $state();
 	let mentionListEl: HTMLDivElement | undefined = $state();
 
@@ -98,9 +101,11 @@
 		return `composer-mention-option-${index}`;
 	}
 
-	// The image API takes a plain caption. A text reply envelope would
-	// display as literal JSON on clients expecting a separate reply target.
-	const needsChoice = $derived(Boolean(replyTo && pendingImage));
+	// Older browser WASM builds only accept a plain caption on image messages.
+	// Gate combined photo + reply sends on `capabilities.imageReplies`.
+	const needsChoice = $derived(
+		Boolean(replyTo && pendingImage && !api.getRuntimeCapabilities().imageReplies)
+	);
 	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
 	const offlineHint = $derived(offline && !disabled ? 'composer-offline-hint' : undefined);
 	const inputDescribedBy = $derived(
@@ -221,7 +226,7 @@
 	function removeVoice() {
 		clearPendingVoice();
 		announce('Voice recording discarded');
-		inputEl?.focus();
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	function removeReply() {
@@ -253,8 +258,8 @@
 		if (!targetConvoId) return;
 		if (isTyping === next) return;
 		isTyping = next;
-		api.sendTyping(targetConvoId, next).catch(() => {
-			// Best-effort typing signal
+		api.sendTyping(targetConvoId, next).catch((err) => {
+			console.debug('[catmos] Best-effort typing signal failed:', err);
 		});
 	}
 
@@ -705,6 +710,27 @@
 		stageImageFile(file);
 	}
 
+	function buildReplyReference(target: Message) {
+		const replyPreview =
+			extractMessagePreview(target.content) ||
+			(target.image
+				? 'Photo'
+				: (target.audio ?? target.audioAttachment)
+					? 'Voice message'
+					: target.embed?.type === 'post'
+						? 'Shared post'
+						: target.embed?.type === 'link'
+							? 'Shared link'
+							: target.embed?.type === 'gif'
+								? 'GIF'
+								: '');
+		return {
+			messageId: target.id,
+			senderDid: stripDidFragment(target.senderDid) || target.senderDid,
+			preview: replyPreview.slice(0, 120)
+		};
+	}
+
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
 		if (!canSend) return;
@@ -722,6 +748,9 @@
 			if (!account || account !== prevAccount || room !== prevConvoId) return;
 			const caption = text;
 			const description = staged.altText;
+			const imageRepliesSupported = api.getRuntimeCapabilities().imageReplies;
+			const stagedReply = imageRepliesSupported ? replyTo : null;
+			if (!imageRepliesSupported && replyTo) return;
 			const attempt = Symbol();
 			const current = () =>
 				imageAttempt === attempt &&
@@ -741,14 +770,17 @@
 					pendingImage !== staged ||
 					text !== caption ||
 					staged.altText !== description ||
-					replyTo
+					(!imageRepliesSupported && replyTo) ||
+					(imageRepliesSupported && (replyTo?.id ?? null) !== (stagedReply?.id ?? null))
 				)
 					return;
 
+				const replyRef = stagedReply ? buildReplyReference(stagedReply) : undefined;
 				// No async gap between validating ownership, consuming the draft
 				// and handing the image to the room's existing retryable bubble.
 				revokeTrackedObjectUrl(staged.previewUrl);
 				pendingImage = null;
+				if (stagedReply) onCancelReply();
 				text = '';
 				cursorPos = 0;
 				hasRangeSelection = false;
@@ -757,7 +789,7 @@
 				void tick().then(() => {
 					if (current()) syncTextareaHeight();
 				});
-				await messages.sendImage(room, trimmed, prepared);
+				await messages.sendImage(room, trimmed, prepared, replyRef);
 			} catch (err) {
 				if (current()) {
 					uploadError = err instanceof Error ? err.message : 'Could not send message.';
@@ -783,26 +815,9 @@
 
 		let payload = trimmed;
 		if (replyTo) {
-			const replyPreview =
-				extractMessagePreview(replyTo.content) ||
-				(replyTo.image
-					? 'Photo'
-					: (replyTo.audio ?? replyTo.audioAttachment)
-						? 'Voice message'
-						: replyTo.embed?.type === 'post'
-							? 'Shared post'
-							: replyTo.embed?.type === 'link'
-								? 'Shared link'
-								: replyTo.embed?.type === 'gif'
-									? 'GIF'
-									: '');
 			payload = JSON.stringify({
 				text: trimmed,
-				reply: {
-					messageId: replyTo.id,
-					senderDid: stripDidFragment(replyTo.senderDid) || replyTo.senderDid,
-					preview: replyPreview.slice(0, 120)
-				}
+				reply: buildReplyReference(replyTo)
 			});
 			onCancelReply();
 		}
@@ -855,6 +870,7 @@
 			audio
 		};
 		announce('Voice message ready to review. Play, discard, or send.');
+		void focusAfterTick(() => pendingVoiceSendBtn ?? inputEl);
 	}
 
 	async function sendPendingVoice() {
@@ -891,6 +907,12 @@
 		isRecordingVoice = false;
 		uploadError = message;
 		showToast({ message, tone: 'error' });
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
+	}
+
+	function handleVoiceCancel() {
+		isRecordingVoice = false;
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	onDestroy(() => {
@@ -974,9 +996,7 @@
 				autoStart={true}
 				maxDurationMs={MAX_VOICE_DURATION_MS}
 				onRecorded={handleVoiceRecorded}
-				onCancel={() => {
-					isRecordingVoice = false;
-				}}
+				onCancel={handleVoiceCancel}
 				onError={handleVoiceError}
 			/>
 		{:else}
@@ -1016,6 +1036,7 @@
 								<Icon name="trash" size={16} />
 							</button>
 							<button
+								bind:this={pendingVoiceSendBtn}
 								type="button"
 								class="composer-btn send-btn pending-voice-send-btn"
 								onclick={sendPendingVoice}
@@ -1102,6 +1123,7 @@
 					</button>
 
 					<button
+						bind:this={voiceTriggerEl}
 						type="button"
 						class="composer-btn icon-action"
 						onclick={handleStartVoice}
@@ -1184,7 +1206,7 @@
 
 	.composer-dock {
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: 1.5rem;
 		box-shadow: var(--shadow-sm);
 		overflow: hidden;

@@ -69,113 +69,132 @@
 	}
 </script>
 
-{#if hasAlerts}
-	<aside
-		class="device-security-banner"
-		role="alert"
-		aria-live="assertive"
-		data-testid="device-security-banner"
-	>
-		{#if alertDevices.length > 0}
-			<div class="security-banner-head">
-				<span class="security-icon" aria-hidden="true">
-					<Icon name="shield-alert" size={18} />
-				</span>
-				<div class="security-copy">
-					<p class="security-title">
-						{alertDevices.length === 1
-							? 'Unrecognized or unapproved device on your account'
-							: `${alertDevices.length} devices on your account need review`}
-					</p>
-					<p class="security-sub">
-						Review each device below. Revoke any device you don't recognize immediately.
-					</p>
+<div
+	class="device-security-live-region"
+	class:is-empty={!hasAlerts}
+	role="alert"
+	aria-live="assertive"
+	aria-atomic="true"
+>
+	{#if hasAlerts}
+		<aside class="device-security-banner" data-testid="device-security-banner">
+			{#if alertDevices.length > 0}
+				<div class="security-banner-head">
+					<span class="security-icon" aria-hidden="true">
+						<Icon name="shield-alert" size={18} />
+					</span>
+					<div class="security-copy">
+						<p class="security-title">
+							{alertDevices.length === 1
+								? 'Unrecognized or unapproved device on your account'
+								: `${alertDevices.length} devices on your account need review`}
+						</p>
+						<p class="security-sub">
+							Review each device below. Revoke any device you don't recognize immediately.
+						</p>
+					</div>
+					<button
+						type="button"
+						class="catmos-btn-secondary security-manage-link"
+						onclick={() => openSettings('devices')}
+					>
+						Manage devices
+					</button>
 				</div>
-				<button
-					type="button"
-					class="catmos-btn-secondary security-manage-link"
-					onclick={() => openSettings('devices')}
-				>
-					Manage devices
-				</button>
-			</div>
 
-			<ul class="security-device-list" role="list">
-				{#each alertDevices as device (device.deviceId)}
-					<li class="security-device-item" data-testid="security-alert-device-row">
-						<div class="security-device-meta">
-							<span class="security-device-name">{device.deviceName}</span>
-							<span
-								class="security-pill"
-								class:security-pill--danger={device.unrecognized || device.status === 'pds_only'}
-								class:security-pill--warn={device.status === 'pending_approval' &&
-									!device.unrecognized}
-							>
-								{statusBadgeLabel(device)}
-							</span>
-							<code class="security-device-id">{device.deviceId}</code>
-						</div>
-						<div class="security-device-actions">
-							{#if device.status === 'pending_approval'}
+				<ul class="security-device-list" role="list">
+					{#each alertDevices as device (device.deviceId)}
+						<li class="security-device-item" data-testid="security-alert-device-row">
+							<div class="security-device-meta">
+								<span class="security-device-name">{device.deviceName}</span>
+								<span
+									class="security-pill"
+									class:security-pill--danger={device.unrecognized || device.status === 'pds_only'}
+									class:security-pill--warn={device.status === 'pending_approval' &&
+										!device.unrecognized}
+								>
+									{statusBadgeLabel(device)}
+								</span>
+								<code class="security-device-id">{device.deviceId}</code>
+							</div>
+							<div class="security-device-actions">
+								{#if device.status === 'pending_approval'}
+									<button
+										type="button"
+										class="catmos-btn-secondary security-btn"
+										disabled={busyDeviceId !== null}
+										onclick={() => handleApprove(device)}
+									>
+										Approve
+									</button>
+								{/if}
 								<button
 									type="button"
-									class="catmos-btn-secondary security-btn"
+									class="catmos-btn-danger security-btn"
+									data-testid="security-banner-revoke-btn"
 									disabled={busyDeviceId !== null}
-									onclick={() => handleApprove(device)}
+									onclick={() => handleRevoke(device)}
 								>
-									Approve
+									{busyDeviceId === device.deviceId ? 'Revoking…' : 'Revoke'}
 								</button>
+							</div>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+
+			{#if witnessReport?.anomalies_detected}
+				<div class="witness-anomaly-box" data-testid="witness-anomaly-banner">
+					<Icon name="alert-triangle" size={16} />
+					<div class="security-copy">
+						<p class="security-title">Firehose witness anomaly detected</p>
+						<p class="security-sub">
+							{#if witnessReport.recorded_anomalies.length > 0}
+								Recorded anomalies: {witnessReport.recorded_anomalies.join(', ')}.
 							{/if}
-							<button
-								type="button"
-								class="catmos-btn-danger security-btn"
-								data-testid="security-banner-revoke-btn"
-								disabled={busyDeviceId !== null}
-								onclick={() => handleRevoke(device)}
-							>
-								{busyDeviceId === device.deviceId ? 'Revoking…' : 'Revoke'}
-							</button>
-						</div>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-
-		{#if witnessReport?.anomalies_detected}
-			<div class="witness-anomaly-box" data-testid="witness-anomaly-banner">
-				<Icon name="alert-triangle" size={16} />
-				<div class="security-copy">
-					<p class="security-title">Firehose witness anomaly detected</p>
-					<p class="security-sub">
-						{#if witnessReport.recorded_anomalies.length > 0}
-							Recorded anomalies: {witnessReport.recorded_anomalies.join(', ')}.
-						{/if}
-						{#if witnessReport.missing_from_pds_devices.length > 0}
-							PDS omitted {witnessReport.missing_from_pds_devices.length} witness-observed device(s).
-						{/if}
-						{#if witnessReport.divergent_device_keys.length > 0}
-							Key mismatch on {witnessReport.divergent_device_keys.length} device(s).
-						{/if}
-						Verify your devices and PDS integrity in Backup settings.
-					</p>
+							{#if witnessReport.missing_from_pds_devices.length > 0}
+								PDS omitted {witnessReport.missing_from_pds_devices.length} witness-observed device(s).
+							{/if}
+							{#if witnessReport.divergent_device_keys.length > 0}
+								Key mismatch on {witnessReport.divergent_device_keys.length} device(s).
+							{/if}
+							Verify your devices and PDS integrity in Backup settings.
+						</p>
+					</div>
+					<button
+						type="button"
+						class="catmos-btn-secondary security-manage-link"
+						onclick={() => openSettings('backup')}
+					>
+						Review
+					</button>
 				</div>
-				<button
-					type="button"
-					class="catmos-btn-secondary security-manage-link"
-					onclick={() => openSettings('backup')}
-				>
-					Review
-				</button>
-			</div>
-		{/if}
+			{/if}
 
-		{#if actionError}
-			<p class="security-action-error">{actionError}</p>
-		{/if}
-	</aside>
-{/if}
+			{#if actionError}
+				<p class="security-action-error" role="alert">{actionError}</p>
+			{/if}
+		</aside>
+	{/if}
+</div>
 
 <style>
+	.device-security-live-region {
+		flex-shrink: 0;
+	}
+
+	.device-security-live-region.is-empty {
+		position: absolute;
+		inline-size: 1px;
+		block-size: 1px;
+		padding: 0;
+		margin: 0;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+		pointer-events: none;
+	}
+
 	.device-security-banner {
 		display: flex;
 		flex-direction: column;

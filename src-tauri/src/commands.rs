@@ -3,6 +3,7 @@ use base64::Engine;
 use catbird_mls::payload_types::MLSMessagePayload;
 use petrel::xrpc::{CallOptions, XrpcBody, XrpcClient};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_shell::ShellExt;
@@ -10,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
-use crate::chat_payload::{classify_control_payload, ReactionRef};
+use crate::chat_payload::{parse_chat_payload, ParsedChatPayload, ReactionRef};
 use crate::recovery::actionable_error;
 use crate::{AppState, WsHandle};
 
@@ -302,42 +303,46 @@ fn require_optional_session_did(
     Ok(session_did)
 }
 
+fn fallback_text_and_type_from_value(val: &serde_json::Value, raw: &str) -> (String, String) {
+    let msg_type = val
+        .get("messageType")
+        .or_else(|| val.get("type"))
+        .and_then(|v| v.as_str())
+        // Only `classify_control_payload` produces events; other text is its sender's own.
+        .filter(|t| !matches!(*t, "system" | "event"))
+        .unwrap_or("text")
+        .to_string();
+    let text = val
+        .get("text")
+        .or_else(|| val.get("content"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| raw.to_string());
+    (msg_type, text)
+}
+
 fn extract_message_text_and_type(plaintext_json: &str) -> (String, String) {
-    if let Some(control) = classify_control_payload(plaintext_json) {
-        return (control.message_type.to_string(), control.content);
-    }
-    if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(plaintext_json) {
-        if let Some(embed) = payload.embed.as_ref() {
-            if embed.as_image().is_some() {
-                return ("image".to_string(), payload.text.unwrap_or_default());
+    match parse_chat_payload(plaintext_json) {
+        ParsedChatPayload::Control(control) => (control.message_type.to_string(), control.content),
+        ParsedChatPayload::ContentJson(val) => {
+            if let Ok(payload) = MLSMessagePayload::deserialize(&val) {
+                if let Some(embed) = payload.embed.as_ref() {
+                    if embed.as_image().is_some() {
+                        return ("image".to_string(), payload.text.unwrap_or_default());
+                    }
+                    if embed.as_audio().is_some() {
+                        return (
+                            "voice".to_string(),
+                            payload.text.unwrap_or_else(|| "Voice message".to_string()),
+                        );
+                    }
+                }
+                return ("text".to_string(), payload.text.unwrap_or_default());
             }
-            if embed.as_audio().is_some() {
-                return (
-                    "voice".to_string(),
-                    payload.text.unwrap_or_else(|| "Voice message".to_string()),
-                );
-            }
+            fallback_text_and_type_from_value(&val, plaintext_json)
         }
-        return ("text".to_string(), payload.text.unwrap_or_default());
+        ParsedChatPayload::PlainText => ("text".to_string(), plaintext_json.to_string()),
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(plaintext_json) {
-        let msg_type = val
-            .get("messageType")
-            .or_else(|| val.get("type"))
-            .and_then(|v| v.as_str())
-            // Only `classify_control_payload` produces events; other text is its sender's own.
-            .filter(|t| !matches!(*t, "system" | "event"))
-            .unwrap_or("text")
-            .to_string();
-        let text = val
-            .get("text")
-            .or_else(|| val.get("content"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| plaintext_json.to_string());
-        return (msg_type, text);
-    }
-    ("text".to_string(), plaintext_json.to_string())
 }
 
 fn rfc3339_from_ms(ms: i64) -> String {
@@ -346,24 +351,64 @@ fn rfc3339_from_ms(ms: i64) -> String {
         .to_rfc3339()
 }
 
+fn extract_reply_reference(value: &serde_json::Value) -> Option<ReplyReference> {
+    let reply = value.get("reply")?.as_object()?;
+    let message_id = reply
+        .get("messageId")
+        .or_else(|| reply.get("message_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let sender_did = reply
+        .get("senderDid")
+        .or_else(|| reply.get("sender_did"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let preview = reply
+        .get("preview")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(ReplyReference {
+        message_id,
+        sender_did,
+        preview,
+    })
+}
+
 pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Message {
-    if let Some(control) = classify_control_payload(&row.plaintext_json) {
-        // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
-        // `reaction` onto its target and hides the row (`foldReactionRows`).
-        return Message {
-            content: control.content,
-            message_type: control.message_type.to_string(),
-            reaction: control.reaction,
-            ..ui_message_shell(row)
-        };
-    }
+    let val = match parse_chat_payload(&row.plaintext_json) {
+        ParsedChatPayload::Control(control) => {
+            // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
+            // `reaction` onto its target and hides the row (`foldReactionRows`).
+            return Message {
+                content: control.content,
+                message_type: control.message_type.to_string(),
+                reaction: control.reaction,
+                ..ui_message_shell(row)
+            };
+        }
+        ParsedChatPayload::PlainText => {
+            let content = row.plaintext_json.clone();
+            return Message {
+                content,
+                message_type: "text".to_string(),
+                ..ui_message_shell(row)
+            };
+        }
+        ParsedChatPayload::ContentJson(val) => val,
+    };
+
     let mut image: Option<ImageAttachment> = None;
     let mut audio: Option<AudioAttachment> = None;
     let mut display_embed: Option<serde_json::Value> = None;
     let mut message_type = "text".to_string();
     let content: String;
 
-    if let Ok(payload) = serde_json::from_str::<MLSMessagePayload>(&row.plaintext_json) {
+    if let Ok(payload) = MLSMessagePayload::deserialize(&val) {
         if let Some(embed) = payload.embed {
             if let Some(img) = embed.as_image() {
                 message_type = "image".to_string();
@@ -406,11 +451,12 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
             content = payload.text.unwrap_or_default();
         }
     } else {
-        let (mt, txt) = extract_message_text_and_type(&row.plaintext_json);
+        let (mt, txt) = fallback_text_and_type_from_value(&val, &row.plaintext_json);
         message_type = mt;
         content = txt;
     }
 
+    let reply = extract_reply_reference(&val);
     let audio_attachment = audio.clone();
     Message {
         id: row.message_id,
@@ -432,6 +478,7 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio_attachment,
         embed: display_embed,
         reaction: None,
+        reply,
     }
 }
 
@@ -457,6 +504,7 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
         audio_attachment: None,
         embed: None,
         reaction: None,
+        reply: None,
     }
 }
 
@@ -566,6 +614,14 @@ pub struct Conversation {
     pub avatar_data_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyReference {
+    pub message_id: String,
+    pub sender_did: String,
+    pub preview: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -595,6 +651,9 @@ pub struct Message {
     /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionRef>,
+    /// Optional top-level reply reference (used by image replies and other rich envelopes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +698,8 @@ pub struct GroupMember {
     pub handle: String,
     pub display_name: Option<String>,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 fn classify_pds_spaces_probe_response(status: u16, body: &[u8]) -> bool {
@@ -1305,6 +1366,7 @@ pub async fn send_image(
     width: u32,
     height: u32,
     alt_text: Option<String>,
+    reply: Option<ReplyReference>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
     if !content_type.starts_with("image/") {
@@ -1315,6 +1377,7 @@ pub async fn send_image(
     }
     log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
+    let reply_value = reply.and_then(|r| serde_json::to_value(r).ok());
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
     let row = tokio::task::spawn_blocking(move || {
@@ -1327,6 +1390,7 @@ pub async fn send_image(
             width,
             height,
             alt_text,
+            reply_value,
         )
     })
     .await
@@ -1490,6 +1554,7 @@ pub async fn get_messages(
     Ok(messages)
 }
 
+#[cfg(test)]
 fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> {
     members
         .into_iter()
@@ -1498,6 +1563,20 @@ fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> 
             handle: String::new(),
             display_name: None,
             role,
+            status: None,
+        })
+        .collect()
+}
+
+fn group_members_from_roles_and_status(members: Vec<(String, String, String)>) -> Vec<GroupMember> {
+    members
+        .into_iter()
+        .map(|(member_did, role, status)| GroupMember {
+            did: member_did,
+            handle: String::new(),
+            display_name: None,
+            role,
+            status: Some(status),
         })
         .collect()
 }
@@ -1512,12 +1591,13 @@ pub async fn get_group_members(
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
-    let members =
-        tokio::task::spawn_blocking(move || mgr.list_members_with_roles(&did, &conversation_id))
-            .await
-            .map_err(|e| format!("task join error: {e}"))??;
+    let members = tokio::task::spawn_blocking(move || {
+        mgr.list_members_with_roles_and_status(&did, &conversation_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(group_members_from_roles(members))
+    Ok(group_members_from_roles_and_status(members))
 }
 
 async fn run_unified_sync_subscription(
@@ -1754,19 +1834,35 @@ pub async fn get_profiles(
     let (auth, _) = require_session(&state)?;
     // Public profile data: sent without the account's credentials.
     let client = auth.public_client(PUBLIC_APPVIEW)?;
+    let actor_chunks: Vec<Vec<petrel_core::AtIdentifier>> = dids
+        .chunks(PROFILES_PER_REQUEST)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|did| {
+                    petrel_core::AtIdentifier::parse(did.as_str())
+                        .map_err(|e| format!("invalid actor `{did}`: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    const PROFILE_CHUNK_CONCURRENCY: usize = 3;
     let mut profiles = Vec::with_capacity(dids.len());
-    for chunk in dids.chunks(PROFILES_PER_REQUEST) {
-        let actors = chunk
-            .iter()
-            .map(|did| {
-                petrel_core::AtIdentifier::parse(did.as_str())
-                    .map_err(|e| format!("invalid actor `{did}`: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let output = client
-            .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
-            .await
-            .map_err(|e| format!("Profile fetch failed: {e}"))?;
+    let mut chunk_stream = futures_util::stream::iter(actor_chunks.into_iter().map(|actors| {
+        let client = &client;
+        async move {
+            client
+                .send::<GetProfiles>(Parameters::new(actors), (), &CallOptions::default())
+                .await
+                .map_err(|e| format!("Profile fetch failed: {e}"))
+        }
+    }))
+    .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+    use futures_util::StreamExt;
+    while let Some(chunk_res) = chunk_stream.next().await {
+        let output = chunk_res?;
         profiles.extend(output.profiles.into_iter().map(|p| ProfileView {
             did: p.did.to_string(),
             handle: p.handle.to_string(),
@@ -1809,14 +1905,19 @@ pub async fn send_reaction(
 
 #[tauri::command]
 pub async fn send_typing(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     is_typing: bool,
 ) -> Result<(), String> {
-    let _ = (conversation_id, is_typing);
-    Err(actionable_error(
-        "Typing is temporarily unavailable: canonical signed typing transport is not wired",
-    ))
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Ok(());
+    }
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.send_typing(&did, &conversation_id, is_typing))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(actionable_error)
 }
 
 #[tauri::command]
@@ -1979,22 +2080,32 @@ pub async fn check_opt_in_status(
 
 #[tauri::command]
 pub async fn promote_member(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     target_did: String,
 ) -> Result<(), String> {
-    let _ = (&conversation_id, &target_did);
-    Err(actionable_error("Changing admin roles isn't supported yet"))
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("promote_member invoked");
+
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.promote_member(&did, &conversation_id, &target_did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
 pub async fn demote_member(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     conversation_id: String,
     target_did: String,
 ) -> Result<(), String> {
-    let _ = (&conversation_id, &target_did);
-    Err(actionable_error("Changing admin roles isn't supported yet"))
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("demote_member invoked");
+
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || mgr.demote_member(&did, &conversation_id, &target_did))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2121,11 +2232,96 @@ pub struct SearchHit {
     pub timestamp: String,
 }
 
+/// Fast pre-filter for desktop search that skips JSON parsing on ordinary
+/// non-matching rows. Payloads whose display text may be synthesized or
+/// unescaped from raw JSON (system/boundary rows, audio embeds with default
+/// `"Voice message"` text, reactions, admin settings, or JSON escape sequences)
+/// are never skipped.
+fn raw_payload_may_match(raw: &str, lower_query: &str) -> bool {
+    if raw.contains("system")
+        || raw.contains("history_boundary")
+        || raw.contains("audio")
+        || raw.contains("reaction")
+        || raw.contains("adminRoster")
+        || raw.contains("adminAction")
+        || raw.contains('\\')
+    {
+        return true;
+    }
+    if raw.is_ascii() && lower_query.is_ascii() {
+        let needle = lower_query.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        return raw
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    raw.to_lowercase().contains(lower_query)
+}
+
+fn search_conversations_with<FMsgs, FName>(
+    convos: Vec<catbird_mls::storage::ConversationRow>,
+    lower_query: &str,
+    search_generation: &AtomicU64,
+    expected_generation: u64,
+    mut load_messages: FMsgs,
+    mut resolve_name: FName,
+) -> Vec<SearchHit>
+where
+    FMsgs: FnMut(&str) -> Result<Vec<catbird_mls::storage::MessageRow>, String>,
+    FName: FnMut(
+        &catbird_mls::storage::ConversationRow,
+        &[catbird_mls::storage::MessageRow],
+    ) -> String,
+{
+    let mut hits = Vec::new();
+    for row in convos {
+        if search_generation.load(Ordering::Acquire) != expected_generation {
+            return Vec::new();
+        }
+        let Ok(msgs) = load_messages(&row.conversation_id) else {
+            continue;
+        };
+        let mut convo_name: Option<String> = None;
+        for msg in &msgs {
+            if !raw_payload_may_match(&msg.plaintext_json, lower_query) {
+                continue;
+            }
+            let (_mt, content) = extract_message_text_and_type(&msg.plaintext_json);
+            if content.to_lowercase().contains(lower_query) {
+                let name = convo_name
+                    .get_or_insert_with(|| resolve_name(&row, &msgs))
+                    .clone();
+                hits.push(SearchHit {
+                    message_id: msg.message_id.clone(),
+                    conversation_id: msg.conversation_id.clone(),
+                    conversation_name: name,
+                    sender_did: msg.sender_did.clone(),
+                    content,
+                    timestamp: rfc3339_from_ms(msg.created_at_ms),
+                });
+            }
+        }
+    }
+    if search_generation.load(Ordering::Acquire) != expected_generation {
+        return Vec::new();
+    }
+    hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    hits.truncate(100);
+    hits
+}
+
 #[tauri::command]
 pub async fn search_messages(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchHit>, String> {
+    let my_generation = state
+        .search_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
@@ -2136,41 +2332,21 @@ pub async fn search_messages(
     }
 
     let mgr = state.mls_manager.clone();
+    let search_generation = Arc::clone(&state.search_generation);
     let lower_query = query.to_lowercase();
     tokio::task::spawn_blocking(move || {
-        let convos = mgr.list_conversations_detailed(&did, 200)?;
-        let mut hits = Vec::new();
-        for (row, members, meta, _) in convos {
-            let convo_name = meta
-                .as_ref()
-                .and_then(|m| m.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| row.title.clone().filter(|t| !t.trim().is_empty()))
-                .unwrap_or_else(|| {
-                    if members.is_empty() {
-                        row.conversation_id.clone()
-                    } else {
-                        members.join(", ")
-                    }
-                });
-            if let Ok(msgs) = mgr.list_messages(&did, &row.conversation_id, None, 500) {
-                for msg in msgs {
-                    let (_mt, content) = extract_message_text_and_type(&msg.plaintext_json);
-                    if content.to_lowercase().contains(&lower_query) {
-                        hits.push(SearchHit {
-                            message_id: msg.message_id,
-                            conversation_id: msg.conversation_id,
-                            conversation_name: convo_name.clone(),
-                            sender_did: msg.sender_did,
-                            content,
-                            timestamp: rfc3339_from_ms(msg.created_at_ms),
-                        });
-                    }
-                }
-            }
+        if search_generation.load(Ordering::Acquire) != my_generation {
+            return Ok(vec![]);
         }
-        hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        hits.truncate(100);
+        let convos = mgr.list_conversations_lean(&did, 200)?;
+        let hits = search_conversations_with(
+            convos,
+            &lower_query,
+            &search_generation,
+            my_generation,
+            |convo_id| mgr.list_messages(&did, convo_id, None, 500),
+            |row, msgs| mgr.resolve_conversation_name(&did, row, msgs),
+        );
         Ok(hits)
     })
     .await
@@ -3069,6 +3245,31 @@ pub async fn store_own_admission_proof(
         .map_err(|e| format!("task join error: {e}"))?
 }
 
+#[tauri::command]
+pub async fn sign_sibling_leaf_approval(
+    state: State<'_, AppState>,
+    did: String,
+    target_device_id: String,
+    target_signature_public_key: Vec<u8>,
+    target_auth_generation: i64,
+) -> Result<String, String> {
+    let (_auth, session_did) = require_session(&state)?;
+    if !session_did.eq_ignore_ascii_case(did.trim()) {
+        return Err("Signed-in account does not match approval DID".to_string());
+    }
+    let mgr = state.mls_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        mgr.sign_sibling_leaf_approval(
+            &did,
+            &target_device_id,
+            &target_signature_public_key,
+            target_auth_generation,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrRendezvousStartView {
@@ -3105,6 +3306,7 @@ pub struct QrRendezvousScannedView {
 #[serde(rename_all = "camelCase")]
 pub struct QrRendezvousConfirmView {
     pub channel_url: String,
+    pub handoff_sent: bool,
 }
 
 fn generate_rendezvous_binding_nonce() -> Result<String, String> {
@@ -3495,6 +3697,7 @@ pub async fn qr_rendezvous_confirm_handoff(
         _ => None,
     };
 
+    let handoff_sent = app_handoff.is_some();
     let bundle = catbird_mls::client::RendezvousHandoffBundle {
         v: 1,
         did,
@@ -3539,7 +3742,10 @@ pub async fn qr_rendezvous_confirm_handoff(
     .map_err(|e| format!("task join error: {e}"))?
     .map_err(|e| format!("Could not deliver encrypted QR handoff: {e}"))?;
 
-    Ok(QrRendezvousConfirmView { channel_url })
+    Ok(QrRendezvousConfirmView {
+        channel_url,
+        handoff_sent,
+    })
 }
 
 #[tauri::command]
@@ -3810,6 +4016,62 @@ mod tests {
         assert!(aud_msg.audio_attachment.is_some());
     }
 
+    #[test]
+    fn ui_message_from_row_preserves_reply_on_received_image_after_reload() {
+        let img_embed = MLSEmbedData::image(MLSImageEmbed {
+            blob_id:
+                "at://did:plc:bob/blue.catbird.partridge.conversation/tid1|did:plc:bob|bafyreiimg2"
+                    .to_string(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "cc".repeat(32),
+            content_type: "image/jpeg".to_string(),
+            size: 2048,
+            width: 800,
+            height: 600,
+            alt_text: Some("mountain".to_string()),
+            blurhash: None,
+        })
+        .expect("image embed");
+        let mut payload_val = serde_json::to_value(MLSMessagePayload::text_with_embed(
+            "Here is the view",
+            img_embed,
+        ))
+        .expect("payload value");
+        payload_val.as_object_mut().unwrap().insert(
+            "reply".to_string(),
+            serde_json::json!({
+                "messageId": "orig-parent-1",
+                "senderDid": "did:plc:alice",
+                "preview": "Send a photo!"
+            }),
+        );
+        let reloaded = ui_message_from_row(MessageRow {
+            message_id: "msg-img-reply-1".to_string(),
+            conversation_id: "01900000-0000-7000-8000-000000000001".to_string(),
+            group_id: vec![1, 2, 3, 4],
+            seq: 9,
+            epoch: 1,
+            sender_did: "did:plc:bob".to_string(),
+            sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+            plaintext_json: serde_json::to_string(&payload_val).expect("serialize"),
+            created_at_ms: 1_763_120_010_000,
+            is_own: false,
+        });
+        assert_eq!(reloaded.message_type, "image");
+        assert_eq!(reloaded.is_own, Some(false));
+        assert_eq!(reloaded.content, "Here is the view");
+        assert!(reloaded.image.is_some());
+        assert_eq!(
+            reloaded.reply,
+            Some(super::ReplyReference {
+                message_id: "orig-parent-1".to_string(),
+                sender_did: "did:plc:alice".to_string(),
+                preview: "Send a photo!".to_string(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn websocket_exit_only_removes_its_current_handle() {
         let handles = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -4068,6 +4330,20 @@ mod tests {
                 .map(|h| h.partridge_epoch_root.as_str()),
             Some("root-b64")
         );
+
+        let confirm_with_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: opened.app_handoff.is_some(),
+        };
+        let serialized = serde_json::to_value(&confirm_with_handoff).expect("serialize confirm");
+        assert_eq!(serialized["handoffSent"], serde_json::json!(true));
+        let confirm_without_handoff = super::QrRendezvousConfirmView {
+            channel_url: channel_url.to_string(),
+            handoff_sent: false,
+        };
+        let serialized_none =
+            serde_json::to_value(&confirm_without_handoff).expect("serialize confirm");
+        assert_eq!(serialized_none["handoffSent"], serde_json::json!(false));
     }
 }
 
@@ -4278,5 +4554,302 @@ mod session_did_binding_tests {
             native_calls_before,
             "unit test must not touch the native credential store"
         );
+    }
+}
+
+#[cfg(test)]
+mod search_and_single_pass_tests {
+    use super::{
+        extract_message_text_and_type, raw_payload_may_match, search_conversations_with,
+        ui_message_from_row,
+    };
+    use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSMessagePayload};
+    use catbird_mls::storage::{ConversationRow, MessageRow};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_convo(id: &str, title: Option<&str>) -> ConversationRow {
+        ConversationRow {
+            conversation_id: id.to_string(),
+            group_id: vec![1, 2, 3, 4],
+            generation: 0,
+            epoch: 1,
+            last_seq: 10,
+            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+            space_uri: None,
+            title: title.map(str::to_string),
+            unread_count: 0,
+            updated_at_ms: 1_763_120_000_000,
+        }
+    }
+
+    fn make_msg(convo_id: &str, msg_id: &str, payload: String, created_at_ms: i64) -> MessageRow {
+        MessageRow {
+            message_id: msg_id.to_string(),
+            conversation_id: convo_id.to_string(),
+            group_id: vec![1, 2, 3, 4],
+            seq: 1,
+            epoch: 1,
+            sender_did: "did:plc:bob".to_string(),
+            sender_device_id: "00000000-0000-4000-8000-000000000002".to_string(),
+            plaintext_json: payload,
+            created_at_ms,
+            is_own: false,
+        }
+    }
+
+    #[test]
+    fn single_pass_handles_boundary_fallback_voice_plain_and_malformed_payloads() {
+        for boundary in [
+            "history_boundary.new_member",
+            "history_boundary.device_rejoined",
+        ] {
+            let raw = format!(r#"{{"version":1,"messageType":"system","text":"{boundary}"}}"#);
+            assert_eq!(
+                extract_message_text_and_type(&raw),
+                ("text".to_string(), boundary.to_string())
+            );
+            let msg = ui_message_from_row(make_msg("c1", "m1", raw, 1_763_120_000_000));
+            assert_eq!(msg.message_type, "text");
+            assert_eq!(msg.content, boundary);
+        }
+
+        // Legacy fallback JSON object missing `version` and using `type` + `content`.
+        let fallback_raw = r#"{"type":"text","content":"legacy hello"}"#;
+        assert_eq!(
+            extract_message_text_and_type(fallback_raw),
+            ("text".to_string(), "legacy hello".to_string())
+        );
+        let fallback_msg = ui_message_from_row(make_msg(
+            "c1",
+            "m2",
+            fallback_raw.to_string(),
+            1_763_120_000_000,
+        ));
+        assert_eq!(fallback_msg.message_type, "text");
+        assert_eq!(fallback_msg.content, "legacy hello");
+
+        // Plain non-JSON text and malformed JSON preserve raw text.
+        for raw in ["plain text message", r#"{"broken": "#] {
+            assert_eq!(
+                extract_message_text_and_type(raw),
+                ("text".to_string(), raw.to_string())
+            );
+            let msg = ui_message_from_row(make_msg("c1", "m3", raw.to_string(), 1_763_120_000_000));
+            assert_eq!(msg.message_type, "text");
+            assert_eq!(msg.content, raw);
+        }
+
+        // Voice embed with `text: None` defaults to "Voice message" in preview/search.
+        let aud_embed = MLSEmbedData::audio(MLSAudioEmbed {
+            blob_id: "blob-1".to_string(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "aa".repeat(32),
+            content_type: "audio/webm;codecs=opus".to_string(),
+            size: 1024,
+            duration_ms: 2000,
+            waveform: vec![0.2, 0.8],
+            transcript: None,
+        })
+        .unwrap();
+        let voice_payload = MLSMessagePayload {
+            version: 1,
+            message_type: catbird_mls::payload_types::MLSMessageType::Text,
+            text: None,
+            embed: Some(aud_embed),
+            reaction: None,
+            delivery_ack: None,
+            recovery_request: None,
+        };
+        let voice_json = serde_json::to_string(&voice_payload).unwrap();
+        assert_eq!(
+            extract_message_text_and_type(&voice_json),
+            ("voice".to_string(), "Voice message".to_string())
+        );
+        assert!(raw_payload_may_match(&voice_json, "voice message"));
+    }
+
+    #[test]
+    fn search_resolves_conversation_names_lazily_and_matches_edge_cases() {
+        let aud_embed = MLSEmbedData::audio(MLSAudioEmbed {
+            blob_id: "blob-2".to_string(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "bb".repeat(32),
+            content_type: "audio/webm;codecs=opus".to_string(),
+            size: 512,
+            duration_ms: 1500,
+            waveform: vec![0.5],
+            transcript: None,
+        })
+        .unwrap();
+        let voice_json = serde_json::to_string(&MLSMessagePayload {
+            version: 1,
+            message_type: catbird_mls::payload_types::MLSMessageType::Text,
+            text: None,
+            embed: Some(aud_embed),
+            reaction: None,
+            delivery_ack: None,
+            recovery_request: None,
+        })
+        .unwrap();
+
+        let convos = vec![
+            make_convo("convo-no-hit", Some("Quiet")),
+            make_convo("convo-multi-hit", Some("Active")),
+        ];
+        let mut by_convo: HashMap<&str, Vec<MessageRow>> = HashMap::new();
+        by_convo.insert(
+            "convo-no-hit",
+            vec![make_msg(
+                "convo-no-hit",
+                "m0",
+                r#"{"version":1,"messageType":"text","text":"completely unrelated"}"#.to_string(),
+                1_763_120_000_000,
+            )],
+        );
+        by_convo.insert(
+            "convo-multi-hit",
+            vec![
+                make_msg("convo-multi-hit", "m1", voice_json, 1_763_120_001_000),
+                make_msg(
+                    "convo-multi-hit",
+                    "m2",
+                    r#"{"version":1,"messageType":"text","text":"Leave a Voice Message later"}"#
+                        .to_string(),
+                    1_763_120_002_000,
+                ),
+            ],
+        );
+
+        let gen = AtomicU64::new(1);
+        let mut resolved_ids = Vec::new();
+        let hits = search_conversations_with(
+            convos,
+            "voice message",
+            &gen,
+            1,
+            |cid| Ok(by_convo.get(cid).cloned().unwrap_or_default()),
+            |row, _msgs| {
+                resolved_ids.push(row.conversation_id.clone());
+                row.title
+                    .clone()
+                    .unwrap_or_else(|| row.conversation_id.clone())
+            },
+        );
+
+        assert_eq!(resolved_ids, vec!["convo-multi-hit".to_string()]);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].message_id, "m2");
+        assert_eq!(hits[1].message_id, "m1");
+        assert_eq!(hits[0].conversation_name, "Active");
+        assert_eq!(hits[1].conversation_name, "Active");
+    }
+
+    #[test]
+    fn search_aborts_early_when_generation_advances() {
+        let convos = vec![
+            make_convo("convo-1", Some("First")),
+            make_convo("convo-2", Some("Second")),
+            make_convo("convo-3", Some("Third")),
+        ];
+        let gen = AtomicU64::new(5);
+        let mut loaded_convos = Vec::new();
+        let mut resolved_names = 0usize;
+
+        let hits = search_conversations_with(
+            convos,
+            "needle",
+            &gen,
+            5,
+            |cid| {
+                loaded_convos.push(cid.to_string());
+                if cid == "convo-1" {
+                    // Simulate a newer search superseding this scan while scanning convo-1.
+                    gen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(vec![make_msg(
+                    cid,
+                    "m1",
+                    r#"{"version":1,"messageType":"text","text":"needle in haystack"}"#.to_string(),
+                    1_763_120_000_000,
+                )])
+            },
+            |row, _msgs| {
+                resolved_names += 1;
+                row.conversation_id.clone()
+            },
+        );
+
+        assert!(hits.is_empty(), "superseded scan must return empty hits");
+        assert_eq!(
+            loaded_convos,
+            vec!["convo-1".to_string()],
+            "must not load remaining conversations once generation advances"
+        );
+        assert_eq!(resolved_names, 1);
+    }
+
+    #[test]
+    fn search_matches_system_status_boundary_and_escaped_json() {
+        let convos = vec![make_convo("c1", Some("Room"))];
+        let msgs = vec![
+            make_msg(
+                "c1",
+                "m-backup",
+                r#"{"version":1,"messageType":"system","historyBackupChange":false,"backupPolicy":1,"noBackup":true}"#
+                    .to_string(),
+                1_763_120_001_000,
+            ),
+            make_msg(
+                "c1",
+                "m-boundary",
+                r#"{"version":1,"messageType":"system","text":"history_boundary.device_rejoined"}"#
+                    .to_string(),
+                1_763_120_002_000,
+            ),
+            make_msg(
+                "c1",
+                "m-escaped",
+                r#"{"version":1,"messageType":"text","text":"caf\u00e9"}"#.to_string(),
+                1_763_120_003_000,
+            ),
+        ];
+
+        let gen = AtomicU64::new(1);
+        let backup_hits = search_conversations_with(
+            convos.clone(),
+            "backup turned off",
+            &gen,
+            1,
+            |_| Ok(msgs.clone()),
+            |row, _| row.title.clone().unwrap(),
+        );
+        assert_eq!(backup_hits.len(), 1);
+        assert_eq!(backup_hits[0].message_id, "m-backup");
+
+        let boundary_hits = search_conversations_with(
+            convos.clone(),
+            "device_rejoined",
+            &gen,
+            1,
+            |_| Ok(msgs.clone()),
+            |row, _| row.title.clone().unwrap(),
+        );
+        assert_eq!(boundary_hits.len(), 1);
+        assert_eq!(boundary_hits[0].message_id, "m-boundary");
+
+        let escaped_hits = search_conversations_with(
+            convos,
+            "café",
+            &gen,
+            1,
+            |_| Ok(msgs.clone()),
+            |row, _| row.title.clone().unwrap(),
+        );
+        assert_eq!(escaped_hits.len(), 1);
+        assert_eq!(escaped_hits[0].message_id, "m-escaped");
+        assert_eq!(escaped_hits[0].content, "café");
     }
 }
