@@ -30,6 +30,8 @@ pub struct GroupMember {
     pub handle: String,
     pub display_name: Option<String>,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,7 @@ pub struct OptInStatusResult {
     pub opted_in: bool,
 }
 
+#[cfg(test)]
 fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> {
     members
         .into_iter()
@@ -56,6 +59,20 @@ fn group_members_from_roles(members: Vec<(String, String)>) -> Vec<GroupMember> 
             handle: String::new(),
             display_name: None,
             role,
+            status: None,
+        })
+        .collect()
+}
+
+fn group_members_from_roles_and_status(members: Vec<(String, String, String)>) -> Vec<GroupMember> {
+    members
+        .into_iter()
+        .map(|(member_did, role, status)| GroupMember {
+            did: member_did,
+            handle: String::new(),
+            display_name: None,
+            role,
+            status: Some(status),
         })
         .collect()
 }
@@ -107,11 +124,41 @@ pub async fn get_group_members(
         return Ok(vec![]);
     }
     let members = with_mls(&state, move |mgr| {
-        mgr.list_members_with_roles(&did, &conversation_id)
+        mgr.list_members_with_roles_and_status(&did, &conversation_id)
     })
     .await?;
 
-    Ok(group_members_from_roles(members))
+    Ok(group_members_from_roles_and_status(members))
+}
+
+#[tauri::command]
+pub async fn promote_member(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_did: String,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("promote_member invoked");
+
+    with_mls(&state, move |mgr| {
+        mgr.promote_member(&did, &conversation_id, &target_did)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn demote_member(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_did: String,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    log_catmos!("demote_member invoked");
+
+    with_mls(&state, move |mgr| {
+        mgr.demote_member(&did, &conversation_id, &target_did)
+    })
+    .await
 }
 
 #[tauri::command]

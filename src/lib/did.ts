@@ -141,7 +141,13 @@ export function applyReactionToMap(
 }
 
 export function foldGroupMembersByAccount<
-	T extends { did: string; handle: string; displayName?: string; role: 'admin' | 'member' }
+	T extends {
+		did: string;
+		handle: string;
+		displayName?: string;
+		role: 'admin' | 'member';
+		status?: 'active' | 'pending';
+	}
 >(members: readonly T[]): T[] {
 	const byAccount = new Map<string, T>();
 	for (const member of members) {
@@ -151,6 +157,8 @@ export function foldGroupMembersByAccount<
 		const normalizedRole: 'admin' | 'member' = member.role.toLowerCase().includes('admin')
 			? 'admin'
 			: 'member';
+		const normalizedStatus: 'active' | 'pending' | undefined =
+			member.status === 'pending' ? 'pending' : member.status === 'active' ? 'active' : undefined;
 		const normalizedHandle =
 			member.handle && !member.handle.includes('#')
 				? member.handle
@@ -160,14 +168,24 @@ export function foldGroupMembersByAccount<
 				...member,
 				did: accountDid,
 				handle: normalizedHandle,
-				role: normalizedRole
+				role: normalizedRole,
+				...(normalizedStatus ? { status: normalizedStatus } : {})
 			});
-		} else if (normalizedRole === 'admin' && existing.role !== 'admin') {
-			byAccount.set(accountDid, {
-				...existing,
-				role: 'admin',
-				displayName: existing.displayName ?? member.displayName
-			});
+		} else {
+			const nextRole =
+				normalizedRole === 'admin' || existing.role === 'admin' ? 'admin' : existing.role;
+			const nextStatus =
+				existing.status === 'active' || normalizedStatus === 'active'
+					? 'active'
+					: (existing.status ?? normalizedStatus);
+			if (nextRole !== existing.role || nextStatus !== existing.status) {
+				byAccount.set(accountDid, {
+					...existing,
+					role: nextRole,
+					...(nextStatus ? { status: nextStatus } : {}),
+					displayName: existing.displayName ?? member.displayName
+				});
+			}
 		}
 	}
 	return Array.from(byAccount.values());

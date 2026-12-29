@@ -189,6 +189,8 @@ pub fn run() {
             commands::messaging::search_messages,
             commands::groups::create_group,
             commands::groups::get_group_members,
+            commands::groups::promote_member,
+            commands::groups::demote_member,
             commands::groups::remove_group_member,
             commands::groups::get_group_metadata,
             commands::groups::update_group_metadata,
