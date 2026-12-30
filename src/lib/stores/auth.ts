@@ -8,6 +8,7 @@ import {
 	storePendingQrHandoff
 } from '#lib/qr-handoff.ts';
 import { isSameAccountDid, stripDidFragment, tryNormalizeAccountDid } from '#lib/did.ts';
+import { clearAppBadge, DEFAULT_WINDOW_TITLE } from '#lib/notifications.ts';
 import { purgeAllBlockCaches, setBlockCacheActiveDid } from '#lib/block-cache.ts';
 import type { AuthState } from '#lib/tauri.ts';
 import type { PartridgeAppHandoffView } from '#lib/wasm.ts';
@@ -263,7 +264,16 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	}
 
 	function syncScope(user: AuthState | null) {
+		const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 		const accountDid = stripDidFragment(user?.did) || null;
+		if (prevDid && (!accountDid || !isSameAccountDid(prevDid, accountDid))) {
+			conversations.reset();
+			securityAlerts.reset();
+			void clearAppBadge();
+			if (typeof document !== 'undefined') {
+				document.title = DEFAULT_WINDOW_TITLE;
+			}
+		}
 		runtimeDrafts.setActiveDid(accountDid);
 		setPreferencesActiveDid(accountDid);
 		setBlockCacheActiveDid(accountDid);
@@ -285,6 +295,10 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		inviteLinksUi.reset();
 		securityAlerts.reset();
 		setPreferencesActiveDid(null);
+		void clearAppBadge();
+		if (typeof document !== 'undefined') {
+			document.title = DEFAULT_WINDOW_TITLE;
+		}
 		void runtimeUnsubscribeAllEvents().catch(() => {});
 	}
 

@@ -83,12 +83,21 @@ export class WasmMlsClient {
      */
     createInviteLink(input_js: any): Promise<any>;
     createRecoveryCodeLive(): Promise<string>;
+    /**
+     * Cross-check verified PDS `authorized_device_keys:{did}` from OPFS SQLite against the
+     * configured firehose witness snapshot (`P0 S4` / `Y-6`).
+     *
+     * Fails safely with `witness_available: false` whenever the witness endpoint is unset,
+     * invalid, unreachable, returns a non-OK HTTP status, or returns malformed JSON.
+     */
+    crossCheckWitness(target_did?: string | null, endpoint_override?: string | null): Promise<any>;
     declineDirectRequest(request_id: string): Promise<void>;
     /**
      * Fail-closed `D-3` account deletion: purges `OwnerMailbox`, `mailboxKeys` PDS records,
      * `mls-ds` `deleteAccountData`, and owned conversation Space records BEFORE wiping local OPFS.
      */
     deleteAccountData(): Promise<void>;
+    demoteMember(conversation_id: string, target_did: string): Promise<void>;
     deviceId(): string;
     downloadConversationAttachment(locator: string, symmetric_key: Uint8Array | number[], iv: Uint8Array | number[], expected_sha256?: Uint8Array | number[] | null): Promise<Uint8Array>;
     enableLabyrinthLive(): Promise<any>;
@@ -124,6 +133,11 @@ export class WasmMlsClient {
      */
     isDeviceRecordPending(): boolean;
     issuedSiblingLeafApproval(target_device_id: string): string | undefined;
+    /**
+     * Query remote archive presence (mailbox Space epochs, PDS head, and DS head) and
+     * discover registered recovery methods (`code`, `passkey`, etc.).
+     */
+    labyrinthRecoveryPresence(): Promise<any>;
     labyrinthStatus(): any;
     leaveConversation(conversation_id: string): Promise<any>;
     /**
@@ -178,6 +192,7 @@ export class WasmMlsClient {
      * Fetch and locally decrypt an invite link's public preview (`Spec §5.2`, `I14`).
      */
     previewInviteLink(raw_url_or_fragment: string): Promise<any>;
+    promoteMember(conversation_id: string, target_did: string): Promise<void>;
     proposePeerRepin(peer_did: string): Promise<any>;
     /**
      * Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores (`acf_0664d674`).
@@ -212,6 +227,8 @@ export class WasmMlsClient {
      */
     resolveJoinRequest(conversation_id: string, join_request_id: string, approve: boolean): Promise<any>;
     respondOtcPairing(session_id_hex: string, six_digit_code?: string | null): Promise<void>;
+    restoreArchivedConversations(): Promise<any>;
+    restoreConversationFromOwnerMailbox(conversation_id: string): Promise<number>;
     restoreWithPasskeyPrf(credential_id: Uint8Array | number[], prf_output_32: Uint8Array | number[]): Promise<any>;
     restoreWithRecoveryCodeLive(code: string): Promise<any>;
     retireCurrentDevice(): Promise<void>;
@@ -221,21 +238,40 @@ export class WasmMlsClient {
      */
     revokeInviteLink(conversation_id: string, invite_link_id: string): Promise<void>;
     revokeLabyrinthDevice(target_device_id: string): Promise<any>;
-    sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null): Promise<any>;
+    /**
+     * Search decrypted message history stored in local OPFS SQLite across up to 200
+     * conversations and 500 messages per room, filtering out non-displayable control payloads,
+     * matching case-insensitively, and retaining at most the 100 newest hits while scanning.
+     */
+    searchMessages(query: string): any;
+    sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null, reply_js?: any | null): Promise<any>;
     sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
+    sendReaction(conversation_id: string, message_id: string, target_message_id: string, emoji: string, action: string): Promise<any>;
+    sendTyping(conversation_id: string, is_typing: boolean): Promise<void>;
     /**
      * Inject or refresh the legacy bearer session token for live XRPC dispatches.
      */
     setAuthToken(token?: string | null): void;
     /**
      * Publish an MLS-authenticated policy change. The control message itself never enters
-     * history backup, while its sequenced setting applies to later messages.
+     * history backup, while its sequenced setting applies to later messages. Any active
+     * member (including either peer in a direct conversation) may tighten backup to off;
+     * loosening backup to on requires a verified active admin in the stored roster.
      */
     setHistoryBackupEnabled(conversation_id: string, enabled: boolean): Promise<any>;
     /**
      * Attach Petrel's direct DPoP-bound OAuth session for PDS XRPC and service auth.
      */
     setPetrelAuth(auth?: WasmAuthClient | null): void;
+    /**
+     * Register or clear the JS observer callback receiving desktop-compatible
+     * `PlatformChangeEvent` JSON payloads (`P0 S4`).
+     */
+    setPlatformChangeObserver(callback?: Function | null): void;
+    /**
+     * Persist or clear the read-only firehose witness base URL in OPFS `account_meta` (`P0 S4`).
+     */
+    setWitnessEndpoint(endpoint?: string | null): void;
     signSiblingLeafApproval(target_device_id: string, target_signature_public_key: Uint8Array | number[], target_auth_generation: bigint): string;
     startOtcPairingWithGeneratedCode(): Promise<any>;
     startOtcPairing(six_digit_code: string): Promise<any>;
@@ -337,18 +373,6 @@ export function parseInviteLinkUrl(raw_url_or_fragment: string): any;
 
 export function parseQrRendezvousPayload(qr_json: string): any;
 
-/**
- * Verify `MANIFEST.sha256` and raw SHA-256 digests of all 50 `T7-GOLDEN-50` transcripts inside WASM (`C5`).
- */
-export function verifyGoldenManifest(manifest_raw: string, entries_js: any): any;
-
-/**
- * Cryptographically verify a `T7-GOLDEN-50` transcript JSON inside compiled WASM (`C5`),
- * including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x0010`
- * artifact decoding, and unified `WasmAccountDb<SqliteConn>` SQLite round-trip projection.
- */
-export function verifyGoldenTranscriptJson(raw_json: string): any;
-
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -383,8 +407,6 @@ export interface InitOutput {
     readonly intounderlyingsource_pull: (a: number, b: any) => any;
     readonly parseInviteLinkUrl: (a: number, b: number) => [number, number, number];
     readonly parseQrRendezvousPayload: (a: number, b: number) => [number, number, number];
-    readonly verifyGoldenManifest: (a: number, b: number, c: any) => [number, number, number];
-    readonly verifyGoldenTranscriptJson: (a: number, b: number) => [number, number, number];
     readonly wasmauthclient_checkOptInStatus: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => any;
     readonly wasmauthclient_completeLogin: (a: number, b: number, c: number) => any;
     readonly wasmauthclient_logout: (a: number, b: number, c: number) => any;
@@ -412,8 +434,10 @@ export interface InitOutput {
     readonly wasmmlsclient_createGroup: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number, j: number) => any;
     readonly wasmmlsclient_createInviteLink: (a: number, b: any) => any;
     readonly wasmmlsclient_createRecoveryCodeLive: (a: number) => any;
+    readonly wasmmlsclient_crossCheckWitness: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_declineDirectRequest: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_deleteAccountData: (a: number) => any;
+    readonly wasmmlsclient_demoteMember: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_deviceId: (a: number) => [number, number];
     readonly wasmmlsclient_downloadConversationAttachment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmlsclient_enableLabyrinthLive: (a: number) => any;
@@ -430,6 +454,7 @@ export interface InitOutput {
     readonly wasmmlsclient_isDevicePendingApproval: (a: number) => [number, number, number];
     readonly wasmmlsclient_isDeviceRecordPending: (a: number) => [number, number, number];
     readonly wasmmlsclient_issuedSiblingLeafApproval: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmmlsclient_labyrinthRecoveryPresence: (a: number) => any;
     readonly wasmmlsclient_labyrinthStatus: (a: number) => [number, number, number];
     readonly wasmmlsclient_leaveConversation: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_listConversations: (a: number, b: number, c: bigint, d: number) => [number, number, number];
@@ -451,6 +476,7 @@ export interface InitOutput {
     readonly wasmmlsclient_pollOtcPairing: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_prepareSubscriptionTicket: (a: number) => any;
     readonly wasmmlsclient_previewInviteLink: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_promoteMember: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_proposePeerRepin: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_purgeLegacyCredentialDatabases: (a: number, b: number) => any;
     readonly wasmmlsclient_redeemInviteLink: (a: number, b: number, c: number) => any;
@@ -462,17 +488,24 @@ export interface InitOutput {
     readonly wasmmlsclient_resetLocalDatabase: (a: number, b: number) => any;
     readonly wasmmlsclient_resolveJoinRequest: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmlsclient_respondOtcPairing: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmlsclient_restoreArchivedConversations: (a: number) => any;
+    readonly wasmmlsclient_restoreConversationFromOwnerMailbox: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_restoreWithPasskeyPrf: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_restoreWithRecoveryCodeLive: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_retireCurrentDevice: (a: number) => any;
     readonly wasmmlsclient_revokeDevice: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_revokeInviteLink: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_revokeLabyrinthDevice: (a: number, b: number, c: number) => any;
-    readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number) => any;
+    readonly wasmmlsclient_searchMessages: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number, r: number) => any;
     readonly wasmmlsclient_sendMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmlsclient_sendReaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
+    readonly wasmmlsclient_sendTyping: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmlsclient_setAuthToken: (a: number, b: number, c: number) => void;
     readonly wasmmlsclient_setHistoryBackupEnabled: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmlsclient_setPetrelAuth: (a: number, b: number) => void;
+    readonly wasmmlsclient_setPlatformChangeObserver: (a: number, b: number) => void;
+    readonly wasmmlsclient_setWitnessEndpoint: (a: number, b: number, c: number) => [number, number];
     readonly wasmmlsclient_signSiblingLeafApproval: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number, number, number];
     readonly wasmmlsclient_startOtcPairing: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_startOtcPairingWithGeneratedCode: (a: number) => any;
@@ -516,7 +549,7 @@ export interface InitOutput {
     readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_691fb8ee86bbf9b7___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue__wasm_bindgen_691fb8ee86bbf9b7___JsValue__true_: (a: number, b: number, c: any) => any;
     readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___wasm_bindgen_691fb8ee86bbf9b7___JsValue______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___web_sys_46b0514c909de427___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke___web_sys_fc7d357c884dd7fe___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly wasm_bindgen_691fb8ee86bbf9b7___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
