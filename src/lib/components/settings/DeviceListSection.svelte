@@ -226,7 +226,16 @@
 
 	.device-pill.current {
 		background: var(--bg-selected);
-		color: var(--text-link);
+		color: var(--text-link-on-selected);
+	}
+
+	@media (forced-colors: active) {
+		.device-pill.current {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
+		}
 	}
 
 	.device-pill.pending {
