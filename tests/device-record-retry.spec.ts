@@ -7,7 +7,6 @@
  */
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import type { Remote } from 'comlink';
 
 import {
 	isMlsOptedInForDid,
@@ -34,28 +33,8 @@ import {
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
 import { until } from './helpers/async.ts';
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
+import { installMockWorker } from './helpers/mock-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const DID = 'did:plc:devicerecordretry01';
 const SCOPES = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
@@ -70,66 +49,53 @@ const STATUS = {
 /** A WASM client whose `enrollDevice` fails `failures` times with the PDS record still owed. */
 function installWorker(options: { failures: number; pending: boolean; terminal?: string }) {
 	const state = { ...options, enrollCalls: 0, backgroundStarts: 0 };
-	__setWorkerFactoryForTests(() => {
-		const api: Partial<WorkerApi> = {
-			oauthRestoreSession: async () => ({
-				did: DID,
-				handle: 'alice.example.test',
-				pds: 'https://pds.example.test',
-				grantedScopes: SCOPES
-			}),
-			oauthLogout: async () => {},
-			openUnifiedClient: async (params) => ({
-				accountDid: params.accountDid,
-				accountDidHash: await accountDidHashHex(params.accountDid)
-			}),
-			setup: (async () => {}) as unknown as WorkerApi['setup'],
-			enrollUnifiedDevice: async () => {
-				state.enrollCalls += 1;
-				if (state.terminal) {
-					state.pending = false;
-					throw new Error(state.terminal);
-				}
-				if (state.failures > 0) {
-					state.failures -= 1;
-					state.pending = true;
-					throw new Error(
-						'Internal error: DeviceRecordPending: createRecord blue.catbird.chat.device HTTP 503: {}'
-					);
-				}
+	// Anything else the restore path touches (key replenishment, content keys) is a no-op.
+	installMockWorker(() => ({
+		oauthRestoreSession: async () => ({
+			did: DID,
+			handle: 'alice.example.test',
+			pds: 'https://pds.example.test',
+			grantedScopes: SCOPES
+		}),
+		oauthLogout: async () => {},
+		openUnifiedClient: async (params) => ({
+			accountDid: params.accountDid,
+			accountDidHash: await accountDidHashHex(params.accountDid)
+		}),
+		setup: (async () => {}) as unknown as WorkerApi['setup'],
+		enrollUnifiedDevice: async () => {
+			state.enrollCalls += 1;
+			if (state.terminal) {
 				state.pending = false;
-				return STATUS;
-			},
-			isDeviceRecordPending: async () => state.pending,
-			startBackgroundTasks: async () => {
-				state.backgroundStarts += 1;
-			},
-			stopBackgroundTasks: async () => {},
-			retireCurrentDevice: async () => true,
-			clearContentRootKey: async () => {},
-			clearAuth: async () => {},
-			closeUnifiedClient: async () => {},
-			labyrinthStatus: async () => STATUS
-		};
-		// Anything else the restore path touches (key replenishment, content keys) is a no-op.
-		const worker = new Proxy(api, {
-			get: (target, name) =>
-				name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-		});
-		return { worker: worker as unknown as Remote<WorkerApi> };
-	});
+				throw new Error(state.terminal);
+			}
+			if (state.failures > 0) {
+				state.failures -= 1;
+				state.pending = true;
+				throw new Error(
+					'Internal error: DeviceRecordPending: createRecord blue.catbird.chat.device HTTP 503: {}'
+				);
+			}
+			state.pending = false;
+			return STATUS;
+		},
+		isDeviceRecordPending: async () => state.pending,
+		startBackgroundTasks: async () => {
+			state.backgroundStarts += 1;
+		},
+		stopBackgroundTasks: async () => {},
+		retireCurrentDevice: async () => true,
+		clearContentRootKey: async () => {},
+		clearAuth: async () => {},
+		closeUnifiedClient: async () => {},
+		labyrinthStatus: async () => STATUS
+	}));
 	return state;
 }
 
 describe('Device record retry after the chat service enrolled the device', () => {
 	beforeEach(() => {
-		for (const name of ['localStorage', 'sessionStorage']) {
-			Object.defineProperty(globalThis, name, {
-				value: new MemoryStorage(),
-				configurable: true,
-				writable: true
-			});
-		}
+		installMemoryStorage();
 		resetKeyStoreMemoryFallbackForTests();
 		__setDeviceRecordRetryDelaysForTests([5]);
 		persistBrowserAuth(DID, 'petrel-oauth', {

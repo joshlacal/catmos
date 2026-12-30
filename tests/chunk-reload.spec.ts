@@ -1,14 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { claimChunkReload, isChunkLoadError, reloadTarget } from '../src/lib/chunk-reload.ts';
-
-function memoryStorage() {
-	const data = new Map<string, string>();
-	return {
-		getItem: (k: string) => data.get(k) ?? null,
-		setItem: (k: string, v: string) => void data.set(k, v)
-	};
-}
+import { MemoryStorage } from './helpers/storage.ts';
 
 test('recognises chunk-load errors from Safari, Chrome and Firefox', () => {
 	assert.ok(isChunkLoadError('Importing a module script failed.'));
@@ -19,7 +12,7 @@ test('recognises chunk-load errors from Safari, Chrome and Firefox', () => {
 });
 
 test('claims one reload, then not again inside the window', () => {
-	const storage = memoryStorage();
+	const storage = new MemoryStorage();
 	const msg = 'Importing a module script failed.';
 	assert.equal(claimChunkReload(msg, storage, 1_000_000), true);
 	assert.equal(claimChunkReload(msg, storage, 1_030_000), false);
@@ -27,7 +20,7 @@ test('claims one reload, then not again inside the window', () => {
 });
 
 test('never claims for other errors or without storage', () => {
-	assert.equal(claimChunkReload('boom', memoryStorage()), false);
+	assert.equal(claimChunkReload('boom', new MemoryStorage()), false);
 	assert.equal(claimChunkReload('Importing a module script failed.', undefined), false);
 	const throwing = {
 		getItem: () => {

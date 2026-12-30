@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import BrandMark from '#lib/components/BrandMark.svelte';
+	import CopyablePayloadBar from '#lib/components/CopyablePayloadBar.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import { auth, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { preferences, setScheme, type ThemeScheme } from '#lib/stores/preferences.ts';
+	import { announce } from '#lib/utils/announcer.ts';
+	import { focusAfterTick, useAutoFocus } from '#lib/utils/focus.ts';
 	import {
 		qrRendezvousCancelLogin,
 		qrRendezvousPollLogin,
@@ -15,6 +18,8 @@
 	let identifier = $state('');
 	let validationError = $state<string | null>(null);
 	let inputEl = $state<HTMLInputElement | null>(null);
+	let qrTriggerBtn = $state<HTMLButtonElement | null>(null);
+	let prevWaitingForOAuth = false;
 
 	let qrMode = $state(false);
 	let qrLoading = $state(false);
@@ -22,7 +27,6 @@
 	let qrStart = $state<QrRendezvousStartView | null>(null);
 	let qrCheckCode = $state<string | null>(null);
 	let qrStatusNote = $state<string | null>(null);
-	let qrCopied = $state(false);
 	let qrPollTimer: ReturnType<typeof setInterval> | null = null;
 
 	function stopQrPolling() {
@@ -40,10 +44,13 @@
 		qrStart = null;
 		qrCheckCode = null;
 		qrStatusNote = null;
-		qrCopied = false;
+		announce('Preparing secure QR sign-in.');
 		try {
 			const started = await qrRendezvousStartLogin();
 			qrStart = started;
+			announce(
+				'QR sign-in code is ready. Scan it on an existing device or copy the QR payload below.'
+			);
 			qrPollTimer = setInterval(() => {
 				void pollQrOnce();
 			}, 1500);
@@ -59,15 +66,26 @@
 		try {
 			const res = await qrRendezvousPollLogin();
 			if (res.stage === 'check_code' && res.checkCode) {
+				const isNewCode = qrCheckCode !== res.checkCode;
 				qrCheckCode = res.checkCode;
 				qrStatusNote = 'Confirm this 2-digit security code on your existing device to continue.';
+				if (isNewCode) {
+					announce(
+						`Security check code ${res.checkCode}. Confirm this 2-digit code on your existing device.`,
+						'assertive'
+					);
+				}
 			} else if (res.stage === 'oauth_required' || res.stage === 'completed') {
+				const requestedJkt = qrStart?.jkt ?? null;
 				stopQrPolling();
 				qrMode = false;
 				qrStatusNote = null;
 				if (res.did) {
 					identifier = res.did;
-					await auth.startLogin(res.did);
+					await auth.startLogin(res.did, {
+						qrHandoff: res.appHandoff ?? null,
+						qrRequestedJkt: requestedJkt
+					});
 				}
 			} else if (res.stage === 'expired') {
 				stopQrPolling();
@@ -86,17 +104,9 @@
 		qrCheckCode = null;
 		qrError = null;
 		qrStatusNote = null;
+		announce('Cancelled QR sign-in.');
+		void focusAfterTick(() => qrTriggerBtn ?? inputEl);
 		await qrRendezvousCancelLogin().catch(() => {});
-	}
-
-	async function copyQrPayload() {
-		if (!qrStart?.qrJson) return;
-		try {
-			await navigator.clipboard.writeText(qrStart.qrJson);
-			qrCopied = true;
-		} catch {
-			qrCopied = false;
-		}
 	}
 
 	onDestroy(() => {
@@ -150,7 +160,16 @@
 	function handleCancelWaiting() {
 		validationError = null;
 		void auth.cancelLogin();
+		void focusAfterTick(() => inputEl);
 	}
+
+	$effect(() => {
+		const waiting = $auth.waitingForOAuth;
+		if (prevWaitingForOAuth && !waiting) {
+			void focusAfterTick(() => inputEl);
+		}
+		prevWaitingForOAuth = waiting;
+	});
 </script>
 
 <main id="main-thread" tabindex="-1" class="auth-workspace">
@@ -193,32 +212,44 @@
 						aria-label="Sign in with QR code"
 						data-testid="auth-qr-login-panel"
 					>
-						{#if qrLoading}
-							<progress class="catmos-progress waiting-progress" aria-label="Preparing QR code"
-							></progress>
-							<p class="waiting-text">Preparing secure QR sign-in…</p>
-						{:else if qrCheckCode}
+						{#if !qrLoading && qrCheckCode}
 							<p class="qr-check-label">Security check code</p>
 							<p class="qr-check-code" data-testid="auth-qr-check-code" aria-live="assertive">
 								{qrCheckCode}
 							</p>
-							<p class="waiting-text">
-								{qrStatusNote ??
-									'Enter this 2-digit code on your existing Catbird device to confirm sign-in.'}
-							</p>
-						{:else if qrStart}
+						{:else if !qrLoading && qrStart}
 							<QrCodeSvg
 								value={qrStart.qrJson}
 								size={204}
 								label="Scan to sign in to Catbird Chat"
 							/>
-							<p class="waiting-text">
-								Open Catbird on a device you already use → Settings → Devices → Approve another
-								device, and scan this QR code.
-							</p>
-							<button type="button" class="catmos-btn-secondary full-width" onclick={copyQrPayload}>
-								{qrCopied ? 'QR payload copied' : 'Copy QR payload (no camera)'}
-							</button>
+						{/if}
+
+						<div class="qr-status-region" role="status" aria-live="polite" aria-atomic="true">
+							{#if qrLoading}
+								<progress class="catmos-progress waiting-progress" aria-label="Preparing QR code"
+								></progress>
+								<p class="waiting-text">Preparing secure QR sign-in…</p>
+							{:else if qrCheckCode}
+								<p class="waiting-text">
+									{qrStatusNote ??
+										'Enter this 2-digit code on your existing Catbird device to confirm sign-in.'}
+								</p>
+							{:else if qrStart}
+								<p class="waiting-text">
+									Open Catbird on a device you already use → Settings → Devices → Approve another
+									device, and scan this QR code.
+								</p>
+							{/if}
+						</div>
+
+						{#if !qrLoading && !qrCheckCode && qrStart}
+							<CopyablePayloadBar
+								value={qrStart.qrJson}
+								label="QR sign-in payload (no camera)"
+								subjectLabel="QR payload"
+								testId="auth-qr-payload"
+							/>
 						{/if}
 
 						{#if qrError}
@@ -237,7 +268,12 @@
 							</div>
 						{/if}
 
-						<button type="button" class="catmos-btn-ghost full-width" onclick={cancelQrLogin}>
+						<button
+							type="button"
+							class="catmos-btn-ghost full-width"
+							use:useAutoFocus
+							onclick={cancelQrLogin}
+						>
 							Use Bluesky handle instead
 						</button>
 					</div>
@@ -248,6 +284,7 @@
 						<button
 							type="button"
 							class="catmos-btn-secondary full-width"
+							use:useAutoFocus
 							onclick={handleCancelWaiting}
 						>
 							Cancel
@@ -315,6 +352,7 @@
 							{/if}
 						</button>
 						<button
+							bind:this={qrTriggerBtn}
 							type="button"
 							class="catmos-btn-secondary full-width qr-trigger-btn"
 							data-testid="auth-qr-login-btn"
@@ -347,7 +385,6 @@
 		padding: max(var(--space-4), env(safe-area-inset-top, 0px)) var(--space-5)
 			max(var(--space-6), env(safe-area-inset-bottom, 0px));
 		background: var(--bg-app);
-		overflow-y: auto;
 	}
 
 	.auth-topbar {
@@ -370,7 +407,7 @@
 	.auth-center {
 		flex: 1;
 		display: flex;
-		align-items: center;
+		align-items: safe center;
 		justify-content: center;
 		padding-block: var(--space-6);
 	}
@@ -477,7 +514,7 @@
 		min-block-size: 2.75rem;
 		padding: var(--space-2) var(--space-3);
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		color: var(--text-primary);
 		font-size: var(--text-body);
@@ -495,7 +532,15 @@
 	.handle-input:focus {
 		border-color: var(--focus-ring);
 		box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus-ring) 14%, transparent);
-		outline: none;
+		outline: 2px solid transparent;
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.handle-input:focus {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	.handle-input[aria-invalid='true'] {
@@ -585,6 +630,13 @@
 		align-items: center;
 		gap: var(--space-3);
 		text-align: center;
+	}
+
+	.qr-status-region {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space-2);
 	}
 
 	.qr-check-label {

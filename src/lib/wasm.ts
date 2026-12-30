@@ -50,6 +50,15 @@ export type {
 	JoinRequestsUpdatedEvent
 } from './tauri.ts';
 import { createReplenishGate } from './key-package-replenish.ts';
+import {
+	buildPartridgeEpochRoot,
+	clearPendingQrHandoff,
+	consumePendingQrHandoffForDid,
+	deriveProvisionalDeviceIdentity,
+	extractApprovalSignature,
+	isBackupUnlockedForHandoff,
+	isCompletePartridgeAppHandoff
+} from './qr-handoff.ts';
 
 import type {
 	Conversation,
@@ -71,13 +80,23 @@ import type {
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
 	InviteLinksUpdatedEvent,
-	JoinRequestsUpdatedEvent
+	JoinRequestsUpdatedEvent,
+	ImageAttachment,
+	AudioAttachment,
+	SendImageIpcMeta,
+	SendVoiceIpcMeta
 } from './tauri.ts';
 
-import { wrap, proxy, type Remote } from 'comlink';
+import { wrap, proxy, transfer, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
-import { normalizeAccountDid, stripDidFragment } from './did.ts';
+import {
+	isSameAccountDid,
+	normalizeAccountDid,
+	stripDidFragment,
+	tryNormalizeAccountDid
+} from './did.ts';
+import { mediaCache } from './media-cache.ts';
 import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
@@ -87,9 +106,12 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	decodeBase64Bytes,
+	encodeBase64Bytes,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import {
@@ -145,7 +167,6 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerRoleManagementSupported = false;
-let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
@@ -153,7 +174,6 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported
 	});
 }
@@ -164,7 +184,6 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap &&
 		a.imageReplies === b.imageReplies
 	);
 }
@@ -173,7 +192,6 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
@@ -211,10 +229,34 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 // Backend loaders (lazy, cached)
 // ---------------------------------------------------------------------------
 
+type TauriInvokeArgs = Record<string, unknown> | ArrayBuffer | Uint8Array;
+interface TauriInvokeOptions {
+	headers: HeadersInit;
+}
+
 /** Lazily import Tauri invoke — only pulled in when running in Tauri. */
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function tauriInvoke<T>(
+	cmd: string,
+	args?: TauriInvokeArgs,
+	options?: TauriInvokeOptions
+): Promise<T> {
 	const { invoke } = await import('@tauri-apps/api/core');
-	return invoke<T>(cmd, args);
+	return invoke<T>(cmd, args, options);
+}
+
+function encodeIpcMetaHeader(meta: object): string {
+	return encodeBase64Bytes(new TextEncoder().encode(JSON.stringify(meta)));
+}
+
+function toTransferableBytes(bytes: Uint8Array): Uint8Array {
+	if (
+		bytes.byteOffset === 0 &&
+		bytes.byteLength === bytes.buffer.byteLength &&
+		bytes.buffer instanceof ArrayBuffer
+	) {
+		return bytes;
+	}
+	return bytes.slice();
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +316,6 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
-	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
@@ -1196,8 +1237,9 @@ export function clearBrowserAuth(): void {
 	}
 }
 
-/** Abandons a pending desktop sign-in, so finishing it in the browser signs no one in. */
+/** Abandons a pending sign-in, scrubbing any pending QR handoff so finishing it signs no one in. */
 export async function cancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		return tauriInvoke('cancel_login');
 	}
@@ -1301,21 +1343,40 @@ export function parseDesktopSignIn(payload: unknown): AuthState {
 	};
 }
 
+export const IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR =
+	'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+
+export interface CompleteOAuthRedirectOptions {
+	expectedDid?: string | null;
+}
+
 /**
  * Complete direct Petrel CAB OAuth browser callback (`/auth/callback?code=...&state=...&iss=...`).
  * Respects `ctl #2`: zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
  * until explicit opt-in.
  */
-export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthState> {
+export async function completeOAuthRedirect(
+	callbackUrl: string,
+	options?: CompleteOAuthRedirectOptions
+): Promise<AuthState> {
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
+	const expectedDid = options?.expectedDid
+		? tryNormalizeAccountDid(options.expectedDid) || null
+		: null;
 	const signedIn = await callWorker(
-		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		(w) =>
+			expectedDid
+				? w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig(), expectedDid)
+				: w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
 		{ mode: 'raw' }
 	);
-	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
+	if (expectedDid && !isSameAccountDid(did, expectedDid)) {
+		throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+	}
+	_restoreAuthOnNextOpen = false;
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
@@ -1522,6 +1583,7 @@ export interface AccountCleanupOptions {
 
 export async function logout(options?: AccountCleanupOptions): Promise<void> {
 	_lastWarmSendAuthMs = 0;
+	await clearPendingQrHandoff();
 	const retireTimeoutMs = options?.retireTimeoutMs ?? 3_000;
 	// Sign-out retires and wipes this device, so the enrolled marker no longer describes it.
 	forgetChatEnrollment(stripDidFragment(getChatEnrollment().did || readBrowserAuth()?.did || ''));
@@ -1757,9 +1819,9 @@ interface DirectRequestRow {
 	payload_json: string;
 }
 
-export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+export async function listDirectRequests(sync = false): Promise<DirectRequestRow[]> {
 	return isTauri
-		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
+		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests', { sync })
 		: ((await callWorker((w) => w.listDirectRequests())) as DirectRequestRow[]);
 }
 
@@ -1836,9 +1898,9 @@ export async function resolveDirectRequest(requestId: string, accept: boolean): 
 export async function getConversations(sync = true): Promise<Conversation[]> {
 	const [items, requests] = await Promise.all([
 		isTauri
-			? tauriInvoke<Conversation[]>('get_conversations')
+			? tauriInvoke<Conversation[]>('get_conversations', { sync })
 			: (callWorker((w) => w.listConversations(sync)) as Promise<Conversation[]>),
-		listDirectRequests()
+		listDirectRequests(false)
 	]);
 	return projectDirectRequests(items, requests);
 }
@@ -1997,31 +2059,48 @@ export async function sendImage(
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
-		return tauriInvoke('send_image', {
+		const meta: SendImageIpcMeta = {
 			conversationId,
 			content,
-			data: Array.from(data),
 			contentType,
 			width,
 			height,
 			altText,
 			reply
+		};
+		return tauriInvoke<Message>('send_image', data, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(data);
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
+		w.sendImage(
+			conversationId,
+			content,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			width,
+			height,
+			altText,
+			reply
+		)
 	) as Promise<Message>;
 }
 
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2086,50 +2165,115 @@ export async function withAttachmentFetchSlot<T>(
 }
 
 export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment,
+	image: ImageAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
+	if (!isSafeAttachmentBlobId(image.blobId)) {
+		throw new Error('Invalid image attachment locator');
+	}
 	const declaredSize = Number(image.size ?? 0);
 	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 		throw new Error(
 			`Image attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	return withAttachmentFetchSlot(async () => {
-		if (!isTauri && image.blobId.startsWith('demo:')) {
-			return callWorker((w) =>
-				w.getImageAttachment(
+	return mediaCache.getOrLoad(
+		{ blobId: image.blobId, sha256: image.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				if (!isTauri && image.blobId.startsWith('demo:')) {
+					const url = (await callWorker((w) =>
+						w.getImageAttachment(
+							image.blobId,
+							image.keyB64,
+							image.ivB64,
+							image.sha256,
+							sanitizeRasterImageMime(image.contentType)
+						)
+					)) as string;
+					return { url, byteLength: declaredSize > 0 ? declaredSize : url.length };
+				}
+				const keyBytes = decodeBase64Bytes(image.keyB64);
+				const ivBytes = decodeBase64Bytes(image.ivB64);
+				const bytes = await fetchAndDecryptBlob(
 					image.blobId,
-					image.keyB64,
-					image.ivB64,
+					keyBytes,
+					ivBytes,
 					image.sha256,
-					sanitizeRasterImageMime(image.contentType)
-				)
-			) as Promise<string>;
-		}
-		const keyBytes = decodeBase64Bytes(image.keyB64);
-		const ivBytes = decodeBase64Bytes(image.ivB64);
-		const bytes = await fetchAndDecryptBlob(
-			image.blobId,
-			keyBytes,
-			ivBytes,
-			image.sha256,
-			declaredSize > 0 ? declaredSize : undefined
-		);
-		if (signal?.aborted) {
-			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
-		}
-		const safeMime = sanitizeRasterImageMime(image.contentType);
-		const blob = new Blob([bytes as BlobPart], { type: safeMime });
-		return URL.createObjectURL(blob);
-	}, signal);
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeRasterImageMime(image.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+function resolveAttachmentKeyBytes(
+	raw: Uint8Array | number[] | undefined,
+	b64?: string
+): Uint8Array {
+	if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
+	if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
+	return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
+}
+
+export async function getAudioAttachment(
+	audio: AudioAttachment,
+	signal?: AbortSignal
+): Promise<string> {
+	if (!isSafeAttachmentBlobId(audio.blobId)) {
+		throw new Error('Invalid audio attachment locator');
+	}
+	const declaredSize = Number(audio.size ?? 0);
+	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Voice attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	return mediaCache.getOrLoad(
+		{ blobId: audio.blobId, sha256: audio.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				const keyBytes = resolveAttachmentKeyBytes(audio.key, audio.keyB64);
+				const ivBytes = resolveAttachmentKeyBytes(audio.iv, audio.ivB64);
+				const bytes = await fetchAndDecryptBlob(
+					audio.blobId,
+					keyBytes,
+					ivBytes,
+					audio.sha256,
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeAudioMime(audio.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
+}
+
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
@@ -2214,7 +2358,7 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids), { mode: 'raw' }) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
@@ -2224,11 +2368,7 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
-export async function searchMessages(query: string): Promise<SearchHit[]> {
-	if (isTauri) {
-		return tauriInvoke('search_messages', { query });
-	}
-	// Web fallback: client-side search through loaded messages
+async function searchLoadedMessages(query: string): Promise<SearchHit[]> {
 	const { get } = await import('svelte/store');
 	const { messages } = await import('#lib/stores/messages.ts');
 	const { conversations } = await import('#lib/stores/conversations.ts');
@@ -2255,6 +2395,23 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	}
 
 	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
+export async function searchMessages(query: string): Promise<SearchHit[]> {
+	if (isTauri) {
+		return tauriInvoke('search_messages', { query });
+	}
+	if (!query.trim()) {
+		return [];
+	}
+	const workerHits = await callWorker((w) =>
+		typeof w.searchMessages === 'function' ? w.searchMessages(query) : null
+	);
+	if (workerHits !== null && workerHits !== undefined) {
+		return workerHits;
+	}
+	// Fallback for older WASM bundles where WasmMlsClient.searchMessages is unavailable.
+	return searchLoadedMessages(query);
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
@@ -2293,57 +2450,6 @@ export async function getGroupMetadata(conversationId: string): Promise<GroupMet
 		} as GroupMetadataView;
 	}
 	return parsed;
-}
-
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
-export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
-	title: string;
-	description: string;
-	avatarBytesBase64: string | null;
-	avatarContentType: string | null;
-	metadataVersion: number;
-	epoch: number;
-} | null> {
-	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
-		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
-		return null;
-	}
-	const result = await callWorker((w) => {
-		const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
-		if (!bootstrapFn) {
-			return null;
-		}
-		return bootstrapFn(groupIdHex);
-	});
-	return result as never;
-}
-
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
-export async function republishMetadataAfterReset(
-	newGroupIdHex: string,
-	resetGeneration?: number
-): Promise<unknown> {
-	if (isTauri) {
-		return null;
-	}
-	return callWorker((w) =>
-		(
-			w as unknown as {
-				republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-			}
-		).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
-	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
@@ -2455,19 +2561,46 @@ export async function reportSpam(
 // ---------------------------------------------------------------------------
 
 import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+import {
+	addBlockedDidToCache,
+	getBlockCacheActiveDid,
+	getBlockCacheSessionGeneration,
+	readCachedBlocks,
+	removeBlockedDidFromCache,
+	writeCachedBlocks
+} from './block-cache.ts';
 
 export { extractBlockRecordKey };
+
+function resolveActiveBlockAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+}
+
+function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
+	if (!expectedDid) return false;
+	return (
+		getBlockCacheSessionGeneration() === expectedGen &&
+		resolveActiveBlockAccountDid() === expectedDid
+	);
+}
 
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			addBlockedDidToCache(activeDid, targetDid);
+		}
 		return;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
 		repo: saved.did,
 		collection: 'app.bsky.graph.block',
@@ -2494,22 +2627,42 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		addBlockedDidToCache(savedBareDid, targetDid);
+	}
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
+ * Returns a unique Set of subject DIDs, serving fresh per-account in-memory
+ * cached results within the block-cache TTL unless `forceRefresh` is requested.
  */
-export async function listOwnBlocks(): Promise<Set<string>> {
+export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
+	const activeDid = resolveActiveBlockAccountDid();
+	const sessionGen = getBlockCacheSessionGeneration();
+	if (!opts?.forceRefresh && activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return cached.blocks;
+		}
+	}
+
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			writeCachedBlocks(activeDid, blocked);
+		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
+	const savedBareDid = stripDidFragment(saved.did) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
@@ -2548,6 +2701,12 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		writeCachedBlocks(savedBareDid, blocked);
+	}
 	return blocked;
 }
 
@@ -2559,16 +2718,34 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
-		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
+		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			removeBlockedDidFromCache(activeDid, cleanTarget);
+		}
+		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
-			mode: 'auth'
-		})
+	const deleted = await deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+				mode: 'auth'
+			})
 	);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		removeBlockedDidFromCache(savedBareDid, cleanTarget);
+	}
+	return deleted;
 }
 
 // ---------------------------------------------------------------------------
@@ -2586,17 +2763,27 @@ export async function sendVoice(
 	_lastWarmSendAuthMs = 0;
 	const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 	if (isTauri) {
-		return tauriInvoke('send_voice', {
+		const meta: SendVoiceIpcMeta = {
 			conversationId,
-			audioData: Array.from(audioData),
-			contentType,
 			durationMs,
 			waveform: boundedWaveform,
+			contentType,
 			transcript
+		};
+		return tauriInvoke<Message>('send_voice', audioData, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(audioData);
 	return callWorker((w) =>
-		w.sendVoice(conversationId, audioData, contentType, durationMs, boundedWaveform, transcript)
+		w.sendVoice(
+			conversationId,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			durationMs,
+			boundedWaveform,
+			transcript
+		)
 	) as Promise<Message>;
 }
 
@@ -2607,6 +2794,9 @@ export async function fetchAndDecryptBlob(
 	sha256: string,
 	declaredSize?: number
 ): Promise<Uint8Array> {
+	if (!isSafeAttachmentBlobId(blobId)) {
+		throw new Error('Invalid attachment locator');
+	}
 	const normalizedDeclared =
 		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
 			? Math.trunc(declaredSize)
@@ -2616,24 +2806,26 @@ export async function fetchAndDecryptBlob(
 			`Attachment exceeds maximum allowed size (${normalizedDeclared} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	const keyArr = key instanceof Uint8Array ? Array.from(key) : key;
-	const ivArr = iv instanceof Uint8Array ? Array.from(iv) : iv;
+	const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+	const ivBytes = iv instanceof Uint8Array ? iv : new Uint8Array(iv);
 	let out: Uint8Array;
 	if (isTauri) {
-		const bytes = await tauriInvoke<number[]>('fetch_and_decrypt_blob', {
+		const raw = await tauriInvoke<ArrayBuffer | Uint8Array>('fetch_and_decrypt_blob', {
 			blobId,
-			key: keyArr,
-			iv: ivArr,
+			keyB64: encodeBase64Bytes(keyBytes),
+			ivB64: encodeBase64Bytes(ivBytes),
 			sha256,
 			declaredSize: normalizedDeclared > 0 ? normalizedDeclared : undefined
 		});
-		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		out = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 	} else {
+		const keyTransfer = keyBytes.slice();
+		const ivTransfer = ivBytes.slice();
 		out = (await callWorker((w) =>
 			w.fetchAndDecryptBlob(
 				blobId,
-				key instanceof Uint8Array ? key : new Uint8Array(key),
-				iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+				transfer(keyTransfer, [keyTransfer.buffer]),
+				transfer(ivTransfer, [ivTransfer.buffer]),
 				sha256,
 				normalizedDeclared
 			)
@@ -2784,6 +2976,7 @@ export interface QrRendezvousScannedView {
 
 export interface QrRendezvousConfirmView {
 	channelUrl: string;
+	handoffSent: boolean;
 }
 
 export interface LabyrinthBackupStatusView {
@@ -3399,6 +3592,8 @@ async function runEnrollment(
 		const existing = await getLabyrinthStatus(accountDid);
 		check();
 		if (existing) {
+			await applyPendingQrHandoff(accountDid);
+			check();
 			backfillWelcomeIfEstablished(accountDid, true);
 			return publishEnrollment(await classifyEnrollment(accountDid, false));
 		}
@@ -3408,6 +3603,8 @@ async function runEnrollment(
 		if (stop) return publishEnrollment(stop);
 		publishEnrollment({ did: accountDid, state: 'enrolling' });
 		await enableMlsAndEnroll(accountDid, true, scopes);
+		check();
+		await applyPendingQrHandoff(accountDid);
 		check();
 		return publishEnrollment(await classifyEnrollment(accountDid, false));
 	}
@@ -3439,6 +3636,8 @@ async function runEnrollment(
 		if (!resetForGeneration) {
 			setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 			void resumePendingDeviceRecord(accountDid, scopes);
+			await applyPendingQrHandoff(accountDid);
+			check();
 			const owed = await deviceRecordPending(accountDid);
 			check();
 			const result = await classifyEnrollment(accountDid, owed);
@@ -3462,6 +3661,8 @@ async function runEnrollment(
 	check();
 	// enableMlsAndEnroll opens the client but skips what a reload does: finish it here.
 	await activateWebClient(accountDid, check);
+	await applyPendingQrHandoff(accountDid);
+	check();
 	const result = await classifyEnrollment(accountDid, owed);
 	check();
 	return publishEnrollment(result);
@@ -3965,6 +4166,113 @@ export async function storeOwnAdmissionProof(did: string, proofJson: string): Pr
 	await callWorker((w) => w.storeOwnAdmissionProof(proofJson), { did });
 }
 
+export async function signSiblingLeafApproval(
+	did: string,
+	targetDeviceId: string,
+	targetSignaturePublicKey: Uint8Array,
+	targetAuthGeneration: number
+): Promise<string> {
+	if (isTauri) {
+		return tauriInvoke<string>('sign_sibling_leaf_approval', {
+			did,
+			targetDeviceId,
+			targetSignaturePublicKey: Array.from(targetSignaturePublicKey),
+			targetAuthGeneration
+		});
+	}
+	return callWorker(
+		(w) =>
+			w.signSiblingLeafApproval(targetDeviceId, targetSignaturePublicKey, targetAuthGeneration),
+		{ did }
+	);
+}
+
+/**
+ * Constructs a complete `PartridgeAppHandoff` bound to the new device's QR rendezvous
+ * provisional key (`requestedJkt`) when this approving device has an active, unlocked backup.
+ * Returns `null` if backup is locked, pending approval, or unavailable.
+ */
+export async function buildQrPartridgeHandoff(
+	did: string,
+	requestedJkt: string
+): Promise<PartridgeAppHandoffView | null> {
+	const accountDid = normalizeAccountDid(did);
+	const status = await getLabyrinthStatus(accountDid).catch(() => null);
+	const pendingApproval = await isLabyrinthDevicePendingApproval(accountDid).catch(() => false);
+	if (!isBackupUnlockedForHandoff(status, pendingApproval) || !status) {
+		return null;
+	}
+	const { deviceId, signaturePublicKey } = await deriveProvisionalDeviceIdentity(requestedJkt);
+	const authGeneration = Math.max(1, Number(status.epoch_seq ?? 1));
+	const siblingLeafCertJson = await signSiblingLeafApproval(
+		accountDid,
+		deviceId,
+		signaturePublicKey,
+		authGeneration
+	);
+	if (!siblingLeafCertJson?.trim()) {
+		return null;
+	}
+	const siblingApproveSig = await extractApprovalSignature(siblingLeafCertJson);
+	const partridgeEpochRoot = buildPartridgeEpochRoot(status, requestedJkt);
+	const handoff: PartridgeAppHandoffView = {
+		partridge_epoch_root: partridgeEpochRoot,
+		sibling_approve_sig: siblingApproveSig,
+		sibling_leaf_cert_json: siblingLeafCertJson.trim()
+	};
+	return isCompletePartridgeAppHandoff(handoff) ? handoff : null;
+}
+
+export type ApplyPendingQrHandoffOutcome =
+	| { applied: true; did: string }
+	| { applied: false; reason: 'none' | 'expired' | 'did_mismatch' | 'error' };
+
+/**
+ * Consumes any pending post-OAuth QR backup handoff for `accountDid`, verifying an exact DID
+ * match and TTL before storing the admission proof and unlocking backup state. Always scrubs
+ * the stored handoff immediately and never throws so standard Bluesky OAuth sign-in / `/welcome`
+ * restore is never blocked.
+ */
+export async function applyPendingQrHandoff(
+	accountDid: string
+): Promise<ApplyPendingQrHandoffOutcome> {
+	const consumed = await consumePendingQrHandoffForDid(accountDid, { isTauri });
+	if (consumed.status !== 'matched') {
+		if (consumed.status === 'did_mismatch') {
+			console.warn('[catmos] Discarded pending QR backup handoff due to DID mismatch after OAuth.');
+		} else if (consumed.status === 'expired') {
+			console.warn('[catmos] Discarded expired pending QR backup handoff after OAuth.');
+		}
+		return { applied: false, reason: consumed.status };
+	}
+	try {
+		await storeOwnAdmissionProof(accountDid, consumed.handoff.appHandoff.sibling_leaf_cert_json);
+		if (isTauri) {
+			await tauriInvoke('labyrinth_sync_backfill', { did: accountDid }).catch((err) => {
+				console.warn('[catmos] Post-QR desktop backup unlock sync failed; continuing:', err);
+			});
+		} else {
+			await callWorker(
+				async (w) => {
+					await w.enableLabyrinthLive();
+					await w.syncUnified().catch(() => 0);
+				},
+				{ did: accountDid }
+			).catch((err) => {
+				console.warn('[catmos] Post-QR web backup unlock failed; continuing:', err);
+			});
+		}
+		return { applied: true, did: consumed.handoff.did };
+	} catch (err) {
+		console.warn(
+			'[catmos] Could not apply pending QR backup handoff; falling back to standard restore:',
+			err
+		);
+		await clearPendingQrHandoff();
+		return { applied: false, reason: 'error' };
+	}
+}
+
 interface WebQrInitiatorSession {
 	channelUrl: string;
 	lastEtag: string;
@@ -4124,6 +4432,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 }
 
 export async function qrRendezvousCancelLogin(): Promise<void> {
+	await clearPendingQrHandoff();
 	if (isTauri) {
 		await tauriInvoke('qr_rendezvous_cancel_login');
 		return;
@@ -4191,12 +4500,19 @@ export async function qrRendezvousConfirmHandoff(
 	enteredCheckCode: string,
 	handoff?: Partial<PartridgeAppHandoffView>
 ): Promise<QrRendezvousConfirmView> {
+	const completeHandoff = isCompletePartridgeAppHandoff(handoff)
+		? {
+				partridge_epoch_root: handoff.partridge_epoch_root.trim(),
+				sibling_approve_sig: handoff.sibling_approve_sig.trim(),
+				sibling_leaf_cert_json: handoff.sibling_leaf_cert_json.trim()
+			}
+		: null;
 	if (isTauri) {
 		return tauriInvoke('qr_rendezvous_confirm_handoff', {
 			enteredCheckCode,
-			partridgeEpochRoot: handoff?.partridge_epoch_root ?? null,
-			siblingApproveSig: handoff?.sibling_approve_sig ?? null,
-			siblingLeafCertJson: handoff?.sibling_leaf_cert_json ?? null
+			partridgeEpochRoot: completeHandoff?.partridge_epoch_root ?? null,
+			siblingApproveSig: completeHandoff?.sibling_approve_sig ?? null,
+			siblingLeafCertJson: completeHandoff?.sibling_leaf_cert_json ?? null
 		});
 	}
 	const active = _webQrResponder;
@@ -4218,12 +4534,7 @@ export async function qrRendezvousConfirmHandoff(
 		token_endpoint: null,
 		delegated_auth_code: null,
 		scope: null,
-		app_handoff:
-			handoff?.partridge_epoch_root &&
-			handoff?.sibling_approve_sig &&
-			handoff?.sibling_leaf_cert_json
-				? handoff
-				: null
+		app_handoff: completeHandoff
 	};
 	let sealed: Uint8Array;
 	try {
@@ -4246,7 +4557,8 @@ export async function qrRendezvousConfirmHandoff(
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
-		channelUrl: active.channelUrl
+		channelUrl: active.channelUrl,
+		handoffSent: completeHandoff !== null
 	};
 }
 

@@ -13,31 +13,10 @@ import {
 } from '../src/lib/backup-copy.ts';
 import { __setWorkerFactoryForTests, persistBrowserAuth } from '../src/lib/wasm.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
 
 function readSource(relPath: string): string {
 	return fs.readFileSync(path.join(CATMOS_ROOT, relPath), 'utf8');
@@ -94,18 +73,7 @@ describe('validateLoginIdentifier plain-language Bluesky handle errors', () => {
 
 describe('AuthStore restoreFailed flag lifecycle', () => {
 	beforeEach(() => {
-		const local = new MemoryStorage();
-		const session = new MemoryStorage();
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: local,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: session,
-			configurable: true,
-			writable: true
-		});
+		installMemoryStorage();
 		Object.defineProperty(globalThis, 'window', {
 			value: {
 				location: { origin: 'https://chat.catbird.blue', href: 'https://chat.catbird.blue/' },

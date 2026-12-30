@@ -27,6 +27,7 @@ import type {
 	QuarantineState,
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
+	SearchHit,
 	SearchResult
 } from '#lib/wasm.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
@@ -989,6 +990,7 @@ export function createDemoWorkerFactory(
 
 	const buildLabyrinthStatus = (): LabyrinthBackupStatusView => ({
 		backup_enabled: true,
+		archive_established: true,
 		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.partridge.mailbox/self`,
 		has_recovery_code: true,
 		has_passkey_prf: false,
@@ -1174,7 +1176,19 @@ export function createDemoWorkerFactory(
 			divergent_device_keys: [],
 			recorded_anomalies: []
 		}),
-		signSiblingLeafApproval: async () => '{}',
+		signSiblingLeafApproval: async (
+			targetDeviceId: string,
+			_targetSignaturePublicKey: Uint8Array,
+			targetAuthGeneration: number
+		) =>
+			JSON.stringify({
+				$type: 'blue.catbird.chat.defs#siblingLeafApproval',
+				actorDid: dataset.user.did,
+				actorDeviceId: DEMO_DEVICE_ID,
+				targetDeviceId,
+				targetAuthGeneration,
+				signature: { $bytes: 'ZGVtby1zaWJsaW5nLWFwcHJvdmFsLXNpZw' }
+			}),
 		issuedSiblingLeafApproval: async () => null,
 		storeOwnAdmissionProof: async () => {},
 		parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
@@ -1575,6 +1589,30 @@ export function createDemoWorkerFactory(
 				.map((p) => ({ ...p }));
 		},
 
+		searchMessages: async (query: string): Promise<SearchHit[]> => {
+			if (!query.trim()) return [];
+			const lowerQuery = query.toLowerCase();
+			const hits: SearchHit[] = [];
+			for (const [conversationId, msgs] of dataset.messagesByConvo) {
+				const convo = dataset.conversations.find((c) => c.id === conversationId);
+				const conversationName = convo?.displayName?.trim() || conversationId;
+				for (const msg of msgs) {
+					if (msg.content.toLowerCase().includes(lowerQuery)) {
+						hits.push({
+							messageId: msg.id,
+							conversationId,
+							conversationName,
+							senderDid: msg.senderDid,
+							content: msg.content,
+							timestamp: msg.timestamp
+						});
+					}
+				}
+			}
+			hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+			return hits.slice(0, 100);
+		},
+
 		checkOptInStatus: async (dids: string[]): Promise<OptInStatus[]> =>
 			dids.map((did) => {
 				const bare = stripDidFragment(did);
@@ -1613,9 +1651,6 @@ export function createDemoWorkerFactory(
 			}
 			return { title: updated.name ?? '', description: updated.description ?? '' };
 		},
-
-		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null,
 
 		// Group invite links & join requests
 		parseInviteLinkUrl: async (rawUrlOrFragment: string): Promise<ParsedInviteLink> => {
