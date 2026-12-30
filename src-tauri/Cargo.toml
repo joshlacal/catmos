@@ -43,6 +43,7 @@ urlencoding = "2.1.3"
 httparse = "1.10.1"
 getrandom = "0.4.3"
 hex = "0.4.3"
+sha2 = "0.11.1"
 tempfile = "3.27.0"
 
 [dev-dependencies]
@@ -58,11 +59,10 @@ petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 p256 = { version = "0.13", features = ["ecdsa"] }
 # catbird-mls/tests/support/native_archive_auth.rs (compiled into this crate by
 # src/lib.rs) signs Spaces credentials with the 0.14 curve types under this name,
-# and also uses async-trait and sha2.
+# and also uses async-trait.
 async-trait = "0.1.92"
 p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
 serde_ipld_dagcbor = "0.6"
-sha2 = "0.11.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
