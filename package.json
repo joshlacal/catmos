@@ -60,7 +60,8 @@
     "@tauri-apps/api": "2.12.4",
     "@tauri-apps/plugin-notification": "2.8.1",
     "@tauri-apps/plugin-opener": "2.7.3",
-    "comlink": "4.4.2"
+    "comlink": "4.4.2",
+    "opus-decoder": "0.7.12"
   },
   "engines": {
     "node": ">=24.22.1 <25",

@@ -14,6 +14,11 @@
 	import { announce } from '#lib/utils/announcer.ts';
 	import { useAutoFocus } from '#lib/utils/focus.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
+	import {
+		DEFAULT_VOICE_MIME,
+		computeActiveRecordingMs,
+		pickSupportedVoiceMimeType
+	} from '#lib/voice-audio.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -31,6 +36,7 @@
 	} = $props();
 
 	let isRecording = $state(false);
+	let isPaused = $state(false);
 	let durationMs = $state(0);
 	let errorMessage = $state<string | null>(null);
 	let liveBars = $state<number[]>([0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]);
@@ -42,7 +48,8 @@
 	let analyser: AnalyserNode | null = null;
 	let chunks: Blob[] = [];
 	let sampledLevels: number[] = [];
-	let startTime = 0;
+	let accumulatedDurationMs = 0;
+	let segmentStartTime = 0;
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let selectedMimeType = '';
 	let cancelled = false;
@@ -50,30 +57,47 @@
 	let reachedMaxDuration = false;
 
 	function pickSupportedMimeType(): string | undefined {
-		if (typeof MediaRecorder === 'undefined') return undefined;
-		const candidates = [
-			'audio/webm;codecs=opus',
-			'audio/ogg;codecs=opus',
-			'audio/mp4',
-			'audio/webm'
-		];
-		for (const candidate of candidates) {
-			if (
-				typeof MediaRecorder.isTypeSupported === 'function' &&
-				MediaRecorder.isTypeSupported(candidate)
-			) {
-				return candidate;
-			}
-		}
-		return undefined;
+		return pickSupportedVoiceMimeType();
 	}
 
-	function releaseMediaResources() {
-		isRecording = false;
+	function stopMeterTimer() {
 		if (timer !== null) {
 			clearInterval(timer);
 			timer = null;
 		}
+	}
+
+	function startMeterTimer() {
+		stopMeterTimer();
+		timer = setInterval(() => {
+			const elapsed = computeActiveRecordingMs(
+				accumulatedDurationMs,
+				segmentStartTime,
+				Date.now(),
+				false
+			);
+			if (maxDurationMs > 0 && elapsed >= maxDurationMs) {
+				durationMs = maxDurationMs;
+				accumulatedDurationMs = maxDurationMs;
+				segmentStartTime = 0;
+				reachedMaxDuration = true;
+				announce('Maximum voice message duration reached. Ready to review.');
+				stopRecording();
+				return;
+			}
+			durationMs = elapsed;
+			const level = sampleCurrentLevel();
+			sampledLevels.push(level);
+			liveBars = [...liveBars.slice(1), level];
+		}, 100);
+	}
+
+	function releaseMediaResources() {
+		isRecording = false;
+		isPaused = false;
+		accumulatedDurationMs = 0;
+		segmentStartTime = 0;
+		stopMeterTimer();
 		if (activeStream) {
 			for (const track of activeStream.getTracks()) {
 				track.stop();
@@ -182,7 +206,7 @@
 			}
 
 			const mimeType = pickSupportedMimeType();
-			selectedMimeType = mimeType ?? 'audio/webm;codecs=opus';
+			selectedMimeType = mimeType ?? DEFAULT_VOICE_MIME;
 			mediaRecorder = mimeType
 				? new MediaRecorder(stream, { mimeType })
 				: new MediaRecorder(stream);
@@ -199,11 +223,16 @@
 			};
 
 			mediaRecorder.onstop = async () => {
-				const rawDuration = Math.max(100, durationMs, Date.now() - startTime);
+				const activeElapsed = computeActiveRecordingMs(
+					accumulatedDurationMs,
+					segmentStartTime,
+					Date.now(),
+					isPaused
+				);
+				const rawDuration = Math.max(100, durationMs, activeElapsed);
 				const finalDuration =
 					maxDurationMs > 0 ? Math.min(maxDurationMs, rawDuration) : rawDuration;
-				const resolvedType =
-					selectedMimeType || mediaRecorder?.mimeType || 'audio/webm;codecs=opus';
+				const resolvedType = selectedMimeType || mediaRecorder?.mimeType || DEFAULT_VOICE_MIME;
 				const blob = new Blob(chunks, { type: resolvedType });
 				const waveform = buildWaveform(sampledLevels);
 				mediaRecorder = null;
@@ -221,25 +250,14 @@
 			};
 
 			mediaRecorder.start();
-			startTime = Date.now();
+			accumulatedDurationMs = 0;
+			segmentStartTime = Date.now();
 			durationMs = 0;
+			isPaused = false;
 			isRecording = true;
 			announce('Voice recording started');
 
-			timer = setInterval(() => {
-				const elapsed = Date.now() - startTime;
-				if (maxDurationMs > 0 && elapsed >= maxDurationMs) {
-					durationMs = maxDurationMs;
-					reachedMaxDuration = true;
-					announce('Maximum voice message duration reached. Ready to review.');
-					stopRecording();
-					return;
-				}
-				durationMs = elapsed;
-				const level = sampleCurrentLevel();
-				sampledLevels.push(level);
-				liveBars = [...liveBars.slice(1), level];
-			}, 100);
+			startMeterTimer();
 		} catch (err) {
 			releaseMediaResources();
 			// A permission prompt can outlive this recorder and its room.
@@ -250,17 +268,53 @@
 		}
 	}
 
+	export function pauseRecording(): void {
+		if (!isRecording || isPaused || !mediaRecorder || mediaRecorder.state !== 'recording') return;
+		if (typeof mediaRecorder.pause !== 'function') return;
+		accumulatedDurationMs = computeActiveRecordingMs(
+			accumulatedDurationMs,
+			segmentStartTime,
+			Date.now(),
+			false
+		);
+		durationMs = accumulatedDurationMs;
+		segmentStartTime = 0;
+		stopMeterTimer();
+		mediaRecorder.pause();
+		isPaused = true;
+		announce('Voice recording paused');
+	}
+
+	export function resumeRecording(): void {
+		if (!isRecording || !isPaused || !mediaRecorder || mediaRecorder.state !== 'paused') return;
+		if (typeof mediaRecorder.resume !== 'function') return;
+		mediaRecorder.resume();
+		segmentStartTime = Date.now();
+		isPaused = false;
+		announce('Voice recording resumed');
+		startMeterTimer();
+	}
+
 	export function stopRecording(): void {
 		if (stopping) return;
 		stopping = true;
 		if (!reachedMaxDuration && isRecording) {
 			announce('Voice recording stopped');
 		}
-		if (timer !== null) {
-			clearInterval(timer);
-			timer = null;
-		}
-		if (mediaRecorder && mediaRecorder.state === 'recording') {
+		accumulatedDurationMs = computeActiveRecordingMs(
+			accumulatedDurationMs,
+			segmentStartTime,
+			Date.now(),
+			isPaused
+		);
+		durationMs =
+			maxDurationMs > 0 ? Math.min(maxDurationMs, accumulatedDurationMs) : accumulatedDurationMs;
+		segmentStartTime = 0;
+		stopMeterTimer();
+		if (
+			mediaRecorder &&
+			(mediaRecorder.state === 'recording' || mediaRecorder.state === 'paused')
+		) {
 			mediaRecorder.stop();
 		} else {
 			releaseMediaResources();
@@ -326,8 +380,8 @@
 		</button>
 
 		<div class="recording-status">
-			<span class="recording-dot" aria-hidden="true"></span>
-			<span class="recording-label">Recording</span>
+			<span class="recording-dot" class:paused={isPaused} aria-hidden="true"></span>
+			<span class="recording-label">{isPaused ? 'Paused' : 'Recording'}</span>
 			<span class="duration tabular-nums" class:near-limit={nearLimit}>
 				{formatDuration(durationMs)}
 				{#if maxDurationMs > 0}
@@ -340,6 +394,17 @@
 				{/each}
 			</div>
 		</div>
+
+		<button
+			type="button"
+			class="recorder-btn pause-btn"
+			onclick={isPaused ? resumeRecording : pauseRecording}
+			disabled={!isRecording}
+			aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
+			title={isPaused ? 'Resume recording' : 'Pause recording'}
+		>
+			<Icon name={isPaused ? 'play' : 'pause'} size={14} />
+		</button>
 
 		<button
 			type="button"
@@ -384,9 +449,14 @@
 	}
 
 	@media (prefers-reduced-motion: no-preference) {
-		.recording-dot {
+		.recording-dot:not(.paused) {
 			animation: rec-pulse 0.9s ease-in-out infinite alternate;
 		}
+	}
+
+	.recording-dot.paused {
+		background: var(--text-secondary);
+		opacity: 0.85;
 	}
 
 	@keyframes rec-pulse {
@@ -471,6 +541,21 @@
 
 	.cancel-btn:hover {
 		background: var(--bg-active);
+	}
+
+	.pause-btn {
+		background: var(--bg-surface);
+		border: 1px solid var(--border-strong);
+		color: var(--text-primary);
+	}
+
+	.pause-btn:hover:not(:disabled) {
+		background: var(--bg-active);
+	}
+
+	.pause-btn:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
 	}
 
 	.stop-btn {
