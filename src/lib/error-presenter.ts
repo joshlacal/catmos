@@ -128,6 +128,10 @@ const CODE_CATALOG: Record<string, string> = {
 		'We could not find a backup that matches. Check that the code is from this Bluesky account.',
 	PairingSessionExpired: 'That code has expired. Start again to get a new one.',
 	WrongPairingCode: 'That pairing code did not match. Check the digits and try again.',
+	RecoveryAttentionConfirmationPending:
+		'Your backup status still needs recovery code confirmation. Save your code and try again.',
+	RecoveryAttentionAckUnsupported:
+		'Confirming a saved recovery code is not supported on this build yet.',
 
 	// Network / Rate limits
 	NetworkError: 'Could not reach Catbird Chat. Check your connection and try again.',
@@ -490,6 +494,26 @@ function adaptLegacyError(err: unknown): {
 			category: 'backup',
 			recoveryAction: 'retry',
 			retryable: true,
+			httpStatus,
+			raw
+		};
+	}
+	if (lower.includes('still needs recovery code confirmation')) {
+		return {
+			code: 'RecoveryAttentionConfirmationPending',
+			category: 'backup',
+			recoveryAction: 'retry',
+			retryable: true,
+			httpStatus,
+			raw
+		};
+	}
+	if (lower.includes('confirming a saved recovery code is not supported')) {
+		return {
+			code: 'RecoveryAttentionAckUnsupported',
+			category: 'backup',
+			recoveryAction: 'none',
+			retryable: false,
 			httpStatus,
 			raw
 		};
