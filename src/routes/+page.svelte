@@ -314,6 +314,7 @@
 				isSilent: silent
 			});
 			if (silent) continue;
+			messages.clearTyping(convoId, msg.senderDid);
 			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
 			notifyIncomingMessage(senderLabel, msg.content, convoId, {
 				senderDid: msg.senderDid,
