@@ -570,9 +570,23 @@ describe('CI workflow job-level path filters', () => {
 			}
 			const jobBlock = lines.slice(startIdx + 1, endIdx).join('\n');
 
-			assert.ok(
-				jobBlock.includes(`name: ${expectedNamePrefix}`),
-				`${workflow} job '${jobId}' must preserve check name '${expectedNamePrefix}'`
+			const nameMatch = jobBlock.match(/^\s+name:\s*(.+)$/m);
+			assert.ok(nameMatch, `${workflow} job '${jobId}' must define a name`);
+			const declaredName = nameMatch[1].trim().replace(/^['"]|['"]$/g, '');
+			assert.equal(
+				declaredName,
+				expectedNamePrefix,
+				`${workflow} job '${jobId}' must use exact static check name '${expectedNamePrefix}'`
+			);
+			assert.doesNotMatch(
+				declaredName,
+				/\$\{\{/,
+				`${workflow} job '${jobId}' check name must be static (no expressions) so skipped/cancelled jobs never emit unevaluated names`
+			);
+			assert.doesNotMatch(
+				jobBlock,
+				/^\s+matrix:\s*$/m,
+				`${workflow} job '${jobId}' must not use strategy.matrix with a job-level if: condition`
 			);
 
 			if (/^\s+needs:\s+changes\s*$/m.test(jobBlock)) {
@@ -596,5 +610,77 @@ describe('CI workflow job-level path filters', () => {
 				);
 			}
 		}
+	});
+
+	it('keeps desktop-auth required status static, directly failing on backend errors, while preserving scheduled/manual heads runs', () => {
+		const content = fs.readFileSync(
+			path.join(CATMOS_ROOT, '.github/workflows/desktop-auth.yml'),
+			'utf8'
+		);
+		const lines = content.split(/\r?\n/);
+
+		const extractJobBlock = (jobId: string): string => {
+			const startIdx = lines.findIndex((line) => line === `  ${jobId}:`);
+			assert.notEqual(startIdx, -1, `Expected job '${jobId}' in desktop-auth.yml`);
+			let endIdx = lines.length;
+			for (let i = startIdx + 1; i < lines.length; i++) {
+				if (/^ {2}[a-zA-Z0-9_-]+:\s*$/.test(lines[i])) {
+					endIdx = i;
+					break;
+				}
+			}
+			return lines.slice(startIdx + 1, endIdx).join('\n');
+		};
+
+		const rustJob = extractJobBlock('rust');
+		const rustHeadsJob = extractJobBlock('rust-heads');
+
+		// Pinned required job executes backend tests directly (cannot pass if backend fails).
+		assert.doesNotMatch(
+			rustJob,
+			/continue-on-error:\s*true/,
+			'desktop-auth.yml rust job must not swallow backend failures with continue-on-error'
+		);
+		assert.match(
+			rustJob,
+			/mode:\s*pinned/,
+			'desktop-auth.yml rust job must check out pinned siblings'
+		);
+		assert.match(rustJob, /PETREL_E2E_REQUIRED:\s*'1'/);
+		assert.match(rustJob, /cargo fmt --check/);
+		assert.match(rustJob, /cargo clippy --locked --all-targets -- -D warnings/);
+		assert.match(rustJob, /cargo test --locked --all-targets/);
+		assert.match(
+			rustJob,
+			/test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend \.\.\. ok/
+		);
+		assert.match(
+			rustJob,
+			/github\.event_name\s*!=\s*'schedule'/,
+			'desktop-auth.yml rust (pinned) job must skip scheduled runs handled by rust-heads'
+		);
+
+		// Scheduled and manual sibling main heads job is preserved with its exact name.
+		const headsNameMatch = rustHeadsJob.match(/^\s+name:\s*(.+)$/m);
+		assert.ok(headsNameMatch, 'desktop-auth.yml rust-heads job must define a name');
+		assert.equal(
+			headsNameMatch[1].trim().replace(/^['"]|['"]$/g, ''),
+			'Desktop backend tests, with sign-in against the Swift OAuth and CAB servers (sibling main heads)'
+		);
+		assert.doesNotMatch(rustHeadsJob, /^\s+matrix:\s*$/m);
+		assert.match(
+			rustHeadsJob,
+			/mode:\s*heads/,
+			'desktop-auth.yml rust-heads job must check out sibling main heads'
+		);
+		assert.match(
+			rustHeadsJob,
+			/cargo metadata --locked --format-version 1/,
+			'desktop-auth.yml rust-heads job must retain Cargo.lock fallback check'
+		);
+		const headsIfMatch = rustHeadsJob.match(/^\s+if:\s*(.+)$/m);
+		assert.ok(headsIfMatch, 'desktop-auth.yml rust-heads job must define an if: condition');
+		assert.match(headsIfMatch[1], /github\.event_name\s*==\s*'schedule'/);
+		assert.match(headsIfMatch[1], /github\.event_name\s*==\s*'workflow_dispatch'/);
 	});
 });

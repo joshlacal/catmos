@@ -76,18 +76,16 @@ jobs:
           echo "run=${run}" >> "$GITHUB_OUTPUT"
 
   rust:
-    # The pinned leg keeps the name it had before the matrix existed.
-    name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers${{ matrix.siblings == 'heads' && ' (sibling main heads)' || '' }}
+    # Static literal name required by .github/rulesets/main.json. Do not add a
+    # strategy.matrix or expression here: GitHub evaluates job-level `if:`
+    # before expanding a matrix, so a skipped matrix job records an unevaluated
+    # check name instead of the required status.
+    name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers
     needs: changes
-    # Fail open if the path detector fails or omits its output so a broken
-    # detector can never turn this required check into a skip.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # PRs and main pushes run only the pinned merge gate; scheduled runs
-        # check sibling main heads, and manual dispatch runs both legs.
-        siblings: ${{ fromJSON(github.event_name == 'schedule' && '["heads"]' || github.event_name == 'workflow_dispatch' && '["pinned", "heads"]' || '["pinned"]') }}
+    # Run on pull_request (failing open if the path detector fails or omits its
+    # output), pushes to main, and manual workflow_dispatch. Scheduled runs
+    # execute only `rust-heads` below.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: ubuntu-24.04
     container: swift:6.4.2-jammy@sha256:c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4
     timeout-minutes: 45
@@ -140,7 +138,106 @@ jobs:
           persist-credentials: false
       - uses: ./catmos/.github/actions/checkout-siblings
         with:
-          mode: ${{ matrix.siblings }}
+          mode: pinned
+          github-token: ${{ github.token }}
+      - name: Cache Swift test server build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Petrel/Server/.build
+          key: desktop-auth-swift-${{ runner.os }}-c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4-${{ env.PETREL_REF }}
+          restore-keys: desktop-auth-swift-${{ runner.os }}-c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4-
+      - name: Build the Swift test servers
+        run: |
+          swift build --package-path Petrel/Server --product petrel-oauth-server-example
+          swift build --package-path Petrel/Server --product petrel-cab-server
+          bin_dir=$(swift build --package-path Petrel/Server --show-bin-path)
+          printf 'PETREL_E2E_SERVER_BIN_DIR=%s\n' "$bin_dir" >> "$GITHUB_ENV"
+      - name: Install checksum-pinned rustup
+        run: bash Petrel/rust/petrel-e2e/ci/install-rustup.sh
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            catmos/src-tauri/target
+          key: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
+          restore-keys: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
+      - name: Check formatting
+        working-directory: catmos/src-tauri
+        run: cargo fmt --check
+      - name: Check clippy lints
+        working-directory: catmos/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run the backend tests, including desktop sign-in
+        # The sign-in test reports "skipped" instead of failing when the servers
+        # are missing; PETREL_E2E_REQUIRED turns that into a failure, and the
+        # grep checks confirm the test ran at all without invoking cargo test twice.
+        working-directory: catmos/src-tauri
+        run: |
+          set -o pipefail
+          cargo test --locked --all-targets -- --nocapture 2>&1 | tee backend-tests.log
+          grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' backend-tests.log
+          ! grep -q '^skipped' backend-tests.log
+
+  rust-heads:
+    # Runs against each sibling's current `main` on the daily schedule and on
+    # manual `workflow_dispatch` so upstream drift shows up before pins move.
+    name: Desktop backend tests, with sign-in against the Swift OAuth and CAB servers (sibling main heads)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-jammy@sha256:c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PETREL_E2E_REQUIRED: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '10'
+      GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+      GIT_HTTP_LOW_SPEED_TIME: '60'
+    steps:
+      - name: Cache apt package archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /var/cache/apt/archives
+            !/var/cache/apt/archives/lock
+            !/var/cache/apt/archives/partial
+          key: desktop-auth-apt-${{ runner.os }}-c8aedc4833f4fd5d79446200df904e572c311b6e1ec36cc148bb91f422e643f4-build-essential-cmake-curl-git-pkg-config-libssl-dev-libwebkit2gtk-4.1-dev-libgtk-3-dev-libsoup-3.0-dev-libayatana-appindicator3-dev-librsvg2-dev-libsecret-1-dev-libglib2.0-dev
+      - name: Install system dependencies
+        # The Swift image ships without the Tauri (WebKitGTK) and SQLCipher
+        # build dependencies. Same resolver retry as Petrel's Rust workflow.
+        run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
+          for attempt in 1 2 3 4 5 6; do
+            if apt-get update && apt-get install -y --no-install-recommends \
+                build-essential cmake curl git pkg-config libssl-dev \
+                libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+                libayatana-appindicator3-dev librsvg2-dev libsecret-1-dev libglib2.0-dev; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 15))s"
+            if [ "${attempt}" -eq 2 ]; then
+              printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
+            fi
+            sleep $((attempt * 15))
+          done
+          echo "apt-get could not install system dependencies after 6 attempts" >&2
+          exit 1
+      - name: Verify pinned Swift
+        run: test "$(swift --version | head -n 1)" = 'Swift version 6.4.2 (swift-6.4.2-RELEASE)'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: catmos
+          persist-credentials: false
+      - uses: ./catmos/.github/actions/checkout-siblings
+        with:
+          mode: heads
           github-token: ${{ github.token }}
       - name: Cache Swift test server build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -166,12 +263,12 @@ jobs:
           key: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
           restore-keys: desktop-auth-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-
       - name: Decide whether Cargo.lock is enforced
-        # The pinned leg always builds with --locked. Cargo.lock is resolved
-        # against the pinned siblings, so the heads leg drops --locked, with a
-        # warning, when a sibling's dependencies have moved since the pins.
+        # Cargo.lock is resolved against the pinned siblings, so the heads leg
+        # drops --locked, with a warning, when a sibling's dependencies have
+        # moved since the pins.
         working-directory: catmos/src-tauri
         run: |
-          if [ '${{ matrix.siblings }}' = pinned ] || cargo metadata --locked --format-version 1 > /dev/null; then
+          if cargo metadata --locked --format-version 1 > /dev/null; then
             echo 'CARGO_LOCKED=--locked' >> "$GITHUB_ENV"
           else
             echo '::warning::src-tauri/Cargo.lock no longer matches the sibling main heads; this leg resolves dependencies afresh.'
