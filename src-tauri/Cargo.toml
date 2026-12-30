@@ -21,6 +21,7 @@ serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["query", "json", "rustls"] }
 keyring = { package = "keyring-core", version = "1.0.1" }
+futures-util = "0.3.34"
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.29.0", features = ["v4"] }
 rusqlite = { version = "0.43", default-features = false, features = ["cache", "fallible_uint"] }
