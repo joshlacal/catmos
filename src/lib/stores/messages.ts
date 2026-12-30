@@ -277,21 +277,69 @@ function createMessagesStore() {
 	const settledByRoom = new Map<string, Set<string>>();
 	const controlsByRoom = new Map<string, Map<string, Message>>();
 	const oldestFetchedSeqByRoom = new Map<string, number>();
+	const oldestFetchedCursorByRoom = new Map<string, string>();
 	const lastSyncedAtByRoom = new Map<string, number>();
 	const dirtyRooms = new Set<string>();
 	let accountDid: string | undefined;
 	let session = Symbol();
 
-	function recordRoomControls(cid: string, rows: Message[]) {
-		const normalizedCid = cid.trim().toLowerCase();
-		let roomControls = controlsByRoom.get(cid);
-		let minSeq = oldestFetchedSeqByRoom.get(cid) ?? Infinity;
+	type RawPageCursor = { cursor: string; seq: number | null };
+
+	function extractRawPageCursor(rows: Message[]): RawPageCursor | null {
+		let minSeq = Infinity;
+		let fallbackId: string | null = null;
 		for (let i = 0; i < rows.length; i += 1) {
 			const row = rows[i];
 			const seq = row.sequenceNumber;
-			if (typeof seq === 'number' && seq > 0 && seq < minSeq) {
+			if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0 && seq < minSeq) {
 				minSeq = seq;
 			}
+			if (fallbackId === null && row.id && !row.id.startsWith('temp-')) {
+				fallbackId = row.id;
+			}
+		}
+		if (Number.isFinite(minSeq)) {
+			return { cursor: String(minSeq), seq: minSeq };
+		}
+		if (fallbackId !== null) {
+			return { cursor: fallbackId, seq: null };
+		}
+		return null;
+	}
+
+	function hasCursorAdvanced(
+		prev: RawPageCursor | null,
+		next: RawPageCursor | null,
+		seenCursors: Set<string>
+	): next is RawPageCursor {
+		if (!next) return false;
+		if (seenCursors.has(next.cursor)) return false;
+		if (prev !== null && prev.seq !== null && next.seq !== null && next.seq >= prev.seq) {
+			return false;
+		}
+		return true;
+	}
+
+	function resolveBeforeCursor(conversationId: string, existing: Message[]): RawPageCursor | null {
+		const oldestVisible = existing.find((m) => !m.id.startsWith('temp-'));
+		const oldestVisibleSeq =
+			oldestVisible?.sequenceNumber && oldestVisible.sequenceNumber > 0
+				? oldestVisible.sequenceNumber
+				: Infinity;
+		const oldestFetchedSeq = oldestFetchedSeqByRoom.get(conversationId) ?? Infinity;
+		const effectiveBeforeSeq = Math.min(oldestVisibleSeq, oldestFetchedSeq);
+		if (Number.isFinite(effectiveBeforeSeq)) {
+			return { cursor: String(effectiveBeforeSeq), seq: effectiveBeforeSeq };
+		}
+		const rawCursor = oldestFetchedCursorByRoom.get(conversationId) ?? oldestVisible?.id ?? null;
+		return rawCursor ? { cursor: rawCursor, seq: null } : null;
+	}
+
+	function recordRoomControls(cid: string, rows: Message[]) {
+		const normalizedCid = cid.trim().toLowerCase();
+		let roomControls = controlsByRoom.get(cid);
+		for (let i = 0; i < rows.length; i += 1) {
+			const row = rows[i];
 			if (!isControlMutationRow(row)) continue;
 			const rowCid = row.conversationId?.trim().toLowerCase() ?? '';
 			if (rowCid && normalizedCid && rowCid !== normalizedCid) continue;
@@ -301,8 +349,17 @@ function createMessagesStore() {
 			}
 			roomControls.set(row.id, row);
 		}
-		if (Number.isFinite(minSeq)) {
-			oldestFetchedSeqByRoom.set(cid, minSeq);
+		const pageCursor = extractRawPageCursor(rows);
+		if (pageCursor) {
+			if (pageCursor.seq !== null) {
+				const existingSeq = oldestFetchedSeqByRoom.get(cid) ?? Infinity;
+				if (pageCursor.seq < existingSeq) {
+					oldestFetchedSeqByRoom.set(cid, pageCursor.seq);
+					oldestFetchedCursorByRoom.set(cid, pageCursor.cursor);
+				}
+			} else if (!oldestFetchedSeqByRoom.has(cid)) {
+				oldestFetchedCursorByRoom.set(cid, pageCursor.cursor);
+			}
 		}
 	}
 
@@ -436,7 +493,7 @@ function createMessagesStore() {
 					inFlightLocal.delete(conversationId);
 					inFlightLocalSameTick.delete(conversationId);
 				}
-				const stored = await readMessageWindow(previous, page, (before, limit) =>
+				let stored = await readMessageWindow(previous, page, (before, limit) =>
 					api.getMessages(conversationId, before, false, limit)
 				);
 				if (latest.get(conversationId) !== request) {
@@ -445,15 +502,72 @@ function createMessagesStore() {
 						await refresh(conversationId, 'local', true);
 					return;
 				}
+				recordRoomControls(conversationId, stored);
+
+				let lastRawPage = page;
+				let cursorStalled = false;
+				let pagedThroughEmpty = false;
+				const settled = settledByRoom.get(conversationId);
+				const currentWithoutSettled = settled
+					? previous.filter((row) => !settled.has(row.id))
+					: previous;
+				let hasVisibleRows =
+					reconcileMessages(currentWithoutSettled, withRetainedRoomControls(conversationId, stored))
+						.length > 0;
+
+				let nextCursor = extractRawPageCursor(stored);
+				if (!hasVisibleRows && lastRawPage.length >= DEFAULT_PAGE_SIZE && nextCursor) {
+					pagedThroughEmpty = true;
+					const seenCursors = new Set<string>();
+					const mergedById = new Map<string, Message>();
+					for (let i = 0; i < stored.length; i += 1) {
+						mergedById.set(stored[i].id, stored[i]);
+					}
+					while (!hasVisibleRows && lastRawPage.length >= DEFAULT_PAGE_SIZE && nextCursor) {
+						if (seenCursors.has(nextCursor.cursor)) {
+							cursorStalled = true;
+							break;
+						}
+						seenCursors.add(nextCursor.cursor);
+						const olderPage = await api.getMessages(conversationId, nextCursor.cursor, false);
+						if (latest.get(conversationId) !== request) {
+							if (owner === session && source === 'server')
+								await refresh(conversationId, 'local', true);
+							return;
+						}
+						recordRoomControls(conversationId, olderPage);
+						lastRawPage = olderPage;
+						if (olderPage.length === 0) break;
+						for (let i = 0; i < olderPage.length; i += 1) {
+							mergedById.set(olderPage[i].id, olderPage[i]);
+						}
+						stored = Array.from(mergedById.values());
+						hasVisibleRows =
+							reconcileMessages(
+								currentWithoutSettled,
+								withRetainedRoomControls(conversationId, stored)
+							).length > 0;
+						if (olderPage.length < DEFAULT_PAGE_SIZE) break;
+						const candidateCursor = extractRawPageCursor(olderPage);
+						if (!hasCursorAdvanced(nextCursor, candidateCursor, seenCursors)) {
+							cursorStalled = true;
+							break;
+						}
+						if (hasVisibleRows) break;
+						nextCursor = candidateCursor;
+					}
+				}
+
 				dirtyRooms.delete(conversationId);
 				if (source === 'server') {
 					lastSyncedAtByRoom.set(conversationId, Date.now());
 				}
 				const existingHasMore = get(store).hasMoreByConversation.get(conversationId);
-				const hasMore =
-					source === 'open'
+				const hasMore = pagedThroughEmpty
+					? !cursorStalled && lastRawPage.length >= DEFAULT_PAGE_SIZE
+					: source === 'open'
 						? previous.length === 0 || existingHasMore === undefined
-							? page.length >= DEFAULT_PAGE_SIZE
+							? lastRawPage.length >= DEFAULT_PAGE_SIZE
 							: stored.length < DEFAULT_PAGE_SIZE
 								? false
 								: existingHasMore
@@ -611,6 +725,7 @@ function createMessagesStore() {
 			settledByRoom.clear();
 			controlsByRoom.clear();
 			oldestFetchedSeqByRoom.clear();
+			oldestFetchedCursorByRoom.clear();
 			lastSyncedAtByRoom.clear();
 			dirtyRooms.clear();
 			typingStore.clear();
@@ -650,9 +765,10 @@ function createMessagesStore() {
 			const current = get(store);
 			if (current.loadingOlderByConversation.get(conversationId)) return 0;
 			const existing = current.byConversation.get(conversationId) ?? [];
-			const oldest = existing.find((m) => !m.id.startsWith('temp-'));
-			if (!oldest) return 0;
+			let cursor = resolveBeforeCursor(conversationId, existing);
+			if (!cursor) return 0;
 
+			const owner = session;
 			update((s) => {
 				const next = new Map(s.loadingOlderByConversation);
 				next.set(conversationId, true);
@@ -660,16 +776,63 @@ function createMessagesStore() {
 			});
 
 			try {
-				const oldestVisibleSeq =
-					oldest.sequenceNumber && oldest.sequenceNumber > 0 ? oldest.sequenceNumber : Infinity;
-				const oldestFetchedSeq = oldestFetchedSeqByRoom.get(conversationId) ?? Infinity;
-				const effectiveBeforeSeq = Math.min(oldestVisibleSeq, oldestFetchedSeq);
-				const beforeCursor = Number.isFinite(effectiveBeforeSeq)
-					? String(effectiveBeforeSeq)
-					: oldest.id;
-				const older = await api.getMessages(conversationId, beforeCursor, false);
-				recordRoomControls(conversationId, older);
-				const hasMore = older.length >= DEFAULT_PAGE_SIZE;
+				const seenCursors = new Set<string>();
+				const fetchedPages: Message[] = [];
+				const fetchedById = new Map<string, Message>();
+				const existingConfirmed: Message[] = [];
+				const existingVisibleIds = new Set<string>();
+				for (let i = 0; i < existing.length; i += 1) {
+					const row = existing[i];
+					if (row.id.startsWith('temp-')) continue;
+					existingConfirmed.push(row);
+					existingVisibleIds.add(row.id);
+				}
+
+				let hasMore = false;
+				while (cursor) {
+					if (seenCursors.has(cursor.cursor)) {
+						hasMore = false;
+						break;
+					}
+					seenCursors.add(cursor.cursor);
+					const older = await api.getMessages(conversationId, cursor.cursor, false);
+					if (owner !== session) return 0;
+					recordRoomControls(conversationId, older);
+					if (older.length === 0) {
+						hasMore = false;
+						break;
+					}
+					for (let i = 0; i < older.length; i += 1) {
+						const row = older[i];
+						if (!fetchedById.has(row.id)) {
+							fetchedById.set(row.id, row);
+							fetchedPages.push(row);
+						}
+					}
+					const foldedPreview = reconcileMessages(
+						existing,
+						withRetainedRoomControls(conversationId, [...existingConfirmed, ...fetchedPages])
+					);
+					const hasNewVisible = foldedPreview.some(
+						(row) => !row.id.startsWith('temp-') && !existingVisibleIds.has(row.id)
+					);
+					if (older.length < DEFAULT_PAGE_SIZE) {
+						hasMore = false;
+						break;
+					}
+					const nextCursor = extractRawPageCursor(older);
+					if (!hasCursorAdvanced(cursor, nextCursor, seenCursors)) {
+						hasMore = false;
+						break;
+					}
+					if (hasNewVisible) {
+						hasMore = true;
+						break;
+					}
+					cursor = nextCursor;
+				}
+
+				let addedVisibleCount = 0;
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
 					const cur = byConversation.get(conversationId) ?? [];
@@ -681,8 +844,8 @@ function createMessagesStore() {
 						seen.add(row.id);
 						mergedInput.push(row);
 					}
-					for (let i = 0; i < older.length; i += 1) {
-						const row = older[i];
+					for (let i = 0; i < fetchedPages.length; i += 1) {
+						const row = fetchedPages[i];
 						if (!seen.has(row.id)) {
 							seen.add(row.id);
 							mergedInput.push(row);
@@ -692,6 +855,7 @@ function createMessagesStore() {
 						cur,
 						withRetainedRoomControls(conversationId, mergedInput)
 					);
+					addedVisibleCount = Math.max(0, folded.length - cur.length);
 					byConversation.set(conversationId, folded);
 					const hasMoreByConversation = new Map(s.hasMoreByConversation);
 					hasMoreByConversation.set(conversationId, hasMore);
@@ -704,7 +868,7 @@ function createMessagesStore() {
 						loadingOlderByConversation
 					};
 				});
-				return older.length;
+				return addedVisibleCount;
 			} catch (err) {
 				console.warn('[catmos] loadOlder failed:', err);
 				update((s) => {
@@ -1009,6 +1173,7 @@ function createMessagesStore() {
 			settledByRoom.clear();
 			controlsByRoom.clear();
 			oldestFetchedSeqByRoom.clear();
+			oldestFetchedCursorByRoom.clear();
 			lastSyncedAtByRoom.clear();
 			dirtyRooms.clear();
 			typingStore.clear();

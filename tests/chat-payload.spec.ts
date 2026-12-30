@@ -2121,3 +2121,307 @@ test('client pagination keeps hasMore true and loads all 69 visible rows when ro
 	);
 	assert.equal(get(messages).hasMoreByConversation.get(convoId), false);
 });
+
+test('messages store pages through all-edit newest page and all-edit older page using raw page cursor', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	// Part 1: 1 visible message at seq 1 + 50 edits of it at seq 2..51.
+	const convoAllEdit = 'c2222222-2222-4222-8222-222222222222';
+	const targetId = '00000000-0000-4000-8000-000000000001';
+	const allEditHistory: Message[] = [
+		msg(targetId, 1, {
+			conversationId: convoAllEdit,
+			senderDid: 'did:plc:alice',
+			isOwn: true,
+			content: 'original v1'
+		})
+	];
+	for (let seq = 2; seq <= 51; seq += 1) {
+		allEditHistory.push(
+			msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+				conversationId: convoAllEdit,
+				senderDid: 'did:plc:alice',
+				isOwn: true,
+				content: '',
+				messageType: 'edit',
+				edit: {
+					messageId: targetId,
+					targetSeq: 1,
+					replacementText: `edited v${seq}`
+				}
+			})
+		);
+	}
+
+	// Part 2: 1 visible message at seq 1 + 50 edits at seq 2..51 + 50 visible messages at seq 52..101.
+	const convoOlderAllEdit = 'c2222222-2222-4222-8222-222222222223';
+	const olderAllEditHistory: Message[] = allEditHistory.map((row) => ({
+		...row,
+		conversationId: convoOlderAllEdit
+	}));
+	for (let seq = 52; seq <= 101; seq += 1) {
+		olderAllEditHistory.push(
+			msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+				conversationId: convoOlderAllEdit,
+				senderDid: 'did:plc:alice',
+				isOwn: true,
+				content: `newer message #${seq}`
+			})
+		);
+	}
+
+	const histories = new Map<string, Message[]>([
+		[convoAllEdit, allEditHistory],
+		[convoOlderAllEdit, olderAllEditHistory]
+	]);
+	const requestedCursors: Array<{ cid: string; before?: string }> = [];
+
+	const worker = {
+		openUnifiedClient: async () => ({
+			did: 'did:plc:alice',
+			deviceId: 'device-1',
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
+			localDeleteSupported: true
+		}),
+		getMessages: async (cid: string, before?: string, _markRead?: boolean, limit = 50) => {
+			requestedCursors.push({ cid, before });
+			const beforeSeq = before && /^\d+$/.test(before) ? Number(before) : undefined;
+			const source = histories.get(cid) ?? [];
+			return source
+				.filter((row) => beforeSeq == null || (row.sequenceNumber ?? 0) < beforeSeq)
+				.sort((a, b) => (b.sequenceNumber ?? 0) - (a.sequenceNumber ?? 0))
+				.slice(0, limit)
+				.reverse();
+		},
+		syncMessages: async () => 0,
+		markRead: async () => {}
+	};
+
+	__setWorkerFactoryForTests(() => ({
+		worker: worker as unknown as import('comlink').Remote<WorkerApi>,
+		terminate: () => {}
+	}));
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+
+	// Load room whose newest 50-row page is all edits (seq 2..51): must keep paging with raw cursor '2' to reach seq 1.
+	await messages.load(convoAllEdit);
+	assert.deepEqual(
+		requestedCursors.filter((c) => c.cid === convoAllEdit).map((c) => c.before),
+		[undefined, '2']
+	);
+	const loadedAllEdit = get(messages).byConversation.get(convoAllEdit) ?? [];
+	assert.equal(loadedAllEdit.length, 1);
+	assert.equal(loadedAllEdit[0]?.id, targetId);
+	assert.equal(loadedAllEdit[0]?.content, 'edited v51');
+	assert.equal(loadedAllEdit[0]?.edited, true);
+	assert.equal(get(messages).hasMoreByConversation.get(convoAllEdit), false);
+
+	// Load room where page 1 is 50 visible messages (seq 52..101) and page 2 is 50 edits (seq 2..51) before seq 1.
+	await messages.load(convoOlderAllEdit);
+	assert.equal((get(messages).byConversation.get(convoOlderAllEdit) ?? []).length, 50);
+	assert.equal(get(messages).hasMoreByConversation.get(convoOlderAllEdit), true);
+
+	const added = await messages.loadOlder(convoOlderAllEdit);
+	assert.equal(added, 1);
+	assert.deepEqual(
+		requestedCursors.filter((c) => c.cid === convoOlderAllEdit).map((c) => c.before),
+		[undefined, '52', '2']
+	);
+	const loadedWithOlder = get(messages).byConversation.get(convoOlderAllEdit) ?? [];
+	assert.equal(loadedWithOlder.length, 51);
+	assert.equal(loadedWithOlder[0]?.id, targetId);
+	assert.equal(loadedWithOlder[0]?.content, 'edited v51');
+	assert.equal(loadedWithOlder[0]?.edited, true);
+	assert.equal(get(messages).hasMoreByConversation.get(convoOlderAllEdit), false);
+});
+
+test('messages store stops cleanly on deleted target with no remaining history and guards against non-advancing cursor', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	const convoDeletedTarget = 'c3333333-3333-4333-8333-333333333333';
+	const convoStalledLoad = 'c4444444-4444-4444-8444-444444444444';
+	const convoStalledLoadOlder = 'c5555555-5555-4555-8555-555555555555';
+	const missingTargetId = '00000000-0000-4000-8000-000000000001';
+
+	const makeEditsOnly = (cid: string, startSeq: number, count: number): Message[] => {
+		const rows: Message[] = [];
+		for (let seq = startSeq; seq < startSeq + count; seq += 1) {
+			rows.push(
+				msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+					conversationId: cid,
+					senderDid: 'did:plc:alice',
+					isOwn: true,
+					content: '',
+					messageType: 'edit',
+					edit: {
+						messageId: missingTargetId,
+						targetSeq: 1,
+						replacementText: `orphan edit v${seq}`
+					}
+				})
+			);
+		}
+		return rows;
+	};
+
+	// Deleted target: only 50 edits at seq 2..51 remain; seq 1 was locally deleted so before='2' returns [].
+	const deletedTargetEdits = makeEditsOnly(convoDeletedTarget, 2, 50);
+	// Stalled load: buggy data source always returns seq 2..51 regardless of `before`.
+	const stalledLoadEdits = makeEditsOnly(convoStalledLoad, 2, 50);
+	// Stalled loadOlder: page 1 has 50 visible rows (seq 52..101), older page ignores `before` and repeats seq 52..101 edits.
+	const stalledOlderVisible: Message[] = [];
+	for (let seq = 52; seq <= 101; seq += 1) {
+		stalledOlderVisible.push(
+			msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+				conversationId: convoStalledLoadOlder,
+				senderDid: 'did:plc:alice',
+				isOwn: true,
+				content: `visible #${seq}`
+			})
+		);
+	}
+	const stalledOlderEdits = makeEditsOnly(convoStalledLoadOlder, 52, 50);
+
+	const cursorsByRoom = new Map<string, Array<string | undefined>>();
+	const recordCursor = (cid: string, before?: string) => {
+		const list = cursorsByRoom.get(cid) ?? [];
+		list.push(before);
+		cursorsByRoom.set(cid, list);
+	};
+
+	const worker = {
+		openUnifiedClient: async () => ({
+			did: 'did:plc:alice',
+			deviceId: 'device-1',
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
+			localDeleteSupported: true
+		}),
+		getMessages: async (cid: string, before?: string) => {
+			recordCursor(cid, before);
+			if (cid === convoDeletedTarget) {
+				const beforeSeq = before && /^\d+$/.test(before) ? Number(before) : undefined;
+				return deletedTargetEdits.filter(
+					(row) => beforeSeq == null || (row.sequenceNumber ?? 0) < beforeSeq
+				);
+			}
+			if (cid === convoStalledLoad) {
+				// Non-advancing cursor: always returns the same 50 edits starting at seq 2.
+				return stalledLoadEdits;
+			}
+			if (cid === convoStalledLoadOlder) {
+				if (!before) return stalledOlderVisible;
+				// Non-advancing cursor: returns 50 edits whose minimum seq (52) does not advance past cursor '52'.
+				return stalledOlderEdits;
+			}
+			return [];
+		},
+		syncMessages: async () => 0,
+		markRead: async () => {}
+	};
+
+	__setWorkerFactoryForTests(() => ({
+		worker: worker as unknown as import('comlink').Remote<WorkerApi>,
+		terminate: () => {}
+	}));
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+
+	// Case 1: Deleted target with no remaining history.
+	await messages.load(convoDeletedTarget);
+	assert.deepEqual(cursorsByRoom.get(convoDeletedTarget), [undefined, '2']);
+	assert.deepEqual(get(messages).byConversation.get(convoDeletedTarget), []);
+	assert.equal(get(messages).hasMoreByConversation.get(convoDeletedTarget), false);
+
+	// Even if loadOlder is invoked afterward with 0 visible rows, it uses raw cursor '2' and terminates cleanly.
+	const olderAfterDeleted = await messages.loadOlder(convoDeletedTarget);
+	assert.equal(olderAfterDeleted, 0);
+	assert.deepEqual(cursorsByRoom.get(convoDeletedTarget), [undefined, '2', '2']);
+	assert.equal(get(messages).hasMoreByConversation.get(convoDeletedTarget), false);
+	assert.equal(get(messages).loadingOlderByConversation.get(convoDeletedTarget), false);
+
+	// Case 2: Non-advancing cursor during initial load (must break after repeated cursor '2' instead of looping).
+	await messages.load(convoStalledLoad);
+	assert.deepEqual(cursorsByRoom.get(convoStalledLoad), [undefined, '2']);
+	assert.deepEqual(get(messages).byConversation.get(convoStalledLoad), []);
+	assert.equal(get(messages).hasMoreByConversation.get(convoStalledLoad), false);
+
+	// Case 3: Non-advancing cursor during loadOlder (must break after 1 fetch and clear hasMore/loadingOlder).
+	await messages.load(convoStalledLoadOlder);
+	assert.equal((get(messages).byConversation.get(convoStalledLoadOlder) ?? []).length, 50);
+	assert.equal(get(messages).hasMoreByConversation.get(convoStalledLoadOlder), true);
+
+	const stalledOlderAdded = await messages.loadOlder(convoStalledLoadOlder);
+	assert.equal(stalledOlderAdded, 0);
+	assert.deepEqual(cursorsByRoom.get(convoStalledLoadOlder), [undefined, '52']);
+	assert.equal(get(messages).hasMoreByConversation.get(convoStalledLoadOlder), false);
+	assert.equal(get(messages).loadingOlderByConversation.get(convoStalledLoadOlder), false);
+});
