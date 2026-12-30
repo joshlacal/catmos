@@ -5847,9 +5847,11 @@ mod session_did_binding_tests {
 
         // Full reload with a fresh manager instance against the same DB directory must preserve
         // both thread filtering and preview filtering, while leaving Group B untouched.
+        let keystore = Arc::clone(&mgr.keystore);
         drop(client);
         drop(mgr);
-        let reloaded = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let mut reloaded = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        reloaded.keystore = keystore;
         reloaded.set_account_did(Some(alice.to_string()));
         let reloaded_msgs_a = reloaded
             .list_messages(alice, convo_a, None, 50)
@@ -5903,7 +5905,7 @@ mod session_did_binding_tests {
     fn list_messages_refills_past_local_deletions_for_70_messages_and_keeps_preview_visible() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
-        let alice = "did:plc:alice-refill";
+        let alice = "did:plc:catmosrefillalicexxxxxxx";
         let convo_id = "c1111111-1111-4111-8111-111111111111";
         mgr.set_account_did(Some(alice.to_string()));
         let client = mgr.open_or_get_client(alice).expect("open client");
