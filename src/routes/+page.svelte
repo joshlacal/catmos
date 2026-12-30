@@ -18,6 +18,10 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import {
+		createRequestConsentGate,
+		shouldRefreshConversationMessages
+	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
 	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
@@ -95,6 +99,7 @@
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
 	const lastOnMessageAtByConvo = new Map<string, number>();
+	const requestConsentGate = createRequestConsentGate();
 	const platformWatermarks = new ConversationSeqWatermarkTracker();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
@@ -236,7 +241,13 @@
 		return null;
 	}
 
-	function refreshRequestConsent() {
+	function refreshRequestConsent(options?: { conversationId?: string | null; throttle?: boolean }) {
+		if (options?.throttle) {
+			const knownIds = new Set(get(conversations).items.map((c) => c.id));
+			if (!requestConsentGate.shouldRefresh(options.conversationId, knownIds)) {
+				return;
+			}
+		}
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
@@ -349,16 +360,23 @@
 					} else if (e?.type === 'joinRequestsUpdated') {
 						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 					} else if (e?.type === 'messagesChanged') {
-						refreshRequestConsent();
 						const changedId =
 							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+						refreshRequestConsent({ conversationId: changedId, throttle: true });
 						if (changedId) {
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
-							if (!justRefreshed) {
+							if (
+								!justRefreshed &&
+								shouldRefreshConversationMessages(
+									changedId,
+									selectedId,
+									get(messages).byConversation
+								)
+							) {
 								if (changedId === selectedId) {
 									void messages.refreshLocal(changedId);
-								} else if (get(messages).byConversation.has(changedId)) {
+								} else {
 									messages.markRoomDirty(changedId);
 								}
 							}
@@ -504,6 +522,7 @@
 			subscription = Symbol();
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
 			platformWatermarks.reset();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
@@ -705,6 +724,7 @@
 		if (!activeDid) {
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
 			platformWatermarks.reset();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
