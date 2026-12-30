@@ -11,6 +11,11 @@ const BOOT_CSS_PATH = path.resolve(__dirname, '../static/boot.css');
 const THEME_INIT_PATH = path.resolve(__dirname, '../static/theme-init.js');
 const BLUESKY_EMBED_PATH = path.resolve(__dirname, '../src/lib/components/BlueskyEmbed.svelte');
 const VOICE_PLAYER_PATH = path.resolve(__dirname, '../src/lib/components/VoicePlayer.svelte');
+const SETTINGS_DIALOG_PATH = path.resolve(__dirname, '../src/lib/components/SettingsDialog.svelte');
+const DEVICE_SECURITY_BANNER_PATH = path.resolve(
+	__dirname,
+	'../src/lib/components/DeviceSecurityBanner.svelte'
+);
 
 interface Rgba {
 	r: number;
@@ -239,14 +244,18 @@ function resolveVarsFor(blocks: CssBlock[], ctx: ResolveContext): Record<string,
 	return vars;
 }
 
-function extractStyleRuleBody(svelteSource: string, selector: string): string {
-	const styleMatch = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/);
-	assert.ok(styleMatch, 'Expected <style> block in Svelte component');
-	const css = styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '');
+function extractCssRuleBody(cssSource: string, selector: string): string {
+	const css = cssSource.replace(/\/\*[\s\S]*?\*\//g, '');
 	const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	const ruleMatch = css.match(new RegExp(`(?:^|[}\\s])${escaped}\\s*\\{([^}]*)\\}`));
 	assert.ok(ruleMatch, `Expected CSS rule for selector "${selector}"`);
 	return ruleMatch[1];
+}
+
+function extractStyleRuleBody(svelteSource: string, selector: string): string {
+	const styleMatch = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/);
+	assert.ok(styleMatch, 'Expected <style> block in Svelte component');
+	return extractCssRuleBody(styleMatch[1], selector);
 }
 
 describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tokens', () => {
@@ -347,6 +356,38 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 						compositeOver(accentTint, baseBg)
 					);
 				}
+
+				// Danger, warning, and danger-hover semantic surfaces over --bg-surface and --bg-elevated
+				const dangerFg = parseColor(vars['--danger-text'], vars);
+				const dangerBg = parseColor(vars['--danger-bg'], vars);
+				const dangerHoverFg = parseColor(vars['--danger-text-hover'], vars);
+				const dangerHoverBg = parseColor(vars['--danger-bg-hover'], vars);
+				const warningFg = parseColor(vars['--warning-text'], vars);
+				const warningBg = parseColor(vars['--warning-bg'], vars);
+
+				checkPair(
+					`${tag} --danger-text on --bg-elevated`,
+					dangerFg,
+					parseColor(vars['--bg-elevated'], vars)
+				);
+				for (const baseSurf of ['--bg-surface', '--bg-elevated']) {
+					const baseBg = parseColor(vars[baseSurf], vars);
+					checkPair(
+						`${tag} --danger-text on --danger-bg/${baseSurf}`,
+						dangerFg,
+						compositeOver(dangerBg, baseBg)
+					);
+					checkPair(
+						`${tag} --warning-text on --warning-bg/${baseSurf}`,
+						warningFg,
+						compositeOver(warningBg, baseBg)
+					);
+					checkPair(
+						`${tag} --danger-text-hover on --danger-bg-hover/${baseSurf}`,
+						dangerHoverFg,
+						compositeOver(dangerHoverBg, baseBg)
+					);
+				}
 			}
 		}
 
@@ -388,6 +429,18 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 					// Verify hover deepens fill rather than leaving it identical
 					if (fill.r === fillHover.r && fill.g === fillHover.g && fill.b === fillHover.b) {
 						failures.push(`${tag} --accent-fill-hover equals --accent-fill`);
+					}
+
+					// Soft danger hover contrast under high contrast
+					const dangerHoverFg = parseColor(vars['--danger-text-hover'], vars);
+					const dangerHoverBg = parseColor(vars['--danger-bg-hover'], vars);
+					for (const baseSurf of ['--bg-surface', '--bg-elevated']) {
+						const baseBg = parseColor(vars[baseSurf], vars);
+						checkPair(
+							`${tag} --danger-text-hover on --danger-bg-hover/${baseSurf}`,
+							dangerHoverFg,
+							compositeOver(dangerHoverBg, baseBg)
+						);
 					}
 
 					// Own-bubble and own-embed overlays under high contrast
@@ -446,6 +499,16 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 			assert.ok(contrastRatio(ownMuted, stop) >= 4.5);
 			assert.ok(contrastRatio(ownFg, compositeOver(embedBg, stop)) >= 4.5);
 			assert.ok(contrastRatio(ownFg, compositeOver(embedHover, stop)) >= 4.5);
+		}
+
+		const dangerHoverFg = parseColor(vars['--danger-text-hover'], vars);
+		const dangerHoverBg = parseColor(vars['--danger-bg-hover'], vars);
+		for (const baseSurf of ['--bg-surface', '--bg-elevated']) {
+			const baseBg = parseColor(vars[baseSurf], vars);
+			assert.ok(
+				contrastRatio(dangerHoverFg, compositeOver(dangerHoverBg, baseBg)) >= 4.5,
+				`:root --danger-text-hover on --danger-bg-hover/${baseSurf} < 4.5:1`
+			);
 		}
 	});
 
@@ -547,5 +610,52 @@ describe('WCAG 2.2 SC 1.4.3 text, link, warning, badge, and overlay contrast tok
 		assert.ok(contrastRatio(parseHex('#595c66'), parseHex('#ffffff')) >= 4.5);
 		assert.ok(contrastRatio(parseHex('#a8a8b0'), parseHex('#111318')) >= 4.5);
 		assert.ok(contrastRatio(parseHex('#a8a8b0'), parseHex('#000000')) >= 4.5);
+	});
+
+	it('uses semantic danger, warning, and danger-hover tokens in SettingsDialog, DeviceSecurityBanner, and app.css', () => {
+		const settingsSource = fs.readFileSync(SETTINGS_DIALOG_PATH, 'utf8');
+		const bannerSource = fs.readFileSync(DEVICE_SECURITY_BANNER_PATH, 'utf8');
+		const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
+
+		const blockedError = extractStyleRuleBody(settingsSource, '.blocked-error');
+		assert.match(blockedError, /color:\s*var\(--danger-text\)/);
+		assert.doesNotMatch(
+			settingsSource,
+			/color:\s*var\(--danger\)/,
+			'SettingsDialog.svelte must not use raw color: var(--danger)'
+		);
+
+		const dangerPill = extractStyleRuleBody(bannerSource, '.security-pill--danger');
+		const warnPill = extractStyleRuleBody(bannerSource, '.security-pill--warn');
+		assert.match(dangerPill, /background:\s*var\(--danger-bg\)/);
+		assert.match(dangerPill, /color:\s*var\(--danger-text\)/);
+		assert.match(warnPill, /background:\s*var\(--warning-bg\)/);
+		assert.match(warnPill, /color:\s*var\(--warning-text\)/);
+		assert.doesNotMatch(
+			bannerSource,
+			/color-mix\(\s*in\s+oklab\s*,\s*var\(--(?:danger|accent)\)\s+18%\s*,\s*transparent\s*\)/,
+			'DeviceSecurityBanner.svelte must not use ad-hoc 18% danger or accent color-mix tints'
+		);
+
+		const dangerSoftHover = extractCssRuleBody(
+			appCss,
+			".catmos-btn-danger-soft:hover:not(:disabled):not([aria-disabled='true'])"
+		);
+		assert.match(dangerSoftHover, /background:\s*var\(--danger-bg-hover\)/);
+		assert.match(dangerSoftHover, /color:\s*var\(--danger-text-hover\)/);
+		assert.doesNotMatch(
+			appCss,
+			/color-mix\(\s*in\s+oklab\s*,\s*var\(--danger\)\s+22%\s*,\s*transparent\s*\)/,
+			'src/app.css must not use ad-hoc 22% danger color-mix tints'
+		);
+
+		// Verify Forced Colors Mode maps the new danger-hover tokens
+		const forcedColorsMatch = appCss.match(
+			/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*)\n\}/
+		);
+		assert.ok(forcedColorsMatch, 'Expected @media (forced-colors: active) block in src/app.css');
+		assert.match(forcedColorsMatch[1], /--danger-bg:\s*Canvas\b/);
+		assert.match(forcedColorsMatch[1], /--danger-bg-hover:\s*Highlight\b/);
+		assert.match(forcedColorsMatch[1], /--danger-text-hover:\s*HighlightText\b/);
 	});
 });
