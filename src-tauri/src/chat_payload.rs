@@ -6,12 +6,16 @@
 //! their target message (`foldReactionRows`), hides control rows and previews them in plain
 //! language. Raw JSON never reaches the screen.
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use catbird_mls::client::chat_wire;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 pub const MAX_EDIT_REPLACEMENT_BYTES: usize = 16_384;
+pub const MAX_SAFE_TARGET_SEQ: u64 = 9_007_199_254_740_991;
 
 /// A reaction add/remove aimed at another message. Serialized as the TS `Message.reaction`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,12 +122,123 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
 }
 
 fn parse_positive_seq(value: Option<&Value>) -> Option<u64> {
-    value.and_then(Value::as_u64).filter(|s| *s >= 1)
+    value
+        .and_then(Value::as_u64)
+        .filter(|s| *s >= 1 && *s <= MAX_SAFE_TARGET_SEQ)
+}
+
+pub fn parse_target_message_uuid(target_message_id: &str) -> Result<Uuid, String> {
+    let trimmed = target_message_id.trim();
+    if trimmed.is_empty() {
+        return Err("targetMessageId must not be empty".to_string());
+    }
+    Uuid::parse_str(trimmed).map_err(|_| {
+        format!("targetMessageId must be a valid UUID (16 identifier bytes): {trimmed}")
+    })
+}
+
+pub fn validate_target_seq(target_seq: Option<u64>) -> Result<u64, String> {
+    let seq = target_seq
+        .ok_or_else(|| format!("targetSeq is required (expected 1..={MAX_SAFE_TARGET_SEQ})"))?;
+    if seq == 0 || seq > MAX_SAFE_TARGET_SEQ {
+        return Err(format!(
+            "targetSeq {seq} is out of range (expected 1..={MAX_SAFE_TARGET_SEQ})"
+        ));
+    }
+    Ok(seq)
+}
+
+pub fn decode_identifier_bytes(value: &Value) -> Result<String, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "expected ATProto $bytes object for #identifierBytes".to_string())?;
+    if obj.len() != 1 {
+        return Err("$bytes object must contain only the $bytes key".to_string());
+    }
+    let encoded = obj
+        .get("$bytes")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string $bytes field for #identifierBytes".to_string())?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE.decode(encoded))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| "invalid base64 in $bytes".to_string())?;
+    let raw: [u8; 16] = bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| format!("expected 16 identifier bytes, got {}", v.len()))?;
+    Ok(Uuid::from_bytes(raw).hyphenated().to_string())
+}
+
+pub fn is_original_message_body(plaintext_json: &str) -> bool {
+    let trimmed = plaintext_json.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.starts_with('{') {
+        return true;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return true;
+    };
+    let message_type = obj
+        .get("messageType")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str);
+    match message_type {
+        None => true,
+        Some(ty) => MESSAGE_TYPES.contains(&ty),
+    }
+}
+
+/// Validate a locally loaded target row before constructing an outgoing edit or tombstone frame.
+pub fn validate_resolved_mutation_target(
+    conversation_id: &str,
+    canonical_target_id: &str,
+    caller_target_seq: Option<u64>,
+    row: Option<(&str, &str, i64)>,
+) -> Result<u64, String> {
+    if let Some(seq) = caller_target_seq {
+        validate_target_seq(Some(seq))?;
+    }
+    let (row_conversation_id, row_plaintext_json, row_seq) = row.ok_or_else(|| {
+        format!("unavailable target: message {canonical_target_id} not found locally")
+    })?;
+    let trimmed_cid = conversation_id.trim();
+    if !row_conversation_id.eq_ignore_ascii_case(trimmed_cid) {
+        return Err("unavailable target: message belongs to a different conversation".to_string());
+    }
+    if !is_original_message_body(row_plaintext_json) {
+        return Err("unavailable target: row is not an original message body".to_string());
+    }
+    let resolved_seq = validate_target_seq(u64::try_from(row_seq).ok())
+        .map_err(|e| format!("unavailable target: original message has invalid seq: {e}"))?;
+    if let Some(caller_seq) = caller_target_seq {
+        if caller_seq != resolved_seq {
+            return Err(format!(
+                "unavailable target: targetSeq {caller_seq} does not match original message seq {resolved_seq}"
+            ));
+        }
+    }
+    Ok(resolved_seq)
+}
+
+fn parse_target_id_value(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_lowercase());
+        }
+        return None;
+    }
+    decode_identifier_bytes(val).ok()
 }
 
 fn parse_target_ref(obj: &Map<String, Value>) -> Option<(String, Option<u64>)> {
     if let Some(target) = obj.get("target").and_then(Value::as_object) {
-        if let Some(mid) = non_empty_str(
+        if let Some(mid) = parse_target_id_value(
             target
                 .get("targetMessageId")
                 .or_else(|| target.get("target_message_id"))
@@ -136,17 +251,17 @@ fn parse_target_ref(obj: &Map<String, Value>) -> Option<(String, Option<u64>)> {
                     .or_else(|| target.get("target_seq"))
                     .or_else(|| target.get("seq")),
             );
-            return Some((mid.to_lowercase(), seq));
+            return Some((mid, seq));
         }
     }
-    let mid = non_empty_str(
+    let mid = parse_target_id_value(
         obj.get("targetMessageId")
             .or_else(|| obj.get("target_message_id"))
             .or_else(|| obj.get("messageId"))
             .or_else(|| obj.get("message_id")),
     )?;
     let seq = parse_positive_seq(obj.get("targetSeq").or_else(|| obj.get("target_seq")));
-    Some((mid.to_lowercase(), seq))
+    Some((mid, seq))
 }
 
 fn parse_edit(payload: &Map<String, Value>) -> Option<EditRef> {
@@ -179,16 +294,22 @@ fn parse_tombstone(payload: &Map<String, Value>) -> Option<TombstoneRef> {
     })
 }
 
+fn build_message_target(target_message_id: &str, target_seq: Option<u64>) -> Result<Value, String> {
+    let uuid = parse_target_message_uuid(target_message_id)?;
+    let seq = validate_target_seq(target_seq)?;
+    Ok(json!({
+        "targetSeq": seq,
+        "targetMessageId": { "$bytes": STANDARD.encode(uuid.as_bytes()) },
+    }))
+}
+
 /// Build a canonical `blue.catbird.chat.defs#editFrameBody`-backed payload JSON string.
 pub fn canonical_edit_payload_json(
     target_message_id: &str,
     target_seq: Option<u64>,
     replacement_text: &str,
 ) -> Result<String, String> {
-    let trimmed_target = target_message_id.trim();
-    if trimmed_target.is_empty() {
-        return Err("targetMessageId must not be empty".to_string());
-    }
+    let target = build_message_target(target_message_id, target_seq)?;
     if replacement_text.trim().is_empty() {
         return Err("replacementText must not be empty".to_string());
     }
@@ -197,21 +318,12 @@ pub fn canonical_edit_payload_json(
             "replacementText exceeds maximum length of {MAX_EDIT_REPLACEMENT_BYTES} bytes"
         ));
     }
-    let mut target = Map::new();
-    target.insert(
-        "targetMessageId".to_string(),
-        Value::String(trimmed_target.to_string()),
-    );
-    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
-        target.insert("targetSeq".to_string(), Value::from(seq));
-    }
     let payload = json!({
         "version": 1,
         "messageType": "edit",
         "edit": {
             "$type": "blue.catbird.chat.defs#editFrameBody",
-            "target": Value::Object(target),
-            "messageId": trimmed_target,
+            "target": target,
             "replacementText": replacement_text,
         }
     });
@@ -223,25 +335,13 @@ pub fn canonical_tombstone_payload_json(
     target_message_id: &str,
     target_seq: Option<u64>,
 ) -> Result<String, String> {
-    let trimmed_target = target_message_id.trim();
-    if trimmed_target.is_empty() {
-        return Err("targetMessageId must not be empty".to_string());
-    }
-    let mut target = Map::new();
-    target.insert(
-        "targetMessageId".to_string(),
-        Value::String(trimmed_target.to_string()),
-    );
-    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
-        target.insert("targetSeq".to_string(), Value::from(seq));
-    }
+    let target = build_message_target(target_message_id, target_seq)?;
     let payload = json!({
         "version": 1,
         "messageType": "tombstone",
         "tombstone": {
             "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
-            "target": Value::Object(target),
-            "messageId": trimmed_target,
+            "target": target,
         }
     });
     serde_json::to_string(&payload).map_err(|e| format!("serialize tombstone payload: {e}"))
@@ -641,36 +741,155 @@ mod tests {
             })
         );
 
-        let canonical_edit = canonical_edit_payload_json("MSG-2", Some(9), "updated").unwrap();
-        let parsed_edit = classify_control_payload(&canonical_edit).unwrap();
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        let canonical_edit =
+            canonical_edit_payload_json(target_id, Some(42), "Fixed typo").unwrap();
+        let framed_edit = chat_wire::canonical_labyrinth_frame_json(&canonical_edit);
+        assert_eq!(framed_edit, canonical_edit);
+        let edit_val: Value = serde_json::from_str(&framed_edit).unwrap();
+        assert_eq!(
+            edit_val,
+            json!({
+                "version": 1,
+                "messageType": "edit",
+                "edit": {
+                    "$type": "blue.catbird.chat.defs#editFrameBody",
+                    "target": {
+                        "targetSeq": 42,
+                        "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" }
+                    },
+                    "replacementText": "Fixed typo"
+                }
+            })
+        );
+
+        let parsed_edit = classify_control_payload(&framed_edit).unwrap();
         assert_eq!(parsed_edit.message_type, "edit");
         assert_eq!(
             parsed_edit.edit,
             Some(EditRef {
-                message_id: "msg-2".to_string(),
-                target_seq: Some(9),
-                replacement_text: "updated".to_string(),
+                message_id: target_id.to_string(),
+                target_seq: Some(42),
+                replacement_text: "Fixed typo".to_string(),
             })
         );
 
-        let canonical_tombstone = canonical_tombstone_payload_json("MSG-2", Some(9)).unwrap();
-        let parsed_tombstone = classify_control_payload(&canonical_tombstone).unwrap();
+        let canonical_tombstone = canonical_tombstone_payload_json(target_id, Some(42)).unwrap();
+        let framed_tombstone = chat_wire::canonical_labyrinth_frame_json(&canonical_tombstone);
+        assert_eq!(framed_tombstone, canonical_tombstone);
+        let tomb_val: Value = serde_json::from_str(&framed_tombstone).unwrap();
+        assert_eq!(
+            tomb_val,
+            json!({
+                "version": 1,
+                "messageType": "tombstone",
+                "tombstone": {
+                    "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
+                    "target": {
+                        "targetSeq": 42,
+                        "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" }
+                    }
+                }
+            })
+        );
+
+        let parsed_tombstone = classify_control_payload(&framed_tombstone).unwrap();
         assert_eq!(parsed_tombstone.message_type, "tombstone");
         assert!(parsed_tombstone.content.is_empty());
         assert_eq!(
             parsed_tombstone.tombstone,
             Some(TombstoneRef {
-                message_id: "msg-2".to_string(),
-                target_seq: Some(9),
+                message_id: target_id.to_string(),
+                target_seq: Some(42),
             })
         );
+
+        // Reject missing, zero, oversized sequences and non-UUID targets.
+        assert!(canonical_edit_payload_json(target_id, None, "x").is_err());
+        assert!(canonical_edit_payload_json(target_id, Some(0), "x").is_err());
+        assert!(
+            canonical_edit_payload_json(target_id, Some(MAX_SAFE_TARGET_SEQ + 1), "x").is_err()
+        );
+        assert!(canonical_edit_payload_json("not-a-uuid", Some(1), "x").is_err());
+        assert!(canonical_tombstone_payload_json(target_id, None).is_err());
+        assert!(canonical_tombstone_payload_json(target_id, Some(0)).is_err());
+        assert!(
+            canonical_tombstone_payload_json(target_id, Some(MAX_SAFE_TARGET_SEQ + 1)).is_err()
+        );
+        assert!(canonical_tombstone_payload_json("not-a-uuid", Some(1)).is_err());
+    }
+
+    #[test]
+    fn validate_resolved_mutation_target_rejects_unavailable_and_invalid_rows() {
+        let cid = "11111111-1111-4111-8111-111111111111";
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        let orig_body = r#"{"version":1,"messageType":"text","text":"hello"}"#;
+
+        // Valid original row resolves sequence whether caller omits or matches targetSeq.
+        assert_eq!(
+            validate_resolved_mutation_target(cid, target_id, None, Some((cid, orig_body, 42))),
+            Ok(42)
+        );
+        assert_eq!(
+            validate_resolved_mutation_target(cid, target_id, Some(42), Some((cid, orig_body, 42))),
+            Ok(42)
+        );
+
+        // Unavailable target row fails even if caller supplied a sequence.
+        let missing_err =
+            validate_resolved_mutation_target(cid, target_id, Some(42), None).unwrap_err();
+        assert!(missing_err.contains("unavailable target"));
+
+        // Different conversation, non-original control row, invalid original seq, and mismatched caller seq all fail.
+        assert!(validate_resolved_mutation_target(
+            cid,
+            target_id,
+            None,
+            Some(("22222222-2222-4222-8222-222222222222", orig_body, 42)),
+        )
+        .is_err());
+        let edit_row_body =
+            canonical_edit_payload_json(target_id, Some(42), "already an edit").unwrap();
+        assert!(validate_resolved_mutation_target(
+            cid,
+            target_id,
+            None,
+            Some((cid, &edit_row_body, 43)),
+        )
+        .is_err());
+        assert!(
+            validate_resolved_mutation_target(cid, target_id, None, Some((cid, orig_body, 0)))
+                .is_err()
+        );
+        assert!(validate_resolved_mutation_target(
+            cid,
+            target_id,
+            None,
+            Some((cid, orig_body, -5))
+        )
+        .is_err());
+        assert!(validate_resolved_mutation_target(
+            cid,
+            target_id,
+            None,
+            Some((cid, orig_body, (MAX_SAFE_TARGET_SEQ + 1) as i64)),
+        )
+        .is_err());
+        assert!(validate_resolved_mutation_target(
+            cid,
+            target_id,
+            Some(99),
+            Some((cid, orig_body, 42)),
+        )
+        .is_err());
     }
 
     #[test]
     fn resolve_payload_rows_enforces_author_greatest_seq_and_tombstone_dominance() {
+        let m1 = "032abf74-1111-4222-8333-444455556666";
         let rows = vec![
             (
-                "m1".to_string(),
+                m1.to_string(),
                 1,
                 "did:plc:alice#dev1".to_string(),
                 r#"{"messageType":"text","text":"initial"}"#.to_string(),
@@ -679,19 +898,19 @@ mod tests {
                 "e-spoof".to_string(),
                 50,
                 "did:plc:mallory#dev1".to_string(),
-                canonical_edit_payload_json("m1", Some(1), "spoofed").unwrap(),
+                canonical_edit_payload_json(m1, Some(1), "spoofed").unwrap(),
             ),
             (
                 "e-newer".to_string(),
                 5,
                 "did:plc:alice#dev2".to_string(),
-                canonical_edit_payload_json("m1", Some(1), "newer edit").unwrap(),
+                canonical_edit_payload_json(m1, Some(1), "newer edit").unwrap(),
             ),
             (
                 "e-older".to_string(),
                 3,
                 "did:plc:alice#dev1".to_string(),
-                canonical_edit_payload_json("m1", Some(1), "older edit").unwrap(),
+                canonical_edit_payload_json(m1, Some(1), "older edit").unwrap(),
             ),
         ];
         let resolved = resolve_payload_rows(&rows);
@@ -706,7 +925,7 @@ mod tests {
             "t-spoof".to_string(),
             6,
             "did:plc:mallory#dev1".to_string(),
-            canonical_tombstone_payload_json("m1", Some(1)).unwrap(),
+            canonical_tombstone_payload_json(m1, Some(1)).unwrap(),
         ));
         let still_alive = resolve_payload_rows(&with_tombstones);
         assert!(!still_alive[0].deleted);
@@ -716,20 +935,21 @@ mod tests {
             "r1".to_string(),
             7,
             "did:plc:bob#dev1".to_string(),
-            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"❤️","action":"add"}}"#
-                .to_string(),
+            format!(
+                r#"{{"messageType":"reaction","reaction":{{"messageId":"{m1}","emoji":"❤️","action":"add"}}}}"#
+            ),
         ));
         with_tombstones.push((
             "t-author".to_string(),
             8,
             "did:plc:alice#dev1".to_string(),
-            canonical_tombstone_payload_json("m1", Some(1)).unwrap(),
+            canonical_tombstone_payload_json(m1, Some(1)).unwrap(),
         ));
         with_tombstones.push((
             "e-after".to_string(),
             9,
             "did:plc:alice#dev1".to_string(),
-            canonical_edit_payload_json("m1", Some(1), "resurrect").unwrap(),
+            canonical_edit_payload_json(m1, Some(1), "resurrect").unwrap(),
         ));
         let tombstoned = resolve_payload_rows(&with_tombstones);
         assert!(tombstoned[0].deleted);

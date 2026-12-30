@@ -11,7 +11,12 @@ import {
 	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
-import { buildEditPayloadJson, buildTombstonePayloadJson } from './chat-payload.ts';
+import {
+	buildEditPayloadJson,
+	buildTombstonePayloadJson,
+	encodeIdentifierBytes,
+	validateTargetSeq
+} from './chat-payload.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
@@ -669,6 +674,81 @@ export function hasWasmLocalDeleteSupport(client: wasm.WasmMlsClient | null): bo
 	return typeof target?.deleteLocalMessage === 'function';
 }
 
+const NON_ORIGINAL_MUTATION_TYPES = new Set(['edit', 'tombstone', 'reaction', 'control']);
+
+function resolveLegacyMutationTargetSeq(
+	client: wasm.WasmMlsClient,
+	convoId: string,
+	targetMessageId: string,
+	callerTargetSeq?: number
+): number {
+	const normalizedTarget = targetMessageId.trim().toLowerCase();
+	if (!normalizedTarget) {
+		throw new Error('targetMessageId must not be empty');
+	}
+	// Validate 16-byte UUID format before consulting local history.
+	encodeIdentifierBytes(normalizedTarget);
+	if (callerTargetSeq !== undefined) {
+		validateTargetSeq(callerTargetSeq);
+	}
+
+	let matched: Record<string, unknown> | undefined;
+	let beforeSeq: bigint | null = null;
+	const pageSize = 200;
+	for (let page = 0; page < 5; page += 1) {
+		const rows = (plain(client.listMessages(convoId, beforeSeq, pageSize)) as unknown[]) ?? [];
+		matched = rows.find((r) => {
+			const obj = r as Record<string, unknown>;
+			const mid = String(obj.message_id ?? obj.messageId ?? '').toLowerCase();
+			return mid === normalizedTarget;
+		}) as Record<string, unknown> | undefined;
+		if (matched || rows.length < pageSize) {
+			break;
+		}
+		let minSeq: number | undefined;
+		for (const r of rows) {
+			const seq = Number(
+				(r as Record<string, unknown>).seq ?? (r as Record<string, unknown>).sequenceNumber
+			);
+			if (Number.isSafeInteger(seq) && seq >= 1) {
+				minSeq = minSeq === undefined ? seq : Math.min(minSeq, seq);
+			}
+		}
+		if (minSeq === undefined || minSeq <= 1) {
+			break;
+		}
+		beforeSeq = BigInt(minSeq);
+	}
+
+	if (!matched) {
+		throw new Error(`unavailable target: message ${normalizedTarget} not found locally`);
+	}
+
+	const rawPlaintext = String(matched.plaintext_json ?? matched.plaintextJson ?? '');
+	if (rawPlaintext.trim()) {
+		const details = extractMessageDetails(rawPlaintext);
+		if (NON_ORIGINAL_MUTATION_TYPES.has(details.messageType)) {
+			throw new Error('unavailable target: row is not an original message body');
+		}
+	}
+
+	const candidateSeq = Number(matched.seq ?? matched.sequenceNumber);
+	let resolvedSeq: number;
+	try {
+		resolvedSeq = validateTargetSeq(Number.isFinite(candidateSeq) ? candidateSeq : undefined);
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		throw new Error(`unavailable target: original message has invalid seq: ${msg}`);
+	}
+
+	if (callerTargetSeq !== undefined && callerTargetSeq !== resolvedSeq) {
+		throw new Error(
+			`unavailable target: targetSeq ${callerTargetSeq} does not match original message seq ${resolvedSeq}`
+		);
+	}
+	return resolvedSeq;
+}
+
 function requireUnified(): wasm.WasmMlsClient {
 	if (!unifiedClient) {
 		throw new Error('WasmMlsClient is not open');
@@ -1248,15 +1328,27 @@ const api = {
 				targetSeq?: bigint | null
 			) => Promise<unknown>;
 		};
+		if (targetSeq !== undefined) {
+			if (!Number.isSafeInteger(targetSeq) || targetSeq < 1) {
+				throw new Error(
+					`targetSeq ${targetSeq} is out of range (expected 1..=${Number.MAX_SAFE_INTEGER})`
+				);
+			}
+		}
 		if (typeof typedClient.sendEdit === 'function') {
-			const seqBigInt =
-				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
+			const seqBigInt = targetSeq !== undefined ? BigInt(targetSeq) : null;
 			await typedClient.sendEdit(convoId, editMsgId, targetMessageId, replacementText, seqBigInt);
 		} else {
+			const resolvedSeq = resolveLegacyMutationTargetSeq(
+				client,
+				convoId,
+				targetMessageId,
+				targetSeq
+			);
 			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
 			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
 			// double-wrapping it as plain text for other clients.
-			const payload = buildEditPayloadJson(targetMessageId, replacementText, targetSeq, {
+			const payload = buildEditPayloadJson(targetMessageId, replacementText, resolvedSeq, {
 				includeEmptyTextFallback: true
 			});
 			await client.sendMessage(convoId, editMsgId, payload);
@@ -1282,15 +1374,27 @@ const api = {
 				targetSeq?: bigint | null
 			) => Promise<unknown>;
 		};
+		if (targetSeq !== undefined) {
+			if (!Number.isSafeInteger(targetSeq) || targetSeq < 1) {
+				throw new Error(
+					`targetSeq ${targetSeq} is out of range (expected 1..=${Number.MAX_SAFE_INTEGER})`
+				);
+			}
+		}
 		if (typeof typedClient.sendTombstone === 'function') {
-			const seqBigInt =
-				targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1 ? BigInt(targetSeq) : null;
+			const seqBigInt = targetSeq !== undefined ? BigInt(targetSeq) : null;
 			await typedClient.sendTombstone(convoId, tombstoneMsgId, targetMessageId, seqBigInt);
 		} else {
+			const resolvedSeq = resolveLegacyMutationTargetSeq(
+				client,
+				convoId,
+				targetMessageId,
+				targetSeq
+			);
 			// Include `text: ''` only in the legacy fallback so pinned catbird-mls-web's
 			// `canonical_labyrinth_frame_for_text` recognizes the structured frame instead of
 			// double-wrapping it as plain text for other clients.
-			const payload = buildTombstonePayloadJson(targetMessageId, targetSeq, {
+			const payload = buildTombstonePayloadJson(targetMessageId, resolvedSeq, {
 				includeEmptyTextFallback: true
 			});
 			await client.sendMessage(convoId, tombstoneMsgId, payload);

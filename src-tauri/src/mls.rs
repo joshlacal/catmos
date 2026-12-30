@@ -3156,6 +3156,43 @@ impl TauriMlsManager {
         )
     }
 
+    pub fn resolve_mutation_target(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+    ) -> Result<(String, u64), String> {
+        let target_uuid = crate::chat_payload::parse_target_message_uuid(target_message_id)?;
+        let canonical_target_id = target_uuid.hyphenated().to_string();
+        if let Some(seq) = target_seq {
+            crate::chat_payload::validate_target_seq(Some(seq))?;
+        }
+        let trimmed_cid = conversation_id.trim();
+        let trimmed_mid = target_message_id.trim();
+        let client = self.open_or_get_client(did)?;
+        let target_row = client
+            .db()
+            .read_tx(|tx| {
+                let row = tx.get_conversation_message(trimmed_cid, &canonical_target_id)?;
+                if row.is_some() || trimmed_mid == canonical_target_id {
+                    Ok(row)
+                } else {
+                    tx.get_conversation_message(trimmed_cid, trimmed_mid)
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let resolved_seq = crate::chat_payload::validate_resolved_mutation_target(
+            trimmed_cid,
+            &canonical_target_id,
+            target_seq,
+            target_row
+                .as_ref()
+                .map(|r| (r.conversation_id.as_str(), r.plaintext_json.as_str(), r.seq)),
+        )?;
+        Ok((canonical_target_id, resolved_seq))
+    }
+
     pub fn delete_local_message(
         &self,
         did: &str,

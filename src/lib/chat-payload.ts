@@ -7,6 +7,73 @@
  */
 
 export const MAX_EDIT_REPLACEMENT_BYTES = 16_384;
+export const MAX_SAFE_TARGET_SEQ = Number.MAX_SAFE_INTEGER; // 9_007_199_254_740_991
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function uuidToBytes(uuid: string): Uint8Array | null {
+	const trimmed = uuid.trim();
+	if (!UUID_RE.test(trimmed)) return null;
+	const hex = trimmed.replace(/-/g, '');
+	const bytes = new Uint8Array(16);
+	for (let i = 0; i < 16; i += 1) {
+		bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+	}
+	return bytes;
+}
+
+function bytesToUuid(bytes: Uint8Array): string | null {
+	if (bytes.byteLength !== 16) return null;
+	let hex = '';
+	for (let i = 0; i < 16; i += 1) {
+		hex += bytes[i].toString(16).padStart(2, '0');
+	}
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** Encode a canonical UUID string as ATProto JSON `#identifierBytes` (`{ "$bytes": "<base64>" }`). */
+export function encodeIdentifierBytes(uuid: string): { $bytes: string } {
+	const bytes = uuidToBytes(uuid);
+	if (!bytes) {
+		throw new Error(`targetMessageId must be a valid UUID (16 identifier bytes): ${uuid.trim()}`);
+	}
+	let binary = '';
+	for (let i = 0; i < bytes.length; i += 1) {
+		binary += String.fromCharCode(bytes[i]);
+	}
+	return { $bytes: btoa(binary) };
+}
+
+/** Decode ATProto JSON `#identifierBytes` (`{ "$bytes": "<base64>" }` of exact 16 UUID bytes) into a canonical lowercase UUID string. */
+export function decodeIdentifierBytes(value: unknown): string | null {
+	const obj = asObject(value);
+	if (!obj || Object.keys(obj).length !== 1) return null;
+	const encoded = obj.$bytes;
+	if (typeof encoded !== 'string' || !encoded.trim()) return null;
+	try {
+		const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
+		const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+		const binary = atob(padded);
+		if (binary.length !== 16) return null;
+		const bytes = new Uint8Array(16);
+		for (let i = 0; i < 16; i += 1) {
+			bytes[i] = binary.charCodeAt(i);
+		}
+		return bytesToUuid(bytes);
+	} catch {
+		return null;
+	}
+}
+
+export function validateTargetSeq(targetSeq: number | undefined | null): number {
+	if (targetSeq === undefined || targetSeq === null) {
+		throw new Error(`targetSeq is required (expected 1..=${MAX_SAFE_TARGET_SEQ})`);
+	}
+	if (!Number.isSafeInteger(targetSeq) || targetSeq < 1 || targetSeq > MAX_SAFE_TARGET_SEQ) {
+		throw new Error(`targetSeq ${targetSeq} is out of range (expected 1..=${MAX_SAFE_TARGET_SEQ})`);
+	}
+	return targetSeq;
+}
 
 export interface ReactionPayload {
 	messageId: string;
@@ -53,25 +120,32 @@ function positiveSeq(value: unknown): number | undefined {
 	return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
 }
 
+function parseTargetIdValue(value: unknown): string | undefined {
+	const str = nonEmptyString(value)?.trim();
+	if (str) return str.toLowerCase();
+	const decoded = decodeIdentifierBytes(value);
+	return decoded ?? undefined;
+}
+
 function parseTargetRef(
 	obj: Record<string, unknown>
 ): { messageId: string; targetSeq?: number } | null {
 	const nested = asObject(obj.target);
 	if (nested) {
-		const mid = nonEmptyString(
+		const mid = parseTargetIdValue(
 			nested.targetMessageId ?? nested.target_message_id ?? nested.messageId ?? nested.message_id
-		)?.trim();
+		);
 		if (mid) {
 			const targetSeq = positiveSeq(nested.targetSeq ?? nested.target_seq ?? nested.seq);
-			return { messageId: mid.toLowerCase(), ...(targetSeq ? { targetSeq } : {}) };
+			return { messageId: mid, ...(targetSeq ? { targetSeq } : {}) };
 		}
 	}
-	const mid = nonEmptyString(
+	const mid = parseTargetIdValue(
 		obj.targetMessageId ?? obj.target_message_id ?? obj.messageId ?? obj.message_id
-	)?.trim();
+	);
 	if (!mid) return null;
 	const targetSeq = positiveSeq(obj.targetSeq ?? obj.target_seq);
-	return { messageId: mid.toLowerCase(), ...(targetSeq ? { targetSeq } : {}) };
+	return { messageId: mid, ...(targetSeq ? { targetSeq } : {}) };
 }
 
 /** Parse the `reaction` object of a reaction payload; `null` when malformed. */
@@ -122,15 +196,13 @@ export function buildEditPayloadJson(
 ): string {
 	const trimmedTarget = targetMessageId.trim();
 	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
+	const targetMessageIdBytes = encodeIdentifierBytes(trimmedTarget);
+	const validatedSeq = validateTargetSeq(targetSeq);
 	if (!replacementText.trim()) throw new Error('replacementText must not be empty');
 	if (utf8ByteLength(replacementText) > MAX_EDIT_REPLACEMENT_BYTES) {
 		throw new Error(
 			`replacementText exceeds maximum length of ${MAX_EDIT_REPLACEMENT_BYTES} bytes`
 		);
-	}
-	const target: Record<string, unknown> = { targetMessageId: trimmedTarget };
-	if (targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1) {
-		target.targetSeq = targetSeq;
 	}
 	return JSON.stringify({
 		version: 1,
@@ -138,8 +210,10 @@ export function buildEditPayloadJson(
 		...(options?.includeEmptyTextFallback ? { text: '' } : {}),
 		edit: {
 			$type: 'blue.catbird.chat.defs#editFrameBody',
-			target,
-			messageId: trimmedTarget,
+			target: {
+				targetSeq: validatedSeq,
+				targetMessageId: targetMessageIdBytes
+			},
 			replacementText
 		}
 	});
@@ -153,18 +227,18 @@ export function buildTombstonePayloadJson(
 ): string {
 	const trimmedTarget = targetMessageId.trim();
 	if (!trimmedTarget) throw new Error('targetMessageId must not be empty');
-	const target: Record<string, unknown> = { targetMessageId: trimmedTarget };
-	if (targetSeq && Number.isSafeInteger(targetSeq) && targetSeq >= 1) {
-		target.targetSeq = targetSeq;
-	}
+	const targetMessageIdBytes = encodeIdentifierBytes(trimmedTarget);
+	const validatedSeq = validateTargetSeq(targetSeq);
 	return JSON.stringify({
 		version: 1,
 		messageType: 'tombstone',
 		...(options?.includeEmptyTextFallback ? { text: '' } : {}),
 		tombstone: {
 			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
-			target,
-			messageId: trimmedTarget
+			target: {
+				targetSeq: validatedSeq,
+				targetMessageId: targetMessageIdBytes
+			}
 		}
 	});
 }

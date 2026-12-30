@@ -1881,15 +1881,21 @@ pub async fn edit_message(
             "Enable encrypted chat before editing messages",
         ));
     }
-    let payload_json =
-        canonical_edit_payload_json(&target_message_id, target_seq, &replacement_text)
-            .map_err(actionable_error)?;
     let mgr = state.mls_manager.clone();
-    tokio::task::spawn_blocking(move || mgr.send_message(&did, &conversation_id, &payload_json))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-        .map(|_| ())
-        .map_err(actionable_error)
+    tokio::task::spawn_blocking(move || {
+        let (resolved_target_id, resolved_seq) =
+            mgr.resolve_mutation_target(&did, &conversation_id, &target_message_id, target_seq)?;
+        let payload_json = canonical_edit_payload_json(
+            &resolved_target_id,
+            Some(resolved_seq),
+            &replacement_text,
+        )?;
+        mgr.send_message(&did, &conversation_id, &payload_json)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map(|_| ())
+    .map_err(actionable_error)
 }
 
 #[tauri::command]
@@ -1905,14 +1911,18 @@ pub async fn delete_message_for_everyone(
             "Enable encrypted chat before deleting messages",
         ));
     }
-    let payload_json = canonical_tombstone_payload_json(&target_message_id, target_seq)
-        .map_err(actionable_error)?;
     let mgr = state.mls_manager.clone();
-    tokio::task::spawn_blocking(move || mgr.send_message(&did, &conversation_id, &payload_json))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-        .map(|_| ())
-        .map_err(actionable_error)
+    tokio::task::spawn_blocking(move || {
+        let (resolved_target_id, resolved_seq) =
+            mgr.resolve_mutation_target(&did, &conversation_id, &target_message_id, target_seq)?;
+        let payload_json =
+            canonical_tombstone_payload_json(&resolved_target_id, Some(resolved_seq))?;
+        mgr.send_message(&did, &conversation_id, &payload_json)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map(|_| ())
+    .map_err(actionable_error)
 }
 
 #[tauri::command]

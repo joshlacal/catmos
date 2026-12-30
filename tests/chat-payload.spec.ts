@@ -521,9 +521,47 @@ test('edit and tombstone payloads parse, validate byte limits, recover from doub
 	assert.equal(recoveredEdit.messageType, 'edit');
 	assert.equal(recoveredEdit.edit?.replacementText, 'updated text');
 
-	// Empty or oversized replacementText fails validation
-	assert.throws(() => buildEditPayloadJson(target, '   '));
-	assert.throws(() => buildEditPayloadJson(target, 'a'.repeat(MAX_EDIT_REPLACEMENT_BYTES + 1)));
+	// Shared canonical wire fixture parity with catbird-mls-web #98
+	const fixtureUuid = '032abf74-1111-4222-8333-444455556666';
+	const fixtureEditJson = buildEditPayloadJson(fixtureUuid, 'Fixed typo', 42);
+	const fixtureEditObj = JSON.parse(fixtureEditJson) as Record<string, unknown>;
+	assert.deepEqual(fixtureEditObj, {
+		version: 1,
+		messageType: 'edit',
+		edit: {
+			$type: 'blue.catbird.chat.defs#editFrameBody',
+			target: {
+				targetSeq: 42,
+				targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+			},
+			replacementText: 'Fixed typo'
+		}
+	});
+	const fixtureTombstoneJson = buildTombstonePayloadJson(fixtureUuid, 42);
+	const fixtureTombstoneObj = JSON.parse(fixtureTombstoneJson) as Record<string, unknown>;
+	assert.deepEqual(fixtureTombstoneObj, {
+		version: 1,
+		messageType: 'tombstone',
+		tombstone: {
+			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+			target: {
+				targetSeq: 42,
+				targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+			}
+		}
+	});
+
+	// Empty, invalid UUID, absent/zero/oversized targetSeq, or oversized replacementText fails validation
+	assert.throws(() => buildEditPayloadJson(target, '   ', 1));
+	assert.throws(() => buildEditPayloadJson(target, 'a'.repeat(MAX_EDIT_REPLACEMENT_BYTES + 1), 1));
+	assert.throws(() => buildEditPayloadJson(target, 'ok'));
+	assert.throws(() => buildEditPayloadJson(target, 'ok', 0));
+	assert.throws(() => buildEditPayloadJson(target, 'ok', Number.MAX_SAFE_INTEGER + 1));
+	assert.throws(() => buildEditPayloadJson('not-a-uuid', 'ok', 1));
+	assert.throws(() => buildTombstonePayloadJson(target));
+	assert.throws(() => buildTombstonePayloadJson(target, 0));
+	assert.throws(() => buildTombstonePayloadJson(target, Number.MAX_SAFE_INTEGER + 1));
+	assert.throws(() => buildTombstonePayloadJson('not-a-uuid', 1));
 
 	const tombstoneJson = buildTombstonePayloadJson(target, 7);
 	const tombstoneDetails = extractMessageDetails(tombstoneJson);
@@ -1004,17 +1042,42 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 		}
 	}
 
-	// 2. Pinned WASM client (no sendEdit / sendTombstone): falls back to sendMessage with `text: ''`
-	// and interoperates cleanly with a second client on the pinned package.
+	// 2. Pinned WASM client (no sendEdit / sendTombstone): falls back to sendMessage with `text: ''`,
+	// resolves original target row locally, emits canonical #messageTarget matching catbird-mls-web #98,
+	// rejects unavailable/invalid targets before sending, and interoperates cleanly with a second client.
 	{
 		let api!: WorkerApi;
+		const fixtureTarget = '032abf74-1111-4222-8333-444455556666';
+		const zeroSeqTarget = '032abf74-1111-4222-8333-444455556667';
+		const controlRowId = '032abf74-1111-4222-8333-444455556668';
 		const sentFrames: Array<{ messageId: string; displayJson: string; wireJson: string }> = [];
+
+		const localRows = [
+			{
+				message_id: fixtureTarget,
+				conversation_id: convoId,
+				seq: 42,
+				plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'original' })
+			},
+			{
+				message_id: zeroSeqTarget,
+				conversation_id: convoId,
+				seq: 0,
+				plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'missing seq' })
+			},
+			{
+				message_id: controlRowId,
+				conversation_id: convoId,
+				seq: 43,
+				plaintext_json: buildEditPayloadJson(fixtureTarget, 'earlier edit', 42)
+			}
+		];
 
 		const pinnedClient = {
 			accountDid: () => 'did:plc:alice',
 			accountDidHash: () => 'alice-hash',
 			setAuthToken: () => {},
-			listMessages: () => [],
+			listMessages: () => localRows,
 			sendMessage: async (_cid: string, messageId: string, text: string) => {
 				const framed = simulatePinnedSendMessage(text);
 				sentFrames.push({ messageId, ...framed });
@@ -1069,21 +1132,79 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 				authToken: 'token'
 			});
 
-			await api.editMessage(convoId, target, 'edited on pinned wasm', 1);
-			await api.deleteMessageForEveryone(convoId, target, 1);
+			// Omit targetSeq on edit to prove local original-row resolution populates targetSeq = 42.
+			await api.editMessage(convoId, fixtureTarget, 'Fixed typo');
+			await api.deleteMessageForEveryone(convoId, fixtureTarget, 42);
+
+			// Unavailable target (both with omitted and caller-supplied targetSeq) must fail before sending.
+			await assert.rejects(
+				() => api.editMessage(convoId, '00000000-0000-4000-8000-000000000099', 'missing'),
+				/unavailable target/i
+			);
+			await assert.rejects(
+				() => api.editMessage(convoId, '00000000-0000-4000-8000-000000000099', 'missing', 42),
+				/unavailable target/i
+			);
+			await assert.rejects(
+				() => api.deleteMessageForEveryone(convoId, '00000000-0000-4000-8000-000000000099'),
+				/unavailable target/i
+			);
+			// Original row with missing/zero seq, non-original control row, mismatched seq, and out-of-range seq all fail.
+			await assert.rejects(
+				() => api.editMessage(convoId, zeroSeqTarget, 'bad seq'),
+				/invalid seq/i
+			);
+			await assert.rejects(
+				() => api.deleteMessageForEveryone(convoId, controlRowId),
+				/not an original message body/i
+			);
+			await assert.rejects(
+				() => api.editMessage(convoId, fixtureTarget, 'wrong seq', 99),
+				/does not match original message seq 42/i
+			);
+			await assert.rejects(
+				() => api.editMessage(convoId, fixtureTarget, 'zero seq', 0),
+				/out of range/i
+			);
+			await assert.rejects(
+				() => api.deleteMessageForEveryone(convoId, fixtureTarget, Number.MAX_SAFE_INTEGER + 1),
+				/out of range/i
+			);
 
 			assert.equal(sentFrames.length, 2);
 
-			// Verify neither frame was double-wrapped by pinned canonical_labyrinth_frame_for_text.
+			// Verify outgoing wire representation matches the shared catbird-mls-web #98 fixture and
+			// was not double-wrapped by pinned canonical_labyrinth_frame_for_text.
 			const editWire = JSON.parse(sentFrames[0].wireJson) as Record<string, unknown>;
-			assert.equal(editWire.messageType, 'edit');
-			assert.equal(editWire.text, '');
-			assert.equal(editWire.backupPolicy, 1);
+			assert.deepEqual(editWire, {
+				version: 1,
+				messageType: 'edit',
+				text: '',
+				backupPolicy: 1,
+				edit: {
+					$type: 'blue.catbird.chat.defs#editFrameBody',
+					target: {
+						targetSeq: 42,
+						targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+					},
+					replacementText: 'Fixed typo'
+				}
+			});
 
 			const tombstoneWire = JSON.parse(sentFrames[1].wireJson) as Record<string, unknown>;
-			assert.equal(tombstoneWire.messageType, 'tombstone');
-			assert.equal(tombstoneWire.text, '');
-			assert.equal(tombstoneWire.backupPolicy, 1);
+			assert.deepEqual(tombstoneWire, {
+				version: 1,
+				messageType: 'tombstone',
+				text: '',
+				backupPolicy: 1,
+				tombstone: {
+					$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+					target: {
+						targetSeq: 42,
+						targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+					}
+				}
+			});
 
 			// Verify both Client 1 (sender displayJson) and Client 2 (receiver wireJson) fold cleanly.
 			for (const [role, editJson, tombstoneJson, isOwn] of [
@@ -1092,7 +1213,9 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 			] as const) {
 				const editDetails = extractMessageDetails(editJson);
 				assert.equal(editDetails.messageType, 'edit', `${role} edit must classify as edit`);
-				assert.equal(editDetails.edit?.replacementText, 'edited on pinned wasm');
+				assert.equal(editDetails.edit?.messageId, fixtureTarget);
+				assert.equal(editDetails.edit?.targetSeq, 42);
+				assert.equal(editDetails.edit?.replacementText, 'Fixed typo');
 				assert.equal(isSilentIncoming(editDetails), true);
 
 				const tombstoneDetails = extractMessageDetails(tombstoneJson);
@@ -1101,16 +1224,17 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 					'tombstone',
 					`${role} tombstone must classify as tombstone`
 				);
-				assert.equal(tombstoneDetails.tombstone?.messageId, target);
+				assert.equal(tombstoneDetails.tombstone?.messageId, fixtureTarget);
+				assert.equal(tombstoneDetails.tombstone?.targetSeq, 42);
 				assert.equal(isSilentIncoming(tombstoneDetails), true);
 
-				const baseRow = msg(target, 1, { senderDid: 'did:plc:alice', isOwn });
-				const editRow = msg(sentFrames[0].messageId, 2, {
+				const baseRow = msg(fixtureTarget, 42, { senderDid: 'did:plc:alice', isOwn });
+				const editRow = msg(sentFrames[0].messageId, 43, {
 					senderDid: 'did:plc:alice',
 					isOwn,
 					...editDetails
 				} as Partial<Message>);
-				const tombstoneRow = msg(sentFrames[1].messageId, 3, {
+				const tombstoneRow = msg(sentFrames[1].messageId, 44, {
 					senderDid: 'did:plc:alice',
 					isOwn,
 					...tombstoneDetails
@@ -1118,7 +1242,7 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 
 				const afterEdit = reconcileMessages([], [baseRow, editRow]);
 				assert.equal(afterEdit.length, 1);
-				assert.equal(afterEdit[0].content, 'edited on pinned wasm');
+				assert.equal(afterEdit[0].content, 'Fixed typo');
 				assert.equal(afterEdit[0].edited, true);
 
 				const afterDelete = reconcileMessages(afterEdit, [baseRow, editRow, tombstoneRow]);
