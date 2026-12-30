@@ -1106,6 +1106,8 @@ export function createDemoWorkerFactory(
 			accountDid: params.accountDid,
 			accountDidHash: 'demo-did-hash',
 			roleManagementSupported: true,
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
 			localDeleteSupported: true,
 			supportsRecoveryAttentionAcknowledgement: true
 		}),
@@ -1549,10 +1551,24 @@ export function createDemoWorkerFactory(
 
 		deleteMessageLocally: async (conversationId: string, messageId: string) => {
 			const list = dataset.messagesByConvo.get(conversationId) ?? [];
-			dataset.messagesByConvo.set(
-				conversationId,
-				list.filter((m) => m.id !== messageId)
-			);
+			const remaining = list.filter((m) => m.id !== messageId);
+			dataset.messagesByConvo.set(conversationId, remaining);
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo) {
+				const lastVisible = [...remaining]
+					.reverse()
+					.find(
+						(m) =>
+							m.messageType !== 'reaction' &&
+							m.messageType !== 'edit' &&
+							m.messageType !== 'tombstone' &&
+							m.messageType !== 'control'
+					);
+				convo.lastMessage = lastVisible?.deleted
+					? 'This message was deleted'
+					: lastVisible?.content || undefined;
+				convo.lastMessageAt = lastVisible?.timestamp;
+			}
 		},
 
 		sendTyping: async () => {},

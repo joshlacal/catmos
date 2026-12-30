@@ -17,6 +17,10 @@ export interface RuntimeCapabilities {
 	inviteLinks: boolean;
 	/** Send an image attachment with an attached reply reference. */
 	imageReplies: boolean;
+	/** Edit own messages (`editMessage` / `WasmMlsClient.sendEdit`). */
+	messageEdit: boolean;
+	/** Delete own messages for all members (`deleteMessageForEveryone` / `WasmMlsClient.sendTombstone`). */
+	deleteForEveryone: boolean;
 	/** Delete a message from local device storage only (`deleteMessageLocally`). */
 	localDelete: boolean;
 	/** Persist acknowledgement that a newly created or rotated recovery code was saved. */
@@ -47,6 +51,18 @@ export interface RuntimeCapabilityContext {
 	hasImageRepliesSupport?: boolean;
 	/**
 	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `sendEdit`. Defaults to `false` so editing stays disabled against
+	 * pinned WASM builds that lack the typed edit interface.
+	 */
+	hasMessageEditSupport?: boolean;
+	/**
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
+	 * implements `sendTombstone`. Defaults to `false` so "Delete for everyone"
+	 * stays disabled against pinned WASM builds that lack the typed tombstone interface.
+	 */
+	hasDeleteForEveryoneSupport?: boolean;
+	/**
+	 * Explicit indicator for whether the underlying browser WASM `WasmMlsClient`
 	 * implements `deleteLocalMessage`. Defaults to `false` so "Delete for me"
 	 * stays disabled until the active runtime supports persisting local deletes.
 	 */
@@ -62,6 +78,8 @@ export interface RuntimeCapabilityContext {
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
 const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
+const REQUIRED_MESSAGE_EDIT_WORKER_METHODS = ['editMessage'] as const;
+const REQUIRED_DELETE_FOR_EVERYONE_WORKER_METHODS = ['deleteMessageForEveryone'] as const;
 const REQUIRED_LOCAL_DELETE_WORKER_METHODS = ['deleteMessageLocally'] as const;
 const REQUIRED_RECOVERY_ACK_WORKER_METHODS = ['acknowledgeRecoveryAttention'] as const;
 
@@ -91,6 +109,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			manualQuarantineReset: true,
 			inviteLinks: true,
 			imageReplies: true,
+			messageEdit: true,
+			deleteForEveryone: true,
 			localDelete: true,
 			// Desktop Tauri builds do not expose a recovery-attention acknowledgement command yet.
 			recoveryAttentionAcknowledgement: false
@@ -114,6 +134,20 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			? REQUIRED_RECOVERY_ACK_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
 			: true);
 
+	const messageEdit =
+		Boolean(ctx.hasMessageEditSupport) &&
+		(ctx.worker
+			? REQUIRED_MESSAGE_EDIT_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
+
+	const deleteForEveryone =
+		Boolean(ctx.hasDeleteForEveryoneSupport) &&
+		(ctx.worker
+			? REQUIRED_DELETE_FOR_EVERYONE_WORKER_METHODS.every((method) =>
+					hasWorkerMethod(ctx.worker, method)
+				)
+			: true);
+
 	const localDelete =
 		Boolean(ctx.hasLocalDeleteSupport) &&
 		(ctx.worker
@@ -126,6 +160,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		manualQuarantineReset: false,
 		inviteLinks,
 		imageReplies,
+		messageEdit,
+		deleteForEveryone,
 		localDelete,
 		recoveryAttentionAcknowledgement
 	};

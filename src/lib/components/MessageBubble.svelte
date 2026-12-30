@@ -416,6 +416,7 @@
 
 	let canEdit = $derived(
 		Boolean(onEdit) &&
+			$runtimeCapabilities.messageEdit &&
 			isOwn &&
 			!isDeleted &&
 			message.status !== 'sending' &&
@@ -426,7 +427,11 @@
 	);
 
 	let canDeleteForEveryone = $derived(
-		isOwn && !isDeleted && message.status !== 'sending' && message.status !== 'failed'
+		$runtimeCapabilities.deleteForEveryone &&
+			isOwn &&
+			!isDeleted &&
+			message.status !== 'sending' &&
+			message.status !== 'failed'
 	);
 
 	let canDelete = $derived(

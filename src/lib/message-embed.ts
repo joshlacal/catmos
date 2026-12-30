@@ -468,10 +468,13 @@ export function parseReplyReference(raw: unknown): ReplyReference | undefined {
 }
 
 /**
- * Recover double-wrapped control payloads (`reaction`, `edit`, `tombstone`) that older or
- * fallback builds sent through `client.sendMessage` (`{"text":"{\"messageType\":\"...\",...}"}`).
+ * Recover historical double-wrapped reaction strings that older web builds sent through
+ * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ *
+ * Edit and tombstone mutations are NEVER recovered from ordinary message text so pasted
+ * control JSON stays visible as literal text and only explicit typed events mutate history.
  */
-function extractDoubleWrappedMutation(text: string): MessageDetails | null {
+function extractDoubleWrappedReaction(text: string): MessageDetails | null {
 	const trimmed = text.trim();
 	if (!trimmed.startsWith('{')) return null;
 	let inner: Record<string, unknown> | null;
@@ -482,29 +485,13 @@ function extractDoubleWrappedMutation(text: string): MessageDetails | null {
 	}
 	if (!inner) return null;
 	const innerKind = classifyPayload(inner);
-	if (innerKind.kind === 'reaction' && innerKind.reaction) {
-		const preview = controlPayloadPreview(trimmed);
-		return {
-			messageType: 'reaction',
-			content: preview ?? '',
-			reaction: innerKind.reaction
-		};
-	}
-	if (innerKind.kind === 'edit' && innerKind.edit) {
-		return {
-			messageType: 'edit',
-			content: '',
-			edit: innerKind.edit
-		};
-	}
-	if (innerKind.kind === 'tombstone' && innerKind.tombstone) {
-		return {
-			messageType: 'tombstone',
-			content: '',
-			tombstone: innerKind.tombstone
-		};
-	}
-	return null;
+	if (innerKind.kind !== 'reaction' || !innerKind.reaction) return null;
+	const preview = controlPayloadPreview(trimmed);
+	return {
+		messageType: 'reaction',
+		content: preview ?? '',
+		reaction: innerKind.reaction
+	};
 }
 
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
@@ -545,7 +532,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
 		if (!embed && typeof parsed.text === 'string') {
-			const recovered = extractDoubleWrappedMutation(parsed.text);
+			const recovered = extractDoubleWrappedReaction(parsed.text);
 			if (recovered) return recovered;
 		}
 		const reply = parseReplyReference(parsed.reply);

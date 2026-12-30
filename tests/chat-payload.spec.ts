@@ -502,7 +502,7 @@ test('legacy fallback reaction rows (with text: "") fold and clear after reload 
 	}
 });
 
-test('edit and tombstone payloads parse, validate byte limits, recover from double-wrapping, and stay silent', () => {
+test('edit and tombstone payloads parse, validate byte limits, stay silent, and preserve pasted control JSON as literal text', () => {
 	const editJson = buildEditPayloadJson(target, 'updated text', 7);
 	const editDetails = extractMessageDetails(editJson);
 	assert.equal(editDetails.messageType, 'edit');
@@ -515,11 +515,13 @@ test('edit and tombstone payloads parse, validate byte limits, recover from doub
 	assert.equal(isSilentIncoming(editDetails), true);
 	assert.equal(controlPayloadPreview(editJson), null);
 
-	// Double-wrapped edit frame inside `text` recovers cleanly
-	const doubleWrappedEdit = JSON.stringify({ version: 1, messageType: 'text', text: editJson });
-	const recoveredEdit = extractMessageDetails(doubleWrappedEdit);
-	assert.equal(recoveredEdit.messageType, 'edit');
-	assert.equal(recoveredEdit.edit?.replacementText, 'updated text');
+	// Ordinary message text containing pasted edit JSON stays visible as literal text (never a mutation)
+	const pastedEditText = JSON.stringify({ version: 1, messageType: 'text', text: editJson });
+	const parsedPastedEdit = extractMessageDetails(pastedEditText);
+	assert.equal(parsedPastedEdit.messageType, 'text');
+	assert.equal(parsedPastedEdit.content, editJson);
+	assert.equal(parsedPastedEdit.edit, undefined);
+	assert.equal(isSilentIncoming(parsedPastedEdit), false);
 
 	// Shared canonical wire fixture parity with catbird-mls-web #98
 	const fixtureUuid = '032abf74-1111-4222-8333-444455556666';
@@ -571,15 +573,41 @@ test('edit and tombstone payloads parse, validate byte limits, recover from doub
 	assert.equal(isSilentIncoming(tombstoneDetails), true);
 	assert.equal(controlPayloadPreview(tombstoneJson), null);
 
-	// Double-wrapped tombstone frame recovers cleanly
-	const doubleWrappedTombstone = JSON.stringify({
+	// Ordinary message text containing pasted tombstone JSON stays visible as literal text (never a mutation)
+	const pastedTombstoneText = JSON.stringify({
 		version: 1,
 		messageType: 'text',
 		text: tombstoneJson
 	});
-	const recoveredTombstone = extractMessageDetails(doubleWrappedTombstone);
-	assert.equal(recoveredTombstone.messageType, 'tombstone');
-	assert.equal(recoveredTombstone.tombstone?.messageId, target);
+	const parsedPastedTombstone = extractMessageDetails(pastedTombstoneText);
+	assert.equal(parsedPastedTombstone.messageType, 'text');
+	assert.equal(parsedPastedTombstone.content, tombstoneJson);
+	assert.equal(parsedPastedTombstone.tombstone, undefined);
+	assert.equal(isSilentIncoming(parsedPastedTombstone), false);
+
+	// Folding pasted control text rows must leave the target untouched and keep the pasted rows visible
+	const foldedWithPasted = reconcileMessages(
+		[],
+		[
+			msg(fixtureUuid, 42, { senderDid: 'did:plc:alice', content: 'original body' }),
+			msg('032abf74-1111-4222-8333-444455556667', 43, {
+				senderDid: 'did:plc:alice',
+				messageType: parsedPastedEdit.messageType,
+				content: parsedPastedEdit.content
+			}),
+			msg('032abf74-1111-4222-8333-444455556668', 44, {
+				senderDid: 'did:plc:alice',
+				messageType: parsedPastedTombstone.messageType,
+				content: parsedPastedTombstone.content
+			})
+		]
+	);
+	assert.equal(foldedWithPasted.length, 3);
+	assert.equal(foldedWithPasted[0].content, 'original body');
+	assert.equal(foldedWithPasted[0].edited, undefined);
+	assert.equal(foldedWithPasted[0].deleted, undefined);
+	assert.equal(foldedWithPasted[1].content, editJson);
+	assert.equal(foldedWithPasted[2].content, tombstoneJson);
 });
 
 test('edits enforce author-only bare DID matching, greatest seq wins, and preserve replies and attachments', () => {
@@ -1105,32 +1133,10 @@ test('worker deleteMessageLocally rejects when WasmMlsClient.deleteLocalMessage 
 	}
 });
 
-test('worker editMessage and deleteMessageForEveryone use typed WASM methods when present and interoperable non-double-wrapped sendMessage fallback on pinned package', async () => {
+test('worker editMessage and deleteMessageForEveryone use typed WASM methods when present and fail closed against pinned package without sendEdit/sendTombstone', async () => {
 	const convoId = '11111111-1111-4111-8111-111111111111';
 
-	// Helper mirroring pinned catbird-mls-web `canonical_labyrinth_frame_for_text` +
-	// `chat_wire::canonical_labyrinth_frame_json` + `archive_policy::stamp_outgoing`.
-	function simulatePinnedSendMessage(input: string): { displayJson: string; wireJson: string } {
-		const parsed = JSON.parse(input) as Record<string, unknown>;
-		if (typeof parsed.text === 'string') {
-			// Recognized as structured MLSMessagePayload (version + messageType + text) — NOT double-wrapped.
-			return {
-				displayJson: input,
-				wireJson: JSON.stringify({ ...parsed, backupPolicy: 1 })
-			};
-		}
-		// Missing `text` string causes pinned WASM to double-wrap as plain text!
-		const displayJson = JSON.stringify({ text: input });
-		const wireJson = JSON.stringify({
-			version: 1,
-			messageType: 'text',
-			text: input,
-			backupPolicy: 1
-		});
-		return { displayJson, wireJson };
-	}
-
-	// 1. Typed WASM client (sendEdit / sendTombstone present)
+	// 1. Typed WASM client (sendEdit / sendTombstone present — catbird-mls-web #98 interface)
 	{
 		let api!: WorkerApi;
 		const editCalls: Array<[string, string, string, string, bigint | null | undefined]> = [];
@@ -1197,7 +1203,7 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 		});
 		try {
 			await import(`../src/lib/mls-worker.ts?typed-mutations=${Date.now()}`);
-			await api.openUnifiedClient({
+			const openResult = await api.openUnifiedClient({
 				accountDid: 'did:plc:alice',
 				deviceId: 'device-1',
 				homeDsDid: '',
@@ -1206,9 +1212,18 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 				dbKeyHex: '',
 				authToken: 'token'
 			});
+			assert.equal(openResult.messageEditSupported, true);
+			assert.equal(openResult.deleteForEveryoneSupported, true);
+			assert.equal(openResult.localDeleteSupported, false);
 
 			await api.editMessage(convoId, target, 'edited via typed sendEdit', 7);
 			await api.deleteMessageForEveryone(convoId, target, 7);
+
+			await assert.rejects(() => api.editMessage(convoId, target, 'zero seq', 0), /out of range/i);
+			await assert.rejects(
+				() => api.deleteMessageForEveryone(convoId, target, Number.MAX_SAFE_INTEGER + 1),
+				/out of range/i
+			);
 
 			assert.equal(sendMessageCalls.length, 0);
 			assert.equal(editCalls.length, 1);
@@ -1229,50 +1244,20 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 		}
 	}
 
-	// 2. Pinned WASM client (no sendEdit / sendTombstone): falls back to sendMessage with `text: ''`,
-	// resolves original target row locally, emits canonical #messageTarget matching catbird-mls-web #98,
-	// rejects unavailable/invalid targets before sending, and interoperates cleanly with a second client.
+	// 2. Pinned WASM client (no sendEdit / sendTombstone / deleteLocalMessage):
+	// capabilities stay disabled and worker methods fail closed without calling sendMessage.
 	{
 		let api!: WorkerApi;
 		const fixtureTarget = '032abf74-1111-4222-8333-444455556666';
-		const zeroSeqTarget = '032abf74-1111-4222-8333-444455556667';
-		const controlRowId = '032abf74-1111-4222-8333-444455556668';
-		const sentFrames: Array<{ messageId: string; displayJson: string; wireJson: string }> = [];
-
-		const localRows = [
-			{
-				message_id: fixtureTarget,
-				conversation_id: convoId,
-				seq: 42,
-				plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'original' })
-			},
-			{
-				message_id: zeroSeqTarget,
-				conversation_id: convoId,
-				seq: 0,
-				plaintext_json: JSON.stringify({ version: 1, messageType: 'text', text: 'missing seq' })
-			},
-			{
-				message_id: controlRowId,
-				conversation_id: convoId,
-				seq: 43,
-				plaintext_json: buildEditPayloadJson(fixtureTarget, 'earlier edit', 42)
-			}
-		];
+		const sendMessageCalls: unknown[] = [];
 
 		const pinnedClient = {
 			accountDid: () => 'did:plc:alice',
 			accountDidHash: () => 'alice-hash',
 			setAuthToken: () => {},
-			listMessages: () => localRows,
-			sendMessage: async (_cid: string, messageId: string, text: string) => {
-				const framed = simulatePinnedSendMessage(text);
-				sentFrames.push({ messageId, ...framed });
-				return {
-					message_id: messageId,
-					conversation_id: convoId,
-					plaintext_json: framed.displayJson
-				};
+			listMessages: () => [],
+			sendMessage: async (...args: unknown[]) => {
+				sendMessageCalls.push(args);
 			},
 			warmSendServiceAuth: async () => true,
 			flushLabyrinthQueue: async () => {}
@@ -1309,7 +1294,7 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 		});
 		try {
 			await import(`../src/lib/mls-worker.ts?pinned-mutations=${Date.now()}`);
-			await api.openUnifiedClient({
+			const openResult = await api.openUnifiedClient({
 				accountDid: 'did:plc:alice',
 				deviceId: 'device-1',
 				homeDsDid: '',
@@ -1318,135 +1303,271 @@ test('worker editMessage and deleteMessageForEveryone use typed WASM methods whe
 				dbKeyHex: '',
 				authToken: 'token'
 			});
+			assert.equal(openResult.messageEditSupported, false);
+			assert.equal(openResult.deleteForEveryoneSupported, false);
+			assert.equal(openResult.localDeleteSupported, false);
 
-			// Omit targetSeq on edit to prove local original-row resolution populates targetSeq = 42.
-			await api.editMessage(convoId, fixtureTarget, 'Fixed typo');
-			await api.deleteMessageForEveryone(convoId, fixtureTarget, 42);
-
-			// Unavailable target (both with omitted and caller-supplied targetSeq) must fail before sending.
 			await assert.rejects(
-				() => api.editMessage(convoId, '00000000-0000-4000-8000-000000000099', 'missing'),
-				/unavailable target/i
+				() => api.editMessage(convoId, fixtureTarget, 'Fixed typo', 42),
+				/Editing messages is not supported in this browser runtime/
 			);
 			await assert.rejects(
-				() => api.editMessage(convoId, '00000000-0000-4000-8000-000000000099', 'missing', 42),
-				/unavailable target/i
+				() => api.deleteMessageForEveryone(convoId, fixtureTarget, 42),
+				/Deleting messages for everyone is not supported in this browser runtime/
 			);
 			await assert.rejects(
-				() => api.deleteMessageForEveryone(convoId, '00000000-0000-4000-8000-000000000099'),
-				/unavailable target/i
+				() => api.deleteMessageLocally(convoId, fixtureTarget),
+				/Deleting messages from this device is not supported in this browser runtime/
 			);
-			// Original row with missing/zero seq, non-original control row, mismatched seq, and out-of-range seq all fail.
-			await assert.rejects(
-				() => api.editMessage(convoId, zeroSeqTarget, 'bad seq'),
-				/invalid seq/i
-			);
-			await assert.rejects(
-				() => api.deleteMessageForEveryone(convoId, controlRowId),
-				/not an original message body/i
-			);
-			await assert.rejects(
-				() => api.editMessage(convoId, fixtureTarget, 'wrong seq', 99),
-				/does not match original message seq 42/i
-			);
-			await assert.rejects(
-				() => api.editMessage(convoId, fixtureTarget, 'zero seq', 0),
-				/out of range/i
-			);
-			await assert.rejects(
-				() => api.deleteMessageForEveryone(convoId, fixtureTarget, Number.MAX_SAFE_INTEGER + 1),
-				/out of range/i
-			);
-
-			assert.equal(sentFrames.length, 2);
-
-			// Verify outgoing wire representation matches the shared catbird-mls-web #98 fixture and
-			// was not double-wrapped by pinned canonical_labyrinth_frame_for_text.
-			const editWire = JSON.parse(sentFrames[0].wireJson) as Record<string, unknown>;
-			assert.deepEqual(editWire, {
-				version: 1,
-				messageType: 'edit',
-				text: '',
-				backupPolicy: 1,
-				edit: {
-					$type: 'blue.catbird.chat.defs#editFrameBody',
-					target: {
-						targetSeq: 42,
-						targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
-					},
-					replacementText: 'Fixed typo'
-				}
-			});
-
-			const tombstoneWire = JSON.parse(sentFrames[1].wireJson) as Record<string, unknown>;
-			assert.deepEqual(tombstoneWire, {
-				version: 1,
-				messageType: 'tombstone',
-				text: '',
-				backupPolicy: 1,
-				tombstone: {
-					$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
-					target: {
-						targetSeq: 42,
-						targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
-					}
-				}
-			});
-
-			// Verify both Client 1 (sender displayJson) and Client 2 (receiver wireJson) fold cleanly.
-			for (const [role, editJson, tombstoneJson, isOwn] of [
-				['sender', sentFrames[0].displayJson, sentFrames[1].displayJson, true],
-				['second-client-receiver', sentFrames[0].wireJson, sentFrames[1].wireJson, false]
-			] as const) {
-				const editDetails = extractMessageDetails(editJson);
-				assert.equal(editDetails.messageType, 'edit', `${role} edit must classify as edit`);
-				assert.equal(editDetails.edit?.messageId, fixtureTarget);
-				assert.equal(editDetails.edit?.targetSeq, 42);
-				assert.equal(editDetails.edit?.replacementText, 'Fixed typo');
-				assert.equal(isSilentIncoming(editDetails), true);
-
-				const tombstoneDetails = extractMessageDetails(tombstoneJson);
-				assert.equal(
-					tombstoneDetails.messageType,
-					'tombstone',
-					`${role} tombstone must classify as tombstone`
-				);
-				assert.equal(tombstoneDetails.tombstone?.messageId, fixtureTarget);
-				assert.equal(tombstoneDetails.tombstone?.targetSeq, 42);
-				assert.equal(isSilentIncoming(tombstoneDetails), true);
-
-				const baseRow = msg(fixtureTarget, 42, { senderDid: 'did:plc:alice', isOwn });
-				const editRow = msg(sentFrames[0].messageId, 43, {
-					senderDid: 'did:plc:alice',
-					isOwn,
-					...editDetails
-				} as Partial<Message>);
-				const tombstoneRow = msg(sentFrames[1].messageId, 44, {
-					senderDid: 'did:plc:alice',
-					isOwn,
-					...tombstoneDetails
-				} as Partial<Message>);
-
-				const afterEdit = reconcileMessages([], [baseRow, editRow]);
-				assert.equal(afterEdit.length, 1);
-				assert.equal(afterEdit[0].content, 'Fixed typo');
-				assert.equal(afterEdit[0].edited, true);
-
-				const afterDelete = reconcileMessages(afterEdit, [baseRow, editRow, tombstoneRow]);
-				assert.equal(afterDelete.length, 1);
-				assert.equal(afterDelete[0].deleted, true);
-				assert.equal(afterDelete[0].content, '');
-			}
-
-			// An un-upgraded second client (only knowing text/reaction/system) sees `text: ''` +
-			// unknown messageType -> classifies as silent control rather than raw JSON text.
-			assert.equal(editWire.text, '');
-			assert.equal(tombstoneWire.text, '');
-			assert.notEqual(editWire.messageType, 'text');
-			assert.notEqual(tombstoneWire.messageType, 'text');
+			assert.equal(sendMessageCalls.length, 0);
 		} finally {
 			hooks.deregister();
 			Reflect.deleteProperty(globalThis, 'catmosPinnedMutationBindings');
 		}
+	}
+});
+
+test('incoming and local edit/delete persist across refetch and reload, and local deletion cannot target a different group', async () => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const convoA = '11111111-1111-4111-8111-111111111111';
+	const convoB = '22222222-2222-4222-8222-222222222222';
+	const msgA1 = '032abf74-1111-4222-8333-444455556666';
+	const msgA2 = '032abf74-1111-4222-8333-444455556667';
+	const msgA3 = '032abf74-1111-4222-8333-444455556668';
+	const msgB1 = '032abf74-1111-4222-8333-444455556669';
+
+	const pastedEditPayload = buildEditPayloadJson(msgA1, 'spoofed via paste', 1);
+	const incomingEditPayload = buildEditPayloadJson(msgA2, 'bob edited remotely', 2);
+	const incomingTombstonePayload = buildTombstonePayloadJson(msgA3, 3);
+
+	const storedByConvo = new Map<string, Message[]>([
+		[
+			convoA,
+			[
+				msg(msgA1, 1, {
+					conversationId: convoA,
+					senderDid: 'did:plc:alice',
+					isOwn: true,
+					content: 'alice original'
+				}),
+				msg(msgA2, 2, {
+					conversationId: convoA,
+					senderDid: 'did:plc:bob',
+					isOwn: false,
+					content: 'bob original'
+				}),
+				msg(msgA3, 3, {
+					conversationId: convoA,
+					senderDid: 'did:plc:bob',
+					isOwn: false,
+					content: 'bob will delete this'
+				}),
+				msg('032abf74-1111-4222-8333-444455556670', 4, {
+					conversationId: convoA,
+					senderDid: 'did:plc:alice',
+					isOwn: true,
+					...(extractMessageDetails(
+						JSON.stringify({ version: 1, messageType: 'text', text: pastedEditPayload })
+					) as Partial<Message>)
+				})
+			]
+		],
+		[
+			convoB,
+			[
+				msg(msgB1, 1, {
+					conversationId: convoB,
+					senderDid: 'did:plc:alice',
+					isOwn: true,
+					content: 'group B message'
+				})
+			]
+		]
+	]);
+
+	let serverFetchCount = 0;
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+	try {
+		persistBrowserAuth('did:plc:alice', 'session-tok', {
+			handle: 'alice.bsky.social',
+			pds: 'https://bsky.social'
+		});
+
+		const makeWorker = () => ({
+			openUnifiedClient: async () => ({
+				accountDid: 'did:plc:alice',
+				accountDidHash: 'alice-hash',
+				localStateWasReset: false,
+				roleManagementSupported: true,
+				supportsImageReplies: true,
+				messageEditSupported: true,
+				deleteForEveryoneSupported: true,
+				localDeleteSupported: true,
+				supportsRecoveryAttentionAcknowledgement: true
+			}),
+			closeUnifiedClient: async () => {},
+			getMessages: async (cid: string) => (storedByConvo.get(cid) ?? []).map((r) => ({ ...r })),
+			fetchNewMessages: async (cid: string) => {
+				serverFetchCount += 1;
+				if (cid === convoA && serverFetchCount === 1) {
+					// Simulate incoming remote edit and tombstone arriving from another participant on refetch.
+					const listA = storedByConvo.get(convoA) ?? [];
+					listA.push(
+						msg('032abf74-1111-4222-8333-444455556671', 5, {
+							conversationId: convoA,
+							senderDid: 'did:plc:bob',
+							isOwn: false,
+							...(extractMessageDetails(incomingEditPayload) as Partial<Message>)
+						}),
+						msg('032abf74-1111-4222-8333-444455556672', 6, {
+							conversationId: convoA,
+							senderDid: 'did:plc:bob',
+							isOwn: false,
+							...(extractMessageDetails(incomingTombstonePayload) as Partial<Message>)
+						})
+					);
+				}
+				return (storedByConvo.get(cid) ?? []).map((r) => ({ ...r }));
+			},
+			editMessage: async (
+				cid: string,
+				targetMid: string,
+				replacementText: string,
+				targetSeq?: number
+			) => {
+				const list = storedByConvo.get(cid) ?? [];
+				const maxSeq = list.reduce((m, r) => Math.max(m, r.sequenceNumber ?? 0), 0);
+				const payload = buildEditPayloadJson(targetMid, replacementText, targetSeq ?? 1);
+				list.push(
+					msg('032abf74-1111-4222-8333-444455556673', maxSeq + 1, {
+						conversationId: cid,
+						senderDid: 'did:plc:alice',
+						isOwn: true,
+						...(extractMessageDetails(payload) as Partial<Message>)
+					})
+				);
+			},
+			deleteMessageForEveryone: async (cid: string, targetMid: string, targetSeq?: number) => {
+				const list = storedByConvo.get(cid) ?? [];
+				const maxSeq = list.reduce((m, r) => Math.max(m, r.sequenceNumber ?? 0), 0);
+				const payload = buildTombstonePayloadJson(targetMid, targetSeq ?? 1);
+				list.push(
+					msg('032abf74-1111-4222-8333-444455556674', maxSeq + 1, {
+						conversationId: cid,
+						senderDid: 'did:plc:alice',
+						isOwn: true,
+						...(extractMessageDetails(payload) as Partial<Message>)
+					})
+				);
+			},
+			deleteMessageLocally: async (cid: string, mid: string) => {
+				// Strictly group-scoped: only removes rows belonging to `cid`.
+				const list = storedByConvo.get(cid) ?? [];
+				storedByConvo.set(
+					cid,
+					list.filter((r) => r.id !== mid)
+				);
+			}
+		});
+
+		__setWorkerFactoryForTests(() => ({
+			worker: makeWorker() as unknown as import('comlink').Remote<WorkerApi>,
+			terminate: () => {}
+		}));
+
+		messages.reset();
+		await messages.load(convoA);
+		await messages.load(convoB);
+
+		// 1. Pasted control JSON stays visible as literal text and does not mutate msgA1.
+		const initialA = get(messages).byConversation.get(convoA) ?? [];
+		assert.equal(initialA.find((r) => r.id === msgA1)?.content, 'alice original');
+		assert.equal(
+			initialA.find((r) => r.id === '032abf74-1111-4222-8333-444455556670')?.content,
+			pastedEditPayload
+		);
+
+		// 2. Local edit by Alice on msgA1 persists across refetch.
+		await messages.editMessage(convoA, msgA1, 'alice edited locally', 1);
+		await messages.fetchFromServer(convoA);
+
+		const afterRefetchA = get(messages).byConversation.get(convoA) ?? [];
+		const a1 = afterRefetchA.find((r) => r.id === msgA1);
+		const a2 = afterRefetchA.find((r) => r.id === msgA2);
+		const a3 = afterRefetchA.find((r) => r.id === msgA3);
+		assert.equal(a1?.content, 'alice edited locally');
+		assert.equal(a1?.edited, true);
+		assert.equal(a2?.content, 'bob edited remotely');
+		assert.equal(a2?.edited, true);
+		assert.equal(a3?.deleted, true);
+		assert.equal(a3?.content, '');
+
+		// 3. Cross-group local deletion attempt: deleting msgA1 under convoB must NOT remove msgA1 in convoA.
+		await messages.deleteMessageLocally(convoB, msgA1);
+		await messages.load(convoA);
+		assert.ok(
+			(get(messages).byConversation.get(convoA) ?? []).some((r) => r.id === msgA1),
+			'local deletion targeting convoB must not remove msgA1 from convoA'
+		);
+		assert.ok(
+			(get(messages).byConversation.get(convoB) ?? []).some((r) => r.id === msgB1),
+			'convoB message must remain untouched'
+		);
+
+		// 4. Local deletion in convoA removes msgA2 from convoA only.
+		await messages.deleteMessageLocally(convoA, msgA2);
+		assert.equal(
+			(get(messages).byConversation.get(convoA) ?? []).some((r) => r.id === msgA2),
+			false
+		);
+
+		// 5. Full store reload (reset + fresh load) preserves incoming & local edit/delete,
+		// local-only deletion, pasted literal text, and Group B isolation.
+		messages.reset();
+		await messages.load(convoA);
+		await messages.load(convoB);
+
+		const reloadedA = get(messages).byConversation.get(convoA) ?? [];
+		assert.equal(reloadedA.find((r) => r.id === msgA1)?.content, 'alice edited locally');
+		assert.equal(reloadedA.find((r) => r.id === msgA1)?.edited, true);
+		assert.equal(
+			reloadedA.some((r) => r.id === msgA2),
+			false,
+			'locally deleted msgA2 must stay removed after reload'
+		);
+		assert.equal(reloadedA.find((r) => r.id === msgA3)?.deleted, true);
+		assert.equal(
+			reloadedA.find((r) => r.id === '032abf74-1111-4222-8333-444455556670')?.content,
+			pastedEditPayload
+		);
+
+		const reloadedB = get(messages).byConversation.get(convoB) ?? [];
+		assert.equal(reloadedB.length, 1);
+		assert.equal(reloadedB[0].id, msgB1);
+		assert.equal(reloadedB[0].content, 'group B message');
+	} finally {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
 	}
 });

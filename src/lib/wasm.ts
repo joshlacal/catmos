@@ -168,6 +168,8 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerMessageEditSupported = false;
+let _workerDeleteForEveryoneSupported = false;
 let _workerLocalDeleteSupported = false;
 let _workerRecoveryAttentionAcknowledgementSupported = false;
 
@@ -177,6 +179,8 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasMessageEditSupport: _workerMessageEditSupported,
+		hasDeleteForEveryoneSupport: _workerDeleteForEveryoneSupported,
 		hasLocalDeleteSupport: _workerLocalDeleteSupported,
 		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
@@ -189,6 +193,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
 		a.imageReplies === b.imageReplies &&
+		a.messageEdit === b.messageEdit &&
+		a.deleteForEveryone === b.deleteForEveryone &&
 		a.localDelete === b.localDelete &&
 		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
@@ -199,6 +205,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasMessageEditSupport: _workerMessageEditSupported,
+	hasDeleteForEveryoneSupport: _workerDeleteForEveryoneSupported,
 	hasLocalDeleteSupport: _workerLocalDeleteSupported,
 	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
@@ -325,6 +333,8 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerMessageEditSupported = false;
+	_workerDeleteForEveryoneSupported = false;
 	_workerLocalDeleteSupported = false;
 	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
@@ -3161,6 +3171,14 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerMessageEditSupported = Boolean(
+					(openResult as { messageEditSupported?: boolean } | null | undefined)
+						?.messageEditSupported
+				);
+				_workerDeleteForEveryoneSupported = Boolean(
+					(openResult as { deleteForEveryoneSupported?: boolean } | null | undefined)
+						?.deleteForEveryoneSupported
 				);
 				_workerLocalDeleteSupported = Boolean(
 					(openResult as { localDeleteSupported?: boolean } | null | undefined)

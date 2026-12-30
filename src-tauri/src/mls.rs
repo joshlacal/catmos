@@ -3017,6 +3017,7 @@ impl TauriMlsManager {
                 .get_group_metadata(&row.conversation_id)
                 .ok()
                 .flatten();
+            let deleted_ids = Self::load_local_deleted_message_ids(&client, &row.conversation_id);
             let recent_msgs = client
                 .list_messages(
                     &row.conversation_id,
@@ -3037,7 +3038,11 @@ impl TauriMlsManager {
                     members.push(self_did);
                 }
             }
-            let last_msg = recent_msgs.into_iter().last();
+            let last_msg = if deleted_ids.is_empty() {
+                recent_msgs.into_iter().last()
+            } else {
+                Self::find_last_visible_message(&client, &row.conversation_id, &deleted_ids)
+            };
             out.push((row, members, meta, last_msg));
         }
         Ok(out)
@@ -3131,22 +3136,21 @@ impl TauriMlsManager {
         let rows = client
             .list_messages(conversation_id, before_seq, limit)
             .map_err(|e| e.to_string())?;
-        let prefix = Self::local_deleted_message_prefix(conversation_id);
-        let deleted_keys = client
-            .db()
-            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
-            .unwrap_or_default();
-        if deleted_keys.is_empty() {
+        let deleted_ids = Self::load_local_deleted_message_ids(&client, conversation_id);
+        if deleted_ids.is_empty() {
             return Ok(rows);
         }
-        let deleted_ids: std::collections::HashSet<String> = deleted_keys
-            .into_iter()
-            .filter_map(|(key, _)| key.strip_prefix(&prefix).map(str::to_ascii_lowercase))
-            .collect();
         Ok(rows
             .into_iter()
-            .filter(|row| !deleted_ids.contains(&row.message_id.to_ascii_lowercase()))
+            .filter(|row| !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id)))
             .collect())
+    }
+
+    fn canonical_local_message_id(message_id: &str) -> String {
+        let trimmed = message_id.trim();
+        uuid::Uuid::parse_str(trimmed)
+            .map(|u| u.hyphenated().to_string())
+            .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
     }
 
     fn local_deleted_message_prefix(conversation_id: &str) -> String {
@@ -3154,6 +3158,54 @@ impl TauriMlsManager {
             "local_deleted_message:{}:",
             conversation_id.trim().to_ascii_lowercase()
         )
+    }
+
+    fn load_local_deleted_message_ids(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+    ) -> std::collections::HashSet<String> {
+        let prefix = Self::local_deleted_message_prefix(conversation_id);
+        let deleted_keys = client
+            .db()
+            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
+            .unwrap_or_default();
+        deleted_keys
+            .into_iter()
+            .filter_map(|(key, _)| {
+                key.strip_prefix(&prefix)
+                    .map(Self::canonical_local_message_id)
+            })
+            .collect()
+    }
+
+    fn find_last_visible_message(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+        deleted_ids: &std::collections::HashSet<String>,
+    ) -> Option<catbird_mls::storage::MessageRow> {
+        let mut before_seq: Option<i64> = None;
+        let page_size: u32 = 50;
+        loop {
+            let page = client
+                .list_messages(conversation_id, before_seq, page_size)
+                .unwrap_or_default();
+            if page.is_empty() {
+                return None;
+            }
+            if let Some(msg) = page.iter().rev().find(|row| {
+                !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
+            }) {
+                return Some(msg.clone());
+            }
+            if page.len() < page_size as usize {
+                return None;
+            }
+            let earliest_seq = page.first()?.seq;
+            if before_seq == Some(earliest_seq) {
+                return None;
+            }
+            before_seq = Some(earliest_seq);
+        }
     }
 
     pub fn resolve_mutation_target(
@@ -3208,13 +3260,15 @@ impl TauriMlsManager {
         let key = format!(
             "{}{}",
             Self::local_deleted_message_prefix(trimmed_cid),
-            trimmed_mid.to_ascii_lowercase()
+            Self::canonical_local_message_id(trimmed_mid)
         );
         let now_ms = chrono::Utc::now().timestamp_millis();
         client
             .db()
             .write_tx(|tx| tx.put_account_meta(&key, "1", now_ms))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn list_members(&self, did: &str, conversation_id: &str) -> Result<Vec<String>, String> {
@@ -5475,5 +5529,204 @@ mod session_did_binding_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_delete_filters_previews_invalidates_cache_persists_across_reload_and_is_group_scoped()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:catmoslocaldelalice00001";
+        let convo_a = "11111111-1111-4111-8111-111111111111";
+        let convo_b = "22222222-2222-4222-8222-222222222222";
+        let msg_a1 = "aaaaaaaa-1111-4111-8111-111111111111";
+        let msg_a2 = "aaaaaaaa-2222-4222-8222-222222222222";
+        let msg_b1 = "bbbbbbbb-1111-4111-8111-111111111111";
+
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        mgr.set_account_did(Some(alice.to_string()));
+        let client = mgr.open_or_get_client(alice).expect("open client");
+
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: convo_a.to_string(),
+                    group_id: vec![1, 2, 3, 4],
+                    generation: 0,
+                    epoch: 1,
+                    last_seq: 2,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Group A".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 2_000,
+                })?;
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: convo_b.to_string(),
+                    group_id: vec![5, 6, 7, 8],
+                    generation: 0,
+                    epoch: 1,
+                    last_seq: 1,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Group B".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 1_500,
+                })?;
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: msg_a1.to_string(),
+                    conversation_id: convo_a.to_string(),
+                    group_id: vec![1, 2, 3, 4],
+                    epoch: 1,
+                    seq: 1,
+                    sender_did: alice.to_string(),
+                    sender_device_id: "dev-1".to_string(),
+                    plaintext_json: r#"{"version":1,"messageType":"text","text":"first in A"}"#
+                        .to_string(),
+                    created_at_ms: 1_000,
+                    is_own: true,
+                })?;
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: msg_a2.to_string(),
+                    conversation_id: convo_a.to_string(),
+                    group_id: vec![1, 2, 3, 4],
+                    epoch: 1,
+                    seq: 2,
+                    sender_did: alice.to_string(),
+                    sender_device_id: "dev-1".to_string(),
+                    plaintext_json: r#"{"version":1,"messageType":"text","text":"latest in A"}"#
+                        .to_string(),
+                    created_at_ms: 2_000,
+                    is_own: true,
+                })?;
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: msg_b1.to_string(),
+                    conversation_id: convo_b.to_string(),
+                    group_id: vec![5, 6, 7, 8],
+                    epoch: 1,
+                    seq: 1,
+                    sender_did: alice.to_string(),
+                    sender_device_id: "dev-1".to_string(),
+                    plaintext_json: r#"{"version":1,"messageType":"text","text":"only in B"}"#
+                        .to_string(),
+                    created_at_ms: 1_500,
+                    is_own: true,
+                })?;
+                Ok(())
+            })
+            .expect("seed conversations and messages");
+
+        // Prime the conversation summary cache with the initial previews.
+        let initial_summaries = mgr
+            .list_conversation_summaries(alice, 50)
+            .expect("initial summaries");
+        let summary_a = initial_summaries
+            .iter()
+            .find(|s| s.conversation_id == convo_a)
+            .expect("summary for group A");
+        assert!(summary_a
+            .last_message_plaintext_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("latest in A"));
+
+        // Cross-group local deletion attempt: targeting msg_a2 under convo_b must NOT affect convo_a.
+        mgr.delete_local_message(alice, convo_b, msg_a2)
+            .expect("cross-group marker write");
+        let msgs_a_after_cross = mgr
+            .list_messages(alice, convo_a, None, 50)
+            .expect("list_messages A after cross-group delete");
+        assert_eq!(msgs_a_after_cross.len(), 2);
+        let summaries_after_cross = mgr
+            .list_conversation_summaries(alice, 50)
+            .expect("summaries after cross-group delete");
+        assert!(summaries_after_cross
+            .iter()
+            .find(|s| s.conversation_id == convo_a)
+            .and_then(|s| s.last_message_plaintext_json.as_deref())
+            .unwrap_or("")
+            .contains("latest in A"));
+
+        // Delete the latest message in Group A (using uppercase UUID to prove canonical matching).
+        let epoch_before_delete = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        mgr.delete_local_message(alice, convo_a, &msg_a2.to_ascii_uppercase())
+            .expect("delete latest in A");
+        assert!(
+            mgr.summary_cache_epoch.load(Ordering::Acquire) > epoch_before_delete,
+            "delete_local_message must invalidate the conversation summary cache"
+        );
+
+        // Cached summaries and detailed previews must immediately skip msg_a2 and fall back to msg_a1.
+        let summaries_after = mgr
+            .list_conversation_summaries(alice, 50)
+            .expect("summaries after local delete");
+        let summary_a_after = summaries_after
+            .iter()
+            .find(|s| s.conversation_id == convo_a)
+            .expect("summary A after delete");
+        assert!(summary_a_after
+            .last_message_plaintext_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("first in A"));
+        assert_eq!(summary_a_after.last_message_seq, Some(1));
+
+        let detailed_after = mgr
+            .list_conversations_detailed(alice, 50)
+            .expect("detailed after local delete");
+        let detailed_a_last = detailed_after
+            .iter()
+            .find(|(row, _, _, _)| row.conversation_id == convo_a)
+            .and_then(|(_, _, _, last)| last.as_ref())
+            .expect("detailed A last message");
+        assert_eq!(detailed_a_last.message_id, msg_a1);
+
+        // Full reload with a fresh manager instance against the same DB directory must preserve
+        // both thread filtering and preview filtering, while leaving Group B untouched.
+        drop(client);
+        drop(mgr);
+        let reloaded = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        reloaded.set_account_did(Some(alice.to_string()));
+        let reloaded_msgs_a = reloaded
+            .list_messages(alice, convo_a, None, 50)
+            .expect("reloaded list_messages A");
+        assert_eq!(reloaded_msgs_a.len(), 1);
+        assert_eq!(reloaded_msgs_a[0].message_id, msg_a1);
+
+        let reloaded_summaries = reloaded
+            .list_conversation_summaries(alice, 50)
+            .expect("reloaded summaries");
+        let reloaded_a = reloaded_summaries
+            .iter()
+            .find(|s| s.conversation_id == convo_a)
+            .expect("reloaded summary A");
+        assert!(reloaded_a
+            .last_message_plaintext_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("first in A"));
+        let reloaded_b = reloaded_summaries
+            .iter()
+            .find(|s| s.conversation_id == convo_b)
+            .expect("reloaded summary B");
+        assert!(reloaded_b
+            .last_message_plaintext_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("only in B"));
+
+        // Deleting the final remaining message in Group A leaves its preview empty (`None`).
+        reloaded
+            .delete_local_message(alice, convo_a, msg_a1)
+            .expect("delete remaining message in A");
+        let empty_preview_summaries = reloaded
+            .list_conversation_summaries(alice, 50)
+            .expect("summaries after deleting all messages in A");
+        let empty_a = empty_preview_summaries
+            .iter()
+            .find(|s| s.conversation_id == convo_a)
+            .expect("summary A when all messages locally deleted");
+        assert_eq!(empty_a.last_message_plaintext_json, None);
+        assert_eq!(empty_a.last_message_seq, None);
     }
 }

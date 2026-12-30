@@ -877,6 +877,7 @@
 		deletingBusy = true;
 		try {
 			await messages.deleteMessageLocally(target.conversationId, target.id);
+			void conversations.load(false);
 			if (editingMessage?.id === target.id) editingMessage = null;
 			if (replyingTo?.id === target.id) replyingTo = null;
 			deletingMessage = null;
@@ -1188,6 +1189,7 @@
 			deletingMessage &&
 			(deletingMessage.isOwn || isSameAccountDid(deletingMessage.senderDid, $auth.user?.did))
 		)}
+		allowDeleteForEveryone={$runtimeCapabilities.deleteForEveryone}
 		canDeleteForMe={$runtimeCapabilities.localDelete}
 		busy={deletingBusy}
 		onDeleteForEveryone={handleDeleteForEveryone}

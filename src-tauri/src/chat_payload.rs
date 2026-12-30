@@ -351,7 +351,7 @@ pub fn canonical_tombstone_payload_json(
     serde_json::to_string(&payload).map_err(|e| format!("serialize tombstone payload: {e}"))
 }
 
-fn extract_double_wrapped_control(payload: &Map<String, Value>) -> Option<ControlDisplay> {
+fn extract_double_wrapped_reaction(payload: &Map<String, Value>) -> Option<ControlDisplay> {
     if payload.get("embed").is_some_and(Value::is_object) {
         return None;
     }
@@ -365,44 +365,22 @@ fn extract_double_wrapped_control(payload: &Map<String, Value>) -> Option<Contro
         .get("messageType")
         .or_else(|| inner_obj.get("type"))
         .and_then(Value::as_str);
-    match inner_type {
-        Some("reaction") => {
-            let reaction = parse_reaction(inner_obj)?;
-            let content = if reaction.action == "add" {
-                reacted_preview(&reaction.emoji)
-            } else {
-                String::new()
-            };
-            Some(ControlDisplay {
-                message_type: "reaction",
-                content,
-                reaction: Some(reaction),
-                edit: None,
-                tombstone: None,
-            })
-        }
-        Some("edit") => {
-            let edit = parse_edit(inner_obj)?;
-            Some(ControlDisplay {
-                message_type: "edit",
-                content: String::new(),
-                reaction: None,
-                edit: Some(edit),
-                tombstone: None,
-            })
-        }
-        Some("tombstone") | Some("delete") => {
-            let tombstone = parse_tombstone(inner_obj)?;
-            Some(ControlDisplay {
-                message_type: "tombstone",
-                content: String::new(),
-                reaction: None,
-                edit: None,
-                tombstone: Some(tombstone),
-            })
-        }
-        _ => None,
+    if inner_type != Some("reaction") {
+        return None;
     }
+    let reaction = parse_reaction(inner_obj)?;
+    let content = if reaction.action == "add" {
+        reacted_preview(&reaction.emoji)
+    } else {
+        String::new()
+    };
+    Some(ControlDisplay {
+        message_type: "reaction",
+        content,
+        reaction: Some(reaction),
+        edit: None,
+        tombstone: None,
+    })
 }
 
 /// Result of parsing a decrypted chat payload in a single pass.
@@ -456,7 +434,7 @@ fn classify_control_object(payload: &Map<String, Value>) -> Option<ControlDispla
         });
     }
     if message_type == "text" {
-        if let Some(recovered) = extract_double_wrapped_control(payload) {
+        if let Some(recovered) = extract_double_wrapped_reaction(payload) {
             return Some(recovered);
         }
     }
@@ -1264,5 +1242,74 @@ mod tests {
             parse_chat_payload(r#"{"broken": "#),
             ParsedChatPayload::PlainText
         );
+    }
+
+    #[test]
+    fn pasted_edit_and_tombstone_json_stays_literal_text_and_does_not_mutate_target() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        let edit_json =
+            canonical_edit_payload_json(target_id, Some(42), "spoofed edit").expect("edit json");
+        let tombstone_json =
+            canonical_tombstone_payload_json(target_id, Some(42)).expect("tombstone json");
+
+        let pasted_edit_payload = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "text": edit_json,
+        })
+        .to_string();
+        let pasted_tombstone_payload = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "text": tombstone_json,
+        })
+        .to_string();
+
+        // Ordinary text containing edit or tombstone JSON must NOT be classified as a control/mutation.
+        assert!(classify_control_payload(&pasted_edit_payload).is_none());
+        assert!(classify_control_payload(&pasted_tombstone_payload).is_none());
+
+        match parse_chat_payload(&pasted_edit_payload) {
+            ParsedChatPayload::ContentJson(val) => {
+                assert_eq!(val["text"].as_str(), Some(edit_json.as_str()));
+            }
+            other => panic!("expected ContentJson for pasted edit text, got {other:?}"),
+        }
+        match parse_chat_payload(&pasted_tombstone_payload) {
+            ParsedChatPayload::ContentJson(val) => {
+                assert_eq!(val["text"].as_str(), Some(tombstone_json.as_str()));
+            }
+            other => panic!("expected ContentJson for pasted tombstone text, got {other:?}"),
+        }
+
+        // In the reducer, pasted control text stays visible as its own literal message and never
+        // mutates the target message, whereas an explicit typed edit/tombstone event does.
+        let rows = vec![
+            (
+                target_id.to_string(),
+                42,
+                "did:plc:alice".to_string(),
+                r#"{"version":1,"messageType":"text","text":"original body"}"#.to_string(),
+            ),
+            (
+                "032abf74-1111-4222-8333-444455556667".to_string(),
+                43,
+                "did:plc:alice".to_string(),
+                pasted_edit_payload.clone(),
+            ),
+            (
+                "032abf74-1111-4222-8333-444455556668".to_string(),
+                44,
+                "did:plc:alice".to_string(),
+                pasted_tombstone_payload.clone(),
+            ),
+        ];
+        let resolved = resolve_payload_rows(&rows);
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].content, "original body");
+        assert!(!resolved[0].edited);
+        assert!(!resolved[0].deleted);
+        assert_eq!(resolved[1].content, edit_json);
+        assert_eq!(resolved[2].content, tombstone_json);
     }
 }

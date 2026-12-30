@@ -5,6 +5,7 @@
 	let {
 		message = null,
 		isOwn = false,
+		allowDeleteForEveryone = true,
 		canDeleteForMe = true,
 		busy = false,
 		onDeleteForEveryone,
@@ -13,6 +14,7 @@
 	}: {
 		message: Message | null;
 		isOwn?: boolean;
+		allowDeleteForEveryone?: boolean;
 		canDeleteForMe?: boolean;
 		busy?: boolean;
 		onDeleteForEveryone: (message: Message) => void;
@@ -23,13 +25,14 @@
 	let dialogEl: HTMLDialogElement | undefined = $state();
 
 	let canDeleteForEveryone = $derived(
-		Boolean(
-			message &&
-			isOwn &&
-			!message.deleted &&
-			message.status !== 'sending' &&
-			message.status !== 'failed'
-		)
+		allowDeleteForEveryone &&
+			Boolean(
+				message &&
+				isOwn &&
+				!message.deleted &&
+				message.status !== 'sending' &&
+				message.status !== 'failed'
+			)
 	);
 
 	$effect(() => {
