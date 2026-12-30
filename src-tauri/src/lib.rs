@@ -9,7 +9,7 @@ pub(crate) mod native_archive_auth;
 mod native_keyring;
 mod recovery;
 
-use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
@@ -33,15 +33,10 @@ fn resolve_data_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("catmos")
 }
 
-/// Per-conversation or global sync subscription handle.
-pub struct WsHandle {
-    pub shutdown: tokio::sync::watch::Sender<bool>,
-}
-
-impl WsHandle {
-    pub(crate) fn owns(&self, sender: &tokio::sync::watch::Sender<bool>) -> bool {
-        self.shutdown.same_channel(sender)
-    }
+/// Single background sync loop handle scoped to the active account DID.
+pub struct SyncLoopHandle {
+    pub did: String,
+    pub task: tokio::task::JoinHandle<()>,
 }
 
 pub(crate) struct PendingQrInitiatorState {
@@ -62,14 +57,16 @@ pub struct AppState {
     pub(crate) session_did: RwLock<Option<String>>,
     /// The OAuth client, opened on first use because it needs the OS keyring.
     auth: std::sync::Mutex<Option<Arc<auth::DesktopAuth>>>,
-    pub ws_handles: Arc<Mutex<HashMap<String, WsHandle>>>,
     pub kp_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub sync_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub sync_loop: Mutex<Option<SyncLoopHandle>>,
     pub data_dir: std::path::PathBuf,
     /// Bumped whenever a pending desktop sign-in stops being the current one:
     /// a new sign-in, Cancel, or sign-out. A flow only finishes, emits or
     /// activates its account while the generation it started with is current.
     pub(crate) login_generation: tokio::sync::watch::Sender<u64>,
+    /// Monotonically incremented whenever a new desktop message search begins
+    /// so superseded background scans abort early between conversations.
+    pub(crate) search_generation: Arc<AtomicU64>,
     /// Held while a flow checks that it is current and activates its account,
     /// and while Cancel or sign-out invalidates it, so the two cannot interleave.
     pub(crate) login_gate: Mutex<()>,
@@ -106,6 +103,27 @@ impl AppState {
 
     pub(crate) fn current_did(&self) -> Option<String> {
         self.session_did.read().ok().and_then(|g| g.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_testing(
+        data_dir: std::path::PathBuf,
+        mls_manager: Arc<mls::TauriMlsManager>,
+    ) -> Self {
+        Self {
+            mls_manager,
+            session_did: RwLock::new(None),
+            auth: std::sync::Mutex::new(None),
+            kp_monitor: Mutex::new(None),
+            sync_loop: Mutex::new(None),
+            data_dir,
+            login_generation: tokio::sync::watch::Sender::new(0),
+            search_generation: Arc::new(AtomicU64::new(0)),
+            login_gate: Mutex::new(()),
+            login_completion: Mutex::new(()),
+            qr_initiator: Mutex::new(None),
+            qr_responder: Mutex::new(None),
+        }
     }
 
     /// The desktop OAuth client. Fails, without signing anyone out, while
@@ -145,11 +163,11 @@ pub fn run() {
         mls_manager,
         session_did: RwLock::new(None),
         auth: std::sync::Mutex::new(None),
-        ws_handles: Arc::new(Mutex::new(HashMap::new())),
         kp_monitor: Mutex::new(None),
         sync_loop: Mutex::new(None),
         data_dir,
         login_generation: tokio::sync::watch::Sender::new(0),
+        search_generation: Arc::new(AtomicU64::new(0)),
         login_gate: Mutex::new(()),
         login_completion: Mutex::new(()),
         qr_initiator: Mutex::new(None),
@@ -177,7 +195,6 @@ pub fn run() {
             commands::send_image,
             commands::send_voice,
             commands::get_messages,
-            commands::get_image_attachment,
             commands::fetch_and_decrypt_blob,
             commands::get_group_members,
             commands::subscribe_conversation,
@@ -237,6 +254,7 @@ pub fn run() {
             commands::set_witness_endpoint,
             commands::cross_check_witness,
             commands::store_own_admission_proof,
+            commands::sign_sibling_leaf_approval,
             commands::qr_rendezvous_start_login,
             commands::qr_rendezvous_poll_login,
             commands::qr_rendezvous_cancel_login,

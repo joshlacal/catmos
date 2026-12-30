@@ -43,11 +43,19 @@ export interface DisplayEmbed {
 	data: Record<string, unknown>;
 }
 
+export interface ReplyReference {
+	messageId: string;
+	senderDid: string;
+	preview: string;
+}
+
 export interface MessageDetails {
 	messageType: string;
 	content: string;
 	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: ReactionPayload;
+	/** Optional top-level reply reference carried on structured image/media/text envelopes. */
+	reply?: ReplyReference;
 	image?: ImagePayload;
 	audio?: AudioPayload;
 	embed?: DisplayEmbed;
@@ -58,20 +66,243 @@ const DISPLAY_EMBED_KINDS = new Set(['post', 'link', 'gif']);
 export const MAX_WAVEFORM_READ_SAMPLES = 128;
 export const MAX_WAVEFORM_SEND_SAMPLES = 256;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+export const MAX_GIF_EMBED_BYTES = 25 * 1024 * 1024;
 
 const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const DATA_VIDEO_URL_RE = /^data:video\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*(?:;base64)?,/i;
+
+/**
+ * Verify a fetched GIF/video response MIME type is safe to wrap in a `blob:` URL
+ * for `<video>` playback (rejecting HTML, SVG, JSON, or scriptable responses).
+ */
+export function isAllowedGifMediaMime(contentType: string | null | undefined): boolean {
+	const normalized = String(contentType ?? '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	if (!normalized) return true;
+	return normalized.startsWith('video/') || normalized === 'application/octet-stream';
+}
+
+export type GifMediaSourceKind = 'direct' | 'fetch-blob' | 'unsupported';
+
+export interface NormalizedGifEmbed {
+	rawUrl: string;
+	sourceKind: GifMediaSourceKind;
+	/** Approved `media-src` URL (`'self'`, `blob:`, or `data:video/...`) when `sourceKind === 'direct'`. */
+	directSrc: string | null;
+	title: string;
+	width: number;
+	height: number;
+}
+
+/**
+ * Normalize a GIF embed payload and classify its media URL against the strict
+ * `media-src 'self' blob: data:` Content Security Policy.
+ *
+ * - `'direct'`: Same-origin path/URL, `blob:`, or `data:video/...` URLs can be assigned
+ *   directly to `<video src>`.
+ * - `'fetch-blob'`: Cross-origin `https:` URLs (without embedded credentials) must be
+ *   fetched and converted into an owned `blob:` URL so `<video>` never violates `media-src`.
+ * - `'unsupported'`: Missing, malformed, or disallowed schemes render the unavailable fallback.
+ */
+export function normalizeGifEmbed(
+	rawData: Record<string, unknown> | null | undefined,
+	currentOrigin?: string | null
+): NormalizedGifEmbed | null {
+	if (!rawData) return null;
+	const rawCandidate = rawData.mp4_url ?? rawData.mp4URL;
+	const rawUrl = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+	const title =
+		typeof rawData.title === 'string' && rawData.title.trim() ? rawData.title.trim() : 'GIF';
+	const widthNum = Number(rawData.width ?? 0);
+	const heightNum = Number(rawData.height ?? 0);
+	const width = Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 1;
+	const height = Number.isFinite(heightNum) && heightNum > 0 ? heightNum : 1;
+
+	if (!rawUrl) {
+		return { rawUrl: '', sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (DATA_VIDEO_URL_RE.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	if (/^blob:/i.test(rawUrl)) {
+		try {
+			const parsedBlob = new URL(rawUrl);
+			if (parsedBlob.protocol === 'blob:') {
+				return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+			}
+		} catch {
+			return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+		}
+	}
+
+	// Relative same-origin path (e.g. `/media/demo.webm`), excluding protocol-relative `//host/...`
+	if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !/\s/.test(rawUrl)) {
+		return { rawUrl, sourceKind: 'direct', directSrc: rawUrl, title, width, height };
+	}
+
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	if (parsed.username || parsed.password || !parsed.hostname) {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	const resolvedOrigin =
+		currentOrigin !== undefined
+			? currentOrigin
+			: typeof window !== 'undefined'
+				? window.location.origin
+				: null;
+
+	if (
+		resolvedOrigin &&
+		parsed.origin === resolvedOrigin &&
+		(parsed.protocol === 'https:' || parsed.protocol === 'http:')
+	) {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'direct',
+			directSrc: parsed.href,
+			title,
+			width,
+			height
+		};
+	}
+
+	if (parsed.protocol === 'https:') {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'fetch-blob',
+			directSrc: null,
+			title,
+			width,
+			height
+		};
+	}
+
+	return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+}
+
+export const ALLOWED_AUDIO_MIMES = new Set([
+	'audio/webm',
+	'audio/ogg',
+	'audio/mpeg',
+	'audio/mp4',
+	'audio/aac',
+	'audio/wav',
+	'audio/flac'
+]);
+
+const AUDIO_CONTAINER_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4']);
+const ALLOWED_AUDIO_CODECS = new Set([
+	'opus',
+	'vorbis',
+	'flac',
+	'aac',
+	'mp4a.40.2',
+	'mp4a.40.5',
+	'mp4a.40.29',
+	'pcm'
+]);
+const DEFAULT_SAFE_AUDIO_MIME = 'audio/webm;codecs=opus';
+const URI_SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+
+function hasAsciiControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
 
 /**
  * Restrict rendered attachment blobs to safe non-scriptable raster image MIME types (`acf_3fc0c29d`).
  * Blocks `image/svg+xml`, `text/html`, and arbitrary sender-supplied content types.
  */
 export function sanitizeRasterImageMime(contentType: string | null | undefined): string {
-	const normalized = String(contentType ?? '')
-		.split(';')[0]
-		.trim()
-		.toLowerCase();
+	const raw = String(contentType ?? '');
+	if (hasAsciiControlChars(raw)) return 'image/jpeg';
+	const normalized = raw.split(';')[0].trim().toLowerCase();
 	if (normalized === 'image/jpg') return 'image/jpeg';
 	return ALLOWED_RASTER_IMAGE_MIMES.has(normalized) ? normalized : 'image/jpeg';
+}
+
+/**
+ * Restrict audio attachment blobs to an explicit allowlist of non-scriptable audio MIME types,
+ * permitting optional safe `codecs=` parameters on container formats (`audio/webm`, `audio/ogg`,
+ * `audio/mp4`). Blocks control characters, `text/html`, `image/svg+xml`, and arbitrary types.
+ */
+export function sanitizeAudioMime(contentType: string | null | undefined): string {
+	const raw = String(contentType ?? '');
+	if (!raw || hasAsciiControlChars(raw)) return DEFAULT_SAFE_AUDIO_MIME;
+
+	const parts = raw.split(';');
+	const base = parts[0].trim().toLowerCase();
+	if (!ALLOWED_AUDIO_MIMES.has(base)) {
+		return DEFAULT_SAFE_AUDIO_MIME;
+	}
+	if (parts.length === 1) {
+		return base;
+	}
+	if (parts.length !== 2 || !AUDIO_CONTAINER_MIMES.has(base)) {
+		return base;
+	}
+
+	const param = parts[1].trim();
+	const eqIdx = param.indexOf('=');
+	if (eqIdx <= 0) return base;
+	const paramName = param.slice(0, eqIdx).trim().toLowerCase();
+	if (paramName !== 'codecs') return base;
+
+	let codecValue = param.slice(eqIdx + 1).trim();
+	if (codecValue.length >= 2 && codecValue.startsWith('"') && codecValue.endsWith('"')) {
+		codecValue = codecValue.slice(1, -1).trim();
+	}
+	if (!codecValue) return base;
+
+	const rawCodecs = codecValue.split(',');
+	const normalizedCodecs: string[] = [];
+	for (const rawCodec of rawCodecs) {
+		const codec = rawCodec.trim().toLowerCase();
+		if (!codec || !ALLOWED_AUDIO_CODECS.has(codec)) {
+			return base;
+		}
+		normalizedCodecs.push(codec);
+	}
+	return `${base};codecs=${normalizedCodecs.join(',')}`;
+}
+
+/**
+ * Returns `true` when `raw` is a safe wire attachment locator (`at:...`, `demo:...`, or an opaque
+ * identifier without a URI scheme) and rejects browser-resolvable URI schemes such as `data:`,
+ * `blob:`, `http:`, `https:`, `javascript:`, `vbscript:`, `file:`, or protocol-relative `//`.
+ */
+export function isSafeAttachmentBlobId(raw: string | null | undefined): boolean {
+	if (typeof raw !== 'string') return false;
+	if (hasAsciiControlChars(raw)) return false;
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.startsWith('//')) return false;
+	const schemeMatch = URI_SCHEME_PREFIX_RE.exec(trimmed);
+	if (!schemeMatch) return true;
+	const scheme = schemeMatch[1].toLowerCase();
+	return scheme === 'at' || scheme === 'demo';
+}
+
+/**
+ * Normalize a wire-supplied attachment `blobId`, returning `''` for any disallowed URI scheme or
+ * malformed identifier.
+ */
+export function sanitizeAttachmentBlobId(raw: string | null | undefined): string {
+	if (!isSafeAttachmentBlobId(raw)) return '';
+	return String(raw).trim();
 }
 
 /**
@@ -175,6 +406,18 @@ export function decodeBase64Bytes(input: string): Uint8Array {
 	return out;
 }
 
+export function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
+	const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	if (view.byteLength === 0) return '';
+	let bin = '';
+	const chunkSize = 0x8000;
+	for (let i = 0; i < view.byteLength; i += chunkSize) {
+		const slice = view.subarray(i, Math.min(i + chunkSize, view.byteLength));
+		bin += String.fromCharCode(...slice);
+	}
+	return btoa(bin);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 		? (value as Record<string, unknown>)
@@ -204,6 +447,40 @@ function num(d: Record<string, unknown>, ...names: string[]): number {
 	return Number.isFinite(n) ? n : 0;
 }
 
+export function parseReplyReference(raw: unknown): ReplyReference | undefined {
+	const obj = asRecord(raw);
+	if (!obj) return undefined;
+	const messageId = typeof obj.messageId === 'string' ? obj.messageId.trim() : '';
+	const senderDid = typeof obj.senderDid === 'string' ? obj.senderDid.trim() : '';
+	if (!messageId || !senderDid) return undefined;
+	const preview = typeof obj.preview === 'string' ? obj.preview : '';
+	return { messageId, senderDid, preview };
+}
+
+/**
+ * Recover historical double-wrapped reaction strings that older web builds sent through
+ * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ */
+function extractDoubleWrappedReaction(text: string): MessageDetails | null {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith('{')) return null;
+	let inner: Record<string, unknown> | null;
+	try {
+		inner = asRecord(JSON.parse(trimmed));
+	} catch {
+		return null;
+	}
+	if (!inner) return null;
+	const innerKind = classifyPayload(inner);
+	if (innerKind.kind !== 'reaction' || !innerKind.reaction) return null;
+	const preview = controlPayloadPreview(trimmed);
+	return {
+		messageType: 'reaction',
+		content: preview ?? '',
+		reaction: innerKind.reaction
+	};
+}
+
 export function extractMessageDetails(plaintextJson: string): MessageDetails {
 	try {
 		const parsed = JSON.parse(plaintextJson) as Record<string, unknown>;
@@ -227,6 +504,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
 		if (kind.kind === 'event') return { messageType: 'event', content: kind.line };
 		const embed = asRecord(parsed.embed);
+		if (!embed && typeof parsed.text === 'string') {
+			const recovered = extractDoubleWrappedReaction(parsed.text);
+			if (recovered) return recovered;
+		}
+		const reply = parseReplyReference(parsed.reply);
 		const content =
 			typeof parsed.text === 'string'
 				? parsed.text
@@ -237,7 +519,7 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 						: plaintextJson;
 
 		if (!embed || typeof embed.type !== 'string') {
-			return { messageType, content };
+			return { messageType, content, ...(reply ? { reply } : {}) };
 		}
 		// Wire shape nests fields under `data`; legacy Catmos wrote them flat.
 		const d = asRecord(embed.data) ?? embed;
@@ -246,12 +528,13 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'image',
 				content,
+				...(reply ? { reply } : {}),
 				image: {
-					blobId: str(d, '', 'blob_id', 'blobId'),
+					blobId: sanitizeAttachmentBlobId(str(d, '', 'blob_id', 'blobId')),
 					keyB64: str(d, '', 'key', 'keyB64'),
 					ivB64: str(d, '', 'iv', 'ivB64'),
 					sha256: str(d, '', 'sha256'),
-					contentType: str(d, 'image/jpeg', 'content_type', 'contentType'),
+					contentType: sanitizeRasterImageMime(str(d, 'image/jpeg', 'content_type', 'contentType')),
 					size: num(d, 'size'),
 					width: num(d, 'width'),
 					height: num(d, 'height'),
@@ -267,14 +550,17 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType: 'voice',
 				content,
+				...(reply ? { reply } : {}),
 				audio: {
-					blobId: str(d, '', 'blob_id', 'blobId'),
+					blobId: sanitizeAttachmentBlobId(str(d, '', 'blob_id', 'blobId')),
 					key: decodeBase64Bytes(keyB64),
 					iv: decodeBase64Bytes(ivB64),
 					keyB64,
 					ivB64,
 					sha256: str(d, '', 'sha256'),
-					contentType: str(d, 'audio/webm;codecs=opus', 'content_type', 'contentType'),
+					contentType: sanitizeAudioMime(
+						str(d, DEFAULT_SAFE_AUDIO_MIME, 'content_type', 'contentType')
+					),
 					size: num(d, 'size'),
 					durationMs: num(d, 'duration_ms', 'durationMs'),
 					waveform: normalizeWaveform(waveformRaw, MAX_WAVEFORM_READ_SAMPLES),
@@ -286,10 +572,11 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 			return {
 				messageType,
 				content,
+				...(reply ? { reply } : {}),
 				embed: { type: embed.type as DisplayEmbed['type'], data: d }
 			};
 		}
-		return { messageType, content };
+		return { messageType, content, ...(reply ? { reply } : {}) };
 	} catch {
 		return { messageType: 'text', content: plaintextJson };
 	}

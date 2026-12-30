@@ -111,7 +111,7 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		const paletteLabelText = await page.locator('#command-palette-title').innerText();
 		expect(paletteLabelText.trim().length).toBeGreaterThan(0);
 		await expect(
-			palette.getByRole('searchbox', { name: 'Search conversations and messages' })
+			palette.getByRole('combobox', { name: 'Search conversations and messages' })
 		).toBeFocused();
 		await page.keyboard.press('Escape');
 		await expect(palette).toHaveCount(0);
@@ -139,5 +139,284 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		}
 		await page.keyboard.press('Escape');
 		await expect(page.locator('dialog[open]')).toHaveCount(0);
+	});
+
+	test('CommandPalette exposes combobox, listbox, group, and option semantics with keyboard navigation', async ({
+		page
+	}) => {
+		await bootDemo(page, '/?demo=inbox');
+
+		await page.keyboard.press('Control+k');
+		const palette = page.locator('dialog[open][aria-labelledby="command-palette-title"]');
+		await expect(palette).toBeVisible();
+
+		const combobox = palette.getByRole('combobox', {
+			name: 'Search conversations and messages'
+		});
+		await expect(combobox).toBeFocused();
+		await expect(combobox).toHaveAttribute('aria-autocomplete', 'list');
+		await expect(combobox).toHaveAttribute('aria-expanded', 'true');
+		await expect(combobox).toHaveAttribute('aria-controls', 'palette-results-list');
+
+		const listbox = palette.locator('#palette-results-list');
+		await expect(listbox).toHaveAttribute('role', 'listbox');
+		await expect(listbox).toHaveAttribute('aria-label', 'Search results');
+
+		const options = listbox.getByRole('option');
+		const optionCount = await options.count();
+		expect(optionCount).toBeGreaterThan(1);
+
+		const firstId = await options.nth(0).getAttribute('id');
+		const secondId = await options.nth(1).getAttribute('id');
+		await expect(combobox).toHaveAttribute('aria-activedescendant', firstId!);
+		await expect(options.nth(0)).toHaveAttribute('aria-selected', 'true');
+		await expect(options.nth(1)).toHaveAttribute('aria-selected', 'false');
+
+		// ArrowDown moves aria-activedescendant while keeping keyboard focus on the input
+		await page.keyboard.press('ArrowDown');
+		await expect(combobox).toBeFocused();
+		await expect(combobox).toHaveAttribute('aria-activedescendant', secondId!);
+		await expect(options.nth(0)).toHaveAttribute('aria-selected', 'false');
+		await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true');
+
+		await expectNoAxeViolations(page, 'CommandPalette open');
+		await page.keyboard.press('Escape');
+	});
+
+	test('SettingsDialog mounts all tabpanels with zero broken aria-controls and keyboard-focusable Shortcuts panel', async ({
+		page
+	}) => {
+		await bootDemo(page, '/?demo=settings&theme=dim');
+
+		const settings = page.locator('dialog[open][aria-labelledby="settings-dialog-title"]');
+		await expect(settings).toBeVisible();
+
+		const tabs = settings.getByRole('tab');
+		const tabCount = await tabs.count();
+		expect(tabCount).toBeGreaterThanOrEqual(4);
+
+		// Verify every tab's aria-controls resolves to a mounted role="tabpanel" element
+		const brokenRefs = await settings.evaluate((dialog) => {
+			const broken: string[] = [];
+			for (const tab of dialog.querySelectorAll('[role="tab"]')) {
+				const controlsId = tab.getAttribute('aria-controls');
+				if (!controlsId) {
+					broken.push(`missing aria-controls on ${tab.id}`);
+					continue;
+				}
+				const panel = dialog.querySelector(`#${CSS.escape(controlsId)}`);
+				if (!panel || panel.getAttribute('role') !== 'tabpanel') {
+					broken.push(`broken aria-controls="${controlsId}"`);
+				}
+			}
+			return broken;
+		});
+		expect(brokenRefs).toEqual([]);
+
+		// Switch to Shortcuts tab and press Tab to focus the scrollable tabpanel
+		const shortcutsTab = settings.getByRole('tab', { name: /Shortcuts/i });
+		await shortcutsTab.click();
+		await expect(shortcutsTab).toHaveAttribute('aria-selected', 'true');
+
+		const shortcutsPanel = settings.locator('#settings-panel-shortcuts');
+		await expect(shortcutsPanel).toBeVisible();
+		await expect(shortcutsPanel).toHaveAttribute('tabindex', '0');
+
+		await shortcutsTab.focus();
+		await page.keyboard.press('Tab');
+		await expect(shortcutsPanel).toBeFocused();
+
+		await expectNoAxeViolations(page, 'SettingsDialog shortcuts tab');
+	});
+
+	test('ConversationInspector member popover transfers focus on open and restores trigger focus on Escape', async ({
+		page
+	}) => {
+		await bootDemo(page, '/?demo=inspector&theme=dim');
+
+		const memberTrigger = page.locator('button.member-more-btn').first();
+		await expect(memberTrigger).toBeVisible();
+		await expect(memberTrigger).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(memberTrigger).toHaveAttribute('aria-expanded', 'false');
+
+		const popover = page.locator('.member-popover');
+
+		await memberTrigger.click();
+		await expect(popover).toBeVisible();
+		await expect(popover).toHaveAttribute('role', 'menu');
+		await expect(memberTrigger).toHaveAttribute('aria-expanded', 'true');
+
+		const firstItem = popover.getByRole('menuitem').first();
+		await expect(firstItem).toBeFocused();
+
+		await expectNoAxeViolations(page, 'ConversationInspector member menu open');
+
+		await page.keyboard.press('Escape');
+		await expect(popover).toBeHidden();
+		await expect(memberTrigger).toHaveAttribute('aria-expanded', 'false');
+		await expect(memberTrigger).toBeFocused();
+	});
+
+	test('MessageBubble more-actions popover supports two-axis navigation and quick-react toolbar semantics', async ({
+		page
+	}) => {
+		await bootDemo(page, '/?demo=inbox&theme=dim');
+
+		const targetMessageId = await page
+			.locator('[data-message-id]')
+			.last()
+			.getAttribute('data-message-id');
+		expect(targetMessageId).toBeTruthy();
+		const targetRow = page.locator(`[data-message-id="${targetMessageId}"]`);
+
+		const firstMoreBtn = targetRow.locator('button.action-btn--more');
+		await firstMoreBtn.focus();
+		await firstMoreBtn.click();
+
+		const morePopover = page.locator('.more-menu-popover');
+		await expect(morePopover).toBeVisible();
+		await expect(morePopover).toHaveAttribute('role', 'menu');
+		await expect(firstMoreBtn).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(firstMoreBtn).toHaveAttribute('aria-expanded', 'true');
+
+		const emojis = morePopover.locator('.more-quick-react button[role="menuitemcheckbox"]');
+		await expect(emojis.nth(0)).toBeFocused();
+
+		// ArrowRight moves horizontally across quick reactions
+		await page.keyboard.press('ArrowRight');
+		await expect(emojis.nth(1)).toBeFocused();
+
+		// ArrowLeft moves back horizontally
+		await page.keyboard.press('ArrowLeft');
+		await expect(emojis.nth(0)).toBeFocused();
+
+		// ArrowDown moves from horizontal strip to first vertical menuitem
+		const firstVerticalItem = morePopover
+			.locator('button.popover-menu-btn[role="menuitem"]')
+			.first();
+		await page.keyboard.press('ArrowDown');
+		await expect(firstVerticalItem).toBeFocused();
+
+		// ArrowUp moves back to horizontal strip
+		await page.keyboard.press('ArrowUp');
+		await expect(emojis.nth(0)).toBeFocused();
+
+		await expectNoAxeViolations(page, 'MessageBubble more-actions menu open');
+
+		await page.keyboard.press('Escape');
+		await expect(morePopover).toBeHidden();
+		await expect(firstMoreBtn).toBeFocused();
+
+		// Also verify quick-react toolbar popover semantics
+		const reactTrigger = targetRow.locator(
+			'button.action-btn--secondary[aria-label="Add reaction"]'
+		);
+		await expect(reactTrigger).toHaveAttribute('aria-haspopup', 'true');
+		await expect(reactTrigger).toHaveAttribute('aria-expanded', 'false');
+
+		const reactPopover = page.locator('.quick-react-popover');
+		await reactTrigger.focus();
+		await reactTrigger.click();
+		await expect(reactPopover).toBeVisible();
+		await expect(reactPopover).toHaveAttribute('role', 'toolbar');
+		await expect(reactPopover).toHaveAttribute('aria-label', 'Quick reactions');
+		await expect(reactTrigger).toHaveAttribute('aria-expanded', 'true');
+		await expect(reactPopover.locator('button').nth(0)).toBeFocused();
+		await page.keyboard.press('ArrowRight');
+		await expect(reactPopover.locator('button').nth(1)).toBeFocused();
+		await page.keyboard.press('Escape');
+		await expect(reactPopover).toBeHidden();
+		await expect(reactTrigger).toHaveAttribute('aria-expanded', 'false');
+	});
+
+	test('ConversationRow popover exposes menu, menuitem, separator, and trigger aria-expanded semantics', async ({
+		page
+	}) => {
+		await bootDemo(page, '/?demo=inbox&theme=dim');
+
+		const rowTrigger = page.locator('button.convo-more-btn').first();
+		await expect(rowTrigger).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(rowTrigger).toHaveAttribute('aria-expanded', 'false');
+
+		const menu = page.locator('.convo-menu');
+
+		await rowTrigger.focus();
+		await rowTrigger.click();
+		await expect(menu).toBeVisible();
+		await expect(menu).toHaveAttribute('role', 'menu');
+		await expect(rowTrigger).toHaveAttribute('aria-expanded', 'true');
+		await expect(menu.locator('hr[role="separator"]')).toHaveCount(1);
+		await expect(menu.getByRole('menuitem').first()).toBeFocused();
+
+		await expectNoAxeViolations(page, 'ConversationRow menu open');
+
+		await page.keyboard.press('Escape');
+		await expect(menu).toBeHidden();
+		await expect(rowTrigger).toHaveAttribute('aria-expanded', 'false');
+		await expect(rowTrigger).toBeFocused();
+	});
+
+	test('keeps conversation row action button in flex flow with zero overlap over metadata on hover and focus', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await bootDemo(page, '/?demo=inbox');
+
+		const rows = page.locator('.convo-row');
+		const rowCount = await rows.count();
+		expect(rowCount).toBeGreaterThan(0);
+
+		const assertNoOverlap = async (rowIndex: number, stateLabel: string) => {
+			const result = await rows.nth(rowIndex).evaluate((row) => {
+				const moreBtn = row.querySelector<HTMLElement>('.convo-more-btn');
+				const timeEl = row.querySelector<HTMLElement>('.convo-time');
+				const badgeEl = row.querySelector<HTMLElement>('.unread-badge');
+				if (!moreBtn) return { error: 'missing .convo-more-btn' };
+
+				const intersects = (a: DOMRect, b: DOMRect) =>
+					a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+				const moreRect = moreBtn.getBoundingClientRect();
+				const moreStyle = getComputedStyle(moreBtn);
+				const timeRect = timeEl?.getBoundingClientRect() ?? null;
+				const timeStyle = timeEl ? getComputedStyle(timeEl) : null;
+				const badgeRect = badgeEl?.getBoundingClientRect() ?? null;
+
+				return {
+					error: null,
+					morePosition: moreStyle.position,
+					morePointerEvents: moreStyle.pointerEvents,
+					timeOpacity: timeStyle?.opacity ?? null,
+					overlapsTime: timeRect ? intersects(moreRect, timeRect) : false,
+					overlapsBadge: badgeRect ? intersects(moreRect, badgeRect) : false
+				};
+			});
+
+			expect(result.error, `row ${rowIndex} (${stateLabel})`).toBeNull();
+			expect(result.morePosition, `row ${rowIndex} (${stateLabel})`).not.toBe('absolute');
+			expect(result.morePointerEvents, `row ${rowIndex} (${stateLabel})`).toBe('auto');
+			if (result.timeOpacity !== null) {
+				expect(Number(result.timeOpacity), `row ${rowIndex} (${stateLabel})`).toBe(1);
+			}
+			expect(result.overlapsTime, `row ${rowIndex} (${stateLabel}) overlaps .convo-time`).toBe(
+				false
+			);
+			expect(result.overlapsBadge, `row ${rowIndex} (${stateLabel}) overlaps .unread-badge`).toBe(
+				false
+			);
+		};
+
+		for (let i = 0; i < rowCount; i++) {
+			await assertNoOverlap(i, 'rest');
+
+			await rows.nth(i).hover();
+			await assertNoOverlap(i, 'hover');
+
+			await rows.nth(i).locator('.convo-main-btn').focus();
+			await assertNoOverlap(i, 'focus-main');
+
+			await rows.nth(i).locator('.convo-more-btn').focus();
+			await assertNoOverlap(i, 'focus-more');
+		}
 	});
 });

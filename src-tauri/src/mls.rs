@@ -11,7 +11,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -1223,6 +1225,7 @@ impl PlatformTransport for TauriTransport {
 
 pub struct TauriChangeObserver {
     app_handle: RwLock<Option<AppHandle>>,
+    cache_epoch: Arc<AtomicU64>,
 }
 
 impl Default for TauriChangeObserver {
@@ -1233,8 +1236,13 @@ impl Default for TauriChangeObserver {
 
 impl TauriChangeObserver {
     pub fn new() -> Self {
+        Self::with_cache_epoch(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_cache_epoch(cache_epoch: Arc<AtomicU64>) -> Self {
         Self {
             app_handle: RwLock::new(None),
+            cache_epoch,
         }
     }
 
@@ -1247,6 +1255,9 @@ impl TauriChangeObserver {
 
 impl PlatformChangeObserver for TauriChangeObserver {
     fn on_change(&self, event: PlatformChangeEvent) {
+        // Invalidate the in-memory conversation summary cache before emitting the UI event
+        // so listeners immediately observe fresh SQLCipher state on reload.
+        self.cache_epoch.fetch_add(1, Ordering::Release);
         if let Ok(guard) = self.app_handle.read() {
             if let Some(ref app) = *guard {
                 let _ = app.emit("mls://platform-change", &event);
@@ -1254,6 +1265,56 @@ impl PlatformChangeObserver for TauriChangeObserver {
         }
     }
 }
+
+/// Short per-account cooldown after a successful remote sync so bursty startup
+/// and navigation triggers coalesce without redundant network round-trips.
+const DEFAULT_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct AccountSyncState {
+    in_flight: bool,
+    last_completed_at: Option<Instant>,
+    last_result: Option<Result<u32, String>>,
+    generation: u64,
+}
+
+type AccountSyncSlot = Arc<(Mutex<AccountSyncState>, Condvar)>;
+
+struct SyncFlightGuard {
+    slot: AccountSyncSlot,
+    completed: bool,
+}
+
+impl Drop for SyncFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut state) = self.slot.0.lock() {
+                state.in_flight = false;
+                state.generation = state.generation.wrapping_add(1);
+                state.last_result = Some(Err("sync aborted".to_string()));
+                self.slot.1.notify_all();
+            }
+        }
+    }
+}
+
+/// Cached projection of a conversation row, its members, group metadata, and latest message.
+#[derive(Debug, Clone)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub group_id: Vec<u8>,
+    pub title: Option<String>,
+    pub unread_count: u32,
+    pub members: Vec<String>,
+    pub meta_title: Option<String>,
+    pub meta_description: Option<String>,
+    pub has_meta: bool,
+    pub last_message_plaintext_json: Option<String>,
+    pub last_message_created_at_ms: Option<i64>,
+    pub last_message_seq: Option<u64>,
+}
+
+type SummaryCacheMap = HashMap<(String, u32), (u64, Vec<ConversationSummary>)>;
 
 #[cfg(test)]
 type LiveTestTransportOverride = (Arc<dyn PlatformTransport>, String, String, String);
@@ -1301,8 +1362,15 @@ pub struct TauriMlsManager {
     keystore: Arc<TauriKeyStore>,
     transport: Arc<TauriTransport>,
     observer: Arc<TauriChangeObserver>,
+    active_session_did: RwLock<Option<String>>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    sync_states: Mutex<HashMap<String, AccountSyncSlot>>,
+    sync_cooldown: Duration,
+    summary_cache_epoch: Arc<AtomicU64>,
+    summary_cache: Mutex<SummaryCacheMap>,
+    #[cfg(test)]
+    enforce_session_did_binding: bool,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1384,19 +1452,110 @@ pub(crate) fn derive_member_roles_from_verified_roster_json(
     out
 }
 
+pub(crate) fn derive_member_statuses_from_verified_roster_json(
+    roster_json: &str,
+) -> HashMap<String, String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(roster_json) else {
+        return HashMap::new();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (did, entry) in obj {
+        let status = entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        let normalized_status = if status.eq_ignore_ascii_case("pending") {
+            "pending"
+        } else {
+            "active"
+        };
+        out.insert(
+            did.trim().to_ascii_lowercase(),
+            normalized_status.to_string(),
+        );
+    }
+    out
+}
+
+pub(crate) fn validate_desktop_role_transition_request(
+    conversation_kind: Option<&str>,
+    stored_roster: Option<&serde_json::Value>,
+    actor_did: &str,
+    target_did: &str,
+    target_role: &str,
+) -> Result<(), String> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(format!(
+            "InvalidRole: unsupported participant role `{target_role}`"
+        ));
+    }
+    if conversation_kind == Some("direct") {
+        return Err(
+            "DirectParticipantMutationForbidden: role changes are only allowed in group conversations"
+                .to_string(),
+        );
+    }
+    let roster_obj = stored_roster
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            "RosterUnverified: verified conversation roster is not yet available".to_string()
+        })?;
+    let actor_is_active_admin = roster_obj.get(actor_did).is_some_and(|row| {
+        row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+    });
+    if !actor_is_active_admin {
+        return Err("Forbidden: only an active group admin can change member roles".to_string());
+    }
+    let target_row = roster_obj
+        .get(target_did)
+        .ok_or_else(|| format!("NotParticipant: {target_did} is not a member of this group"))?;
+    if target_row["status"].as_str() != Some("active") {
+        return Err(
+            "PendingParticipantRoleChangeForbidden: pending group participants cannot have their role changed until active"
+                .to_string(),
+        );
+    }
+    if target_role == "member" && target_row["role"].as_str() == Some("admin") {
+        let active_admin_count = roster_obj
+            .values()
+            .filter(|row| {
+                row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+            })
+            .count();
+        if active_admin_count <= 1 {
+            return Err("LastAdminRequired: cannot demote the last active admin".to_string());
+        }
+    }
+    Ok(())
+}
+
 impl TauriMlsManager {
     pub fn new(data_dir: PathBuf) -> Self {
         #[cfg(test)]
         let transport = Arc::new(TauriTransport::new(None));
         #[cfg(not(test))]
         let transport = Arc::new(TauriTransport::new());
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_os_keyring()),
             transport,
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            enforce_session_did_binding: true,
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1404,16 +1563,36 @@ impl TauriMlsManager {
 
     #[cfg(test)]
     pub fn new_for_testing(data_dir: PathBuf, pds_supports_spaces: bool) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            enforce_session_did_binding: false,
             live_test_transport: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_session_did_binding(mut self) -> Self {
+        self.enforce_session_did_binding = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_client_count(&self) -> usize {
+        self.clients.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -1424,13 +1603,23 @@ impl TauriMlsManager {
         home_ds_endpoint: impl Into<String>,
         home_ds_did: impl Into<String>,
     ) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(None)),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            enforce_session_did_binding: false,
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1455,8 +1644,18 @@ impl TauriMlsManager {
             None => {
                 self.transport.set_account_auth(None);
                 self.transport.set_pds_endpoint("");
+                if let Ok(mut clients) = self.clients.lock() {
+                    clients.clear();
+                }
                 if let Ok(mut wm) = self.read_state_watermarks.lock() {
                     wm.clear();
+                }
+                if let Ok(mut states) = self.sync_states.lock() {
+                    states.clear();
+                }
+                self.invalidate_conversation_summary_cache();
+                if let Ok(mut cache) = self.summary_cache.lock() {
+                    cache.clear();
                 }
             }
         }
@@ -1483,7 +1682,33 @@ impl TauriMlsManager {
     }
 
     pub fn set_account_did(&self, did: Option<String>) {
-        self.transport.set_account_did(did);
+        let normalized = did.and_then(|d| {
+            let bare = d.split('#').next().unwrap_or(&d);
+            normalize_account_did(bare).ok()
+        });
+        if let Ok(mut guard) = self.active_session_did.write() {
+            *guard = normalized.clone();
+        }
+        self.transport.set_account_did(normalized);
+    }
+
+    fn verify_active_session_did(&self, normalized_did: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if !self.enforce_session_did_binding {
+            return Ok(());
+        }
+        let active = self
+            .active_session_did
+            .read()
+            .map_err(|_| "MLS session state lock poisoned".to_string())?
+            .clone();
+        match active {
+            None => Err("Not authenticated".to_string()),
+            Some(session_did) if session_did != normalized_did => Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            ),
+            Some(_) => Ok(()),
+        }
     }
 
     fn opt_in_marker_path(&self, did: &str) -> Result<PathBuf, String> {
@@ -1534,6 +1759,7 @@ impl TauriMlsManager {
 
     pub fn open_or_get_client(&self, did: &str) -> Result<Arc<CatbirdMlsClient>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
 
         let mut guard = self
@@ -1553,7 +1779,6 @@ impl TauriMlsManager {
 
         self.transport
             .configure_endpoints(&pds_endpoint, &home_ds_endpoint, &home_ds_did);
-        self.transport.set_account_did(Some(normalized.clone()));
 
         #[cfg(test)]
         if let Some((ref live_tx, ref pds_url, ref ds_url, ref ds_did)) = self.live_test_transport {
@@ -1730,6 +1955,13 @@ impl TauriMlsManager {
             .lock()
             .map_err(|_| "MLS client map mutex poisoned".to_string())?
             .remove(&did_hash);
+        if let Ok(mut states) = self.sync_states.lock() {
+            states.remove(&did_hash);
+        }
+        self.invalidate_conversation_summary_cache();
+        if let Ok(mut cache) = self.summary_cache.lock() {
+            cache.retain(|(cached_did_hash, _), _| cached_did_hash != &did_hash);
+        }
         if let Some(client) = removed {
             client.sign_out_and_wipe().map_err(|e| e.to_string())?;
         }
@@ -1776,18 +2008,93 @@ impl TauriMlsManager {
         client.is_device_pending_approval().unwrap_or(false)
     }
 
-    pub fn sync(&self, did: &str) -> Result<u32, String> {
-        let client = self.open_or_get_client(did)?;
-        if self.refresh_pending_device_approval_if_needed(&client) {
-            return Ok(0);
+    fn sync_slot_for_did(&self, did: &str) -> Result<AccountSyncSlot, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let mut states = self
+            .sync_states
+            .lock()
+            .map_err(|_| "MLS sync state map mutex poisoned".to_string())?;
+        Ok(Arc::clone(states.entry(did_hash).or_insert_with(|| {
+            Arc::new((Mutex::new(AccountSyncState::default()), Condvar::new()))
+        })))
+    }
+
+    fn run_single_flight_sync<F>(&self, did: &str, work: F) -> Result<u32, String>
+    where
+        F: FnOnce() -> Result<u32, String>,
+    {
+        let slot = self.sync_slot_for_did(did)?;
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            if state.in_flight {
+                let target_gen = state.generation;
+                while state.in_flight && state.generation == target_gen {
+                    state = slot
+                        .1
+                        .wait(state)
+                        .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+                }
+                return state.last_result.clone().unwrap_or(Ok(0));
+            }
+            if state
+                .last_completed_at
+                .is_some_and(|completed| completed.elapsed() < self.sync_cooldown)
+            {
+                return Ok(0);
+            }
+            state.in_flight = true;
         }
-        let applied = client.sync().map_err(|e| e.to_string())?;
-        let _ = client.fulfill_pending_group_leaves();
-        Ok(applied)
+
+        let mut guard = SyncFlightGuard {
+            slot: Arc::clone(&slot),
+            completed: false,
+        };
+        let result = work();
+        if matches!(result, Ok(applied) if applied > 0) {
+            self.invalidate_conversation_summary_cache();
+        }
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            if result.is_ok() {
+                state.last_completed_at = Some(Instant::now());
+            }
+            state.last_result = Some(result.clone());
+            guard.completed = true;
+            slot.1.notify_all();
+        }
+        result
+    }
+
+    pub fn sync(&self, did: &str) -> Result<u32, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        self.run_single_flight_sync(&normalized, || {
+            let client = self.open_or_get_client(&normalized)?;
+            if self.refresh_pending_device_approval_if_needed(&client) {
+                return Ok(0);
+            }
+            let applied = client.sync().map_err(|e| e.to_string())?;
+            let _ = client.fulfill_pending_group_leaves();
+            Ok(applied)
+        })
+    }
+
+    pub fn invalidate_conversation_summary_cache(&self) {
+        self.summary_cache_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn current_device_id(&self, did: &str) -> Result<Option<String>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
         let path = self
             .data_dir
@@ -2154,6 +2461,7 @@ impl TauriMlsManager {
                 client
                     .decline_direct_request(&pending.request_id)
                     .map_err(|e| e.to_string())?;
+                self.invalidate_conversation_summary_cache();
                 return Ok(LeaveConversationOutcome {
                     left_immediately: true,
                     leave_request_id: None,
@@ -2161,9 +2469,11 @@ impl TauriMlsManager {
                 });
             }
         }
-        client
+        let outcome = client
             .leave_conversation(conversation_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(outcome)
     }
 
     pub fn upload_conversation_attachment(
@@ -2377,6 +2687,7 @@ impl TauriMlsManager {
         width: u32,
         height: u32,
         alt_text: Option<String>,
+        reply: Option<serde_json::Value>,
     ) -> Result<catbird_mls::storage::MessageRow, String> {
         let uploaded =
             self.upload_conversation_attachment(did, conversation_id, data, content_type)?;
@@ -2394,9 +2705,39 @@ impl TauriMlsManager {
         })
         .map_err(|e| format!("build image embed: {e}"))?;
         let payload = MLSMessagePayload::text_with_embed(content, embed);
-        let payload_json =
-            serde_json::to_string(&payload).map_err(|e| format!("serialize image payload: {e}"))?;
+        let mut payload_value =
+            serde_json::to_value(&payload).map_err(|e| format!("serialize image payload: {e}"))?;
+        if let Some(reply_value) = reply.filter(|v| v.is_object()) {
+            if let Some(obj) = payload_value.as_object_mut() {
+                obj.insert("reply".to_string(), reply_value);
+            }
+        }
+        let payload_json = serde_json::to_string(&payload_value)
+            .map_err(|e| format!("serialize image payload: {e}"))?;
         self.send_message(did, conversation_id, &payload_json)
+    }
+
+    pub fn send_typing(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        is_typing: bool,
+    ) -> Result<(), String> {
+        #[cfg(catbird_mls_publish_typing)]
+        {
+            let client = self.open_or_get_client(did)?;
+            client
+                .publish_typing(conversation_id, is_typing)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(catbird_mls_publish_typing))]
+        {
+            let _ = (did, conversation_id, is_typing);
+            Err(
+                "Typing is unavailable: catbird-mls build does not include publish_typing"
+                    .to_string(),
+            )
+        }
     }
 
     pub fn send_voice_message(
@@ -2461,6 +2802,7 @@ impl TauriMlsManager {
         if let Ok(mut wm) = self.read_state_watermarks.lock() {
             wm.insert(wm_key, out.clone());
         }
+        self.invalidate_conversation_summary_cache();
         Ok(out)
     }
 
@@ -2489,6 +2831,163 @@ impl TauriMlsManager {
     pub fn flush_labyrinth_queue(&self, did: &str) -> Result<u32, String> {
         let client = self.open_or_get_client(did)?;
         client.flush_labyrinth_queue().map_err(|e| e.to_string())
+    }
+
+    /// Lists conversation rows without fetching per-conversation members,
+    /// metadata, or preview messages. Used by desktop search so names are
+    /// resolved lazily only for conversations that produce a hit.
+    pub fn list_conversations_lean(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<catbird_mls::storage::ConversationRow>, String> {
+        let client = self.open_or_get_client(did)?;
+        client
+            .list_conversations(None, limit)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Lightweight listing of conversation IDs (single SQLCipher query without N+1 member,
+    /// metadata, or message lookups).
+    pub fn list_conversation_ids(&self, did: &str, limit: u32) -> Result<Vec<String>, String> {
+        let rows = self.list_conversations_lean(did, limit)?;
+        Ok(rows.into_iter().map(|row| row.conversation_id).collect())
+    }
+
+    /// Resolves a conversation's display name lazily (summary cache -> metadata
+    /// title -> row title -> member DIDs -> sender DIDs from already-loaded
+    /// messages -> conversation_id). Intended to be called only when a
+    /// conversation has at least one search hit.
+    pub fn resolve_conversation_name(
+        &self,
+        did: &str,
+        row: &catbird_mls::storage::ConversationRow,
+        fallback_msgs: &[catbird_mls::storage::MessageRow],
+    ) -> String {
+        if let Ok(normalized) = normalize_account_did(did) {
+            if let Ok(did_hash) = account_did_hash_hex(&normalized) {
+                let epoch = self.summary_cache_epoch.load(Ordering::Acquire);
+                if let Ok(cache) = self.summary_cache.lock() {
+                    for ((cached_did, _), (cached_epoch, summaries)) in cache.iter() {
+                        if cached_did == &did_hash && *cached_epoch == epoch {
+                            if let Some(summary) = summaries
+                                .iter()
+                                .find(|s| s.conversation_id == row.conversation_id)
+                            {
+                                return summary
+                                    .meta_title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        summary.title.clone().filter(|t| !t.trim().is_empty())
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if summary.members.is_empty() {
+                                            summary.conversation_id.clone()
+                                        } else {
+                                            summary.members.join(", ")
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(client) = self.open_or_get_client(did) {
+            if let Some(title) = client
+                .get_group_metadata(&row.conversation_id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.title)
+                .filter(|t| !t.trim().is_empty())
+            {
+                return title;
+            }
+            if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                return title.to_string();
+            }
+            let mut members = client
+                .list_members(&row.conversation_id)
+                .unwrap_or_default();
+            if members.is_empty() && !fallback_msgs.is_empty() {
+                let mut seen = BTreeSet::new();
+                for msg in fallback_msgs.iter().take(50) {
+                    let sender = msg.sender_did.trim();
+                    if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                        members.push(sender.to_owned());
+                    }
+                }
+                let self_did = normalize_account_did(did).unwrap_or_else(|_| did.to_owned());
+                if !self_did.is_empty() && seen.insert(self_did.clone()) {
+                    members.push(self_did);
+                }
+            }
+            if !members.is_empty() {
+                return members.join(", ");
+            }
+        } else if let Some(title) = row.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            return title.to_string();
+        }
+        row.conversation_id.clone()
+    }
+
+    /// Cached conversation summaries invalidated automatically by `TauriChangeObserver` events.
+    pub fn list_conversation_summaries(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let cache_key = (did_hash, limit);
+        let epoch_before = self.summary_cache_epoch.load(Ordering::Acquire);
+
+        if let Ok(cache) = self.summary_cache.lock() {
+            if let Some((cached_epoch, summaries)) = cache.get(&cache_key) {
+                if *cached_epoch == epoch_before {
+                    return Ok(summaries.clone());
+                }
+            }
+        }
+
+        let detailed = self.list_conversations_detailed(did, limit)?;
+        let summaries: Vec<ConversationSummary> = detailed
+            .into_iter()
+            .map(|(row, members, meta, last_msg)| {
+                let (last_message_plaintext_json, last_message_created_at_ms, last_message_seq) =
+                    match last_msg {
+                        Some(m) => (
+                            Some(m.plaintext_json),
+                            Some(m.created_at_ms),
+                            Some(m.seq.max(0) as u64),
+                        ),
+                        None => (None, None, None),
+                    };
+                ConversationSummary {
+                    conversation_id: row.conversation_id,
+                    group_id: row.group_id,
+                    title: row.title,
+                    unread_count: row.unread_count.max(0) as u32,
+                    members,
+                    meta_title: meta.as_ref().and_then(|m| m.title.clone()),
+                    meta_description: meta.as_ref().and_then(|m| m.description.clone()),
+                    has_meta: meta.is_some(),
+                    last_message_plaintext_json,
+                    last_message_created_at_ms,
+                    last_message_seq,
+                }
+            })
+            .collect();
+
+        let epoch_after = self.summary_cache_epoch.load(Ordering::Acquire);
+        if epoch_after == epoch_before {
+            if let Ok(mut cache) = self.summary_cache.lock() {
+                cache.insert(cache_key, (epoch_before, summaries.clone()));
+            }
+        }
+        Ok(summaries)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2582,6 +3081,7 @@ impl TauriMlsManager {
             .get_group_metadata(&row.conversation_id)
             .ok()
             .flatten();
+        self.invalidate_conversation_summary_cache();
         Ok((row, members, meta))
     }
 
@@ -2605,6 +3105,7 @@ impl TauriMlsManager {
         std::thread::spawn(move || {
             let _ = client.flush_labyrinth_queue();
         });
+        self.invalidate_conversation_summary_cache();
         Ok(row)
     }
 
@@ -2639,15 +3140,15 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    fn load_verified_roster_roles(
+    fn load_verified_roster_raw(
         client: &catbird_mls::CatbirdMlsClient,
         conversation_id: &str,
-    ) -> HashMap<String, String> {
+    ) -> Option<String> {
         let trimmed = conversation_id.trim();
         let canonical = uuid::Uuid::parse_str(trimmed)
             .map(|u| u.hyphenated().to_string())
             .unwrap_or_else(|_| trimmed.to_string());
-        let roster_json = client
+        client
             .db()
             .read_tx(|tx| {
                 let key = catbird_mls::client::chat_wire::conversation_roster_key(&canonical);
@@ -2661,8 +3162,14 @@ impl TauriMlsManager {
                 Ok(None)
             })
             .ok()
-            .flatten();
-        roster_json
+            .flatten()
+    }
+
+    fn load_verified_roster_roles(
+        client: &catbird_mls::CatbirdMlsClient,
+        conversation_id: &str,
+    ) -> HashMap<String, String> {
+        Self::load_verified_roster_raw(client, conversation_id)
             .as_deref()
             .map(derive_member_roles_from_verified_roster_json)
             .unwrap_or_default()
@@ -2675,6 +3182,39 @@ impl TauriMlsManager {
     ) -> Result<Vec<(String, String)>, String> {
         let members = self.list_members(did, conversation_id)?;
         self.attach_verified_member_roles(did, conversation_id, members)
+    }
+
+    pub fn list_members_with_roles_and_status(
+        &self,
+        did: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let members = self.list_members(did, conversation_id)?;
+        let client = self.open_or_get_client(did)?;
+        let raw_roster = Self::load_verified_roster_raw(&client, conversation_id);
+        let roles = raw_roster
+            .as_deref()
+            .map(derive_member_roles_from_verified_roster_json)
+            .unwrap_or_default();
+        let statuses = raw_roster
+            .as_deref()
+            .map(derive_member_statuses_from_verified_roster_json)
+            .unwrap_or_default();
+        Ok(members
+            .into_iter()
+            .map(|member_did| {
+                let key = member_did.trim().to_ascii_lowercase();
+                let role = roles
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "member".to_string());
+                let status = statuses
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "active".to_string());
+                (member_did, role, status)
+            })
+            .collect())
     }
 
     pub(crate) fn attach_verified_member_roles(
@@ -2739,6 +3279,261 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    pub fn promote_member(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), String> {
+        self.change_participant_role(did, conversation_id, target_did, "admin")
+    }
+
+    pub fn demote_member(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), String> {
+        self.change_participant_role(did, conversation_id, target_did, "member")
+    }
+
+    /// Sign and submit a `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`) carrying
+    /// `#changeParticipantRole`, retrying on `StaleCoordinates` and updating local coordinates
+    /// and verified roster via `catbird_mls::client::chat_wire::apply_roster_effects`.
+    fn change_participant_role(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        target_did: &str,
+        target_role: &str,
+    ) -> Result<(), String> {
+        const MAX_ATTEMPTS: usize = 3;
+
+        let convo_uuid = uuid::Uuid::parse_str(conversation_id.trim())
+            .ok()
+            .filter(|u| u.get_version_num() == 4)
+            .ok_or_else(|| "conversationId must be a UUIDv4".to_string())?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        let trimmed_target = target_did.trim();
+        if trimmed_target.is_empty() {
+            return Err("targetDid must not be empty".to_string());
+        }
+        let normalized_self = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let normalized_target = normalize_account_did(trimmed_target).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized_self).map_err(|e| e.to_string())?;
+        let device_id = self.load_or_create_device_id(&did_hash)?;
+        let client = self.open_or_get_client(did)?;
+        let ds_base = self
+            .transport
+            .home_ds_endpoint
+            .read()
+            .map(|g| g.trim_end_matches('/').to_string())
+            .unwrap_or_else(|_| "https://chat.catbird.blue".to_string());
+
+        for attempt in 0..MAX_ATTEMPTS {
+            let (kind_meta, roster_opt, coords_json, signer_json, auth_gen, is_closed) = client
+                .db()
+                .read_tx(|tx| {
+                    tx.get_conversation(&canonical_cid)?
+                        .ok_or_else(|| MLSError::group_not_found(&canonical_cid))?;
+                    let kind =
+                        tx.get_account_meta(&format!("conversation_kind:{canonical_cid}"))?;
+                    let roster_key =
+                        catbird_mls::client::chat_wire::conversation_roster_key(&canonical_cid);
+                    let roster_raw = tx.get_account_meta(&roster_key)?;
+                    let roster_val = roster_raw
+                        .as_deref()
+                        .map(serde_json::from_str::<serde_json::Value>)
+                        .transpose()
+                        .map_err(|e| MLSError::Internal(format!("parse stored roster: {e}")))?;
+                    let coords =
+                        tx.get_account_meta(&format!("conversation_coords:{canonical_cid}"))?;
+                    let signer = tx.get_account_meta("enrolled_signer_json")?;
+                    let auth_gen = tx
+                        .get_account_meta("auth_generation")?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let closed = tx
+                        .get_account_meta(&format!("conversation_closed:{canonical_cid}"))?
+                        .is_some();
+                    Ok((kind, roster_val, coords, signer, auth_gen, closed))
+                })
+                .map_err(|e| e.to_string())?;
+
+            if is_closed {
+                return Err("conversation is closed".to_string());
+            }
+
+            validate_desktop_role_transition_request(
+                kind_meta.as_deref(),
+                roster_opt.as_ref(),
+                &normalized_self,
+                &normalized_target,
+                target_role,
+            )?;
+            catbird_mls::client::chat_wire::require_active_admin(
+                roster_opt.as_ref(),
+                &normalized_self,
+                &canonical_cid,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let signer_raw =
+                signer_json.ok_or_else(|| "MLS device signer is not enrolled".to_string())?;
+            let signer_val: serde_json::Value = serde_json::from_str(&signer_raw)
+                .map_err(|e| format!("parse enrolled signer JSON: {e}"))?;
+            let public_key_bytes: Vec<u8> = signer_val
+                .get("public")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .ok_or_else(|| "enrolled signer missing public key bytes".to_string())?;
+            let key_id = catbird_mls::canonical_transport::derive_key_id(&public_key_bytes);
+
+            let prior_raw_str = coords_json.ok_or_else(|| {
+                "conversation coordinates are not synced yet; try again after sync".to_string()
+            })?;
+            let prior_parsed: serde_json::Value = serde_json::from_str(&prior_raw_str)
+                .map_err(|e| format!("parse conversation coordinates: {e}"))?;
+            let prior = catbird_mls::client::chat_wire::canonicalize_wire_coordinate(
+                &prior_parsed,
+                Some(&canonical_cid),
+            )
+            .map_err(|e| e.to_string())?;
+            let prior_sv = prior["stateVersion"]
+                .as_i64()
+                .ok_or_else(|| "conversation coordinates missing stateVersion".to_string())?;
+            let next_sv = prior_sv
+                .checked_add(1)
+                .ok_or_else(|| "stateVersion overflow".to_string())?;
+            let mut next = prior.clone();
+            next["stateVersion"] = serde_json::json!(next_sv);
+
+            let transition_id = uuid::Uuid::new_v4().hyphenated().to_string();
+            let policy_body = serde_json::json!({
+                "$type": "blue.catbird.chat.defs#policyTransitionBody",
+                "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+                "transitionId": transition_id,
+                "idempotencyKey": transition_id,
+                "actorDid": normalized_self,
+                "actorDeviceId": device_id,
+                "keyId": key_id,
+                "authGeneration": auth_gen,
+                "prior": prior,
+                "next": next,
+                "participantChanges": [{
+                    "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                    "userDid": normalized_target,
+                    "role": target_role,
+                }],
+                "signedAt": catbird_mls::client::chat_wire::now_rfc3339_millis(),
+            });
+
+            let signer = serde_json::from_str(&signer_raw)
+                .map_err(|e| format!("deserialize enrolled signer: {e}"))?;
+            let prepared = catbird_mls::client::chat_wire::sign_clean_chat_mutation(
+                &normalized_self,
+                &device_id,
+                Some(auth_gen),
+                catbird_mls::canonical_transport::CanonicalOperation::SubmitTransition,
+                &policy_body,
+                &signer,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let resp = client
+                .transport_handle()
+                .execute_http(PlatformHttpRequest {
+                    method: "POST".to_string(),
+                    url: format!("{ds_base}{}", prepared.path),
+                    headers: vec![PlatformHttpHeader {
+                        name: "Content-Type".to_string(),
+                        value: "application/json".to_string(),
+                    }],
+                    body: prepared.body,
+                })
+                .map_err(|e| e.to_string())?;
+
+            if resp.status >= 400 {
+                let err_val = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+                let err_code = err_val
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if err_code == "StaleCoordinates" && attempt + 1 < MAX_ATTEMPTS {
+                    let _ = client.sync();
+                    continue;
+                }
+                let err_msg = err_val
+                    .as_ref()
+                    .and_then(|v| v.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !err_code.is_empty() && !err_msg.is_empty() {
+                    return Err(format!("{err_code}: {err_msg}"));
+                }
+                if !err_code.is_empty() {
+                    return Err(err_code.to_string());
+                }
+                return Err(format!(
+                    "change participant role failed with HTTP {}",
+                    resp.status
+                ));
+            }
+
+            let resp_val: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse role policy response: {e}"))?;
+            let new_seq = resp_val
+                .pointer("/entry/seq")
+                .or_else(|| resp_val.pointer("/result/entry/seq"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_default();
+            let coords_str = serde_json::to_string(&next)
+                .map_err(|e| format!("serialize updated coordinates: {e}"))?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let roster_key =
+                catbird_mls::client::chat_wire::conversation_roster_key(&canonical_cid);
+
+            let needs_gap_sync = client
+                .db()
+                .write_tx(|tx| {
+                    let Some(mut convo) = tx.get_conversation(&canonical_cid)? else {
+                        return Ok(false);
+                    };
+                    if new_seq != convo.last_seq.saturating_add(1) {
+                        return Ok(new_seq > convo.last_seq);
+                    }
+                    convo.last_seq = new_seq;
+                    convo.updated_at_ms = now_ms;
+                    tx.upsert_conversation(&convo)?;
+                    tx.put_account_meta(
+                        &format!("conversation_coords:{canonical_cid}"),
+                        &coords_str,
+                        now_ms,
+                    )?;
+                    if let Some(stored) = tx.get_account_meta(&roster_key)? {
+                        let mut roster: serde_json::Value = serde_json::from_str(&stored)
+                            .map_err(|e| MLSError::Internal(format!("parse stored roster: {e}")))?;
+                        catbird_mls::client::chat_wire::apply_roster_effects(
+                            &mut roster,
+                            catbird_mls::chat_v2::transcript::SignedMutationKind::PolicyTransition,
+                            &policy_body,
+                        );
+                        tx.put_account_meta(&roster_key, &roster.to_string(), now_ms)?;
+                    }
+                    Ok(false)
+                })
+                .map_err(|e| e.to_string())?;
+
+            if needs_gap_sync {
+                let _ = client.sync();
+            }
+            return Ok(());
+        }
+
+        Err("StaleCoordinates: group state changed while updating member role".to_string())
+    }
+
     pub fn get_group_metadata(
         &self,
         did: &str,
@@ -2758,9 +3553,11 @@ impl TauriMlsManager {
         description: String,
     ) -> Result<catbird_mls::storage::GroupMetadataRow, String> {
         let client = self.open_or_get_client(did)?;
-        client
+        let out = client
             .update_group_metadata(conversation_id, title, description, None)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(out)
     }
 
     pub fn list_requests(
@@ -2778,14 +3575,18 @@ impl TauriMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .accept_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn decline_direct_request(&self, did: &str, request_id: &str) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
         client
             .decline_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn acknowledge_entries_up_to(
@@ -4177,6 +4978,10 @@ pub(crate) fn split_attachment_locator(locator: &str) -> Option<(&str, &str, &st
 #[cfg(test)]
 mod attachment_locator_tests {
     use super::split_attachment_locator;
+    use catbird_mls::{PlatformChangeEvent, PlatformChangeObserver};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     const SPACE: &str =
         "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
@@ -4297,5 +5102,294 @@ mod attachment_locator_tests {
             ],
             "active admin must be reported as admin; active member and pending admin must fail closed to member"
         );
+    }
+
+    #[test]
+    fn single_flight_sync_coalesces_concurrent_callers_and_enforces_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(super::TauriMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        let did = "did:plc:singleflightsync000001";
+        let executions = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mgr_a = Arc::clone(&mgr);
+        let exec_a = Arc::clone(&executions);
+        let started_a = Arc::clone(&started);
+        let release_a = Arc::clone(&release);
+        let t1 = std::thread::spawn(move || {
+            mgr_a.run_single_flight_sync(did, move || {
+                exec_a.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut s = started_a.0.lock().unwrap();
+                    *s = true;
+                    started_a.1.notify_all();
+                }
+                let mut r = release_a.0.lock().unwrap();
+                while !*r {
+                    r = release_a.1.wait(r).unwrap();
+                }
+                Ok(7)
+            })
+        });
+
+        {
+            let mut s = started.0.lock().unwrap();
+            while !*s {
+                s = started.1.wait(s).unwrap();
+            }
+        }
+
+        let mgr_b = Arc::clone(&mgr);
+        let exec_b = Arc::clone(&executions);
+        let t2 = std::thread::spawn(move || {
+            mgr_b.run_single_flight_sync(did, move || {
+                exec_b.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+        });
+
+        // Give waiter thread a moment to enter the condvar wait before releasing the leader.
+        std::thread::sleep(Duration::from_millis(25));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        assert_eq!(t1.join().unwrap(), Ok(7));
+        assert_eq!(t2.join().unwrap(), Ok(7));
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            1,
+            "concurrent sync calls for the same DID must share one remote sync"
+        );
+
+        // Immediate follow-up call within cooldown returns Ok(0) without executing work.
+        let exec_c = Arc::clone(&executions);
+        let cooldown_res = mgr.run_single_flight_sync(did, move || {
+            exec_c.fetch_add(1, Ordering::SeqCst);
+            Ok(42)
+        });
+        assert_eq!(cooldown_res, Ok(0));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn change_observer_invalidates_conversation_summary_cache_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let before = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        mgr.observer
+            .on_change(PlatformChangeEvent::ConversationsUpdated);
+        let after = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        assert!(
+            after > before,
+            "TauriChangeObserver::on_change must bump summary_cache_epoch"
+        );
+    }
+
+    #[test]
+    fn desktop_role_transition_validation_blocks_direct_pending_non_admin_and_last_admin() {
+        let roster = serde_json::json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "member", "status": "active" },
+            "did:plc:carol": { "role": "member", "status": "pending" },
+        });
+
+        // Direct conversations cannot change participant roles.
+        let direct_err = super::validate_desktop_role_transition_request(
+            Some("direct"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            "admin",
+        )
+        .expect_err("direct conversation must reject role transition");
+        assert!(direct_err.contains("DirectParticipantMutationForbidden"));
+
+        // Non-admin caller cannot promote.
+        let non_admin_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:bob",
+            "did:plc:alice",
+            "member",
+        )
+        .expect_err("non-admin caller must be rejected");
+        assert!(non_admin_err.contains("Forbidden"));
+
+        // Pending target cannot be promoted.
+        let pending_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:carol",
+            "admin",
+        )
+        .expect_err("pending target must be rejected");
+        assert!(pending_err.contains("PendingParticipantRoleChangeForbidden"));
+
+        // Demoting the sole active admin is blocked.
+        let last_admin_err = super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:alice",
+            "member",
+        )
+        .expect_err("demoting last active admin must be rejected");
+        assert!(last_admin_err.contains("LastAdminRequired"));
+
+        // Promoting an active member succeeds validation.
+        super::validate_desktop_role_transition_request(
+            Some("group"),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            "admin",
+        )
+        .expect("active admin promoting active member should validate");
+    }
+}
+
+#[cfg(test)]
+mod session_did_binding_tests {
+    use super::*;
+
+    #[test]
+    fn open_or_get_client_enforces_active_session_did_and_preserves_transport_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice_mixed = "did:web:Alice.Example";
+        let alice_norm = "did:web:alice.example";
+        let bob = "did:plc:catmossessionbob00000001";
+
+        // No active session -> rejected before opening client or mutating transport.
+        let unauth = mgr
+            .open_or_get_client(alice_mixed)
+            .err()
+            .expect("unauthenticated open_or_get_client must fail");
+        assert!(
+            unauth.contains("Not authenticated"),
+            "unexpected error: {unauth}"
+        );
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        // Activate Alice's session -> normalized DID stored in manager and transport.
+        mgr.set_account_did(Some(alice_mixed.to_string()));
+        assert_eq!(
+            mgr.active_session_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Cross-account request -> rejected without opening DB or overwriting transport DID.
+        let cross = mgr
+            .open_or_get_client(bob)
+            .err()
+            .expect("non-session DID must be rejected");
+        assert!(cross.contains("Unauthorized"), "unexpected error: {cross}");
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Active session DID (even with different did:web host casing) -> succeeds.
+        mgr.open_or_get_client("did:web:ALICE.EXAMPLE")
+            .expect("active session DID must succeed");
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Sign-out clears cached clients, active_session_did, and transport DID.
+        mgr.set_account_did(None);
+        mgr.set_account_auth(None);
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert!(mgr.read_state_watermarks.lock().unwrap().is_empty());
+        assert_eq!(mgr.active_session_did.read().unwrap().as_deref(), None);
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        let after_signout = mgr
+            .open_or_get_client(alice_norm)
+            .err()
+            .expect("signed-out open_or_get_client must fail");
+        assert!(
+            after_signout.contains("Not authenticated"),
+            "unexpected error: {after_signout}"
+        );
+    }
+
+    #[test]
+    fn session_bound_manager_rejects_cross_account_labyrinth_partridge_and_lifecycle_calls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice = "did:plc:catmossessionalice000001";
+        let bob = "did:plc:catmossessionbob00000002";
+
+        mgr.set_account_did(Some(alice.to_string()));
+        mgr.enable_and_enroll(alice, None)
+            .expect("alice enroll succeeds");
+
+        // Mark Bob opted-in on disk to simulate another local account on the same device.
+        mgr.set_opted_in(bob, true).expect("mark bob opted in");
+
+        // Labyrinth, backfill, Partridge, and lifecycle calls targeting Bob must all fail.
+        assert!(mgr.status(bob).is_err());
+        assert!(mgr.current_device_id(bob).is_err());
+        assert!(mgr.list_devices(bob).is_err());
+        assert!(mgr.list_read_states(bob).is_err());
+        assert!(mgr.restore_archived_conversations(bob).is_err());
+        assert!(mgr.list_pending_otc(bob).is_err());
+        assert!(mgr
+            .set_witness_endpoint(bob, Some("https://evil.example".to_string()))
+            .is_err());
+        assert!(mgr.retire_current_device(bob).is_err());
+        assert!(mgr.delete_account_data(bob).is_err());
+
+        // Only Alice's client was ever opened, and transport identity stayed bound to Alice.
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice)
+        );
+
+        // Active session calls for Alice pass authorization and execute for the signed-in account.
+        assert!(mgr.status(alice).expect("alice status").is_some());
+        assert!(mgr
+            .current_device_id(alice)
+            .expect("alice device id")
+            .is_some());
+        assert!(!mgr
+            .setup_recovery_code(alice)
+            .expect("alice recovery code")
+            .is_empty());
+        assert!(mgr.list_pending_otc(alice).is_ok());
+        assert!(mgr.set_witness_endpoint(alice, None).is_ok());
+        for (name, res) in [
+            ("list_devices", mgr.list_devices(alice).map(|_| ())),
+            ("list_read_states", mgr.list_read_states(alice).map(|_| ())),
+        ] {
+            if let Err(err) = res {
+                assert!(
+                    !err.contains("Unauthorized") && !err.contains("Not authenticated"),
+                    "active session {name} must not fail authorization: {err}"
+                );
+            }
+        }
     }
 }

@@ -7,7 +7,15 @@
 		preview: string;
 	}
 
-	let nextBubbleUid = 0;
+	export interface MessagePopoverRequest {
+		message: Message;
+		isOwn: boolean;
+		copyableText: string;
+		replyRef: ReplyReference | null;
+		triggerEl: HTMLElement | null;
+		point?: { x: number; y: number };
+		placement: PopoverPlacement;
+	}
 
 	let sharedReducedMotion = $state(
 		typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -36,30 +44,25 @@
 </script>
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import type { Message } from '#lib/wasm.ts';
-	import * as api from '#lib/wasm.ts';
-	import {
-		foldReactionsByAccount,
-		hasAccountReacted,
-		isSameAccountDid,
-		stripDidFragment
-	} from '#lib/did.ts';
+	import { foldReactionsByAccount, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
-	import { normalizeLinkEmbed } from '#lib/message-embed.ts';
-	import { formatClockTime } from '#lib/utils/time.ts';
 	import {
-		positionPopoverAtPoint,
-		positionPopoverFallback,
-		useRovingMenu,
-		type PopoverPlacement
-	} from '#lib/utils/popover.ts';
-	import { announce, showToast } from '#lib/utils/announcer.ts';
+		isAllowedGifMediaMime,
+		MAX_GIF_EMBED_BYTES,
+		normalizeGifEmbed,
+		normalizeLinkEmbed
+	} from '#lib/message-embed.ts';
+	import { formatClockTime } from '#lib/utils/time.ts';
+	import type { PopoverPlacement } from '#lib/utils/popover.ts';
+	import { announce } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
-	import Reactions, { QUICK_REACTION_EMOJIS } from './Reactions.svelte';
+	import Reactions from './Reactions.svelte';
 	import MessageImage from './MessageImage.svelte';
 	import VoicePlayer from './VoicePlayer.svelte';
 	import BlueskyEmbed from './BlueskyEmbed.svelte';
@@ -72,33 +75,161 @@
 		clusterPosition = 'single',
 		isGroup = false,
 		highlighted = false,
+		popoverOpen = false,
+		activePopoverKind = null,
 		onReply,
-		onJumpToMessage
+		onJumpToMessage,
+		onOpenReactMenu,
+		onOpenMoreMenu
 	}: {
 		message: Message;
 		clusterPosition?: ClusterPosition;
 		isGroup?: boolean;
 		highlighted?: boolean;
+		popoverOpen?: boolean;
+		activePopoverKind?: 'react' | 'more' | null;
 		onReply?: (message: Message) => void;
 		onJumpToMessage?: (messageId: string) => void;
+		onOpenReactMenu?: (req: MessagePopoverRequest) => void;
+		onOpenMoreMenu?: (req: MessagePopoverRequest) => void;
 	} = $props();
 
-	const bubbleUid = ++nextBubbleUid;
-	const reactPopoverId = `catmos-msg-react-${bubbleUid}`;
-	const reactAnchorName = `--catmos-msg-react-anchor-${bubbleUid}`;
-	const morePopoverId = `catmos-msg-more-${bubbleUid}`;
-	const moreAnchorName = `--catmos-msg-more-anchor-${bubbleUid}`;
-
 	let reactTriggerEl: HTMLButtonElement | undefined = $state();
-	let reactPopoverEl: HTMLDivElement | undefined = $state();
 	let moreTriggerEl: HTMLButtonElement | undefined = $state();
-	let morePopoverEl: HTMLDivElement | undefined = $state();
-	let anyPopoverOpen = $state(false);
-	let moreOpenedAtPoint = false;
-	let contextPoint = { x: 0, y: 0 };
+	let gifVideoEl: HTMLVideoElement | undefined = $state();
+	let gifPaused = $state(false);
+	let gifResolvedSrc = $state('');
+	let gifLoading = $state(false);
+	let gifError = $state<string | null>(null);
+	let ownedGifObjectUrl: string | null = null;
 
 	ensureSharedReducedMotionListener();
 	let prefersReducedMotion = $derived(sharedReducedMotion);
+
+	function revokeGifObjectUrl() {
+		if (ownedGifObjectUrl) {
+			URL.revokeObjectURL(ownedGifObjectUrl);
+			ownedGifObjectUrl = null;
+		}
+	}
+
+	onDestroy(() => {
+		revokeGifObjectUrl();
+	});
+
+	$effect(() => {
+		const currentGif = gifEmbed;
+		revokeGifObjectUrl();
+		gifError = null;
+
+		if (!currentGif) {
+			gifResolvedSrc = '';
+			gifLoading = false;
+			return;
+		}
+
+		if (currentGif.sourceKind === 'direct' && currentGif.directSrc) {
+			gifResolvedSrc = currentGif.directSrc;
+			gifLoading = false;
+			return;
+		}
+
+		if (currentGif.sourceKind !== 'fetch-blob') {
+			gifResolvedSrc = '';
+			gifLoading = false;
+			gifError = 'GIF unavailable';
+			return;
+		}
+
+		let active = true;
+		const abortController = new AbortController();
+		gifResolvedSrc = '';
+		gifLoading = true;
+
+		(async () => {
+			try {
+				const response = await fetch(currentGif.rawUrl, {
+					mode: 'cors',
+					credentials: 'omit',
+					signal: abortController.signal
+				});
+				if (!response.ok) {
+					throw new Error(`HTTP ${response.status}`);
+				}
+				if (!isAllowedGifMediaMime(response.headers.get('content-type'))) {
+					throw new Error('Unsupported media content type');
+				}
+				const contentLengthHeader = response.headers.get('content-length');
+				if (contentLengthHeader) {
+					const declaredLength = Number(contentLengthHeader);
+					if (Number.isFinite(declaredLength) && declaredLength > MAX_GIF_EMBED_BYTES) {
+						throw new Error('Media exceeds maximum size');
+					}
+				}
+				const blob = await response.blob();
+				if (blob.size === 0 || blob.size > MAX_GIF_EMBED_BYTES) {
+					throw new Error('Invalid media payload size');
+				}
+				const objectUrl = URL.createObjectURL(blob);
+				if (!active) {
+					URL.revokeObjectURL(objectUrl);
+					return;
+				}
+				ownedGifObjectUrl = objectUrl;
+				gifResolvedSrc = objectUrl;
+				gifLoading = false;
+			} catch {
+				if (!active || abortController.signal.aborted) return;
+				gifResolvedSrc = '';
+				gifLoading = false;
+				gifError = 'GIF unavailable';
+			}
+		})();
+
+		return () => {
+			active = false;
+			abortController.abort();
+			revokeGifObjectUrl();
+		};
+	});
+
+	$effect(() => {
+		void gifResolvedSrc;
+		if (prefersReducedMotion) {
+			if (gifVideoEl && !gifVideoEl.paused) {
+				gifVideoEl.pause();
+			}
+			gifPaused = true;
+		} else if (gifVideoEl) {
+			gifPaused = gifVideoEl.paused;
+		} else {
+			gifPaused = false;
+		}
+	});
+
+	function handleGifError() {
+		revokeGifObjectUrl();
+		gifResolvedSrc = '';
+		gifLoading = false;
+		gifPaused = true;
+		gifError = 'GIF unavailable';
+	}
+
+	async function toggleGifPlayback() {
+		const video = gifVideoEl;
+		if (!video) return;
+		if (video.paused) {
+			try {
+				await video.play();
+				gifPaused = video.paused;
+			} catch {
+				gifPaused = video.paused;
+			}
+		} else {
+			video.pause();
+			gifPaused = video.paused;
+		}
+	}
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
@@ -161,7 +292,7 @@
 	});
 
 	let rawContent = $derived(parsedEnvelope ? parsedEnvelope.text : message.content);
-	let replyRef = $derived<ReplyReference | null>(parsedEnvelope?.reply ?? null);
+	let replyRef = $derived<ReplyReference | null>(message.reply ?? parsedEnvelope?.reply ?? null);
 	let replyAccountDid = $derived(replyRef ? stripDidFragment(replyRef.senderDid) : '');
 
 	$effect(() => {
@@ -191,17 +322,7 @@
 
 	let gifEmbed = $derived.by(() => {
 		if (embed?.type !== 'gif') return null;
-		const d = embed.data;
-		const mp4 = d.mp4_url ?? d.mp4URL;
-		if (typeof mp4 !== 'string' || !/^https:\/\//i.test(mp4)) return null;
-		const widthNum = Number(d.width ?? 0);
-		const heightNum = Number(d.height ?? 0);
-		return {
-			mp4,
-			title: typeof d.title === 'string' && d.title.trim() ? d.title.trim() : 'GIF',
-			width: Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 1,
-			height: Number.isFinite(heightNum) && heightNum > 0 ? heightNum : 1
-		};
+		return normalizeGifEmbed(embed.data);
 	});
 
 	let blueskyUrl = $derived.by(() => {
@@ -284,68 +405,28 @@
 		(rawContent || voiceAudio?.transcript || linkEmbed?.url || '').trim()
 	);
 
-	function hasReacted(emoji: string): boolean {
-		return hasAccountReacted(foldedReactions, emoji, $auth.user?.did);
+	function buildPopoverRequest(
+		triggerEl: HTMLElement | null,
+		placement: PopoverPlacement,
+		point?: { x: number; y: number }
+	): MessagePopoverRequest {
+		return {
+			message,
+			isOwn,
+			copyableText,
+			replyRef,
+			triggerEl,
+			point,
+			placement
+		};
 	}
 
-	function hidePopoverSafe(el: HTMLElement | undefined) {
-		try {
-			if (el && typeof el.hidePopover === 'function' && el.matches(':popover-open')) {
-				el.hidePopover();
-			}
-		} catch {
-			// Ignore if Popover API is unavailable in test DOM
-		}
-	}
-
-	function clearManualPopoverPosition(el: HTMLElement | undefined) {
-		if (!el) return;
-		el.style.removeProperty('position');
-		el.style.removeProperty('inset');
-		el.style.removeProperty('margin');
-		el.style.removeProperty('left');
-		el.style.removeProperty('top');
-	}
-
-	function syncPopoverOpenState() {
-		const reactOpen = Boolean(reactPopoverEl?.matches?.(':popover-open'));
-		const moreOpen = Boolean(morePopoverEl?.matches?.(':popover-open'));
-		anyPopoverOpen = reactOpen || moreOpen;
-	}
-
-	function handleReactToggle(event: Event) {
-		const toggleEvent = event as ToggleEvent;
-		syncPopoverOpenState();
-		if (toggleEvent.newState === 'open' && reactPopoverEl && reactTriggerEl) {
-			positionPopoverFallback(reactPopoverEl, reactTriggerEl, reactPlacement, 6);
-			requestAnimationFrame(() => {
-				reactPopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
-		}
-	}
-
-	function handleMoreToggle(event: Event) {
-		const toggleEvent = event as ToggleEvent;
-		syncPopoverOpenState();
-		if (toggleEvent.newState === 'open' && morePopoverEl) {
-			if (moreOpenedAtPoint) {
-				positionPopoverAtPoint(morePopoverEl, contextPoint.x, contextPoint.y);
-			} else if (moreTriggerEl) {
-				clearManualPopoverPosition(morePopoverEl);
-				positionPopoverFallback(morePopoverEl, moreTriggerEl, morePlacement, 6);
-			}
-			requestAnimationFrame(() => {
-				morePopoverEl?.querySelector<HTMLButtonElement>('button')?.focus();
-			});
-		} else if (toggleEvent.newState === 'closed') {
-			moreOpenedAtPoint = false;
-			clearManualPopoverPosition(morePopoverEl);
-		}
+	function handleReactButtonClick() {
+		onOpenReactMenu?.(buildPopoverRequest(reactTriggerEl ?? null, reactPlacement));
 	}
 
 	function handleMoreButtonClick() {
-		moreOpenedAtPoint = false;
-		clearManualPopoverPosition(morePopoverEl);
+		onOpenMoreMenu?.(buildPopoverRequest(moreTriggerEl ?? null, morePlacement));
 	}
 
 	function handleBubbleContextMenu(event: MouseEvent) {
@@ -353,79 +434,21 @@
 			const selectedText = window.getSelection()?.toString().trim();
 			if (selectedText) return;
 		}
-		if (!morePopoverEl || typeof morePopoverEl.showPopover !== 'function') return;
+		if (!onOpenMoreMenu) return;
 		event.preventDefault();
-		moreOpenedAtPoint = true;
-		contextPoint = { x: event.clientX, y: event.clientY };
-		try {
-			if (morePopoverEl.matches(':popover-open')) {
-				positionPopoverAtPoint(morePopoverEl, contextPoint.x, contextPoint.y);
-			} else {
-				morePopoverEl.showPopover();
-			}
-		} catch {
-			moreOpenedAtPoint = false;
-		}
-	}
-
-	function attachContextMenu(node: HTMLElement): { destroy: () => void } {
-		node.addEventListener('contextmenu', handleBubbleContextMenu);
-		return {
-			destroy() {
-				node.removeEventListener('contextmenu', handleBubbleContextMenu);
-			}
-		};
-	}
-
-	async function toggleQuickReaction(emoji: string) {
-		const myDid = stripDidFragment($auth.user?.did);
-		if (!myDid) return;
-		const action: 'add' | 'remove' = hasReacted(emoji) ? 'remove' : 'add';
-
-		messages.applyReaction({
-			conversationId: message.conversationId,
-			messageId: message.id,
-			senderDid: myDid,
-			emoji,
-			action
-		});
-		hidePopoverSafe(reactPopoverEl);
-		hidePopoverSafe(morePopoverEl);
-		announce(action === 'add' ? `Added ${emoji} reaction` : `Removed ${emoji} reaction`);
-
-		try {
-			await api.sendReaction(message.conversationId, message.id, emoji, action);
-		} catch (err) {
-			console.error('[catmos] Failed to send reaction:', err);
-			messages.applyReaction({
-				conversationId: message.conversationId,
-				messageId: message.id,
-				senderDid: myDid,
-				emoji,
-				action: action === 'add' ? 'remove' : 'add'
-			});
-			showToast({ message: 'Could not update reaction.', tone: 'error' });
-		}
+		onOpenMoreMenu(
+			buildPopoverRequest(moreTriggerEl ?? null, morePlacement, {
+				x: event.clientX,
+				y: event.clientY
+			})
+		);
 	}
 
 	function handleReplyClick() {
-		hidePopoverSafe(morePopoverEl);
 		onReply?.(message);
 	}
 
-	async function handleCopyText() {
-		hidePopoverSafe(morePopoverEl);
-		if (!copyableText) return;
-		try {
-			await navigator.clipboard.writeText(copyableText);
-			showToast({ message: 'Copied message text', tone: 'success' });
-		} catch {
-			showToast({ message: 'Could not copy to clipboard.', tone: 'error' });
-		}
-	}
-
 	function jumpToMessage(targetId: string) {
-		hidePopoverSafe(morePopoverEl);
 		if (onJumpToMessage) {
 			onJumpToMessage(targetId);
 			return;
@@ -445,12 +468,10 @@
 	}
 
 	async function handleRetry() {
-		hidePopoverSafe(morePopoverEl);
 		await messages.retryMessage(message.conversationId, message.id);
 	}
 
 	function handleRemoveFailed() {
-		hidePopoverSafe(morePopoverEl);
 		messages.deleteFailedMessage(message.conversationId, message.id);
 		announce('Removed unsent message');
 	}
@@ -468,7 +489,7 @@
 		class:own={isOwn}
 		class:failed={message.status === 'failed'}
 		class:highlighted
-		class:popover-open={anyPopoverOpen}
+		class:popover-open={popoverOpen}
 		data-message-id={message.id}
 		data-cluster={clusterPosition}
 		aria-label={`${isOwn ? 'You' : displayName} at ${formatClockTime(message.timestamp)}`}
@@ -499,17 +520,18 @@
 					class:has-image={Boolean(message.image)}
 					class:failed={message.status === 'failed'}
 					data-cluster={clusterPosition}
-					use:attachContextMenu
+					role="presentation"
+					oncontextmenu={handleBubbleContextMenu}
 				>
 					{#if replyRef}
 						<button
 							type="button"
 							class="reply-quote"
 							onclick={() => jumpToMessage(replyRef.messageId)}
-							aria-label={`Jump to quoted message from ${replySenderName}`}
 						>
 							<span class="reply-quote-sender">{replySenderName}</span>
 							<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
+							<span class="visually-hidden"> — Jump to quoted message</span>
 						</button>
 					{/if}
 
@@ -555,18 +577,61 @@
 					{/if}
 
 					{#if gifEmbed}
-						<video
-							class="gif-embed"
-							src={gifEmbed.mp4}
-							title={gifEmbed.title}
-							aria-label={gifEmbed.title}
-							style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-							autoplay={!prefersReducedMotion}
-							controls={prefersReducedMotion}
-							loop
-							muted
-							playsinline
-						></video>
+						<div class="gif-embed-wrap">
+							{#if gifResolvedSrc && !gifError}
+								<video
+									bind:this={gifVideoEl}
+									class="gif-embed"
+									src={gifResolvedSrc}
+									title={gifEmbed.title}
+									aria-label={gifEmbed.title}
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									autoplay={!prefersReducedMotion}
+									controls={prefersReducedMotion}
+									loop
+									muted
+									playsinline
+									onplay={() => {
+										gifPaused = false;
+									}}
+									onpause={() => {
+										gifPaused = true;
+									}}
+									onerror={handleGifError}
+								></video>
+								<button
+									type="button"
+									class="gif-toggle"
+									aria-pressed={gifPaused}
+									aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
+									title={gifPaused ? 'Play GIF' : 'Pause GIF'}
+									onclick={toggleGifPlayback}
+								>
+									<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
+								</button>
+							{:else if gifLoading}
+								<div
+									class="gif-placeholder"
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								>
+									<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
+									></progress>
+								</div>
+							{:else}
+								<div
+									class="gif-fallback"
+									role="group"
+									aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
+									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+								>
+									<Icon name="alert-triangle" size={20} />
+									<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
+									{#if gifEmbed.title !== 'GIF'}
+										<span class="gif-fallback-title">{gifEmbed.title}</span>
+									{/if}
+								</div>
+							{/if}
+						</div>
 					{/if}
 
 					<div class="bubble-meta">
@@ -590,7 +655,7 @@
 								</span>
 							{:else if message.status === 'read'}
 								<span class="delivery-icon read">
-									<Icon name="check-double" size={14} label="Read" />
+									<Icon name="check-double-read" size={14} label="Read" />
 								</span>
 							{/if}
 						{/if}
@@ -614,112 +679,27 @@
 						bind:this={reactTriggerEl}
 						type="button"
 						class="action-btn action-btn--secondary"
-						popovertarget={reactPopoverId}
-						style={`anchor-name: ${reactAnchorName};`}
+						aria-haspopup="true"
+						aria-expanded={activePopoverKind === 'react' ? 'true' : 'false'}
+						onclick={handleReactButtonClick}
 						aria-label="Add reaction"
 						title="Add reaction"
 					>
 						<Icon name="smile" size={15} />
 					</button>
-					<div
-						bind:this={reactPopoverEl}
-						id={reactPopoverId}
-						popover="auto"
-						class="catmos-popover quick-react-popover"
-						data-anchored="true"
-						data-placement={reactPlacement}
-						style={`position-anchor: ${reactAnchorName};`}
-						ontoggle={handleReactToggle}
-						use:useRovingMenu={{ orientation: 'horizontal' }}
-					>
-						{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-							{@const reacted = hasReacted(emoji)}
-							<button
-								type="button"
-								class="quick-emoji-btn"
-								aria-pressed={reacted}
-								onclick={() => toggleQuickReaction(emoji)}
-								aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-							>
-								{emoji}
-							</button>
-						{/each}
-					</div>
 
 					<button
 						bind:this={moreTriggerEl}
 						type="button"
 						class="action-btn action-btn--more"
-						popovertarget={morePopoverId}
+						aria-haspopup="menu"
+						aria-expanded={activePopoverKind === 'more' ? 'true' : 'false'}
 						onclick={handleMoreButtonClick}
-						style={`anchor-name: ${moreAnchorName};`}
 						aria-label="More message actions"
 						title="More actions"
 					>
 						<Icon name="more-horizontal" size={15} />
 					</button>
-					<div
-						bind:this={morePopoverEl}
-						id={morePopoverId}
-						popover="auto"
-						class="catmos-popover more-menu-popover"
-						data-anchored="true"
-						data-placement={morePlacement}
-						style={`position-anchor: ${moreAnchorName};`}
-						ontoggle={handleMoreToggle}
-						use:useRovingMenu={{ orientation: 'vertical' }}
-					>
-						<div class="more-quick-react" role="group" aria-label="Quick reactions">
-							{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-								{@const reacted = hasReacted(emoji)}
-								<button
-									type="button"
-									class="more-emoji-btn"
-									aria-pressed={reacted}
-									onclick={() => toggleQuickReaction(emoji)}
-									aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-								>
-									{emoji}
-								</button>
-							{/each}
-						</div>
-
-						{#if onReply}
-							<button type="button" class="popover-menu-btn" onclick={handleReplyClick}>
-								<Icon name="reply" size={15} />
-								<span>Reply</span>
-							</button>
-						{/if}
-
-						{#if copyableText}
-							<button type="button" class="popover-menu-btn" onclick={handleCopyText}>
-								<Icon name="copy" size={15} />
-								<span>Copy text</span>
-							</button>
-						{/if}
-
-						{#if replyRef}
-							<button
-								type="button"
-								class="popover-menu-btn"
-								onclick={() => jumpToMessage(replyRef.messageId)}
-							>
-								<Icon name="arrow-down" size={15} />
-								<span>Jump to quoted message</span>
-							</button>
-						{/if}
-
-						{#if message.status === 'failed'}
-							<button type="button" class="popover-menu-btn" onclick={handleRetry}>
-								<Icon name="refresh" size={15} />
-								<span>Retry send</span>
-							</button>
-							<button type="button" class="popover-menu-btn danger" onclick={handleRemoveFailed}>
-								<Icon name="trash" size={15} />
-								<span>Remove message</span>
-							</button>
-						{/if}
-					</div>
 				</div>
 			</div>
 
@@ -743,6 +723,8 @@
 					messageId={message.id}
 					{isOwn}
 					showAddTrigger={true}
+					onOpenPicker={(trigger) =>
+						onOpenReactMenu?.(buildPopoverRequest(trigger, reactPlacement))}
 				/>
 			{/if}
 		</div>
@@ -1010,15 +992,93 @@
 	}
 
 	/* Hydrated GIF video embed */
+	.gif-embed-wrap {
+		position: relative;
+		display: block;
+		inline-size: 100%;
+		min-inline-size: 12rem;
+		max-inline-size: min(20rem, 100%);
+		margin-block-start: var(--space-2);
+	}
+
 	.gif-embed {
 		display: block;
 		inline-size: 100%;
-		max-inline-size: min(20rem, 100%);
 		max-block-size: 20rem;
 		border-radius: var(--radius-md);
-		margin-block-start: var(--space-2);
 		object-fit: cover;
 		background: var(--bg-surface);
+	}
+
+	.gif-placeholder,
+	.gif-fallback {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-1);
+		inline-size: 100%;
+		min-block-size: 7rem;
+		max-block-size: 20rem;
+		padding: var(--space-4);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-surface);
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		text-align: center;
+	}
+
+	.gif-fallback {
+		color: var(--danger-text);
+	}
+
+	.gif-fallback-status {
+		font-weight: 600;
+	}
+
+	.gif-fallback-title {
+		color: var(--text-secondary);
+		font-size: var(--text-xs);
+		overflow-wrap: anywhere;
+	}
+
+	.gif-toggle {
+		position: absolute;
+		inset-block-start: var(--space-2);
+		inset-inline-end: var(--space-2);
+		z-index: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-inline-size: max(1.75rem, var(--touch-min));
+		min-block-size: max(1.75rem, var(--touch-min));
+		padding: 0;
+		border: 1px solid rgb(255 255 255 / 0.25);
+		border-radius: var(--radius-full);
+		background: rgb(15 23 42 / 0.72);
+		color: #ffffff;
+		cursor: pointer;
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			transform var(--dur-fast) var(--ease-out);
+	}
+
+	.gif-toggle:hover {
+		background: rgb(15 23 42 / 0.88);
+	}
+
+	.gif-toggle:focus-visible {
+		outline: 2px solid var(--focus-ring, #ffffff);
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		.gif-toggle {
+			background: ButtonFace;
+			color: ButtonText;
+			border: 2px solid ButtonText;
+		}
 	}
 
 	/* Quoted reply inside bubble */
@@ -1194,112 +1254,6 @@
 
 	.action-btn:active {
 		background: var(--bg-active);
-	}
-
-	/* Quick emoji popover */
-	.quick-react-popover {
-		min-inline-size: auto;
-		padding: var(--space-1);
-		border-radius: var(--radius-full);
-	}
-
-	.quick-react-popover:popover-open {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-	}
-
-	.quick-emoji-btn {
-		min-inline-size: max(2.25rem, var(--touch-min));
-		min-block-size: max(2.25rem, var(--touch-min));
-		border-radius: var(--radius-full);
-		font-size: 1.125rem;
-		line-height: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		transition: background-color var(--dur-fast) var(--ease-out);
-	}
-
-	@media (prefers-reduced-motion: no-preference) {
-		.quick-emoji-btn {
-			transition:
-				background-color var(--dur-fast) var(--ease-out),
-				transform var(--dur-fast) var(--ease-out);
-		}
-
-		.quick-emoji-btn:hover {
-			transform: scale(1.12);
-		}
-	}
-
-	.quick-emoji-btn:hover {
-		background: var(--bg-hover);
-	}
-
-	.quick-emoji-btn[aria-pressed='true'] {
-		background: var(--bg-selected);
-	}
-
-	/* More actions popover */
-	.more-menu-popover:popover-open {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-
-	.more-quick-react {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 2px;
-		padding-block-end: var(--space-1);
-		margin-block-end: var(--space-1);
-		border-block-end: 1px solid var(--border);
-	}
-
-	.more-emoji-btn {
-		min-inline-size: max(2rem, var(--touch-min));
-		min-block-size: max(2rem, var(--touch-min));
-		border-radius: var(--radius-full);
-		font-size: 1.0625rem;
-		line-height: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		transition: background-color var(--dur-fast) var(--ease-out);
-	}
-
-	.more-emoji-btn:hover {
-		background: var(--bg-hover);
-	}
-
-	.more-emoji-btn[aria-pressed='true'] {
-		background: var(--bg-selected);
-	}
-
-	.popover-menu-btn {
-		display: flex;
-		align-items: center;
-		gap: var(--space-2);
-		inline-size: 100%;
-		min-block-size: max(2.25rem, var(--touch-min));
-		padding-block: var(--space-1);
-		padding-inline: var(--space-3);
-		border-radius: var(--radius-xs);
-		font-size: var(--text-sm);
-		font-weight: 500;
-		color: var(--text-primary);
-		text-align: start;
-		transition: background-color var(--dur-fast) var(--ease-out);
-	}
-
-	.popover-menu-btn:hover {
-		background: var(--bg-hover);
-	}
-
-	.popover-menu-btn.danger {
-		color: var(--danger-text);
 	}
 
 	/* Failed message inline recovery bar */

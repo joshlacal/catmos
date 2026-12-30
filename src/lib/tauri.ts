@@ -1,6 +1,6 @@
-import type { DisplayEmbed } from './message-embed.ts';
+import type { DisplayEmbed, ReplyReference } from './message-embed.ts';
 
-export type { DisplayEmbed };
+export type { DisplayEmbed, ReplyReference };
 
 export interface DirectRequest {
 	id: string;
@@ -19,6 +19,7 @@ export interface Conversation {
 	members: string[];
 	lastMessage?: string;
 	lastMessageAt?: string;
+	lastMessageSeq?: number;
 	unreadCount: number;
 	isGroup: boolean;
 	mutedUntil?: string;
@@ -48,6 +49,8 @@ export interface Message {
 	messageType?: 'text' | 'image' | 'voice' | 'event' | 'reaction' | 'control';
 	/** Set on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: { messageId: string; emoji: string; action: 'add' | 'remove' };
+	/** Optional reply target attached to image/media or structured messages. */
+	reply?: ReplyReference;
 	image?: ImageAttachment;
 	audio?: AudioAttachment;
 	audioAttachment?: AudioAttachment;
@@ -81,6 +84,25 @@ export interface AudioAttachment {
 	size: number;
 	durationMs: number;
 	waveform: number[];
+	transcript?: string;
+	localUrl?: string;
+}
+
+export interface SendImageIpcMeta {
+	conversationId: string;
+	content: string;
+	contentType: string;
+	width: number;
+	height: number;
+	altText?: string;
+	reply?: ReplyReference;
+}
+
+export interface SendVoiceIpcMeta {
+	conversationId: string;
+	durationMs: number;
+	waveform: number[];
+	contentType?: string;
 	transcript?: string;
 }
 
@@ -128,6 +150,7 @@ export interface GroupMember {
 	handle: string;
 	displayName?: string;
 	role: 'admin' | 'member';
+	status?: 'active' | 'pending';
 }
 
 export interface ProfileView {
