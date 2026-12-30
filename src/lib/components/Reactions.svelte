@@ -182,8 +182,8 @@
 
 	.reaction-pill[aria-pressed='true'] {
 		background: var(--bg-selected);
-		border-color: var(--accent-fill);
-		color: var(--text-link);
+		border-color: var(--border-selected);
+		color: var(--text-link-on-selected);
 	}
 
 	.reaction-emoji {
@@ -198,7 +198,20 @@
 	}
 
 	.reaction-pill[aria-pressed='true'] .reaction-count {
-		color: var(--text-link);
+		color: var(--text-link-on-selected);
+	}
+
+	@media (forced-colors: active) {
+		.reaction-pill[aria-pressed='true'] {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.reaction-pill[aria-pressed='true'],
+		.reaction-pill[aria-pressed='true'] * {
+			color: HighlightText;
+		}
 	}
 
 	.reaction-add-btn {

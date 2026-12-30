@@ -482,6 +482,7 @@
 	}
 
 	.search-result {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
@@ -489,8 +490,12 @@
 		min-block-size: max(3.25rem, var(--touch-min));
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		text-align: start;
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.search-result:hover {
@@ -499,6 +504,9 @@
 
 	.search-result.selected-result {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
 	}
 
 	.result-info {
@@ -567,5 +575,32 @@
 		justify-content: center;
 		color: var(--text-link);
 		flex-shrink: 0;
+	}
+
+	.search-result.selected-result .result-name {
+		color: var(--text-on-selected);
+	}
+
+	.search-result.selected-result .result-handle,
+	.search-result.selected-result .meta-sep,
+	.search-result.selected-result .optin-status.unavailable {
+		color: var(--text-on-selected-muted);
+	}
+
+	.search-result.selected-result .check-icon {
+		color: var(--text-link-on-selected);
+	}
+
+	@media (forced-colors: active) {
+		.search-result.selected-result {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.search-result.selected-result,
+		.search-result.selected-result * {
+			color: HighlightText;
+		}
 	}
 </style>

@@ -9,49 +9,14 @@ import type { Remote } from 'comlink';
 import { auth, authRestoreSettled } from '../src/lib/stores/auth.ts';
 import { __setWorkerFactoryForTests, initWasm, persistBrowserAuth } from '../src/lib/wasm.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
 
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
-
 describe('Auth store settlement and tryRestore deduplication', () => {
-	let fakeLocalStorage: MemoryStorage;
-	let fakeSessionStorage: MemoryStorage;
-
 	beforeEach(() => {
-		fakeLocalStorage = new MemoryStorage();
-		fakeSessionStorage = new MemoryStorage();
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: fakeLocalStorage,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: fakeSessionStorage,
-			configurable: true,
-			writable: true
-		});
+		installMemoryStorage();
 		Object.defineProperty(globalThis, 'window', {
 			value: { location: { origin: 'https://chat.catbird.blue' } },
 			configurable: true,
@@ -240,7 +205,15 @@ describe('Route-reactive bootstrap and /welcome guard invariants', () => {
 		);
 		assert.match(
 			welcomeSrc,
-			/if\s*\(\s*user\s*\|\|\s*\$auth\.loading\s*\|\|\s*\$auth\.waitingForOAuth\s*\|\|\s*!\$authRestoreSettled\s*\)\s*return;/
+			/import\s*\{[^}]*signedInPageGate[^}]*\}\s*from\s*'#lib\/auth-gate\.ts'/
+		);
+		assert.match(
+			welcomeSrc,
+			/signedInPageGate\(\{[\s\S]*?loading:\s*\$auth\.loading[\s\S]*?waitingForOAuth:\s*\$auth\.waitingForOAuth[\s\S]*?restoreSettled:\s*\$authRestoreSettled[\s\S]*?\}\)/
+		);
+		assert.match(
+			welcomeSrc,
+			/if\s*\(\s*gate\s*===\s*'signed_in'\s*\|\|\s*gate\s*===\s*'restoring'\s*\)\s*return;/
 		);
 	});
 });
