@@ -18,8 +18,20 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import {
+		createRequestConsentGate,
+		shouldRefreshConversationMessages
+	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
-	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import {
+		createWindowFocusTracker,
+		formatWindowTitle,
+		notifyIncomingMessage,
+		setNotificationSelectHandler,
+		updateAppBadge,
+		type WindowFocusTracker
+	} from '#lib/notifications.ts';
+	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -28,7 +40,8 @@
 		conversations,
 		reconcileBlockedConversations,
 		selectedConversation,
-		selectedConversationId
+		selectedConversationId,
+		totalUnreadCount
 	} from '#lib/stores/conversations.ts';
 	import { saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -88,12 +101,15 @@
 	let unlistenQuarantined: (() => void) | null = null;
 	let unlistenQuarantineCleared: (() => void) | null = null;
 	let unlistenRecovery: (() => void) | null = null;
+	let windowFocusTracker: WindowFocusTracker | null = null;
 
 	let mounted = true;
 	let subscribedConvoId: string | null = null;
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
 	const lastOnMessageAtByConvo = new Map<string, number>();
+	const requestConsentGate = createRequestConsentGate();
+	const platformWatermarks = new ConversationSeqWatermarkTracker();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
@@ -234,10 +250,78 @@
 		return null;
 	}
 
-	function refreshRequestConsent() {
+	function isWindowActiveForRead(): boolean {
+		if (windowFocusTracker) {
+			return windowFocusTracker.isActiveForRead();
+		}
+		if (typeof document === 'undefined') return true;
+		if (document.hidden) return false;
+		return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+	}
+
+	function markSelectedConversationReadIfActive(): void {
+		if (!isWindowActiveForRead()) return;
+		const selectedId = get(conversations).selectedId;
+		if (!selectedId) return;
+		const room = get(conversations).items.find((c) => c.id === selectedId);
+		if (!room?.unreadCount) return;
+		conversations.markConversationRead(selectedId);
+		const latestConfirmed = findLatestConfirmedMessage(selectedId);
+		if (latestConfirmed) {
+			saveCursor(selectedId, latestConfirmed.id);
+			const cursorVal = latestConfirmed.seq > 0 ? String(latestConfirmed.seq) : latestConfirmed.id;
+			api.updateCursor(selectedId, cursorVal).catch(() => {});
+		}
+	}
+
+	function refreshRequestConsent(options?: { conversationId?: string | null; throttle?: boolean }) {
+		if (options?.throttle) {
+			const knownIds = new Set(get(conversations).items.map((c) => c.id));
+			if (!requestConsentGate.shouldRefresh(options.conversationId, knownIds)) {
+				return;
+			}
+		}
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
+	}
+
+	async function handlePlatformMessagesUpdated(convoId: string) {
+		await messages.refreshLocal(convoId);
+		if (!mounted) return;
+		const currentUserDid = get(auth).user?.did;
+		if (!currentUserDid) return;
+
+		const rows = get(messages).byConversation.get(convoId) ?? [];
+		const freshMessages = platformWatermarks.observeMessages(convoId, rows);
+		const convoKnown = get(conversations).items.some((c) => c.id === convoId);
+		if (!convoKnown) {
+			void conversations.load(false).then(() => {
+				if (mounted && get(auth).user?.did === currentUserDid) {
+					platformWatermarks.seedFromConversations(get(conversations).items);
+				}
+			});
+		}
+
+		for (const msg of freshMessages) {
+			saveCursor(convoId, msg.id);
+			const silent = isSilentIncoming(msg);
+			conversations.applyMessageActivity(convoId, {
+				text: msg.content,
+				timestamp: msg.timestamp,
+				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
+				isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
+				isSilent: silent
+			});
+			if (silent) continue;
+			messages.clearTyping(convoId, msg.senderDid);
+			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
+			notifyIncomingMessage(senderLabel, msg.content, convoId, {
+				senderDid: msg.senderDid,
+				currentUserDid,
+				onSelectConversation: handleSelectConvo
+			});
+		}
 	}
 
 	async function subscribeGlobalEvents(options: { throwOnError?: boolean } = {}) {
@@ -265,15 +349,22 @@
 					const incoming = msg as Message;
 					const convoId = incoming.conversationId;
 					if (!convoId) return;
-					lastOnMessageAtByConvo.set(convoId, Date.now());
-					void messages.refreshLocal(convoId);
+					const selectedId = get(conversations).selectedId;
+					const isSelected = selectedId === convoId;
+					const isCached = get(messages).byConversation.has(convoId);
+					if (isSelected || isCached) {
+						lastOnMessageAtByConvo.set(convoId, Date.now());
+						void messages.refreshLocal(convoId);
+					}
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
+					const silent = isSilentIncoming(incoming);
 					conversations.applyMessageActivity(convoId, {
 						text: incoming.content,
 						timestamp: incoming.timestamp,
 						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
-						isSelected: get(conversations).selectedId === convoId
+						isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
+						isSilent: silent
 					});
 					const senderLabel = resolveProfileName(
 						get(profiles).cache,
@@ -281,7 +372,8 @@
 						incoming.senderHandle
 					);
 					// Removed reactions, edits, receipts and unknown payloads have no words to show.
-					if (!isSilentIncoming(incoming)) {
+					if (!silent) {
+						messages.clearTyping(convoId, incoming.senderDid);
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
@@ -307,14 +399,25 @@
 					} else if (e?.type === 'joinRequestsUpdated') {
 						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 					} else if (e?.type === 'messagesChanged') {
-						refreshRequestConsent();
 						const changedId =
 							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+						refreshRequestConsent({ conversationId: changedId, throttle: true });
 						if (changedId) {
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
-							if (!justRefreshed) {
-								void messages.refreshLocal(changedId);
+							if (
+								!justRefreshed &&
+								shouldRefreshConversationMessages(
+									changedId,
+									selectedId,
+									get(messages).byConversation
+								)
+							) {
+								if (changedId === selectedId) {
+									void messages.refreshLocal(changedId);
+								} else {
+									messages.markRoomDirty(changedId);
+								}
 							}
 						} else if (selectedId) {
 							void messages.refreshCached(selectedId);
@@ -413,7 +516,7 @@
 		if (checkingWelcome) return;
 		checkingWelcome = true;
 		try {
-			await conversations.load();
+			await conversations.load({ forceSync: true });
 		} finally {
 			checkingWelcome = false;
 		}
@@ -421,7 +524,7 @@
 
 	async function handleQuarantineReset(convoId: string) {
 		await quarantine.refresh(convoId);
-		await conversations.load();
+		await conversations.load({ forceSync: true });
 		await messages.fetchFromServer(convoId);
 	}
 
@@ -458,6 +561,8 @@
 			subscription = Symbol();
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
@@ -485,6 +590,10 @@
 	onMount(() => {
 		mounted = true;
 		setNotificationSelectHandler(handleSelectConvo);
+		windowFocusTracker = createWindowFocusTracker({
+			isTauri,
+			onFocusGained: markSelectedConversationReadIfActive
+		});
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
@@ -508,14 +617,18 @@
 		}
 
 		listenForEvent<Message>('mls-incoming-message', (payload) => {
+			platformWatermarks.recordMessage(payload.conversationId, payload.sequenceNumber);
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
+			const silent = isSilentIncoming(payload);
 			conversations.applyMessageActivity(payload.conversationId, {
 				text: payload.content,
 				timestamp: payload.timestamp,
 				isOwn: isSameAccountDid(payload.senderDid, currentUserDid),
-				isSelected: get(conversations).selectedId === payload.conversationId
+				isSelected:
+					get(conversations).selectedId === payload.conversationId && isWindowActiveForRead(),
+				isSilent: silent
 			});
 			const senderLabel = resolveProfileName(
 				get(profiles).cache,
@@ -524,7 +637,8 @@
 			);
 			// Same rule as web: removed reactions and control payloads are never announced;
 			// an added reaction is announced as "Reacted X to a message".
-			if (isSilentIncoming(payload)) return;
+			if (silent) return;
+			messages.clearTyping(payload.conversationId, payload.senderDid);
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
@@ -543,14 +657,22 @@
 			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
 		>('mls://platform-change', (event) => {
 			if (event === 'ConversationsUpdated') {
-				refreshRequestConsent();
+				const activeDid = get(auth).user?.did;
 				const current = get(selectedConversation);
-				if (current?.awaitingLeaf) void checkWelcome();
-				else void messages.refreshCached(current?.id);
+				if (current?.awaitingLeaf) {
+					void checkWelcome();
+				} else {
+					void conversations.load(false).then(() => {
+						if (mounted && activeDid && get(auth).user?.did === activeDid) {
+							platformWatermarks.seedFromConversations(get(conversations).items);
+						}
+					});
+					void messages.refreshCached(current?.id);
+				}
 			} else if (typeof event === 'object' && event !== null) {
 				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					void handlePlatformMessagesUpdated(event.MessagesUpdated.conversation_id);
 				}
 				if (
 					event.UnrecognizedOwnDeviceDetected ||
@@ -591,7 +713,7 @@
 
 		listenForEvent<GroupResetEvent>('mls:group-reset', (payload) => {
 			console.log('[catmos] Group reset event:', payload);
-			conversations.load();
+			conversations.load({ forceSync: true });
 			if (get(conversations).selectedId === payload.convoId) {
 				messages.fetchFromServer(payload.convoId);
 			}
@@ -649,6 +771,8 @@
 		if (!activeDid) {
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
 			return;
@@ -659,12 +783,16 @@
 		}
 		if (lastInitializedDid === activeDid) return;
 		lastInitializedDid = activeDid;
+		platformWatermarks.reset();
 
 		void subscribeGlobalEvents();
 
 		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
 		conversations.load().then(() => {
+			if (mounted && get(auth).user?.did === activeDid) {
+				platformWatermarks.seedFromConversations(get(conversations).items);
+			}
 			if (!blockReconcileRan) {
 				blockReconcileRan = true;
 				reconcileBlockedConversations().catch((err) => {
@@ -687,10 +815,20 @@
 		}
 	});
 
-	// Window title (zero em-dashes)
+	// Window title with unread prefix (zero em-dashes)
 	$effect(() => {
 		if (typeof document === 'undefined') return;
-		document.title = currentConversation ? `${currentDisplayName} · Catbird Chat` : 'Catbird Chat';
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		document.title = formatWindowTitle(
+			unread,
+			$auth.user && currentConversation ? currentDisplayName : null
+		);
+	});
+
+	// Sync browser/PWA app icon badge (Web Badging API; no-op on Tauri desktop)
+	$effect(() => {
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		void updateAppBadge(unread);
 	});
 
 	// Drop stale reply context if the target message leaves the visible window
@@ -725,7 +863,9 @@
 			if (!demo) {
 				void api.warmSendServiceAuth(selectedId);
 			}
-			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
+			const wsConnected = get(connection).state === 'connected';
+			const shouldFetch = !demo && messages.shouldFetchFromServer(selectedId, wsConnected);
+			const serverCatchup = shouldFetch ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
 			if (!active || switchToken !== activeSwitchToken) return;
 			await serverCatchup;
@@ -799,6 +939,8 @@
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
+		windowFocusTracker?.destroy();
+		windowFocusTracker = null;
 		if (highlightClearTimer !== null) {
 			clearTimeout(highlightClearTimer);
 		}
@@ -812,6 +954,7 @@
 		unlistenRecovery?.();
 		globalSubscription = Symbol();
 		lastOnMessageAtByConvo.clear();
+		platformWatermarks.reset();
 		if (subscribedConvoId) {
 			if (isTauri) {
 				api.unsubscribeConversation(subscribedConvoId).catch(() => {});
@@ -935,17 +1078,19 @@
 						{/if}
 					</div>
 
-					<ConversationInspector
-						conversation={currentConversation}
-						open={$ui.showInspector}
-						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => {
-							inviteAdminConversationId = id;
-						}}
-						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
-						onClose={() => setShowInspector(false)}
-						onLeftConversation={handleLeftConversation}
-					/>
+					{#if $ui.showInspector}
+						<ConversationInspector
+							conversation={currentConversation}
+							open={$ui.showInspector}
+							focusSection={$ui.inspectorFocusSection}
+							onInviteAdminChange={(id) => {
+								inviteAdminConversationId = id;
+							}}
+							onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
+							onClose={() => setShowInspector(false)}
+							onLeftConversation={handleLeftConversation}
+						/>
+					{/if}
 				</div>
 			{:else}
 				<div class="empty-column">

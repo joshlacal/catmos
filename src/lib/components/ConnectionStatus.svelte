@@ -3,15 +3,18 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
-	import { openSettings, resetUi } from '#lib/stores/ui.ts';
+	import { openSettings } from '#lib/stores/ui.ts';
 	import { recoveryLabel, type RecoveryCategory } from '#lib/recovery.ts';
-	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
+	import { presentConnectionError } from '#lib/error-presenter.ts';
 
 	const visible = $derived($connection.state !== 'connected' && $connection.state !== 'connecting');
 
 	const isError = $derived($connection.state === 'error');
 	const isOffline = $derived($connection.state === 'offline');
 	const isReconnecting = $derived($connection.state === 'reconnecting');
+	const isReauthenticating = $derived(
+		$connection.category === 'reauthenticate' && $auth.waitingForOAuth
+	);
 
 	const label = $derived.by(() => {
 		if ($connection.category === 'reauthenticate') {
@@ -32,17 +35,20 @@
 	});
 
 	const detail = $derived.by(() => {
+		if ($connection.category === 'reauthenticate' && $auth.error?.trim()) {
+			return presentConnectionError($auth.error.trim(), { allowSafePlainMessage: true }).message;
+		}
 		const raw = $connection.lastError?.trim();
 		if (!raw) return null;
 		if (raw === label) return null;
 		if ($connection.category === 'retry' && isReconnecting) return null;
-		return humanizeWasmError(raw);
+		return presentConnectionError(raw, { allowSafePlainMessage: true }).message;
 	});
 
 	function actionLabelFor(category: RecoveryCategory | null): string | null {
 		switch (category) {
 			case 'reauthenticate':
-				return 'Sign in again';
+				return isReauthenticating ? 'Signing in...' : 'Sign in again';
 			case 'rebind':
 				return 'Reconnect device';
 			case 'rejoin':
@@ -61,14 +67,13 @@
 	async function handleAction() {
 		switch ($connection.category) {
 			case 'reauthenticate':
-				await auth.logout();
-				resetUi();
+				await auth.reauthenticate();
 				break;
 			case 'rebind':
 				openSettings('devices');
 				break;
 			case 'access-ended':
-				await conversations.load();
+				await conversations.load({ forceSync: true });
 				break;
 			case 'rejoin':
 			case 'retry':
@@ -76,6 +81,10 @@
 				connection.retryNow();
 				break;
 		}
+	}
+
+	async function handleCancelReauth() {
+		await auth.cancelLogin();
 	}
 </script>
 
@@ -89,7 +98,7 @@
 	>
 		<div class="banner-body">
 			<span class="banner-icon" aria-hidden="true">
-				{#if isReconnecting}
+				{#if isReconnecting || isReauthenticating}
 					<progress class="catmos-progress banner-progress" aria-label="Reconnecting"></progress>
 				{:else if isOffline}
 					<Icon name="wifi-off" size={16} />
@@ -107,14 +116,20 @@
 		</div>
 
 		{#if actionLabel}
-			<button
-				type="button"
-				class="banner-action"
-				class:banner-action--error={isError}
-				onclick={handleAction}
-			>
-				{actionLabel}
-			</button>
+			<div class="banner-actions">
+				{#if isReauthenticating}
+					<button type="button" class="banner-action" onclick={handleCancelReauth}>Cancel</button>
+				{/if}
+				<button
+					type="button"
+					class="banner-action"
+					class:banner-action--error={isError}
+					disabled={isReauthenticating}
+					onclick={handleAction}
+				>
+					{actionLabel}
+				</button>
+			</div>
 		{/if}
 	</div>
 {/if}
@@ -187,6 +202,13 @@
 		word-break: break-word;
 	}
 
+	.banner-actions {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex-shrink: 0;
+	}
+
 	.banner-action {
 		flex-shrink: 0;
 		min-block-size: max(1.875rem, var(--touch-min));
@@ -202,8 +224,13 @@
 			border-color var(--dur-fast) var(--ease-out);
 	}
 
-	.banner-action:hover {
+	.banner-action:hover:not(:disabled) {
 		background: var(--bg-active);
+	}
+
+	.banner-action:disabled {
+		opacity: 0.72;
+		cursor: wait;
 	}
 
 	.banner-action--error {
@@ -212,7 +239,7 @@
 		color: #ffffff;
 	}
 
-	.banner-action--error:hover {
+	.banner-action--error:hover:not(:disabled) {
 		background: var(--danger-hover);
 	}
 

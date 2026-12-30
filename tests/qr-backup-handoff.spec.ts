@@ -813,10 +813,17 @@ describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
 		assert.ok(authStore.includes('storePendingQrHandoff'));
 		assert.ok(authStore.includes('clearPendingQrHandoff'));
 
-		const commandsRs = fs.readFileSync(path.join(CATMOS_ROOT, 'src-tauri/src/commands.rs'), 'utf8');
-		assert.ok(commandsRs.includes('pub handoff_sent: bool'));
-		assert.ok(commandsRs.includes('pub async fn sign_sibling_leaf_approval'));
-		assert.ok(commandsRs.includes('pub async fn issued_sibling_leaf_approval'));
-		assert.ok(commandsRs.includes('let handoff_sent = app_handoff.is_some();'));
+		const qrRendezvousRs = fs.readFileSync(
+			path.join(CATMOS_ROOT, 'src-tauri/src/commands/qr_rendezvous.rs'),
+			'utf8'
+		);
+		const labyrinthRs = fs.readFileSync(
+			path.join(CATMOS_ROOT, 'src-tauri/src/commands/labyrinth.rs'),
+			'utf8'
+		);
+		assert.ok(qrRendezvousRs.includes('pub handoff_sent: bool'));
+		assert.ok(labyrinthRs.includes('pub async fn sign_sibling_leaf_approval'));
+		assert.ok(labyrinthRs.includes('pub async fn issued_sibling_leaf_approval'));
+		assert.ok(qrRendezvousRs.includes('let handoff_sent = app_handoff.is_some();'));
 	});
 });

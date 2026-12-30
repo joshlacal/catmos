@@ -18,14 +18,15 @@ import {
 } from '#lib/wasm.ts';
 
 describe('runtime capability manifest', () => {
-	it('enables desktop-only actions on Tauri', () => {
+	it('advertises only working desktop actions on Tauri', () => {
 		const caps = resolveRuntimeCapabilities({ isTauri: true });
 		assert.deepEqual(caps, {
 			roleManagement: true,
-			encryptionReset: true,
-			manualQuarantineReset: true,
+			encryptionReset: false,
+			manualQuarantineReset: false,
 			inviteLinks: true,
-			imageReplies: true
+			imageReplies: true,
+			recoveryAttentionAcknowledgement: false
 		});
 	});
 
@@ -36,7 +37,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
-			imageReplies: false
+			imageReplies: false,
+			recoveryAttentionAcknowledgement: false
 		});
 
 		const wrapperOnlyWeb = resolveRuntimeCapabilities({
@@ -45,7 +47,8 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			}
 		});
 		assert.equal(wrapperOnlyWeb.inviteLinks, true);
@@ -54,14 +57,21 @@ describe('runtime capability manifest', () => {
 			false,
 			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
 		);
+		assert.equal(
+			wrapperOnlyWeb.recoveryAttentionAcknowledgement,
+			false,
+			'worker wrapper methods alone must not enable recoveryAttentionAcknowledgement without underlying WASM support'
+		);
 
 		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: { ping: () => 'pong' },
-			hasRoleManagementExport: true
+			hasRoleManagementExport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
+		assert.equal(missingInvitesAndRoles.recoveryAttentionAcknowledgement, false);
 
 		const withWasmExports = resolveRuntimeCapabilities({
 			isTauri: false,
@@ -69,14 +79,17 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			},
 			hasRoleManagementExport: true,
-			hasImageRepliesSupport: true
+			hasImageRepliesSupport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
 		assert.equal(withWasmExports.imageReplies, true);
+		assert.equal(withWasmExports.recoveryAttentionAcknowledgement, true);
 	});
 
 	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {
@@ -155,7 +168,8 @@ describe('runtime capability manifest', () => {
 			Object.assign(base.worker, {
 				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
 					...(await origOpen(...args)),
-					roleManagementSupported
+					roleManagementSupported,
+					supportsRecoveryAttentionAcknowledgement: roleManagementSupported
 				})
 			});
 			return base;
@@ -232,12 +246,16 @@ describe('demo fixture worker invite links & capabilities', () => {
 			dbKeyHex: '00'.repeat(32)
 		});
 		assert.equal(openResult.roleManagementSupported, true);
+		assert.equal(openResult.supportsRecoveryAttentionAcknowledgement, true);
 		const afterOpenCaps = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker,
-			hasRoleManagementExport: openResult.roleManagementSupported
+			hasRoleManagementExport: openResult.roleManagementSupported,
+			hasRecoveryAttentionAcknowledgementSupport:
+				openResult.supportsRecoveryAttentionAcknowledgement
 		});
 		assert.equal(afterOpenCaps.roleManagement, true);
+		assert.equal(afterOpenCaps.recoveryAttentionAcknowledgement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');

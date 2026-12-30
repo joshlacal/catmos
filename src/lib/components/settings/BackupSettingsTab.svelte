@@ -22,6 +22,7 @@
 	} from '#lib/backup-copy.ts';
 	import { readStoragePersistence, type StoragePersistence } from '#lib/storage-persistence.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		ensureChatEnrolled,
@@ -40,6 +41,7 @@
 		restoreLabyrinthConversationHistory,
 		restoreWithLabyrinthPasskeyPrf,
 		restoreWithLabyrinthRecoveryCode,
+		runtimeCapabilities,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
 		supportsLabyrinthArchiveRestore,
@@ -50,8 +52,8 @@
 	} from '#lib/wasm.ts';
 	import {
 		createLabyrinthPasskeyUserId,
+		deriveBackupHealthSummary,
 		deriveLabyrinthPrfSalt,
-		deriveSiblingBackfillSummary,
 		detectPasskeyPrfCapability,
 		evaluateSpacesGateForUi,
 		isMlsOptedInForDid,
@@ -69,6 +71,7 @@
 	import {
 		deriveBackupEnrollmentFlags,
 		deriveWebBackfillSyncBanners,
+		executeRecoveryAttentionAcknowledgement,
 		validateRecoveryCodeInput,
 		validateReindexConversationId
 	} from './backup-settings-helpers.ts';
@@ -116,7 +119,10 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
-	const backfillSummary = $derived(deriveSiblingBackfillSummary(status));
+	const healthSummary = $derived(deriveBackupHealthSummary(status));
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const preferPasskey = $derived(
 		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
 	);
@@ -163,47 +169,51 @@
 		return true;
 	}
 
-	async function refreshDeviceIdentityAndStatus(did: string) {
+	async function refreshDeviceIdentityAndStatus(
+		did: string,
+		prefetchedStatus?: LabyrinthBackupStatusView | null
+	) {
 		const session = accountSession;
-		const nextDeviceId = await getCurrentLabyrinthDeviceId(did);
-		const nextStatus = await getLabyrinthStatus(did);
-		let pendingApproval = false;
-		try {
-			pendingApproval = await isLabyrinthDevicePendingApproval(did);
-		} catch {
-			pendingApproval = false;
-		}
-		if (nextStatus) {
-			try {
-				const liveDevices = await listRegisteredLabyrinthDevices(did);
-				if (Array.isArray(liveDevices) && liveDevices.length > 0) {
-					nextStatus.devices = liveDevices;
-				}
-			} catch {
-				// Keep local status snapshot when offline
-			}
-		}
-		const [passkeyMatch, witness] = await Promise.all([
-			!isTauri
-				? checkMatchingPasskeyBundlesForRestore(did).catch(() => ({
-						hasMatchingPasskey: false,
-						rpId: 'passkey.catbird.blue',
-						allowCredentialIds: []
-					}))
-				: Promise.resolve({
-						hasMatchingPasskey: false,
-						rpId: 'passkey.catbird.blue',
-						allowCredentialIds: []
-					}),
-			crossCheckWitness(did).catch(() => null)
-		]);
+		const [nextDeviceId, nextStatus, pendingApproval, liveDevices, passkeyMatch, witness] =
+			await Promise.all([
+				getCurrentLabyrinthDeviceId(did),
+				prefetchedStatus !== undefined
+					? Promise.resolve(prefetchedStatus)
+					: getLabyrinthStatus(did),
+				isLabyrinthDevicePendingApproval(did).catch(() => false),
+				listRegisteredLabyrinthDevices(did).catch(() => null),
+				!isTauri
+					? checkMatchingPasskeyBundlesForRestore(did).catch(() => ({
+							hasMatchingPasskey: false,
+							rpId: 'passkey.catbird.blue',
+							allowCredentialIds: []
+						}))
+					: Promise.resolve({
+							hasMatchingPasskey: false,
+							rpId: 'passkey.catbird.blue',
+							allowCredentialIds: []
+						}),
+				crossCheckWitness(did).catch(() => null)
+			]);
+		const resolvedStatus =
+			nextStatus && Array.isArray(liveDevices) && liveDevices.length > 0
+				? { ...nextStatus, devices: liveDevices }
+				: nextStatus;
 		if (activeDid !== did || session !== accountSession) return;
 		currentDeviceId = nextDeviceId;
 		devicePendingApproval = pendingApproval;
 		hasMatchingRpPasskey = passkeyMatch.hasMatchingPasskey;
 		witnessReport = witness;
-		status = nextStatus;
-		void securityAlerts.refreshDevicesAndWitness(did);
+		status = resolvedStatus;
+		const snapshotDevices =
+			Array.isArray(liveDevices) && liveDevices.length > 0
+				? liveDevices
+				: (resolvedStatus?.devices ?? liveDevices ?? undefined);
+		void securityAlerts.refreshDevicesAndWitness(did, {
+			currentDeviceId: nextDeviceId,
+			devices: snapshotDevices,
+			witnessReport: witness
+		});
 	}
 
 	async function loadAccountLabyrinthState(did: string) {
@@ -221,10 +231,12 @@
 		} finally {
 			if (activeDid === did && session === accountSession) probingPds = false;
 		}
+		let prefetchedStatus: LabyrinthBackupStatusView | null | undefined = undefined;
 		if (isTauri) {
 			try {
 				const existingStatus = await getLabyrinthStatus(did);
 				if (activeDid !== did || session !== accountSession) return;
+				prefetchedStatus = existingStatus;
 				optedIn = existingStatus !== null;
 				setMlsOptedInForDid(did, optedIn);
 			} catch {
@@ -235,10 +247,10 @@
 		}
 		if (optedIn) {
 			try {
-				await refreshDeviceIdentityAndStatus(did);
+				await refreshDeviceIdentityAndStatus(did, prefetchedStatus);
 				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
 					if (activeDid === did && session === accountSession) {
-						errorBanner = plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE);
+						errorBanner = DEVICE_RECORD_PENDING_MESSAGE;
 					}
 				}
 			} catch (err) {
@@ -255,7 +267,7 @@
 	onMount(() =>
 		onDeviceRecordSaved((did) => {
 			if (!activeDid || normalizeAccountDid(activeDid) !== did) return;
-			if (errorBanner === plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE)) errorBanner = null;
+			if (errorBanner === DEVICE_RECORD_PENDING_MESSAGE) errorBanner = null;
 			statusBanner = 'Encrypted backup is on for this device.';
 			void refreshDeviceIdentityAndStatus(activeDid).catch(() => {});
 			void conversations.load();
@@ -352,9 +364,9 @@
 			const did = requireAuthenticatedDid();
 			if (supportsLabyrinthArchiveRestore) {
 				const summary = await restoreArchivedLabyrinthConversations(did);
-				const nextStatus = await getLabyrinthStatus(did);
-				if (!(await applyAccountStatus(did, session, nextStatus))) return;
+				if (activeDid !== did || session !== accountSession) return;
 				await refreshDeviceIdentityAndStatus(did);
+				if (activeDid !== did || session !== accountSession) return;
 				await conversations.load();
 				statusBanner = `History synced. Restored ${summary.messagesRestored} message(s) across ${summary.conversationsRestored} conversation(s).`;
 				if (summary.errors.length > 0) {
@@ -362,8 +374,9 @@
 				}
 			} else {
 				const result = await syncLabyrinthBackfill(did);
-				if (!(await applyAccountStatus(did, session, result.status))) return;
-				await refreshDeviceIdentityAndStatus(did);
+				if (activeDid !== did || session !== accountSession) return;
+				await refreshDeviceIdentityAndStatus(did, result.status);
+				if (activeDid !== did || session !== accountSession) return;
 				await conversations.load();
 				const banners = deriveWebBackfillSyncBanners(result);
 				statusBanner = banners.statusBanner;
@@ -405,6 +418,44 @@
 		}
 	}
 
+	async function handleAcknowledgeRecoveryAttention() {
+		if (busy) return;
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const outcome = await executeRecoveryAttentionAcknowledgement({
+				did,
+				canAcknowledge: canAcknowledgeRecoveryAttention,
+				acknowledge: acknowledgeRecoveryAttention
+			});
+			if (activeDid !== did || session !== accountSession) return;
+			if (!outcome.ok) {
+				errorBanner = outcome.errorBanner;
+				return;
+			}
+			const applied = await applyAccountStatus(did, session, outcome.nextStatus);
+			if (!applied) return;
+			displayedCode = null;
+			statusBanner = outcome.statusBanner;
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function handleDismissRecoveryCode() {
+		if (canAcknowledgeRecoveryAttention) {
+			void handleAcknowledgeRecoveryAttention();
+			return;
+		}
+		displayedCode = null;
+	}
+
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
 		event.preventDefault();
 		const cleanedCode = cleanRecoveryCode(restoreCodeInput);
@@ -426,8 +477,9 @@
 		try {
 			const did = requireAuthenticatedDid();
 			const nextStatus = await restoreWithLabyrinthRecoveryCode(did, cleanedCode);
-			if (!(await applyAccountStatus(did, session, nextStatus))) return;
-			await refreshDeviceIdentityAndStatus(did);
+			if (activeDid !== did || session !== accountSession) return;
+			await refreshDeviceIdentityAndStatus(did, nextStatus);
+			if (activeDid !== did || session !== accountSession) return;
 			await refreshChatEnrollment(did);
 			await conversations.load();
 			restoreCodeInput = '';
@@ -547,11 +599,15 @@
 				credentialId,
 				prfOutput32
 			);
-			if (!(await applyAccountStatus(canonicalDid, session, nextStatus))) return;
-			await refreshDeviceIdentityAndStatus(canonicalDid);
+			if (activeDid !== canonicalDid || session !== accountSession) return;
+			await refreshDeviceIdentityAndStatus(canonicalDid, nextStatus);
+			if (activeDid !== canonicalDid || session !== accountSession) return;
 			await refreshChatEnrollment(canonicalDid);
 			await conversations.load();
 			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
+			if (devicePendingApproval) {
+				errorBanner = RESTORED_BUT_AWAITING_APPROVAL_COPY;
+			}
 		} catch (err) {
 			if (session !== accountSession) return;
 			errorBanner = plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
@@ -569,7 +625,11 @@
 			const clean = witnessEndpointInput.trim() || null;
 			await setWitnessEndpoint(activeDid, clean);
 			witnessReport = await crossCheckWitness(activeDid);
-			void securityAlerts.refreshDevicesAndWitness(activeDid);
+			void securityAlerts.refreshDevicesAndWitness(activeDid, {
+				currentDeviceId: effectiveCurrentDeviceId ?? undefined,
+				devices: status?.devices,
+				witnessReport
+			});
 			statusBanner = clean ? 'Witness endpoint saved and checked.' : 'Witness endpoint cleared.';
 		} catch (err) {
 			errorBanner = plainBackupMessage(err);
@@ -653,12 +713,19 @@
 		{status}
 		isProtected={flags.isProtected}
 		protectedBy={flags.protectedBy}
+		protectionBlocked={flags.protectionBlocked}
+		{canRegisterPasskeyPrf}
 		{storagePersistence}
-		{backfillSummary}
+		{healthSummary}
 		{busy}
 		onSyncNow={handleSyncBackfillNow}
 		onUpgradeScopes={handleUpgradeScopes}
 		onRetryEnroll={handleRetryEnroll}
+		onCreateRecoveryCode={handleGenerateRecoveryCode}
+		onAddPasskey={handleRegisterPasskeyPrf}
+		onAcknowledgeRecoveryAttention={canAcknowledgeRecoveryAttention
+			? handleAcknowledgeRecoveryAttention
+			: undefined}
 	/>
 
 	<BackupProtectionSection
@@ -681,9 +748,7 @@
 		}}
 		onRegisterPasskey={handleRegisterPasskeyPrf}
 		onGenerateRecoveryCode={handleGenerateRecoveryCode}
-		onDismissRecoveryCode={() => {
-			displayedCode = null;
-		}}
+		onDismissRecoveryCode={handleDismissRecoveryCode}
 		onRestorePasskey={handleRestorePasskeyPrf}
 		onRestoreRecoveryCode={handleRestoreRecoveryCode}
 	/>
