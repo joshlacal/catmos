@@ -3039,7 +3039,7 @@ impl TauriMlsManager {
                 }
             }
             let last_msg = if deleted_ids.is_empty() {
-                recent_msgs.into_iter().last()
+                recent_msgs.into_iter().max_by_key(|m| m.seq)
             } else {
                 Self::find_last_visible_message(&client, &row.conversation_id, &deleted_ids)
             };
@@ -3192,15 +3192,19 @@ impl TauriMlsManager {
             if page.is_empty() {
                 return None;
             }
-            if let Some(msg) = page.iter().rev().find(|row| {
-                !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
-            }) {
+            if let Some(msg) = page
+                .iter()
+                .filter(|row| {
+                    !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
+                })
+                .max_by_key(|row| row.seq)
+            {
                 return Some(msg.clone());
             }
             if page.len() < page_size as usize {
                 return None;
             }
-            let earliest_seq = page.first()?.seq;
+            let earliest_seq = page.iter().map(|row| row.seq).min()?;
             if before_seq == Some(earliest_seq) {
                 return None;
             }
@@ -5540,6 +5544,7 @@ mod session_did_binding_tests {
         let convo_b = "22222222-2222-4222-8222-222222222222";
         let msg_a1 = "aaaaaaaa-1111-4111-8111-111111111111";
         let msg_a2 = "aaaaaaaa-2222-4222-8222-222222222222";
+        let msg_a3 = "aaaaaaaa-3333-4333-8333-333333333333";
         let msg_b1 = "bbbbbbbb-1111-4111-8111-111111111111";
 
         let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
@@ -5554,12 +5559,12 @@ mod session_did_binding_tests {
                     group_id: vec![1, 2, 3, 4],
                     generation: 0,
                     epoch: 1,
-                    last_seq: 2,
+                    last_seq: 3,
                     sequencer_did: "did:web:chat.catbird.blue".to_string(),
                     space_uri: None,
                     title: Some("Group A".to_string()),
                     unread_count: 0,
-                    updated_at_ms: 2_000,
+                    updated_at_ms: 3_000,
                 })?;
                 tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
                     conversation_id: convo_b.to_string(),
@@ -5594,9 +5599,22 @@ mod session_did_binding_tests {
                     seq: 2,
                     sender_did: alice.to_string(),
                     sender_device_id: "dev-1".to_string(),
-                    plaintext_json: r#"{"version":1,"messageType":"text","text":"latest in A"}"#
+                    plaintext_json: r#"{"version":1,"messageType":"text","text":"second in A"}"#
                         .to_string(),
                     created_at_ms: 2_000,
+                    is_own: true,
+                })?;
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: msg_a3.to_string(),
+                    conversation_id: convo_a.to_string(),
+                    group_id: vec![1, 2, 3, 4],
+                    epoch: 1,
+                    seq: 3,
+                    sender_did: alice.to_string(),
+                    sender_device_id: "dev-1".to_string(),
+                    plaintext_json: r#"{"version":1,"messageType":"text","text":"latest in A"}"#
+                        .to_string(),
+                    created_at_ms: 3_000,
                     is_own: true,
                 })?;
                 tx.insert_message(&catbird_mls::storage::MessageRow {
@@ -5629,14 +5647,15 @@ mod session_did_binding_tests {
             .as_deref()
             .unwrap_or("")
             .contains("latest in A"));
+        assert_eq!(summary_a.last_message_seq, Some(3));
 
-        // Cross-group local deletion attempt: targeting msg_a2 under convo_b must NOT affect convo_a.
-        mgr.delete_local_message(alice, convo_b, msg_a2)
+        // Cross-group local deletion attempt: targeting msg_a3 under convo_b must NOT affect convo_a.
+        mgr.delete_local_message(alice, convo_b, msg_a3)
             .expect("cross-group marker write");
         let msgs_a_after_cross = mgr
             .list_messages(alice, convo_a, None, 50)
             .expect("list_messages A after cross-group delete");
-        assert_eq!(msgs_a_after_cross.len(), 2);
+        assert_eq!(msgs_a_after_cross.len(), 3);
         let summaries_after_cross = mgr
             .list_conversation_summaries(alice, 50)
             .expect("summaries after cross-group delete");
@@ -5649,14 +5668,15 @@ mod session_did_binding_tests {
 
         // Delete the latest message in Group A (using uppercase UUID to prove canonical matching).
         let epoch_before_delete = mgr.summary_cache_epoch.load(Ordering::Acquire);
-        mgr.delete_local_message(alice, convo_a, &msg_a2.to_ascii_uppercase())
+        mgr.delete_local_message(alice, convo_a, &msg_a3.to_ascii_uppercase())
             .expect("delete latest in A");
         assert!(
             mgr.summary_cache_epoch.load(Ordering::Acquire) > epoch_before_delete,
             "delete_local_message must invalidate the conversation summary cache"
         );
 
-        // Cached summaries and detailed previews must immediately skip msg_a2 and fall back to msg_a1.
+        // Cached summaries and detailed previews must immediately skip msg_a3 and fall back to
+        // msg_a2 (the newest remaining visible message, NOT msg_a1).
         let summaries_after = mgr
             .list_conversation_summaries(alice, 50)
             .expect("summaries after local delete");
@@ -5668,8 +5688,8 @@ mod session_did_binding_tests {
             .last_message_plaintext_json
             .as_deref()
             .unwrap_or("")
-            .contains("first in A"));
-        assert_eq!(summary_a_after.last_message_seq, Some(1));
+            .contains("second in A"));
+        assert_eq!(summary_a_after.last_message_seq, Some(2));
 
         let detailed_after = mgr
             .list_conversations_detailed(alice, 50)
@@ -5679,7 +5699,7 @@ mod session_did_binding_tests {
             .find(|(row, _, _, _)| row.conversation_id == convo_a)
             .and_then(|(_, _, _, last)| last.as_ref())
             .expect("detailed A last message");
-        assert_eq!(detailed_a_last.message_id, msg_a1);
+        assert_eq!(detailed_a_last.message_id, msg_a2);
 
         // Full reload with a fresh manager instance against the same DB directory must preserve
         // both thread filtering and preview filtering, while leaving Group B untouched.
@@ -5690,8 +5710,9 @@ mod session_did_binding_tests {
         let reloaded_msgs_a = reloaded
             .list_messages(alice, convo_a, None, 50)
             .expect("reloaded list_messages A");
-        assert_eq!(reloaded_msgs_a.len(), 1);
-        assert_eq!(reloaded_msgs_a[0].message_id, msg_a1);
+        assert_eq!(reloaded_msgs_a.len(), 2);
+        assert!(reloaded_msgs_a.iter().all(|m| m.message_id != msg_a3));
+        assert_eq!(reloaded_msgs_a.iter().map(|m| m.seq).max(), Some(2));
 
         let reloaded_summaries = reloaded
             .list_conversation_summaries(alice, 50)
@@ -5704,7 +5725,8 @@ mod session_did_binding_tests {
             .last_message_plaintext_json
             .as_deref()
             .unwrap_or("")
-            .contains("first in A"));
+            .contains("second in A"));
+        assert_eq!(reloaded_a.last_message_seq, Some(2));
         let reloaded_b = reloaded_summaries
             .iter()
             .find(|s| s.conversation_id == convo_b)
@@ -5715,10 +5737,13 @@ mod session_did_binding_tests {
             .unwrap_or("")
             .contains("only in B"));
 
-        // Deleting the final remaining message in Group A leaves its preview empty (`None`).
+        // Deleting the remaining messages in Group A leaves its preview empty (`None`).
+        reloaded
+            .delete_local_message(alice, convo_a, msg_a2)
+            .expect("delete second message in A");
         reloaded
             .delete_local_message(alice, convo_a, msg_a1)
-            .expect("delete remaining message in A");
+            .expect("delete first message in A");
         let empty_preview_summaries = reloaded
             .list_conversation_summaries(alice, 50)
             .expect("summaries after deleting all messages in A");
