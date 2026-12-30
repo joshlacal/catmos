@@ -139,9 +139,13 @@ import {
 	setLocalStateResetNotice,
 	setWelcomeDone
 } from './onboarding.ts';
+import { presentOnboardingError } from './error-presenter.ts';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
-import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE } from './scope-refusal.ts';
 import { requestStoragePersistence } from './storage-persistence.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	hasWorkerMethod,
 	resolveRuntimeCapabilities,
@@ -2584,9 +2588,6 @@ export async function resetGroup(
 	conversationId: string,
 	reason?: string
 ): Promise<Record<string, unknown>> {
-	if (isTauri) {
-		return tauriInvoke('reset_group', { conversationId, reason });
-	}
 	void conversationId;
 	void reason;
 	throw new Error("Group reset isn't needed. Use Verify and re-index in Backup settings instead");
@@ -2930,9 +2931,7 @@ import type { QuarantineState } from './tauri';
  * WASM client doesn't run the orchestrator (catmos web uses a thinner facade).
  */
 export async function getQuarantineState(conversationId: string): Promise<QuarantineState | null> {
-	if (isTauri) {
-		return tauriInvoke('get_quarantine_state', { conversationId });
-	}
+	void conversationId;
 	return null;
 }
 
@@ -2943,10 +2942,8 @@ export async function getQuarantineState(conversationId: string): Promise<Quaran
  * `mls:group-reset` listener in `+page.svelte`.
  */
 export async function confirmManualReset(conversationId: string): Promise<void> {
-	if (isTauri) {
-		return tauriInvoke('confirm_manual_reset', { conversationId });
-	}
-	throw new Error('confirmManualReset is not yet implemented in browser builds');
+	void conversationId;
+	throw new Error('confirmManualReset is not yet implemented in this build');
 }
 
 // ---------------------------------------------------------------------------
@@ -3491,9 +3488,7 @@ export function scopeRefusalAsSignInAgain(next: ChatEnrollment): ChatEnrollment 
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return isWasmTrap(err)
-		? humanizeWasmError(err)
-		: userFacingError(err, 'We could not finish setting up Catbird Chat. Try again.');
+	return presentOnboardingError(err).message;
 }
 
 /** Another device can approve this one. */

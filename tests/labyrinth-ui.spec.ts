@@ -896,7 +896,11 @@ describe('recovery attention acknowledgement capability and failure handling', (
 				assert.equal(first.ok, false);
 				assert.equal(first.clearDisplayedCode, false);
 				assert.equal(first.statusBanner, null);
-				assert.match(first.errorBanner, /temporary storage write failure/i);
+				assert.equal(
+					first.errorBanner,
+					'We could not confirm your recovery code. Keep your code safe and try again.'
+				);
+				assert.doesNotMatch(first.errorBanner, /temporary storage write failure/i);
 				if (first.clearDisplayedCode) displayedCode = null;
 				assert.equal(
 					displayedCode,

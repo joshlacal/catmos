@@ -1,6 +1,9 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
 import * as Comlink from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	decodeBase64Bytes,
 	extractMessageDetails,
@@ -739,6 +742,10 @@ function mapConversationRowToUi(
 type RoleTransitionClient = wasm.WasmMlsClient & {
 	promoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
 	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
+};
+
+type TypingClient = wasm.WasmMlsClient & {
+	sendTyping?: (conversationId: string, isTyping: boolean) => Promise<void>;
 };
 
 export const EDIT_MESSAGE_UNSUPPORTED_ERROR =
@@ -1626,12 +1633,17 @@ const api = {
 						const evCid =
 							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
 						if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+							const expiresAt =
+								typeof outcome.expiresAt === 'string' && outcome.expiresAt.trim()
+									? outcome.expiresAt
+									: undefined;
 							onEvent({
 								type: 'typing',
 								data: {
 									conversationId: evCid,
 									senderDid: String(outcome.typingSenderDid ?? ''),
-									isTyping: Boolean(outcome.isTyping)
+									isTyping: Boolean(outcome.isTyping),
+									...(expiresAt ? { expiresAt } : {})
 								}
 							});
 							continue;
@@ -1952,11 +1964,13 @@ const api = {
 	},
 	sendTyping: async (convoId: string, isTyping: boolean) => {
 		await wasmReady;
-		const client = requireUnified() as unknown as {
-			sendTyping?: (convoId: string, isTyping: boolean) => Promise<void>;
-		};
-		if (typeof client.sendTyping !== 'function') return;
-		await client.sendTyping(convoId, isTyping);
+		const client = unifiedClient as TypingClient | null;
+		if (!client || typeof client.sendTyping !== 'function') return;
+		try {
+			await client.sendTyping(convoId, isTyping);
+		} catch (err) {
+			console.debug('[mls-worker] Best-effort sendTyping failed:', err);
+		}
 	},
 	promoteMember: async (convoId: string, did: string) => {
 		await wasmReady;
