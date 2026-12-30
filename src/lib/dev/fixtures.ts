@@ -1142,6 +1142,7 @@ export function createDemoWorkerFactory(
 		listPasskeyBundlesForRpId: async () => [],
 		restoreWithPasskeyPrf: async () => buildLabyrinthStatus(),
 		approveSiblingDevice: async () => buildLabyrinthStatus(),
+		approveSiblingDeviceWithKey: async () => buildLabyrinthStatus(),
 		listRegisteredDevices: async () => buildLabyrinthStatus().devices ?? [],
 		revokeRegisteredDevice: async (targetDeviceId: string) => ({
 			target_device_id: targetDeviceId,

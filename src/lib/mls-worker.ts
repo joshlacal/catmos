@@ -2339,6 +2339,20 @@ const api = {
 		await client.approveDevice(targetDeviceId);
 		return plain(client.labyrinthStatus());
 	},
+	approveSiblingDeviceWithKey: async (
+		targetDeviceId: string,
+		targetSignaturePublicKey: Uint8Array,
+		targetAuthGeneration: number
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		await client.approveDeviceWithKey(
+			targetDeviceId,
+			targetSignaturePublicKey,
+			BigInt(Math.trunc(targetAuthGeneration))
+		);
+		return plain(client.labyrinthStatus());
+	},
 	listRegisteredDevices: async () => {
 		await wasmReady;
 		return plain(await requireUnified().listDevices());

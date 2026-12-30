@@ -572,7 +572,7 @@ fn verify_issued_sibling_leaf_approval_for_target(
     expected_device_id: &str,
     expected_signature_public_key: &[u8; 32],
     expected_auth_generation: i64,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let parsed: serde_json::Value = serde_json::from_str(cert_json)
         .map_err(|e| format!("parse issued siblingLeafApproval JSON: {e}"))?;
     let approver_device_id = parsed
@@ -620,7 +620,10 @@ fn verify_issued_sibling_leaf_approval_for_target(
             sig_bytes.len()
         ));
     }
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig_bytes))
+    Ok((
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig_bytes),
+        approver_device_id.trim().to_string(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,7 +660,7 @@ where
     FPending: FnMut() -> Result<bool, String>,
     FCurrentDeviceId: FnMut() -> Result<Option<String>, String>,
     FList: FnMut() -> Result<Vec<catbird_mls::client::RegisteredDeviceInfo>, String>,
-    FApprove: FnMut(&str) -> Result<(), String>,
+    FApprove: FnMut(&str, &[u8; 32], i64) -> Result<(), String>,
     FIssued: FnMut(&str) -> Result<Option<String>, String>,
     FSeal: FnOnce(&str, &catbird_mls::client::RendezvousHandoffBundle) -> Result<Vec<u8>, String>,
     FPut: FnMut(&[u8]) -> Result<(), String>,
@@ -739,7 +742,11 @@ where
                 ));
             }
 
-            approve_device(canonical_target)?;
+            approve_device(
+                canonical_target,
+                &target.expected_signature_public_key,
+                target.expected_auth_generation,
+            )?;
 
             // Re-fetch fresh post-approval backup status so partridge_epoch_root never uses stale
             // or missing state.
@@ -766,17 +773,18 @@ where
                         "device {canonical_target} was approved but no issued siblingLeafApproval certificate was persisted"
                     )
                 })?;
-            let sibling_approve_sig = verify_issued_sibling_leaf_approval_for_target(
-                &sibling_leaf_cert_json,
-                did,
-                canonical_target,
-                &target.expected_signature_public_key,
-                target.expected_auth_generation,
-            )?;
-            let approver_device_id = current_device_id().ok().flatten();
+            let (sibling_approve_sig, verified_approver_device_id) =
+                verify_issued_sibling_leaf_approval_for_target(
+                    &sibling_leaf_cert_json,
+                    did,
+                    canonical_target,
+                    &target.expected_signature_public_key,
+                    target.expected_auth_generation,
+                )?;
+            let _ = current_device_id();
             let epoch_root = build_partridge_epoch_root(
                 &fresh_status,
-                approver_device_id.as_deref(),
+                Some(verified_approver_device_id.as_str()),
                 canonical_requested_jkt,
             );
             Ok(catbird_mls::client::PartridgeAppHandoff {
@@ -911,7 +919,13 @@ pub async fn qr_rendezvous_confirm_handoff(
             || mgr_pending.is_device_pending_approval(&did_pending),
             || mgr_cur_dev.current_device_id(&did_cur_dev),
             || mgr_list.list_devices(&did_list),
-            |target_id| mgr_approve.approve_device(&did_approve, target_id),
+            // Note: pinned `catbird_mls::MlsClient::approve_device_with_key` currently omits
+            // `fetch_and_cache_authorized_pds_device_keys` (PDS account check) and pre-write
+            // `getOwnDevices` verification. Keep `approve_device` until the companion SDK update
+            // preserves those checks on the key+generation-bound approval path.
+            |target_id, _expected_pk, _expected_auth_gen| {
+                mgr_approve.approve_device(&did_approve, target_id)
+            },
             |target_id| mgr_issued.issued_sibling_leaf_approval(&did_issued, target_id),
             |code, bundle| {
                 responder
@@ -1127,7 +1141,7 @@ mod tests {
                 listed += 1;
                 Ok(vec![make_registered_device(target_id, &target_pk, 2)])
             },
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1169,7 +1183,7 @@ mod tests {
         let valid_cert = VALID_SIBLING_CERT_VECTOR.to_string();
 
         let mut status_reads = 0usize;
-        let mut approved_ids = Vec::new();
+        let mut approved_targets: Vec<(String, [u8; 32], i64)> = Vec::new();
         let mut captured_epoch_root = String::new();
 
         let ok = super::confirm_qr_rendezvous_handoff_flow(
@@ -1193,8 +1207,8 @@ mod tests {
             || Ok(false),
             || Ok(Some(approver_id.to_string())),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |id| {
-                approved_ids.push(id.to_string());
+            |id, pk, auth_gen| {
+                approved_targets.push((id.to_string(), *pk, auth_gen));
                 Ok(())
             },
             |_| Ok(Some(valid_cert.clone())),
@@ -1216,7 +1230,11 @@ mod tests {
             status_reads, 2,
             "must read fresh status pre- and post-approval"
         );
-        assert_eq!(approved_ids, vec![target_id.to_string()]);
+        assert_eq!(
+            approved_targets,
+            vec![(target_id.to_string(), target_pk, 2)],
+            "approval callback must receive the confirmed device_id, key, and auth_generation"
+        );
 
         let decoded_root = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&captured_epoch_root)
@@ -1263,7 +1281,7 @@ mod tests {
             || Ok(false),
             || Ok(Some("11111111-1111-4111-8111-111111111111".to_string())),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1305,7 +1323,7 @@ mod tests {
             || panic!("ordinary QR sign-in must not require pending approval probe"),
             || Ok(None),
             || panic!("ordinary QR sign-in must not list devices"),
-            |_| {
+            |_, _, _| {
                 ordinary_approved += 1;
                 Ok(())
             },
@@ -1348,7 +1366,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1388,7 +1406,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| Ok(()),
+            |_, _, _| Ok(()),
             |_| Ok(Some(VALID_SIBLING_CERT_VECTOR.to_string())),
             |_, _| {
                 sealed += 1;
@@ -1428,7 +1446,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| Ok(()),
+            |_, _, _| Ok(()),
             |_| Ok(Some(VALID_SIBLING_CERT_VECTOR.to_string())),
             |_, _| {
                 sealed += 1;
@@ -1460,7 +1478,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1487,7 +1505,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![]),
-            |_| Ok(()),
+            |_, _, _| Ok(()),
             |_| Ok(None),
             |_, _| Ok(vec![1, 2, 3]),
             |_| Err("Could not deliver encrypted QR handoff: HTTP 502".to_string()),
@@ -1524,7 +1542,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1573,7 +1591,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![active_device.clone()]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1624,7 +1642,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &rotated_pk, 2)]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1656,7 +1674,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 3)]),
-            |_| {
+            |_, _, _| {
                 approved += 1;
                 Ok(())
             },
@@ -1688,7 +1706,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| Err("PDS blue.catbird.chat.device mismatch".to_string()),
+            |_, _, _| Err("PDS blue.catbird.chat.device mismatch".to_string()),
             |_| Ok(None),
             |_, _| {
                 sealed += 1;
@@ -1729,7 +1747,7 @@ mod tests {
             || Ok(false),
             || Ok(None),
             || Ok(vec![make_registered_device(target_id, &target_pk, 2)]),
-            |_| Ok(()),
+            |_, _, _| Ok(()),
             |_| Ok(Some(tampered_cert.clone())),
             |_, _| Ok(vec![1]),
             |_| Ok(()),

@@ -169,13 +169,19 @@ describe('QR backup handoff helpers and short-lived persistence', () => {
 			{
 				mailbox_space_uri:
 					'at:space://did:plc:alice0000000000000000001/blue.catbird.partridge.mailbox/self',
-				epoch_seq: 42,
-				current_device_id: 'dev-approver'
+				epoch_seq: 42
 			},
-			'jkt-provisional-123'
+			'jkt-provisional-123',
+			'11111111-1111-4111-8111-111111111111'
 		);
 		assert.ok(root.length > 0);
 		assert.doesNotMatch(root, /\s/);
+		const decoded = JSON.parse(Buffer.from(root, 'base64url').toString('utf8')) as Record<
+			string,
+			unknown
+		>;
+		assert.equal(decoded.approverDeviceId, '11111111-1111-4111-8111-111111111111');
+		assert.equal(decoded.requestedJkt, 'jkt-provisional-123');
 	});
 
 	it('seals web handoff under a non-extractable WebCrypto key (never writing sessionStorage/localStorage), enforces 10m TTL, and shreds on consume/mismatch/cancel/expiry', async () => {
@@ -400,6 +406,10 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 					approveDeviceCalls += 1;
 					return {};
 				},
+				approveSiblingDeviceWithKey: async () => {
+					approveDeviceCalls += 1;
+					return {};
+				},
 				signSiblingLeafApproval: async () => {
 					signSiblingCalls += 1;
 					return '';
@@ -552,7 +562,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		);
 
 		const sealedBundles: Array<Record<string, unknown>> = [];
-		const approvedTargets: string[] = [];
+		const approvedTargets: Array<{
+			deviceId: string;
+			signaturePublicKey: number[];
+			authGeneration: number;
+		}> = [];
+		let legacyIdOnlyApproveCalls = 0;
 		const deleteCalls: Array<{
 			url: string;
 			redirect?: RequestRedirect;
@@ -569,20 +584,29 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		let statusQueue: Array<Record<string, unknown> | null> = [];
 		let pendingApprovalFlag = false;
 
+		// Real catbird-mls-web LabyrinthBackupStatus shape: does NOT include `current_device_id`.
 		const defaultStatus = (epochSeq: number) => ({
 			backup_enabled: true,
 			archive_established: true,
 			mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
 			has_recovery_code: true,
 			has_passkey_prf: false,
+			recovery_needs_attention: false,
+			recovery_generation: 1,
 			epoch_seq: epochSeq,
 			active_device_ids: [approverDeviceId],
-			current_device_id: approverDeviceId
+			recovery_method_stale: false,
+			rotation_exclusions: [],
+			pending_directory_epoch: null,
+			directory_publication_stalled: false,
+			directory_publication_retry_count: 0,
+			directory_publication_error: null
 		});
 
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
+				currentDeviceId: async () => approverDeviceId,
 				labyrinthStatus: async () => {
 					if (statusQueue.length > 0) {
 						return statusQueue.shift() ?? null;
@@ -591,9 +615,17 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				},
 				isDevicePendingApproval: async () => pendingApprovalFlag,
 				listRegisteredDevices: async () => liveDevices,
-				approveSiblingDevice: async (id: string) => {
+				approveSiblingDevice: async () => {
+					legacyIdOnlyApproveCalls += 1;
+					return defaultStatus(8);
+				},
+				approveSiblingDeviceWithKey: async (id: string, pk: Uint8Array, authGeneration: number) => {
 					if (approveError) throw approveError;
-					approvedTargets.push(id);
+					approvedTargets.push({
+						deviceId: id,
+						signaturePublicKey: Array.from(pk),
+						authGeneration
+					});
 					return defaultStatus(8);
 				},
 				signSiblingLeafApproval: async () => {
@@ -687,8 +719,23 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			targetJkt,
 			'must carry the offer requestedJkt (aligned with desktop)'
 		);
-		assert.equal(decodedEpochRoot.approverDeviceId, approverDeviceId);
-		assert.deepEqual(approvedTargets, [targetDeviceId]);
+		assert.equal(
+			decodedEpochRoot.approverDeviceId,
+			approverDeviceId,
+			'must populate approverDeviceId from verified identity even when real web status omits current_device_id'
+		);
+		assert.equal(
+			legacyIdOnlyApproveCalls,
+			0,
+			'QR approval must carry confirmed key and generation instead of calling ID-only approveSiblingDevice'
+		);
+		assert.deepEqual(approvedTargets, [
+			{
+				deviceId: targetDeviceId,
+				signaturePublicKey: Array.from(targetPk),
+				authGeneration: 2
+			}
+		]);
 		assert.equal(signSiblingCalls, 0);
 
 		// 3. Different device: offer is for otherJkt while targetDevice is targetDeviceId -> fails

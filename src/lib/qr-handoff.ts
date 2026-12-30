@@ -394,7 +394,11 @@ export async function verifyIssuedSiblingLeafApprovalCert(
 		signaturePublicKey: Uint8Array | number[];
 		authGeneration: number;
 	}
-): Promise<{ signatureBase64Url: string; canonicalCertJson: string }> {
+): Promise<{
+	signatureBase64Url: string;
+	canonicalCertJson: string;
+	approverDeviceId: string;
+}> {
 	const trimmed = certJson.trim();
 	if (!trimmed) {
 		throw new Error('Issued siblingLeafApproval certificate is empty.');
@@ -517,7 +521,8 @@ export async function verifyIssuedSiblingLeafApprovalCert(
 	}
 	return {
 		signatureBase64Url: encodeBase64Url(sigBytes),
-		canonicalCertJson: trimmed
+		canonicalCertJson: trimmed,
+		approverDeviceId
 	};
 }
 
@@ -581,13 +586,16 @@ export async function extractApprovalSignature(certJson: string): Promise<string
  */
 export function buildPartridgeEpochRoot(
 	status: BackupStatusForHandoff,
-	requestedJkt: string
+	requestedJkt: string,
+	approverDeviceId?: string | null
 ): string {
+	const resolvedApproverDeviceId =
+		approverDeviceId?.trim() || status.current_device_id?.trim() || null;
 	const payload = JSON.stringify({
 		v: 1,
 		mailboxSpaceUri: status.mailbox_space_uri ?? '',
 		epochSeq: Number(status.epoch_seq ?? 0),
-		approverDeviceId: status.current_device_id ?? null,
+		approverDeviceId: resolvedApproverDeviceId,
 		requestedJkt: requestedJkt.trim()
 	});
 	return encodeBase64Url(new TextEncoder().encode(payload));

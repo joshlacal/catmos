@@ -4007,6 +4007,22 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
+export async function approveLabyrinthSiblingDeviceWithKey(
+	did: string,
+	targetDeviceId: string,
+	targetSignaturePublicKey: Uint8Array,
+	targetAuthGeneration: number
+): Promise<LabyrinthBackupStatusView> {
+	if (isTauri) {
+		return tauriInvoke('labyrinth_approve_device', { did, targetDeviceId });
+	}
+	return (await callWorker(
+		(w) =>
+			w.approveSiblingDeviceWithKey(targetDeviceId, targetSignaturePublicKey, targetAuthGeneration),
+		{ did }
+	)) as LabyrinthBackupStatusView;
+}
+
 export const supportsLabyrinthArchiveRestore = isTauri;
 
 export async function flushLabyrinthQueue(did: string): Promise<number> {
@@ -4403,7 +4419,12 @@ export async function buildQrPartridgeHandoff(
 		);
 	}
 
-	await approveLabyrinthSiblingDevice(accountDid, canonicalTarget);
+	await approveLabyrinthSiblingDeviceWithKey(
+		accountDid,
+		canonicalTarget,
+		expectedPk,
+		target.authGeneration
+	);
 
 	// Re-fetch fresh post-approval backup status so partridge_epoch_root never uses stale state.
 	const freshStatus = await getLabyrinthStatus(accountDid);
@@ -4436,7 +4457,11 @@ export async function buildQrPartridgeHandoff(
 		signaturePublicKey: expectedPk,
 		authGeneration: target.authGeneration
 	});
-	const partridgeEpochRoot = buildPartridgeEpochRoot(freshStatus, canonicalRequestedJkt);
+	const partridgeEpochRoot = buildPartridgeEpochRoot(
+		freshStatus,
+		canonicalRequestedJkt,
+		verified.approverDeviceId
+	);
 	const handoff: PartridgeAppHandoffView = {
 		partridge_epoch_root: partridgeEpochRoot,
 		sibling_approve_sig: verified.signatureBase64Url,
