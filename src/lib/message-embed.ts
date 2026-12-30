@@ -212,7 +212,7 @@ const ALLOWED_AUDIO_CODECS = new Set([
 	'mp4a.40.29',
 	'pcm'
 ]);
-const DEFAULT_SAFE_AUDIO_MIME = 'audio/webm;codecs=opus';
+const DEFAULT_SAFE_AUDIO_MIME = 'audio/mp4';
 const URI_SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 
 function hasAsciiControlChars(value: string): boolean {
