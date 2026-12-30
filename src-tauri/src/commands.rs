@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::chat_payload::{parse_chat_payload, ParsedChatPayload, ReactionRef};
 use crate::recovery::actionable_error;
-use crate::{AppState, WsHandle};
+use crate::{AppState, SyncLoopHandle};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WAVEFORM_READ_SAMPLES: usize = 128;
@@ -119,6 +119,7 @@ pub(crate) fn normalize_waveform(raw: &[f32], max_samples: usize) -> Vec<f32> {
     out
 }
 
+#[cfg(test)]
 fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
     let normalized = content_type
         .split(';')
@@ -131,17 +132,6 @@ fn sanitize_raster_image_mime(content_type: &str) -> &'static str {
         "image/webp" => "image/webp",
         "image/gif" => "image/gif",
         _ => "image/jpeg",
-    }
-}
-
-async fn cleanup_ws_handle(
-    handles: &Arc<tokio::sync::Mutex<std::collections::HashMap<String, WsHandle>>>,
-    key: &str,
-    owner: &tokio::sync::watch::Sender<bool>,
-) {
-    let mut handles = handles.lock().await;
-    if handles.get(key).is_some_and(|handle| handle.owns(owner)) {
-        handles.remove(key);
     }
 }
 
@@ -197,8 +187,10 @@ fn spawn_unified_sync_loop(
 ) -> tokio::task::JoinHandle<()> {
     use catbird_mls::constants::SYNC_INTERVAL_SECS;
     tokio::spawn(async move {
+        // Run an initial asynchronous sync right away off the activate_session critical path,
+        // then continue on the periodic interval. Single-flight + cooldown in TauriMlsManager::sync
+        // ensures concurrent triggers share one remote call.
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -207,6 +199,7 @@ fn spawn_unified_sync_loop(
                 }
             })
             .await;
+            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         }
     })
 }
@@ -214,22 +207,59 @@ fn spawn_unified_sync_loop(
 async fn start_sync_loop(state: &AppState, did: String) {
     let mut guard = state.sync_loop.lock().await;
     if let Some(handle) = guard.take() {
-        handle.abort();
+        handle.task.abort();
     }
-    *guard = Some(spawn_unified_sync_loop(state.mls_manager.clone(), did));
+    let task = spawn_unified_sync_loop(state.mls_manager.clone(), did.clone());
+    *guard = Some(SyncLoopHandle { did, task });
+}
+
+fn ensure_sync_loop_handle<F>(slot: &mut Option<SyncLoopHandle>, did: String, spawn: F) -> bool
+where
+    F: FnOnce(String) -> tokio::task::JoinHandle<()>,
+{
+    if let Some(existing) = slot.as_ref() {
+        if existing.did == did && !existing.task.is_finished() {
+            return false;
+        }
+    }
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+    }
+    let task = spawn(did.clone());
+    *slot = Some(SyncLoopHandle { did, task });
+    true
+}
+
+fn stop_sync_loop_handle(slot: &mut Option<SyncLoopHandle>) -> bool {
+    if let Some(handle) = slot.take() {
+        handle.task.abort();
+        true
+    } else {
+        false
+    }
+}
+
+async fn ensure_sync_loop_running(state: &AppState, did: String) {
+    let mut guard = state.sync_loop.lock().await;
+    let mgr = state.mls_manager.clone();
+    ensure_sync_loop_handle(&mut guard, did, move |did| {
+        spawn_unified_sync_loop(mgr, did)
+    });
+}
+
+fn trigger_background_sync(mgr: Arc<crate::mls::TauriMlsManager>, did: String) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = mgr.sync(&did) {
+            tracing::debug!("Background unified sync warning: {}", e);
+        }
+    });
 }
 
 async fn stop_background_tasks_and_subscriptions(state: &AppState) {
     if let Some(handle) = state.kp_monitor.lock().await.take() {
         handle.abort();
     }
-    if let Some(handle) = state.sync_loop.lock().await.take() {
-        handle.abort();
-    }
-    let mut handles = state.ws_handles.lock().await;
-    for (_, handle) in handles.drain() {
-        let _ = handle.shutdown.send(true);
-    }
+    stop_sync_loop_handle(&mut *state.sync_loop.lock().await);
 }
 
 fn require_authenticated_did(state: &AppState) -> Result<String, String> {
@@ -543,12 +573,16 @@ fn ui_conversation_from_row(
         .as_ref()
         .and_then(|m| m.description.clone())
         .filter(|s| !s.trim().is_empty());
-    let (last_message, last_message_at) = match last_msg {
+    let (last_message, last_message_at, last_message_seq) = match last_msg {
         Some(m) => {
             let (_mt, txt) = extract_message_text_and_type(&m.plaintext_json);
-            (Some(txt), Some(rfc3339_from_ms(m.created_at_ms)))
+            (
+                Some(txt),
+                Some(rfc3339_from_ms(m.created_at_ms)),
+                Some(m.seq.max(0) as u64),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let is_group = members.len() > 2 || members.len() <= 1 || meta.is_some();
     Conversation {
@@ -559,7 +593,45 @@ fn ui_conversation_from_row(
         members,
         last_message,
         last_message_at,
+        last_message_seq,
         unread_count: row.unread_count.max(0) as u32,
+        is_group,
+        avatar_data_url: None,
+    }
+}
+
+fn ui_conversation_from_summary(summary: crate::mls::ConversationSummary) -> Conversation {
+    let meta_title = summary.meta_title.filter(|s| !s.trim().is_empty());
+    let row_title = summary.title.filter(|s| !s.trim().is_empty());
+    let display_name = meta_title.or(row_title).unwrap_or_else(|| {
+        if summary.members.is_empty() {
+            summary.conversation_id.clone()
+        } else {
+            summary.members.join(", ")
+        }
+    });
+    let description = summary.meta_description.filter(|s| !s.trim().is_empty());
+    let (last_message, last_message_at) = match (
+        summary.last_message_plaintext_json,
+        summary.last_message_created_at_ms,
+    ) {
+        (Some(plaintext_json), Some(created_at_ms)) => {
+            let (_mt, txt) = extract_message_text_and_type(&plaintext_json);
+            (Some(txt), Some(rfc3339_from_ms(created_at_ms)))
+        }
+        _ => (None, None),
+    };
+    let is_group = summary.members.len() > 2 || summary.members.len() <= 1 || summary.has_meta;
+    Conversation {
+        id: summary.conversation_id,
+        group_id: hex::encode(&summary.group_id),
+        display_name,
+        description,
+        members: summary.members,
+        last_message,
+        last_message_at,
+        last_message_seq: summary.last_message_seq,
+        unread_count: summary.unread_count,
         is_group,
         avatar_data_url: None,
     }
@@ -608,6 +680,8 @@ pub struct Conversation {
     pub members: Vec<String>,
     pub last_message: Option<String>,
     pub last_message_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_seq: Option<u64>,
     pub unread_count: u32,
     pub is_group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1068,14 +1142,6 @@ async fn activate_session(
 
     // ctl #2: Chat/Spaces is strictly OFF by default on fresh sign-ins.
     if state.mls_manager.is_opted_in(&signed_in.did) {
-        let mgr = state.mls_manager.clone();
-        let did_for_sync = signed_in.did.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = mgr.sync(&did_for_sync) {
-                log_catmos!("Initial unified MLS sync warning: {}", e);
-            }
-        })
-        .await;
         start_kp_monitor(state, signed_in.did.clone()).await;
         start_sync_loop(state, signed_in.did.clone()).await;
     }
@@ -1216,27 +1282,29 @@ pub async fn delete_account_data(
 }
 
 #[tauri::command]
-pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
+pub async fn get_conversations(
+    state: State<'_, AppState>,
+    sync: Option<bool>,
+) -> Result<Vec<Conversation>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
 
     let mgr = state.mls_manager.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in get_conversations: {}", e);
-        }
-        mgr.list_conversations_detailed(&did, 100)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))??;
+    let did_for_read = did.clone();
+    let summaries =
+        tokio::task::spawn_blocking(move || mgr.list_conversation_summaries(&did_for_read, 100))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
 
-    Ok(rows
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(summaries
         .into_iter()
-        .map(|(row, members, meta, last_msg)| {
-            ui_conversation_from_row(row, members, meta, last_msg)
-        })
+        .map(ui_conversation_from_summary)
         .collect())
 }
 
@@ -1244,21 +1312,26 @@ pub async fn get_conversations(state: State<'_, AppState>) -> Result<Vec<Convers
 pub async fn list_direct_requests(
     state: State<'_, AppState>,
     consent_filter: Option<String>,
+    sync: Option<bool>,
 ) -> Result<Vec<catbird_mls::storage::RequestRow>, String> {
     let did = state.current_did().ok_or("Not authenticated")?;
     let manager = state.mls_manager.clone();
     if !manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = manager.sync(&did) {
-            tracing::debug!("Could not refresh direct requests: {error}");
-        }
-        manager.list_requests(&did, consent_filter.as_deref())
+    let did_for_read = did.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        manager.list_requests(&did_for_read, consent_filter.as_deref())
     })
     .await
     .map_err(|error| format!("task join error: {error}"))?
-    .map_err(actionable_error)
+    .map_err(actionable_error)?;
+
+    if sync.unwrap_or(false) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
+
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -1355,31 +1428,84 @@ pub async fn warm_send_service_auth(
     state.mls_manager.warm_send_service_auth(&did).await
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn send_image(
-    state: State<'_, AppState>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendImageMeta {
     conversation_id: String,
+    #[serde(default)]
     content: String,
-    data: Vec<u8>,
     content_type: String,
     width: u32,
     height: u32,
+    #[serde(default)]
     alt_text: Option<String>,
+    #[serde(default)]
     reply: Option<ReplyReference>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendVoiceMeta {
+    conversation_id: String,
+    duration_ms: u64,
+    #[serde(default)]
+    waveform: Vec<f32>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    transcript: Option<String>,
+}
+
+fn decode_ipc_meta_header<T: serde::de::DeserializeOwned>(
+    request: &tauri::ipc::Request<'_>,
+) -> Result<T, String> {
+    let raw = request
+        .headers()
+        .get("x-catmos-meta")
+        .ok_or_else(|| "Missing attachment metadata header".to_string())?
+        .to_str()
+        .map_err(|e| format!("Invalid attachment metadata header encoding: {e}"))?;
+    let json_bytes = B64
+        .decode(raw.trim())
+        .map_err(|e| format!("Invalid attachment metadata base64: {e}"))?;
+    serde_json::from_slice(&json_bytes)
+        .map_err(|e| format!("Invalid attachment metadata JSON: {e}"))
+}
+
+fn extract_raw_ipc_body(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => Err("Expected raw binary IPC payload".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn send_image(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
-    if !content_type.starts_with("image/") {
-        return Err(format!("Unsupported image content type: {content_type}"));
+    let meta: SendImageMeta = decode_ipc_meta_header(&request)?;
+    let data = extract_raw_ipc_body(&request)?;
+    if !meta.content_type.starts_with("image/") {
+        return Err(format!(
+            "Unsupported image content type: {}",
+            meta.content_type
+        ));
     }
     if data.len() > 10 * 1024 * 1024 {
         return Err("Image too large (max 10MB)".to_string());
     }
     log_catmos!(" send_image (Space attachment): bytes={}", data.len());
 
-    let reply_value = reply.and_then(|r| serde_json::to_value(r).ok());
+    let reply_value = meta.reply.and_then(|r| serde_json::to_value(r).ok());
     let mgr = state.mls_manager.clone();
-    let convo_id = conversation_id.clone();
+    let convo_id = meta.conversation_id;
+    let content = meta.content;
+    let content_type = meta.content_type;
+    let width = meta.width;
+    let height = meta.height;
+    let alt_text = meta.alt_text;
     let row = tokio::task::spawn_blocking(move || {
         mgr.send_image_message(
             &did,
@@ -1403,25 +1529,24 @@ pub async fn send_image(
 #[tauri::command]
 pub async fn send_voice(
     state: State<'_, AppState>,
-    conversation_id: String,
-    audio_data: Vec<u8>,
-    duration_ms: u64,
-    waveform: Vec<f32>,
-    content_type: Option<String>,
-    transcript: Option<String>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Message, String> {
     let did = require_authenticated_did(&state)?;
-    let _ = transcript;
+    let meta: SendVoiceMeta = decode_ipc_meta_header(&request)?;
+    let audio_data = extract_raw_ipc_body(&request)?;
+    let _ = meta.transcript;
     if audio_data.is_empty() {
         return Err("Voice recording is empty".to_string());
     }
     if audio_data.len() > 15 * 1024 * 1024 {
         return Err("Voice message too large (max 15MB)".to_string());
     }
-    let bounded_waveform = normalize_waveform(&waveform, MAX_WAVEFORM_SEND_SAMPLES);
-    let mime = content_type
+    let bounded_waveform = normalize_waveform(&meta.waveform, MAX_WAVEFORM_SEND_SAMPLES);
+    let mime = meta
+        .content_type
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "audio/mp4".to_string());
+    let duration_ms = meta.duration_ms;
     log_catmos!(
         " send_voice (Space attachment): bytes={} duration_ms={}",
         audio_data.len(),
@@ -1429,7 +1554,7 @@ pub async fn send_voice(
     );
 
     let mgr = state.mls_manager.clone();
-    let convo_id = conversation_id.clone();
+    let convo_id = meta.conversation_id;
     let row = tokio::task::spawn_blocking(move || {
         mgr.send_voice_message(
             &did,
@@ -1448,39 +1573,6 @@ pub async fn send_voice(
 }
 
 #[tauri::command]
-pub async fn get_image_attachment(
-    state: State<'_, AppState>,
-    blob_id: String,
-    key_b64: String,
-    iv_b64: String,
-    sha256: String,
-    content_type: String,
-    declared_size: Option<u64>,
-) -> Result<String, String> {
-    let did = require_authenticated_did(&state)?;
-    let key = B64
-        .decode(key_b64)
-        .map_err(|e| format!("Invalid image key: {e}"))?;
-    let iv = B64
-        .decode(iv_b64)
-        .map_err(|e| format!("Invalid image IV: {e}"))?;
-    let mgr = state.mls_manager.clone();
-    let plaintext = tokio::task::spawn_blocking(move || {
-        mgr.download_conversation_attachment(&did, &blob_id, &key, &iv, &sha256, declared_size)
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))?
-    .map_err(actionable_error)?;
-
-    let safe_mime = sanitize_raster_image_mime(&content_type);
-    Ok(format!(
-        "data:{};base64,{}",
-        safe_mime,
-        B64.encode(plaintext)
-    ))
-}
-
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_and_decrypt_blob(
     state: State<'_, AppState>,
@@ -1491,7 +1583,7 @@ pub async fn fetch_and_decrypt_blob(
     iv_b64: Option<String>,
     sha256: String,
     declared_size: Option<u64>,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let did = require_authenticated_did(&state)?;
     let key_bytes = match (key, key_b64) {
         (Some(k), _) => k,
@@ -1508,7 +1600,7 @@ pub async fn fetch_and_decrypt_blob(
         (None, None) => return Err("Missing attachment decryption IV".to_string()),
     };
     let mgr = state.mls_manager.clone();
-    tokio::task::spawn_blocking(move || {
+    let plaintext = tokio::task::spawn_blocking(move || {
         mgr.download_conversation_attachment(
             &did,
             &blob_id,
@@ -1520,7 +1612,9 @@ pub async fn fetch_and_decrypt_blob(
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
-    .map_err(actionable_error)
+    .map_err(actionable_error)?;
+
+    Ok(tauri::ipc::Response::new(plaintext))
 }
 
 #[tauri::command]
@@ -1600,190 +1694,43 @@ pub async fn get_group_members(
     Ok(group_members_from_roles_and_status(members))
 }
 
-async fn run_unified_sync_subscription(
-    app: tauri::AppHandle,
-    mgr: std::sync::Arc<crate::mls::TauriMlsManager>,
-    did: String,
-    target_convo: Option<String>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut seen_ids = std::collections::HashSet::<(String, String)>::new();
-    {
-        let mgr_seed = mgr.clone();
-        let did_seed = did.clone();
-        let target_seed = target_convo.clone();
-        if let Ok(Ok(seeded)) =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>, String> {
-                let mut pairs = Vec::new();
-                let convos: Vec<String> = match target_seed {
-                    Some(cid) => vec![cid],
-                    None => mgr_seed
-                        .list_conversations_detailed(&did_seed, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                for cid in convos {
-                    if let Ok(msgs) = mgr_seed.list_messages(&did_seed, &cid, None, 50) {
-                        for m in msgs {
-                            pairs.push((cid.clone(), m.message_id));
-                        }
-                    }
-                }
-                Ok(pairs)
-            })
-            .await
-        {
-            seen_ids.extend(seeded);
-        }
-    }
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
-            _ = shutdown.changed() => {
-                break;
-            }
-        }
-        if *shutdown.borrow() {
-            break;
-        }
-
-        let mgr_tick = mgr.clone();
-        let did_tick = did.clone();
-        let target_tick = target_convo.clone();
-        let sync_res = tokio::task::spawn_blocking(
-            move || -> Result<Vec<catbird_mls::storage::MessageRow>, String> {
-                let _ = mgr_tick.sync(&did_tick)?;
-                let convos: Vec<String> = match target_tick {
-                    Some(cid) => vec![cid],
-                    None => mgr_tick
-                        .list_conversations_detailed(&did_tick, 100)?
-                        .into_iter()
-                        .map(|(row, _, _, _)| row.conversation_id)
-                        .collect(),
-                };
-                let mut rows = Vec::new();
-                for cid in convos {
-                    if let Ok(mut msgs) = mgr_tick.list_messages(&did_tick, &cid, None, 20) {
-                        msgs.sort_by_key(|m| m.seq);
-                        rows.extend(msgs);
-                    }
-                }
-                Ok(rows)
-            },
-        )
-        .await;
-
-        if let Ok(Ok(rows)) = sync_res {
-            for row in rows {
-                let key = (row.conversation_id.clone(), row.message_id.clone());
-                if seen_ids.insert(key) {
-                    let cid = row.conversation_id.clone();
-                    let ui_msg = ui_message_from_row(row);
-                    let _ = app.emit("mls-incoming-message", &ui_msg);
-                    let _ = app.emit("mls-refresh-group", &cid);
-                }
-            }
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn subscribe_conversation(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(&conversation_id) {
-            return Ok(());
-        }
-    }
-
+    let _ = conversation_id;
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        conversation_id.clone(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    let convo_id = conversation_id.clone();
-    let task_convo_id = convo_id.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, Some(task_convo_id), shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, &convo_id, &owner).await;
-    });
-    log_catmos!(" subscribe_conversation (unified) opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_conversation(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove(&conversation_id) {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_conversation closed");
-    }
+    let _ = conversation_id;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn subscribe_all_events(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    const GLOBAL_KEY: &str = "__global__";
-
-    {
-        let handles = state.ws_handles.lock().await;
-        if handles.contains_key(GLOBAL_KEY) {
-            return Ok(());
-        }
-    }
-
+pub async fn subscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(());
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let owner = shutdown_tx.clone();
-    state.ws_handles.lock().await.insert(
-        GLOBAL_KEY.to_string(),
-        WsHandle {
-            shutdown: shutdown_tx,
-        },
-    );
-    let mgr = state.mls_manager.clone();
-    let ws_handles = state.ws_handles.clone();
-    tokio::spawn(async move {
-        run_unified_sync_subscription(app, mgr, did, None, shutdown_rx).await;
-        cleanup_ws_handle(&ws_handles, GLOBAL_KEY, &owner).await;
-    });
-    log_catmos!(" subscribe_all_events (unified): global sync loop opened");
+    ensure_sync_loop_running(&state, did).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(handle) = state.ws_handles.lock().await.remove("__global__") {
-        let _ = handle.shutdown.send(true);
-        log_catmos!(" unsubscribe_all_events: global sync loop torn down");
+    if stop_sync_loop_handle(&mut *state.sync_loop.lock().await) {
+        log_catmos!(" unsubscribe_all_events: background sync loop stopped");
     }
     Ok(())
 }
@@ -1792,25 +1739,28 @@ pub async fn unsubscribe_all_events(state: State<'_, AppState>) -> Result<(), St
 pub async fn fetch_new_messages(
     state: State<'_, AppState>,
     conversation_id: String,
+    sync: Option<bool>,
 ) -> Result<Vec<Message>, String> {
     let did = require_authenticated_did(&state)?;
     if !state.mls_manager.is_opted_in(&did) {
         return Ok(vec![]);
     }
     let mgr = state.mls_manager.clone();
+    let did_for_read = did.clone();
     let convo_id = conversation_id.clone();
     let rows = tokio::task::spawn_blocking(move || {
-        if let Err(e) = mgr.sync(&did) {
-            log_catmos!(" unified sync warning in fetch_new_messages: {}", e);
-        }
-        let listed = mgr.list_messages(&did, &convo_id, None, 50)?;
+        let listed = mgr.list_messages(&did_for_read, &convo_id, None, 50)?;
         if let Some(max_seq) = listed.iter().map(|r| r.seq).max().filter(|s| *s > 0) {
-            let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
+            let _ = mgr.advance_read_state(&did_for_read, &convo_id, max_seq as u64);
         }
         Ok::<_, String>(listed)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))??;
+
+    if sync.unwrap_or(true) {
+        trigger_background_sync(state.mls_manager.clone(), did);
+    }
 
     let mut messages: Vec<Message> = rows.into_iter().map(ui_message_from_row).collect();
     messages.sort_by_key(|m| m.sequence_number);
@@ -3767,15 +3717,13 @@ pub async fn qr_rendezvous_abort_responder(state: State<'_, AppState>) -> Result
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_callback_query, classify_pds_spaces_probe_response, cleanup_ws_handle,
-        ui_message_from_row, wait_for_callback, CallbackQuery,
+        classify_callback_query, classify_pds_spaces_probe_response, ensure_sync_loop_handle,
+        stop_sync_loop_handle, ui_message_from_row, wait_for_callback, CallbackQuery,
     };
     use catbird_mls::payload_types::{
         MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload,
     };
     use catbird_mls::storage::MessageRow;
-    use std::collections::HashMap;
-    use std::sync::Arc;
 
     fn row_with_payload(payload_json: String) -> MessageRow {
         MessageRow {
@@ -4073,21 +4021,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_exit_only_removes_its_current_handle() {
-        let handles = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let (old_owner, _old_rx) = tokio::sync::watch::channel(false);
-        let (new_owner, _new_rx) = tokio::sync::watch::channel(false);
-        handles.lock().await.insert(
-            "conversation".to_string(),
-            crate::WsHandle {
-                shutdown: new_owner.clone(),
-            },
-        );
+    async fn sync_loop_reuses_active_handle_and_aborts_on_replace_or_stop() {
+        let mut slot: Option<crate::SyncLoopHandle> = None;
+        let (alice_tx, alice_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bob_tx, bob_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut spawn_count = 0usize;
 
-        cleanup_ws_handle(&handles, "conversation", &old_owner).await;
-        assert!(handles.lock().await.contains_key("conversation"));
-        cleanup_ws_handle(&handles, "conversation", &new_owner).await;
-        assert!(!handles.lock().await.contains_key("conversation"));
+        let spawned = ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                let _hold = alice_tx;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(spawned);
+        assert_eq!(spawn_count, 1);
+
+        // Same DID with an active task must not spawn a duplicate sync loop.
+        let spawned_again = ensure_sync_loop_handle(&mut slot, "did:plc:alice".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async {})
+        });
+        assert!(!spawned_again);
+        assert_eq!(spawn_count, 1);
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:alice"));
+
+        // Switching to a different DID aborts the previous loop and installs the new one.
+        let replaced = ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                let _hold = bob_tx;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(replaced);
+        assert_eq!(spawn_count, 2);
+        assert!(
+            alice_rx.await.is_err(),
+            "previous DID sync loop should abort"
+        );
+        assert_eq!(slot.as_ref().map(|h| h.did.as_str()), Some("did:plc:bob"));
+
+        // Stopping the sync loop aborts the active task and clears the slot.
+        assert!(stop_sync_loop_handle(&mut slot));
+        assert!(slot.is_none());
+        assert!(bob_rx.await.is_err(), "stopped sync loop should abort");
+        assert!(!stop_sync_loop_handle(&mut slot));
+
+        // A finished task for the same DID is replaced on the next ensure call.
+        slot = Some(crate::SyncLoopHandle {
+            did: "did:plc:bob".to_string(),
+            task: tokio::spawn(async {}),
+        });
+        // Wait for the trivial task to complete before calling ensure.
+        while !slot.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let restarted = ensure_sync_loop_handle(&mut slot, "did:plc:bob".to_string(), |_| {
+            spawn_count += 1;
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(restarted);
+        assert_eq!(spawn_count, 3);
+        assert!(stop_sync_loop_handle(&mut slot));
     }
 
     #[test]

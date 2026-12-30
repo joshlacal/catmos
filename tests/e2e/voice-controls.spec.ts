@@ -350,9 +350,13 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 			const { __setWorkerFactoryForTests } = (await load(
 				'/src/lib/wasm.ts'
 			)) as typeof import('#lib/wasm.ts');
+			const { mediaCache } = (await load(
+				'/src/lib/media-cache.ts'
+			)) as typeof import('#lib/media-cache.ts');
 			const { createDemoDataset, createDemoWorkerFactory } = (await load(
 				'/src/lib/dev/fixtures.ts'
 			)) as typeof import('#lib/dev/fixtures.ts');
+			mediaCache.clear();
 
 			interface Deferred<T> {
 				promise: Promise<T>;
@@ -605,13 +609,20 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 				pendingPlay.reject(new DOMException('Playback aborted', 'AbortError'));
 				await flushAsync();
 
+				const unrevokedAfterUnmount = createdUrls.filter((u) => !revokedUrls.includes(u));
+				const allRetainedOwnedByCache = unrevokedAfterUnmount.every((u) => mediaCache.ownsUrl(u));
+				mediaCache.clear();
+				const unrevokedAfterCacheClear = createdUrls.filter((u) => !revokedUrls.includes(u)).length;
+
 				const case3 = {
 					decodeCallsDelta: decodeState.calls - decodeCallsBeforeUnmount,
-					unrevokedCount: createdUrls.filter((u) => !revokedUrls.includes(u)).length
+					allRetainedOwnedByCache,
+					unrevokedAfterCacheClear
 				};
 
 				return { case1, case2, case3 };
 			} finally {
+				mediaCache.clear();
 				host.remove();
 				URL.createObjectURL = origCreateObjectURL;
 				URL.revokeObjectURL = origRevokeObjectURL;
@@ -635,7 +646,8 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 		});
 		expect(result.case3).toEqual({
 			decodeCallsDelta: 0,
-			unrevokedCount: 0
+			allRetainedOwnedByCache: true,
+			unrevokedAfterCacheClear: 0
 		});
 	});
 
@@ -676,9 +688,13 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 			const { __setWorkerFactoryForTests } = (await load(
 				'/src/lib/wasm.ts'
 			)) as typeof import('#lib/wasm.ts');
+			const { mediaCache } = (await load(
+				'/src/lib/media-cache.ts'
+			)) as typeof import('#lib/media-cache.ts');
 			const { createDemoDataset, createDemoWorkerFactory } = (await load(
 				'/src/lib/dev/fixtures.ts'
 			)) as typeof import('#lib/dev/fixtures.ts');
+			mediaCache.clear();
 
 			interface Deferred<T> {
 				promise: Promise<T>;
@@ -915,18 +931,26 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 				await unmount(instance);
 				await flushAsync();
 
+				const playedUrlOwnedByCache = mediaCache.ownsUrl(playedUrl);
+				const playedUrlRevokedOnUnmount = revokedUrls.includes(playedUrl);
+				mediaCache.clear();
+				const playedUrlRevokedOnCacheClear = revokedUrls.includes(playedUrl);
+
 				return {
 					playsAfterStaleDecode,
 					playsAfterStaleFetch,
 					downloadsAfterStaleFetch,
 					playCount: playCalls.length,
 					playedBytes,
-					playedUrlRevokedOnUnmount: revokedUrls.includes(playedUrl),
+					playedUrlOwnedByCache,
+					playedUrlRevokedOnUnmount,
+					playedUrlRevokedOnCacheClear,
 					downloadCount: downloads.length,
 					downloadFilename: downloaded?.filename ?? '',
 					downloadedBytes
 				};
 			} finally {
+				mediaCache.clear();
 				host.remove();
 				URL.createObjectURL = origCreateObjectURL;
 				URL.revokeObjectURL = origRevokeObjectURL;
@@ -941,7 +965,9 @@ test.describe('Voice recorder pause/resume, MIME priority, player speed/download
 		expect(result.downloadsAfterStaleFetch).toBe(0);
 		expect(result.playCount).toBe(1);
 		expect(result.playedBytes).toEqual([0xcc, 0xcc, 0xcc, 0xcc]);
-		expect(result.playedUrlRevokedOnUnmount).toBe(true);
+		expect(result.playedUrlOwnedByCache).toBe(true);
+		expect(result.playedUrlRevokedOnUnmount).toBe(false);
+		expect(result.playedUrlRevokedOnCacheClear).toBe(true);
 		expect(result.downloadCount).toBe(1);
 		expect(result.downloadFilename).toBe('voice-message-clip-c-final.m4a');
 		expect(result.downloadedBytes).toEqual([0xcc, 0xcc, 0xcc, 0xcc]);

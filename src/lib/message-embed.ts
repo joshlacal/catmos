@@ -406,6 +406,18 @@ export function decodeBase64Bytes(input: string): Uint8Array {
 	return out;
 }
 
+export function encodeBase64Bytes(bytes: Uint8Array | number[]): string {
+	const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	if (view.byteLength === 0) return '';
+	let bin = '';
+	const chunkSize = 0x8000;
+	for (let i = 0; i < view.byteLength; i += chunkSize) {
+		const slice = view.subarray(i, Math.min(i + chunkSize, view.byteLength));
+		bin += String.fromCharCode(...slice);
+	}
+	return btoa(bin);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 		? (value as Record<string, unknown>)

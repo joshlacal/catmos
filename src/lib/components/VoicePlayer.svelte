@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob, withAttachmentFetchSlot } from '#lib/wasm.ts';
+	import { fetchAndDecryptBlob, getAudioAttachment, withAttachmentFetchSlot } from '#lib/wasm.ts';
+	import { mediaCache } from '#lib/media-cache.ts';
 	import {
 		decodeBase64Bytes,
 		isSafeAttachmentBlobId,
@@ -37,16 +38,16 @@
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
-	let createdObjectUrl: string | null = null;
 	let decryptedBytes: Uint8Array | null = null;
 	let usedFallback = false;
 	let fallbackInFlight = false;
 	let activeGeneration = 0;
 	let destroyed = false;
-	let fetchAbortController: AbortController | null = null;
+	const activeAbortControllers = new Set<AbortController>();
 
 	interface AttachmentSnapshot {
 		gen: number;
+		audio: AudioAttachment;
 		blobId: string;
 		sha256: string;
 		mime: string;
@@ -126,17 +127,13 @@
 
 	function teardownAudio() {
 		activeGeneration += 1;
-		if (fetchAbortController) {
-			fetchAbortController.abort();
-			fetchAbortController = null;
+		for (const controller of activeAbortControllers) {
+			controller.abort();
 		}
+		activeAbortControllers.clear();
 		if (audioElement) {
 			disposeAudioElement(audioElement);
 			audioElement = null;
-		}
-		if (createdObjectUrl) {
-			URL.revokeObjectURL(createdObjectUrl);
-			createdObjectUrl = null;
 		}
 		decryptedBytes = null;
 		usedFallback = false;
@@ -172,17 +169,48 @@
 	}
 
 	function snapshotAttachment(gen: number): AttachmentSnapshot {
+		const mime = resolvedMime();
 		return {
 			gen,
+			audio: { ...audio, contentType: mime },
 			blobId: audio.blobId,
 			sha256: audio.sha256,
-			mime: resolvedMime(),
+			mime,
 			declaredSize: Number(audio.size ?? 0),
 			directUrl,
 			inlineLocalBytes,
 			keyBytes: resolveBytes(audio.key, audio.keyB64),
 			ivBytes: resolveBytes(audio.iv, audio.ivB64)
 		};
+	}
+
+	async function loadCachedAudioUrl(snapshot: AttachmentSnapshot): Promise<string | null> {
+		if (!isCurrentGeneration(snapshot.gen)) return null;
+		if (snapshot.directUrl) {
+			return snapshot.directUrl;
+		}
+		if (snapshot.inlineLocalBytes && snapshot.inlineLocalBytes.byteLength > 0) {
+			const localKey = `inline-audio:${snapshot.gen}:${snapshot.mime}:${snapshot.inlineLocalBytes.byteLength}`;
+			return mediaCache.seedBytes(
+				{ blobId: localKey, sha256: snapshot.sha256 },
+				snapshot.inlineLocalBytes,
+				snapshot.mime
+			);
+		}
+		if (!isSafeAttachmentBlobId(snapshot.blobId)) {
+			throw new Error('Invalid audio attachment locator');
+		}
+		const controller = new AbortController();
+		activeAbortControllers.add(controller);
+		try {
+			const url = await getAudioAttachment(snapshot.audio, controller.signal);
+			if (controller.signal.aborted || !isCurrentGeneration(snapshot.gen)) {
+				return null;
+			}
+			return url;
+		} finally {
+			activeAbortControllers.delete(controller);
+		}
 	}
 
 	async function loadAudioBytes(snapshot: AttachmentSnapshot): Promise<Uint8Array | null> {
@@ -220,7 +248,7 @@
 			);
 		}
 		const controller = new AbortController();
-		fetchAbortController = controller;
+		activeAbortControllers.add(controller);
 		try {
 			const bytes = await withAttachmentFetchSlot(async () => {
 				return fetchAndDecryptBlob(
@@ -239,9 +267,7 @@
 			decryptedBytes = bytes;
 			return bytes;
 		} finally {
-			if (fetchAbortController === controller) {
-				fetchAbortController = null;
-			}
+			activeAbortControllers.delete(controller);
 		}
 	}
 
@@ -295,6 +321,19 @@
 	): Promise<HTMLAudioElement | null> {
 		if (!isCurrentGeneration(snapshot.gen)) return null;
 		usedFallback = true;
+
+		const fallbackCacheKey = snapshot.blobId
+			? { blobId: `opus-fallback:${snapshot.blobId}`, sha256: snapshot.sha256 }
+			: null;
+		const cachedFallbackUrl = fallbackCacheKey ? mediaCache.get(fallbackCacheKey) : undefined;
+		if (cachedFallbackUrl) {
+			if (audioElement) {
+				disposeAudioElement(audioElement);
+				audioElement = null;
+			}
+			return bindAudioElement(cachedFallbackUrl, snapshot.gen);
+		}
+
 		const rawBytes = await loadAudioBytes(snapshot);
 		if (!rawBytes || !isCurrentGeneration(snapshot.gen)) {
 			return null;
@@ -312,25 +351,12 @@
 			disposeAudioElement(audioElement);
 			audioElement = null;
 		}
-		if (createdObjectUrl) {
-			URL.revokeObjectURL(createdObjectUrl);
-			createdObjectUrl = null;
-		}
-		const fallbackUrl = URL.createObjectURL(decoded.blob);
-		if (!isCurrentGeneration(snapshot.gen)) {
-			URL.revokeObjectURL(fallbackUrl);
-			return null;
-		}
-		createdObjectUrl = fallbackUrl;
-		const el = bindAudioElement(fallbackUrl, snapshot.gen);
-		if (!el) {
-			URL.revokeObjectURL(fallbackUrl);
-			if (createdObjectUrl === fallbackUrl) {
-				createdObjectUrl = null;
-			}
-			return null;
-		}
-		return el;
+		const seedKey = fallbackCacheKey ?? {
+			blobId: `opus-fallback:local:${snapshot.directUrl ?? snapshot.gen}`,
+			sha256: snapshot.sha256
+		};
+		const fallbackUrl = mediaCache.seedBytes(seedKey, decoded.wavBytes, 'audio/wav');
+		return bindAudioElement(fallbackUrl, snapshot.gen);
 	}
 
 	async function activateFallbackAudio(
@@ -387,23 +413,9 @@
 			return buildFallbackAudioElement(snapshot);
 		}
 
-		let srcUrl = snapshot.directUrl;
-		if (!srcUrl) {
-			const decrypted = await loadAudioBytes(snapshot);
-			if (!decrypted || !isCurrentGeneration(snapshot.gen)) {
-				return null;
-			}
-			const blob = new Blob([decrypted as BlobPart], { type: snapshot.mime });
-			const objectUrl = URL.createObjectURL(blob);
-			if (!isCurrentGeneration(snapshot.gen)) {
-				URL.revokeObjectURL(objectUrl);
-				return null;
-			}
-			if (createdObjectUrl) {
-				URL.revokeObjectURL(createdObjectUrl);
-			}
-			createdObjectUrl = objectUrl;
-			srcUrl = objectUrl;
+		const srcUrl = await loadCachedAudioUrl(snapshot);
+		if (!srcUrl || !isCurrentGeneration(snapshot.gen)) {
+			return null;
 		}
 
 		return bindAudioElement(srcUrl, snapshot.gen);
@@ -473,23 +485,8 @@
 		playbackError = null;
 		isDownloading = true;
 		try {
-			let downloadUrl: string;
-			let shouldRevoke = false;
-			if (snapshot.directUrl && !snapshot.inlineLocalBytes) {
-				downloadUrl = snapshot.directUrl;
-			} else {
-				const bytes = await loadAudioBytes(snapshot);
-				if (!bytes || !isCurrentGeneration(gen)) {
-					return;
-				}
-				const blob = new Blob([bytes as BlobPart], { type: snapshot.mime });
-				downloadUrl = URL.createObjectURL(blob);
-				shouldRevoke = true;
-			}
-			if (!isCurrentGeneration(gen)) {
-				if (shouldRevoke) {
-					URL.revokeObjectURL(downloadUrl);
-				}
+			const downloadUrl = await loadCachedAudioUrl(snapshot);
+			if (!downloadUrl || !isCurrentGeneration(gen)) {
 				return;
 			}
 			const link = document.createElement('a');
@@ -500,9 +497,6 @@
 			document.body.appendChild(link);
 			link.click();
 			link.remove();
-			if (shouldRevoke) {
-				setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-			}
 		} catch (err) {
 			if (!isCurrentGeneration(gen)) {
 				return;

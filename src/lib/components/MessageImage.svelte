@@ -2,6 +2,7 @@
 	import { onDestroy } from 'svelte';
 	import type { ImageAttachment } from '#lib/wasm.ts';
 	import { getImageAttachment } from '#lib/wasm.ts';
+	import { mediaCache } from '#lib/media-cache.ts';
 	import { isSafeAttachmentBlobId } from '#lib/message-embed.ts';
 	import { useDialogLightDismiss, closeWithReset } from '#lib/utils/dialog.ts';
 	import Icon from './Icon.svelte';
@@ -25,14 +26,6 @@
 	let inViewport = $state(typeof IntersectionObserver === 'undefined');
 	let lightboxEl: HTMLDialogElement | undefined = $state();
 	let lightboxOpen = $state(false);
-	let ownedObjectUrl: string | null = null;
-
-	function revokeOwnedUrl() {
-		if (ownedObjectUrl) {
-			URL.revokeObjectURL(ownedObjectUrl);
-			ownedObjectUrl = null;
-		}
-	}
 
 	let directUrl = $derived.by(() => {
 		if (image.localUrl) return image.localUrl;
@@ -88,7 +81,6 @@
 		const visible = inViewport;
 		void retryNonce;
 
-		revokeOwnedUrl();
 		error = null;
 
 		if (currentDirect) {
@@ -101,6 +93,18 @@
 			src = '';
 			loading = false;
 			error = 'Image unavailable';
+			return;
+		}
+
+		// Borrow synchronously from the shared in-memory cache so returning to a visited
+		// room renders images immediately without a loading spinner or network call.
+		const cached = mediaCache.get({
+			blobId: currentImage.blobId,
+			sha256: currentImage.sha256 ?? ''
+		});
+		if (cached) {
+			src = cached;
+			loading = false;
 			return;
 		}
 
@@ -119,13 +123,7 @@
 			try {
 				const resolved = await getImageAttachment(currentImage, abortController.signal);
 				if (!active) {
-					if (resolved.startsWith('blob:')) {
-						URL.revokeObjectURL(resolved);
-					}
 					return;
-				}
-				if (resolved.startsWith('blob:')) {
-					ownedObjectUrl = resolved;
 				}
 				src = resolved;
 				loading = false;
@@ -171,7 +169,6 @@
 		if (lightboxEl?.open) {
 			closeWithReset(lightboxEl);
 		}
-		revokeOwnedUrl();
 	});
 </script>
 
