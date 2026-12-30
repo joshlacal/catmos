@@ -17,6 +17,8 @@ export interface RuntimeCapabilities {
 	inviteLinks: boolean;
 	/** Send an image attachment with an attached reply reference. */
 	imageReplies: boolean;
+	/** Persist acknowledgement that a newly created or rotated recovery code was saved. */
+	recoveryAttentionAcknowledgement: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -41,10 +43,18 @@ export interface RuntimeCapabilityContext {
 	 * Defaults to `false`.
 	 */
 	hasImageRepliesSupport?: boolean;
+	/**
+	 * Explicit indicator for whether the active browser WASM client (or demo
+	 * harness) implements `acknowledgeRecoveryAttention()`. Defaults to `false`
+	 * so confirmation controls stay hidden unless the active runtime can persist
+	 * the acknowledgement.
+	 */
+	hasRecoveryAttentionAcknowledgementSupport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
 const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
+const REQUIRED_RECOVERY_ACK_WORKER_METHODS = ['acknowledgeRecoveryAttention'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -71,7 +81,9 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			encryptionReset: true,
 			manualQuarantineReset: true,
 			inviteLinks: true,
-			imageReplies: true
+			imageReplies: true,
+			// Desktop Tauri builds do not expose a recovery-attention acknowledgement command yet.
+			recoveryAttentionAcknowledgement: false
 		};
 	}
 
@@ -86,12 +98,18 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		: true;
 
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
+	const recoveryAttentionAcknowledgement =
+		Boolean(ctx.hasRecoveryAttentionAcknowledgementSupport) &&
+		(ctx.worker
+			? REQUIRED_RECOVERY_ACK_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
 
 	return {
 		roleManagement,
 		encryptionReset: false,
 		manualQuarantineReset: false,
 		inviteLinks,
-		imageReplies
+		imageReplies,
+		recoveryAttentionAcknowledgement
 	};
 }

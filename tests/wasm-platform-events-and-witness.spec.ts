@@ -384,9 +384,9 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(cleanReport.anomalies_detected, false);
 	});
 
-	it('exercises pinned catbird-mls-web (missing exports) and upgraded package (present exports) through real mls-worker.ts and wasm.ts', async (t) => {
+	it('exercises legacy catbird-mls-web (missing exports) and pinned package (present exports) through real mls-worker.ts and wasm.ts', async (t) => {
 		// 1. Verify the pinned catbird-mls-web package declaration committed in this repo
-		//    is pinned to a valid 40-char commit SHA and exposes none of the three newer WasmMlsClient methods.
+		//    is pinned to a valid 40-char commit SHA and exposes the three WasmMlsClient methods.
 		const qualifiedInputs = JSON.parse(
 			fs.readFileSync(path.join(CATMOS_ROOT, 'scripts/qualified-inputs.json'), 'utf8')
 		) as { sources?: Record<string, string> };
@@ -407,23 +407,23 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		const wasmMlsClientDts = pinnedDts.slice(classStart, classEnd);
 		assert.equal(
 			wasmMlsClientDts.includes('setPlatformChangeObserver'),
-			false,
-			'pinned catbird-mls-web WasmMlsClient must not declare setPlatformChangeObserver'
+			true,
+			'pinned catbird-mls-web WasmMlsClient must declare setPlatformChangeObserver'
 		);
 		assert.equal(
 			wasmMlsClientDts.includes('setWitnessEndpoint'),
-			false,
-			'pinned catbird-mls-web WasmMlsClient must not declare setWitnessEndpoint'
+			true,
+			'pinned catbird-mls-web WasmMlsClient must declare setWitnessEndpoint'
 		);
 		assert.equal(
 			wasmMlsClientDts.includes('crossCheckWitness'),
-			false,
-			'pinned catbird-mls-web WasmMlsClient must not declare crossCheckWitness'
+			true,
+			'pinned catbird-mls-web WasmMlsClient must declare crossCheckWitness'
 		);
 
 		// Helper to load a fresh instance of the real src/lib/mls-worker.ts against either
-		// the pinned catbird-mls-web WasmMlsClient surface or an upgraded WasmMlsClient surface.
-		async function loadRealWorker(mode: 'pinned' | 'upgraded') {
+		// the legacy catbird-mls-web WasmMlsClient surface or a pinned WasmMlsClient surface.
+		async function loadRealWorker(mode: 'legacy' | 'pinned') {
 			let workerApi!: WorkerApi;
 			let registeredObserver: ((event: unknown) => void) | null = null;
 			const wasmWitnessEndpoints: Array<string | null> = [];
@@ -433,7 +433,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			}> = [];
 			const didHash = await accountDidHashHex(DID);
 
-			class PinnedWasmMlsClient {
+			class LegacyWasmMlsClient {
 				accountDid() {
 					return DID;
 				}
@@ -442,7 +442,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 				}
 				setAuthToken() {}
 				currentDeviceId() {
-					return 'pinned-dev-0';
+					return 'legacy-dev-0';
 				}
 				async listRegisteredDevices() {
 					return [];
@@ -452,11 +452,11 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 				}
 				close() {}
 				static async openAsync() {
-					return new PinnedWasmMlsClient();
+					return new LegacyWasmMlsClient();
 				}
 			}
 
-			class UpgradedWasmMlsClient extends PinnedWasmMlsClient {
+			class PinnedWasmMlsClient extends LegacyWasmMlsClient {
 				setPlatformChangeObserver(cb: ((event: unknown) => void) | null) {
 					registeredObserver = cb;
 				}
@@ -474,17 +474,17 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 					};
 				}
 				static override async openAsync() {
-					return new UpgradedWasmMlsClient();
+					return new PinnedWasmMlsClient();
 				}
 			}
 
-			const bindingsKey = `__catmosPinnedPkgTest_${mode}_${Date.now()}`;
+			const bindingsKey = `__catmosLegacyPkgTest_${mode}_${Date.now()}`;
 			Object.assign(globalThis, {
 				[bindingsKey]: {
 					capture: (api: WorkerApi) => {
 						workerApi = api;
 					},
-					WasmMlsClient: mode === 'pinned' ? PinnedWasmMlsClient : UpgradedWasmMlsClient
+					WasmMlsClient: mode === 'legacy' ? LegacyWasmMlsClient : PinnedWasmMlsClient
 				}
 			});
 
@@ -523,7 +523,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			};
 		}
 
-		// 2. Outcome A — Pinned catbird-mls-web package (missing exports):
+		// 2. Outcome A — Legacy catbird-mls-web package (missing exports):
 		//    - event observation is explicitly reported unsupported
 		//    - browser fetch() witness cross-check path is preserved
 		const origFetch = globalThis.fetch;
@@ -538,13 +538,13 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			warnings.push(args.map(String).join(' '));
 		};
 
-		const pinned = await loadRealWorker('pinned');
+		const legacy = await loadRealWorker('legacy');
 		__setWorkerFactoryForTests(() => ({
-			worker: pinned.workerApi as unknown as Remote<WorkerApi>,
+			worker: legacy.workerApi as unknown as Remote<WorkerApi>,
 			rawWorker: { terminate() {} }
 		}));
 
-		const unlistenPinned = await listenForEvent<PlatformSecurityEventPayload>(
+		const unlistenLegacy = await listenForEvent<PlatformSecurityEventPayload>(
 			'mls://platform-change',
 			() => {}
 		);
@@ -553,21 +553,21 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(
 			getPlatformChangeObservationStatus(),
 			'unsupported',
-			'pinned catbird-mls-web package must explicitly report unsupported platform-change observation'
+			'legacy catbird-mls-web package must explicitly report unsupported platform-change observation'
 		);
 		assert.ok(
 			warnings.some((msg) => msg.includes('setPlatformChangeObserver')),
 			'unsupported platform-change observation must emit an explicit warning'
 		);
 
-		const directObserverResult = await pinned.workerApi.setPlatformChangeObserver(() => {});
+		const directObserverResult = await legacy.workerApi.setPlatformChangeObserver(() => {});
 		assert.deepEqual(directObserverResult, { supported: false, attached: false });
 
 		await setWitnessEndpoint(DID, 'https://witness.example.test/');
 		assert.equal(
-			await pinned.workerApi.crossCheckWitness(DID, 'https://witness.example.test'),
+			await legacy.workerApi.crossCheckWitness(DID, 'https://witness.example.test'),
 			null,
-			'worker crossCheckWitness must return null when pinned WASM package lacks the export'
+			'worker crossCheckWitness must return null when legacy WASM package lacks the export'
 		);
 
 		const fetchedUrls: string[] = [];
@@ -616,10 +616,10 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(fetchedError.witness_available, false);
 		assert.equal(fetchedError.anomalies_detected, false);
 
-		unlistenPinned();
+		unlistenLegacy();
 		await logout().catch(() => {});
 
-		// 3. Outcome B — Upgraded package exposing all 3 WasmMlsClient methods:
+		// 3. Outcome B — Pinned package exposing all 3 WasmMlsClient methods:
 		//    - event observation attaches and delivers events into securityAlerts
 		//    - witness cross-check delegates to WASM without calling browser fetch()
 		persistBrowserAuth(DID, 'petrel-oauth', {
@@ -630,9 +630,9 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		setMlsOptedInForDid(DID, true);
 		securityAlerts.reset();
 
-		const upgraded = await loadRealWorker('upgraded');
+		const pinned = await loadRealWorker('pinned');
 		__setWorkerFactoryForTests(() => ({
-			worker: upgraded.workerApi as unknown as Remote<WorkerApi>,
+			worker: pinned.workerApi as unknown as Remote<WorkerApi>,
 			rawWorker: { terminate() {} }
 		}));
 
@@ -642,27 +642,27 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			throw new Error('browser fetch should not be called when worker crossCheckWitness exists');
 		}) as typeof fetch;
 
-		const receivedUpgraded: PlatformSecurityEventPayload[] = [];
-		const unlistenUpgraded = await listenForEvent<PlatformSecurityEventPayload>(
+		const receivedPinned: PlatformSecurityEventPayload[] = [];
+		const unlistenPinned = await listenForEvent<PlatformSecurityEventPayload>(
 			'mls://platform-change',
 			(event) => {
-				receivedUpgraded.push(event);
+				receivedPinned.push(event);
 				securityAlerts.applyPlatformChangeEvent(event);
 			}
 		);
 		await getMessages(CONVO_ID);
 
 		assert.equal(getPlatformChangeObservationStatus(), 'attached');
-		const observer = upgraded.getRegisteredObserver();
-		assert.ok(observer, 'upgraded WasmMlsClient must receive the platform-change observer');
+		const observer = pinned.getRegisteredObserver();
+		assert.ok(observer, 'pinned WasmMlsClient must receive the platform-change observer');
 		observer!({ PeerIdentityKeyChanged: { peer_did: PEER_DID } });
 		// mls-worker dispatches observer events asynchronously via queueMicrotask.
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		assert.equal(receivedUpgraded.length, 1);
+		assert.equal(receivedPinned.length, 1);
 		assert.equal(get(securityAlerts).peerKeyChangedDids.has(PEER_DID), true);
 
 		await setWitnessEndpoint(DID, 'https://witness.example.test/');
-		assert.deepEqual(upgraded.wasmWitnessEndpoints, ['https://witness.example.test']);
+		assert.deepEqual(pinned.wasmWitnessEndpoints, ['https://witness.example.test']);
 
 		const workerReport = await crossCheckWitness(DID);
 		assert.deepEqual(workerReport, {
@@ -672,12 +672,12 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 			divergent_device_keys: ['worker-divergent-dev'],
 			recorded_anomalies: ['WorkerDetectedEquivocation']
 		});
-		assert.equal(browserFetchCalls, 0, 'upgraded worker export must bypass browser fetch fallback');
-		assert.deepEqual(upgraded.wasmWitnessCalls, [
+		assert.equal(browserFetchCalls, 0, 'pinned worker export must bypass browser fetch fallback');
+		assert.deepEqual(pinned.wasmWitnessCalls, [
 			{ targetDid: DID, endpointOverride: 'https://witness.example.test' }
 		]);
 
-		unlistenUpgraded();
+		unlistenPinned();
 	});
 
 	it('ignores delayed platform-change callbacks from replaced or terminated workers and guards stale registration completion', async () => {
@@ -752,7 +752,7 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(workers.length, 1);
 		assert.ok(workers[0]?.observer, 'worker 1 received observer callback');
 
-		// 2. Replace worker 1 with worker 2 (unsupported pinned fallback) BEFORE worker 1 resolves.
+		// 2. Replace worker 1 with worker 2 (unsupported legacy fallback) BEFORE worker 1 resolves.
 		__setWorkerFactoryForTests(makeHarnessFactory({ supported: false }));
 		assert.equal(workers[0]?.terminated, true, 'worker 1 must be terminated on replacement');
 		await getMessages(CONVO_ID);

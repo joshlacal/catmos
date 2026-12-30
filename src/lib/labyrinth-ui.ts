@@ -79,12 +79,42 @@ export function getSecurityAlertDevices(
 	);
 }
 
-export interface SiblingBackfillSummary {
-	state: 'idle' | 'syncing' | 'complete' | 'degraded';
-	syncedBatchCount: number;
-	totalBatchCount: number | null;
-	lastSyncedAt: string | null;
-	label: string;
+export type BackupHealthLevel = 'healthy' | 'attention' | 'stalled';
+
+export type BackupSyncState = 'setting_up' | 'established' | 'pending' | 'stalled';
+
+export interface BackupRotationExclusionSummary {
+	device_key_hex?: string | null;
+	reason: string;
+	recovery_method?: string | null;
+}
+
+export interface BackupHealthIssue {
+	kind:
+		| 'directory_stalled'
+		| 'recovery_stale'
+		| 'recovery_attention'
+		| 'rotation_exclusions'
+		| 'directory_pending';
+	severity: 'warn' | 'error';
+	title: string;
+	detail: string;
+}
+
+export interface BackupHealthSummary {
+	level: BackupHealthLevel;
+	headline: string;
+	syncState: BackupSyncState;
+	syncLabel: string;
+	archiveEstablished: boolean;
+	recoveryNeedsAttention: boolean;
+	recoveryMethodStale: boolean;
+	rotationExclusions: BackupRotationExclusionSummary[];
+	pendingDirectoryEpoch: number | null;
+	directoryPublicationStalled: boolean;
+	directoryPublicationRetryCount: number;
+	directoryPublicationError: string | null;
+	issues: BackupHealthIssue[];
 }
 
 export interface PasskeyPrfAssertionResult {
@@ -724,92 +754,211 @@ export function normalizeLabyrinthDeviceList(
 	return entries;
 }
 
-export function deriveSiblingBackfillSummary(rawStatus: unknown): SiblingBackfillSummary {
+const MAX_HEALTH_ERROR_LEN = 180;
+
+function sanitizeStatusMessage(raw: unknown): string | null {
+	if (typeof raw !== 'string') return null;
+	const collapsed = raw.replace(/\s+/g, ' ').trim();
+	if (!collapsed) return null;
+	// Redact recovery-code-like sequences or long hex/base32 secrets if they ever appear in error text.
+	const redacted = collapsed
+		.replace(/\b(?:[A-Z0-9]{4}-){4,}[A-Z0-9]{4}\b/gi, '[redacted]')
+		.replace(/\b[0-9a-f]{32,}\b/gi, '[redacted]');
+	if (redacted.length <= MAX_HEALTH_ERROR_LEN) return redacted;
+	return `${redacted.slice(0, MAX_HEALTH_ERROR_LEN - 1)}…`;
+}
+
+function normalizeRotationExclusions(raw: unknown): BackupRotationExclusionSummary[] {
+	if (!Array.isArray(raw)) return [];
+	const out: BackupRotationExclusionSummary[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== 'object' || entry === null) continue;
+		const obj = entry as Record<string, unknown>;
+		const reason = sanitizeStatusMessage(obj.reason) ?? 'Excluded during key rotation';
+		const deviceKeyHex =
+			typeof obj.device_key_hex === 'string' && obj.device_key_hex.trim()
+				? obj.device_key_hex.trim()
+				: null;
+		const recoveryMethod =
+			typeof obj.recovery_method === 'string' && obj.recovery_method.trim()
+				? obj.recovery_method.trim()
+				: null;
+		out.push({
+			device_key_hex: deviceKeyHex,
+			reason,
+			recovery_method: recoveryMethod
+		});
+	}
+	return out;
+}
+
+function formatExclusionMethodLabel(method: string | null | undefined): string | null {
+	if (!method) return null;
+	const normalized = method.trim().toLowerCase();
+	if (normalized === 'passkey_prf' || normalized === 'passkey') return 'passkey';
+	if (normalized === 'recovery_code') return 'recovery code';
+	return normalized.replace(/_/g, ' ');
+}
+
+export function deriveBackupHealthSummary(rawStatus: unknown): BackupHealthSummary {
 	if (typeof rawStatus !== 'object' || rawStatus === null) {
 		return {
-			state: 'idle',
-			syncedBatchCount: 0,
-			totalBatchCount: null,
-			lastSyncedAt: null,
-			label: 'Not started'
+			level: 'healthy',
+			headline: 'Backup is on',
+			syncState: 'setting_up',
+			syncLabel: 'Setting up your backup…',
+			archiveEstablished: false,
+			recoveryNeedsAttention: false,
+			recoveryMethodStale: false,
+			rotationExclusions: [],
+			pendingDirectoryEpoch: null,
+			directoryPublicationStalled: false,
+			directoryPublicationRetryCount: 0,
+			directoryPublicationError: null,
+			issues: []
 		};
 	}
+
 	const statusObj = rawStatus as Record<string, unknown>;
-	const backfillObj =
-		typeof statusObj.backfill === 'object' && statusObj.backfill !== null
-			? (statusObj.backfill as Record<string, unknown>)
-			: statusObj;
-
-	const rawState = String(
-		backfillObj.state ?? backfillObj.backfill_state ?? backfillObj.backfillState ?? ''
-	)
-		.trim()
-		.toLowerCase();
-	const syncedBatchCount = Math.max(
-		0,
-		Number(
-			backfillObj.synced_batches ??
-				backfillObj.syncedBatches ??
-				backfillObj.backfill_synced_batches ??
-				0
-		) || 0
-	);
-	const rawTotal =
-		backfillObj.total_batches ??
-		backfillObj.totalBatches ??
-		backfillObj.backfill_total_batches ??
-		null;
-	const totalBatchCount =
-		rawTotal !== null && rawTotal !== undefined && Number.isFinite(Number(rawTotal))
-			? Math.max(syncedBatchCount, Number(rawTotal))
+	const epochSeq =
+		typeof statusObj.epoch_seq === 'number' && Number.isFinite(statusObj.epoch_seq)
+			? Math.max(0, Math.floor(statusObj.epoch_seq))
+			: 0;
+	const archiveEstablished =
+		typeof statusObj.archive_established === 'boolean'
+			? statusObj.archive_established
+			: epochSeq > 0;
+	const recoveryNeedsAttention = Boolean(statusObj.recovery_needs_attention);
+	const recoveryMethodStale = Boolean(statusObj.recovery_method_stale);
+	const rotationExclusions = normalizeRotationExclusions(statusObj.rotation_exclusions);
+	const rawPendingEpoch = statusObj.pending_directory_epoch;
+	const pendingDirectoryEpoch =
+		typeof rawPendingEpoch === 'number' && Number.isFinite(rawPendingEpoch)
+			? Math.max(0, Math.floor(rawPendingEpoch))
 			: null;
-	const lastSyncedAt = coerceOptionalIsoTimestamp(
-		backfillObj.last_synced_at ??
-			backfillObj.lastSyncedAt ??
-			statusObj.last_backfill_at ??
-			statusObj.lastBackfillAt
-	);
+	const directoryPublicationStalled = Boolean(statusObj.directory_publication_stalled);
+	const rawRetryCount = statusObj.directory_publication_retry_count;
+	const directoryPublicationRetryCount =
+		typeof rawRetryCount === 'number' && Number.isFinite(rawRetryCount)
+			? Math.max(0, Math.floor(rawRetryCount))
+			: 0;
+	const directoryPublicationError = sanitizeStatusMessage(statusObj.directory_publication_error);
 
-	if (rawState === 'syncing' || rawState === 'in_progress' || rawState === 'running') {
-		const progress =
-			totalBatchCount !== null
-				? `${syncedBatchCount} / ${totalBatchCount} batches`
-				: `${syncedBatchCount} batches`;
-		return {
-			state: 'syncing',
-			syncedBatchCount,
-			totalBatchCount,
-			lastSyncedAt,
-			label: `Backing up your history (${progress})`
-		};
+	const issues: BackupHealthIssue[] = [];
+
+	if (directoryPublicationStalled) {
+		const retryPart =
+			directoryPublicationRetryCount > 0
+				? ` after ${directoryPublicationRetryCount} ${directoryPublicationRetryCount === 1 ? 'retry' : 'retries'}`
+				: '';
+		const errorPart = directoryPublicationError ? `: ${directoryPublicationError}` : '.';
+		issues.push({
+			kind: 'directory_stalled',
+			severity: 'error',
+			title: 'Directory sync is stalled',
+			detail: `Backup directory publication stalled${retryPart}${errorPart} Retry sync to finish publishing.`
+		});
 	}
 
-	if (rawState === 'degraded' || rawState === 'error' || rawState === 'failed') {
-		return {
-			state: 'degraded',
-			syncedBatchCount,
-			totalBatchCount,
-			lastSyncedAt,
-			label: 'Backup paused. Try again to finish.'
-		};
+	if (recoveryMethodStale) {
+		issues.push({
+			kind: 'recovery_stale',
+			severity: 'warn',
+			title: 'Recovery method is out of date',
+			detail:
+				'Your backup keys changed. Create a new recovery code or add a passkey so you can restore your history on a new device.'
+		});
 	}
 
-	if (rawState === 'complete' || rawState === 'up_to_date' || Boolean(statusObj.enrolled)) {
-		return {
-			state: 'complete',
-			syncedBatchCount,
-			totalBatchCount,
-			lastSyncedAt,
-			label: syncedBatchCount > 0 ? 'Backed up' : 'Up to date'
-		};
+	if (recoveryNeedsAttention) {
+		issues.push({
+			kind: 'recovery_attention',
+			severity: 'warn',
+			title: 'Confirm your recovery code',
+			detail:
+				'A recovery code was created or rotated and still needs to be saved and confirmed so you do not lose access to your backup.'
+		});
+	}
+
+	if (rotationExclusions.length > 0) {
+		const count = rotationExclusions.length;
+		const methods = Array.from(
+			new Set(
+				rotationExclusions
+					.map((ex) => formatExclusionMethodLabel(ex.recovery_method))
+					.filter((m): m is string => Boolean(m))
+			)
+		);
+		const firstReason = rotationExclusions[0]?.reason;
+		const subject =
+			methods.length > 0
+				? `${count} recovery ${count === 1 ? 'method' : 'methods'} (${methods.join(', ')})`
+				: `${count} ${count === 1 ? 'device or recovery method' : 'devices or recovery methods'}`;
+		issues.push({
+			kind: 'rotation_exclusions',
+			severity: 'warn',
+			title: 'Some recovery methods were excluded during key rotation',
+			detail: firstReason
+				? `${subject} could not be updated (${firstReason}). Re-add a passkey or create a new recovery code.`
+				: `${subject} could not be updated during key rotation. Re-add a passkey or create a new recovery code.`
+		});
+	}
+
+	if (!directoryPublicationStalled && pendingDirectoryEpoch !== null) {
+		issues.push({
+			kind: 'directory_pending',
+			severity: 'warn',
+			title: 'Directory update pending',
+			detail: `Backup version ${pendingDirectoryEpoch} is waiting to finish publishing. Sync now to complete it.`
+		});
+	}
+
+	const level: BackupHealthLevel = directoryPublicationStalled
+		? 'stalled'
+		: issues.length > 0
+			? 'attention'
+			: 'healthy';
+
+	const headline =
+		level === 'stalled'
+			? 'Backup sync stalled'
+			: level === 'attention'
+				? 'Backup needs attention'
+				: 'Backup is on';
+
+	let syncState: BackupSyncState;
+	let syncLabel: string;
+	if (directoryPublicationStalled) {
+		syncState = 'stalled';
+		syncLabel =
+			directoryPublicationRetryCount > 0
+				? `Directory sync stalled (${directoryPublicationRetryCount} ${directoryPublicationRetryCount === 1 ? 'retry' : 'retries'})`
+				: 'Directory sync stalled';
+	} else if (pendingDirectoryEpoch !== null) {
+		syncState = 'pending';
+		syncLabel = `Directory update pending (version ${pendingDirectoryEpoch})`;
+	} else if (archiveEstablished) {
+		syncState = 'established';
+		syncLabel = 'Archive established';
+	} else {
+		syncState = 'setting_up';
+		syncLabel = 'Setting up your backup…';
 	}
 
 	return {
-		state: 'idle',
-		syncedBatchCount,
-		totalBatchCount,
-		lastSyncedAt,
-		label: 'Setting up your backup…'
+		level,
+		headline,
+		syncState,
+		syncLabel,
+		archiveEstablished,
+		recoveryNeedsAttention,
+		recoveryMethodStale,
+		rotationExclusions,
+		pendingDirectoryEpoch,
+		directoryPublicationStalled,
+		directoryPublicationRetryCount,
+		directoryPublicationError,
+		issues
 	};
 }
 

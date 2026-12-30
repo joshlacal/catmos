@@ -6,6 +6,7 @@
 		plainBackupMessage,
 		registerBackupPasskey
 	} from '#lib/backup-actions.ts';
+	import { acknowledgeRecoveryAttention, getRuntimeCapabilities } from '#lib/wasm.ts';
 
 	let {
 		did,
@@ -58,6 +59,16 @@
 			busy = '';
 		}
 	}
+	async function confirmSavedCode() {
+		if (getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+			try {
+				await acknowledgeRecoveryAttention(did);
+			} catch {
+				// Best-effort clear; Backup settings also lets the user confirm later.
+			}
+		}
+		onNext();
+	}
 </script>
 
 <div class="wl-step wl-rise">
@@ -70,7 +81,7 @@
 	</div>
 
 	{#if code}
-		<RecoveryCodePanel {code} {handle} onContinue={onNext} />
+		<RecoveryCodePanel {code} {handle} onContinue={confirmSavedCode} />
 	{:else}
 		<div class="wl-actions">
 			{#if !isDesktop && !capabilityChecked}
