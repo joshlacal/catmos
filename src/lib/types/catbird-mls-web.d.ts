@@ -97,6 +97,7 @@ export class WasmMlsClient {
      * `mls-ds` `deleteAccountData`, and owned conversation Space records BEFORE wiping local OPFS.
      */
     deleteAccountData(): Promise<void>;
+    demoteMember(conversation_id: string, target_did: string): Promise<void>;
     deviceId(): string;
     downloadConversationAttachment(locator: string, symmetric_key: Uint8Array | number[], iv: Uint8Array | number[], expected_sha256?: Uint8Array | number[] | null): Promise<Uint8Array>;
     enableLabyrinthLive(): Promise<any>;
@@ -132,6 +133,11 @@ export class WasmMlsClient {
      */
     isDeviceRecordPending(): boolean;
     issuedSiblingLeafApproval(target_device_id: string): string | undefined;
+    /**
+     * Query remote archive presence (mailbox Space epochs, PDS head, and DS head) and
+     * discover registered recovery methods (`code`, `passkey`, etc.).
+     */
+    labyrinthRecoveryPresence(): Promise<any>;
     labyrinthStatus(): any;
     leaveConversation(conversation_id: string): Promise<any>;
     /**
@@ -186,6 +192,7 @@ export class WasmMlsClient {
      * Fetch and locally decrypt an invite link's public preview (`Spec §5.2`, `I14`).
      */
     previewInviteLink(raw_url_or_fragment: string): Promise<any>;
+    promoteMember(conversation_id: string, target_did: string): Promise<void>;
     proposePeerRepin(peer_did: string): Promise<any>;
     /**
      * Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores (`acf_0664d674`).
@@ -231,6 +238,12 @@ export class WasmMlsClient {
      */
     revokeInviteLink(conversation_id: string, invite_link_id: string): Promise<void>;
     revokeLabyrinthDevice(target_device_id: string): Promise<any>;
+    /**
+     * Search decrypted message history stored in local OPFS SQLite across up to 200
+     * conversations and 500 messages per room, filtering out non-displayable control payloads,
+     * matching case-insensitively, and retaining at most the 100 newest hits while scanning.
+     */
+    searchMessages(query: string): any;
     sendMediaAttachmentMessage(conversation_id: string, message_id: string, text: string, uploaded_js: any, width: number | null | undefined, height: number | null | undefined, alt_text: string | null | undefined, duration_ms: bigint | null | undefined, waveform_js: any, transcript?: string | null, reply_js?: any | null): Promise<any>;
     sendMessage(conversation_id: string, message_id: string, text: string): Promise<any>;
     sendReaction(conversation_id: string, message_id: string, target_message_id: string, emoji: string, action: string): Promise<any>;
@@ -424,6 +437,7 @@ export interface InitOutput {
     readonly wasmmlsclient_crossCheckWitness: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_declineDirectRequest: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_deleteAccountData: (a: number) => any;
+    readonly wasmmlsclient_demoteMember: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_deviceId: (a: number) => [number, number];
     readonly wasmmlsclient_downloadConversationAttachment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmlsclient_enableLabyrinthLive: (a: number) => any;
@@ -440,6 +454,7 @@ export interface InitOutput {
     readonly wasmmlsclient_isDevicePendingApproval: (a: number) => [number, number, number];
     readonly wasmmlsclient_isDeviceRecordPending: (a: number) => [number, number, number];
     readonly wasmmlsclient_issuedSiblingLeafApproval: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmmlsclient_labyrinthRecoveryPresence: (a: number) => any;
     readonly wasmmlsclient_labyrinthStatus: (a: number) => [number, number, number];
     readonly wasmmlsclient_leaveConversation: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_listConversations: (a: number, b: number, c: bigint, d: number) => [number, number, number];
@@ -461,6 +476,7 @@ export interface InitOutput {
     readonly wasmmlsclient_pollOtcPairing: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_prepareSubscriptionTicket: (a: number) => any;
     readonly wasmmlsclient_previewInviteLink: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_promoteMember: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_proposePeerRepin: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_purgeLegacyCredentialDatabases: (a: number, b: number) => any;
     readonly wasmmlsclient_redeemInviteLink: (a: number, b: number, c: number) => any;
@@ -480,6 +496,7 @@ export interface InitOutput {
     readonly wasmmlsclient_revokeDevice: (a: number, b: number, c: number) => any;
     readonly wasmmlsclient_revokeInviteLink: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmlsclient_revokeLabyrinthDevice: (a: number, b: number, c: number) => any;
+    readonly wasmmlsclient_searchMessages: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmmlsclient_sendMediaAttachmentMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: number, l: number, m: number, n: bigint, o: any, p: number, q: number, r: number) => any;
     readonly wasmmlsclient_sendMessage: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
     readonly wasmmlsclient_sendReaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
