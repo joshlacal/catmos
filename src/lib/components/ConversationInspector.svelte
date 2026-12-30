@@ -7,7 +7,7 @@
 	 * - Tablet & mobile (< 1024px): native `<dialog class="catmos-dialog catmos-dialog--drawer">`
 	 *   opened with `showModal()` so the message list is never squeezed.
 	 */
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import {
 		addGroupMembers,
 		confirmManualReset,
@@ -61,10 +61,15 @@
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import { focusAfterTick } from '#lib/utils/focus.ts';
-	import { positionPopoverFallback, useRovingMenu } from '#lib/utils/popover.ts';
+	import {
+		positionPopoverFallback,
+		supportsAnchorPositioning,
+		useRovingMenu
+	} from '#lib/utils/popover.ts';
 	import { formatClockTime, formatSidebarTime } from '#lib/utils/time.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
 	import Avatar from './Avatar.svelte';
+	import FieldError from './FieldError.svelte';
 	import GroupInviteSettings from './GroupInviteSettings.svelte';
 	import Icon from './Icon.svelte';
 	import UserSearch from './UserSearch.svelte';
@@ -166,6 +171,20 @@
 
 	let loadMembersSeq = 0;
 	let closingDrawerInternally = false;
+
+	interface ActiveMemberMenu {
+		member: GroupMember;
+		displayName: string;
+		memberIsAdmin: boolean;
+		memberBlocked: boolean;
+		triggerEl: HTMLElement;
+	}
+
+	const ACTIVE_MEMBER_ANCHOR = '--catmos-active-member-popover';
+	let activeMemberMenu = $state<ActiveMemberMenu | null>(null);
+	let memberPopoverEl = $state<HTMLDivElement | null>(null);
+	let activeMemberAnchorEl: HTMLElement | null = null;
+	let suppressMemberFocusRestore = false;
 
 	function applySwitchAttr(node: HTMLInputElement) {
 		node.setAttribute('switch', '');
@@ -369,7 +388,7 @@
 			void refreshBlockedSet();
 		}
 
-		if (isGroup && convoId && !conversation.awaitingLeaf) {
+		if (open && isGroup && convoId && !conversation.awaitingLeaf) {
 			void loadMembers(convoId);
 		} else {
 			loadMembersSeq += 1;
@@ -524,20 +543,103 @@
 		}
 	}
 
-	// Popover positioning fallback for member overflow menu
-	function handleMemberMenuToggle(event: Event, popoverId: string) {
+	// Shared lazy popover for member overflow menu
+	function clearMemberAnchor() {
+		if (activeMemberAnchorEl) {
+			activeMemberAnchorEl.style.removeProperty('anchor-name');
+			activeMemberAnchorEl = null;
+		}
+	}
+
+	function closeMemberMenu(restoreFocus = false) {
+		suppressMemberFocusRestore = !restoreFocus;
+		try {
+			if (
+				memberPopoverEl &&
+				typeof memberPopoverEl.hidePopover === 'function' &&
+				memberPopoverEl.matches(':popover-open')
+			) {
+				memberPopoverEl.hidePopover();
+				return;
+			}
+		} catch {
+			// Ignore if already closed
+		}
+		clearMemberAnchor();
+		activeMemberMenu = null;
+		suppressMemberFocusRestore = false;
+	}
+
+	async function openMemberMenu(
+		member: GroupMember,
+		displayName: string,
+		memberIsAdmin: boolean,
+		memberBlocked: boolean,
+		triggerEl: HTMLElement | null
+	) {
+		if (!triggerEl) return;
+		if (activeMemberMenu && activeMemberMenu.member.did === member.did) {
+			closeMemberMenu(true);
+			return;
+		}
+		clearMemberAnchor();
+		activeMemberMenu = { member, displayName, memberIsAdmin, memberBlocked, triggerEl };
+		suppressMemberFocusRestore = false;
+		await tick();
+
+		const el = memberPopoverEl;
+		if (!el || typeof el.showPopover !== 'function') return;
+
+		if (supportsAnchorPositioning()) {
+			triggerEl.style.setProperty('anchor-name', ACTIVE_MEMBER_ANCHOR);
+			activeMemberAnchorEl = triggerEl;
+		}
+
+		try {
+			if (!el.matches(':popover-open')) {
+				el.showPopover();
+			}
+		} catch {
+			clearMemberAnchor();
+			activeMemberMenu = null;
+			return;
+		}
+
+		positionPopoverFallback(el, triggerEl, 'bottom-end');
+		requestAnimationFrame(() => {
+			memberPopoverEl?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus({
+				preventScroll: true
+			});
+		});
+	}
+
+	function handleMemberMenuToggle(event: Event) {
 		const toggleEvent = event as ToggleEvent;
-		if (toggleEvent.newState !== 'open') return;
-		const popoverEl = event.currentTarget as HTMLElement | null;
-		const triggerEl =
-			(popoverEl?.previousElementSibling as HTMLElement | null) ??
-			document.querySelector<HTMLElement>(`[popovertarget="${popoverId}"]`);
-		if (popoverEl && triggerEl) {
-			positionPopoverFallback(popoverEl, triggerEl, 'bottom-end');
+		if (toggleEvent.newState !== 'closed') return;
+		const triggerToRestore = activeMemberMenu?.triggerEl ?? null;
+		const shouldRestore = !suppressMemberFocusRestore;
+		clearMemberAnchor();
+		activeMemberMenu = null;
+		suppressMemberFocusRestore = false;
+		if (
+			shouldRestore &&
+			triggerToRestore &&
+			triggerToRestore.isConnected &&
+			typeof document !== 'undefined' &&
+			(document.activeElement === document.body ||
+				document.activeElement === document.documentElement ||
+				document.activeElement === null ||
+				Boolean(memberPopoverEl?.contains(document.activeElement)))
+		) {
+			triggerToRestore.focus({ preventScroll: true });
 		}
 	}
 
 	function hidePopoverById(popoverId: string) {
+		if (popoverId === 'shared-member-menu') {
+			closeMemberMenu(false);
+			return;
+		}
 		const el = document.getElementById(popoverId) as HTMLElement | null;
 		if (!el) return;
 		try {
@@ -548,6 +650,10 @@
 			// Ignore if already closed
 		}
 	}
+
+	onDestroy(() => {
+		clearMemberAnchor();
+	});
 
 	const canResetEncryption = $derived(
 		activeQuarantine ? capabilities.manualQuarantineReset : capabilities.encryptionReset
@@ -1092,6 +1198,7 @@
 							maxlength="100"
 							required
 							aria-invalid={metadataError ? 'true' : 'false'}
+							aria-describedby={metadataError ? 'inspector-group-name-error' : undefined}
 							bind:value={editName}
 							disabled={savingMetadata}
 						/>
@@ -1109,9 +1216,11 @@
 							disabled={savingMetadata}></textarea>
 					</div>
 
-					{#if metadataError}
-						<p class="inline-error" role="alert">{metadataError}</p>
-					{/if}
+					<FieldError
+						id="inspector-group-name-error"
+						message={metadataError}
+						class="inline-error"
+					/>
 
 					<div class="metadata-actions">
 						<button
@@ -1375,17 +1484,14 @@
 					</div>
 				{:else}
 					<ul class="member-list" role="list">
-						{#each members as member, idx (member.did)}
+						{#each members as member (member.did)}
 							{@const accountDid = stripDidFragment(member.did)}
 							{@const profile = accountDid ? $profiles.cache.get(accountDid) : undefined}
 							{@const displayName = resolveProfileName($profiles.cache, member.did)}
 							{@const subtitle = memberSubtitle(member)}
-							{@const memberIsPending = isPendingMember(member)}
 							{@const memberIsAdmin = isActiveAdmin(member)}
 							{@const isSelf = isSameAccountDid(member.did, myDid)}
 							{@const memberBlocked = blockedSet.has(accountDid || member.did)}
-							{@const popoverId = `inspector-member-menu-${isModal ? 'modal' : 'aside'}-${idx}`}
-							{@const anchorName = `--inspector-member-${isModal ? 'modal' : 'aside'}-${idx}`}
 							<li class="member-row">
 								<Avatar
 									src={profile?.avatar ?? null}
@@ -1408,103 +1514,20 @@
 									<button
 										type="button"
 										class="member-more-btn"
-										popovertarget={popoverId}
+										aria-haspopup="menu"
+										aria-expanded={activeMemberMenu?.member.did === member.did ? 'true' : 'false'}
 										aria-label={`Actions for ${displayName}`}
-										style={`anchor-name: ${anchorName};`}
+										onclick={(e) =>
+											void openMemberMenu(
+												member,
+												displayName,
+												memberIsAdmin,
+												memberBlocked,
+												e.currentTarget as HTMLElement
+											)}
 									>
 										<Icon name="more-horizontal" size={18} />
 									</button>
-									<div
-										id={popoverId}
-										popover="auto"
-										class="catmos-popover member-popover"
-										data-anchored="true"
-										data-placement="bottom-end"
-										style={`position-anchor: ${anchorName};`}
-										use:useRovingMenu
-										ontoggle={(e) => handleMemberMenuToggle(e, popoverId)}
-									>
-										{#if isCurrentUserAdmin}
-											{#if capabilities.roleManagement && !memberIsPending}
-												{#if memberIsAdmin}
-													<button
-														type="button"
-														class="menu-item"
-														onclick={() =>
-															openConfirm(
-																{
-																	kind: 'demote',
-																	did: member.did,
-																	name: displayName
-																},
-																popoverId
-															)}
-													>
-														<Icon name="user" size={16} />
-														<span>Demote to member</span>
-													</button>
-												{:else}
-													<button
-														type="button"
-														class="menu-item"
-														onclick={() =>
-															openConfirm(
-																{
-																	kind: 'promote',
-																	did: member.did,
-																	name: displayName
-																},
-																popoverId
-															)}
-													>
-														<Icon name="shield" size={16} />
-														<span>Promote to admin</span>
-													</button>
-												{/if}
-											{/if}
-											<button
-												type="button"
-												class="menu-item menu-item--danger"
-												onclick={() =>
-													openConfirm(
-														{
-															kind: 'remove',
-															did: member.did,
-															name: displayName
-														},
-														popoverId
-													)}
-											>
-												<Icon name="x" size={16} />
-												<span>Remove from group</span>
-											</button>
-										{/if}
-										<button
-											type="button"
-											class="menu-item"
-											class:menu-item--danger={!memberBlocked}
-											onclick={() =>
-												openConfirm(
-													{
-														kind: memberBlocked ? 'unblock' : 'block',
-														did: member.did,
-														name: displayName
-													},
-													popoverId
-												)}
-										>
-											<Icon name="ban" size={16} />
-											<span>{memberBlocked ? 'Unblock user' : 'Block user'}</span>
-										</button>
-										<button
-											type="button"
-											class="menu-item menu-item--danger"
-											onclick={() => openReportSpam(member.did, displayName, popoverId)}
-										>
-											<Icon name="flag" size={16} />
-											<span>Report spam</span>
-										</button>
-									</div>
 								{/if}
 							</li>
 						{/each}
@@ -1591,7 +1614,7 @@
 			{@render inspectorContent(false)}
 		</aside>
 	{/if}
-{:else}
+{:else if open}
 	<dialog
 		bind:this={drawerDialog}
 		class="catmos-dialog catmos-dialog--drawer inspector-drawer"
@@ -1602,6 +1625,106 @@
 	>
 		{@render inspectorContent(true)}
 	</dialog>
+{/if}
+
+{#if activeMemberMenu}
+	{@const activeMember = activeMemberMenu.member}
+	{@const activeDisplayName = activeMemberMenu.displayName}
+	{@const activeIsPending = isPendingMember(activeMember)}
+	{@const activeIsAdmin = activeMemberMenu.memberIsAdmin}
+	{@const activeBlocked = activeMemberMenu.memberBlocked}
+	<div
+		bind:this={memberPopoverEl}
+		popover="auto"
+		class="catmos-popover member-popover"
+		aria-label={`Actions for ${activeDisplayName}`}
+		data-anchored="true"
+		data-placement="bottom-end"
+		style={`position-anchor: ${ACTIVE_MEMBER_ANCHOR};`}
+		use:useRovingMenu={{ role: 'menu', orientation: 'vertical' }}
+		ontoggle={handleMemberMenuToggle}
+	>
+		{#if isCurrentUserAdmin}
+			{#if capabilities.roleManagement && !activeIsPending}
+				{#if activeIsAdmin}
+					<button
+						type="button"
+						class="menu-item"
+						onclick={() =>
+							openConfirm(
+								{
+									kind: 'demote',
+									did: activeMember.did,
+									name: activeDisplayName
+								},
+								'shared-member-menu'
+							)}
+					>
+						<Icon name="user" size={16} />
+						<span>Demote to member</span>
+					</button>
+				{:else}
+					<button
+						type="button"
+						class="menu-item"
+						onclick={() =>
+							openConfirm(
+								{
+									kind: 'promote',
+									did: activeMember.did,
+									name: activeDisplayName
+								},
+								'shared-member-menu'
+							)}
+					>
+						<Icon name="shield" size={16} />
+						<span>Promote to admin</span>
+					</button>
+				{/if}
+			{/if}
+			<button
+				type="button"
+				class="menu-item menu-item--danger"
+				onclick={() =>
+					openConfirm(
+						{
+							kind: 'remove',
+							did: activeMember.did,
+							name: activeDisplayName
+						},
+						'shared-member-menu'
+					)}
+			>
+				<Icon name="x" size={16} />
+				<span>Remove from group</span>
+			</button>
+		{/if}
+		<button
+			type="button"
+			class="menu-item"
+			class:menu-item--danger={!activeBlocked}
+			onclick={() =>
+				openConfirm(
+					{
+						kind: activeBlocked ? 'unblock' : 'block',
+						did: activeMember.did,
+						name: activeDisplayName
+					},
+					'shared-member-menu'
+				)}
+		>
+			<Icon name="ban" size={16} />
+			<span>{activeBlocked ? 'Unblock user' : 'Block user'}</span>
+		</button>
+		<button
+			type="button"
+			class="menu-item menu-item--danger"
+			onclick={() => openReportSpam(activeMember.did, activeDisplayName, 'shared-member-menu')}
+		>
+			<Icon name="flag" size={16} />
+			<span>Report spam</span>
+		</button>
+	</div>
 {/if}
 
 <!-- Shared confirmation dialog for destructive and security actions -->
@@ -1769,15 +1892,17 @@
 				bind:selected={addMemberSelection}
 				inputId="inspector-add-members-search"
 				excludeDids={existingMemberDids}
+				invalid={Boolean(addMembersError)}
+				describedBy={addMembersError ? 'inspector-add-members-error' : undefined}
 			/>
 		</div>
 
-		{#if addMembersError}
-			<div class="modal-error" role="alert">
-				<Icon name="alert-triangle" size={16} />
-				<span>{addMembersError}</span>
-			</div>
-		{/if}
+		<FieldError
+			id="inspector-add-members-error"
+			message={addMembersError}
+			class="modal-error"
+			showIcon={true}
+		/>
 
 		<div class="modal-actions">
 			<button
@@ -1992,7 +2117,7 @@
 		opacity: 0.6;
 	}
 
-	.inline-error {
+	.metadata-form :global(.inline-error) {
 		font-size: var(--text-sm);
 		color: var(--danger-text);
 	}

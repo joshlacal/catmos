@@ -27,6 +27,7 @@ import type {
 	QuarantineState,
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
+	SearchHit,
 	SearchResult
 } from '#lib/wasm.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
@@ -1599,6 +1600,30 @@ export function createDemoWorkerFactory(
 				.map((p) => ({ ...p }));
 		},
 
+		searchMessages: async (query: string): Promise<SearchHit[]> => {
+			if (!query.trim()) return [];
+			const lowerQuery = query.toLowerCase();
+			const hits: SearchHit[] = [];
+			for (const [conversationId, msgs] of dataset.messagesByConvo) {
+				const convo = dataset.conversations.find((c) => c.id === conversationId);
+				const conversationName = convo?.displayName?.trim() || conversationId;
+				for (const msg of msgs) {
+					if (msg.content.toLowerCase().includes(lowerQuery)) {
+						hits.push({
+							messageId: msg.id,
+							conversationId,
+							conversationName,
+							senderDid: msg.senderDid,
+							content: msg.content,
+							timestamp: msg.timestamp
+						});
+					}
+				}
+			}
+			hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+			return hits.slice(0, 100);
+		},
+
 		checkOptInStatus: async (dids: string[]): Promise<OptInStatus[]> =>
 			dids.map((did) => {
 				const bare = stripDidFragment(did);
@@ -1637,9 +1662,6 @@ export function createDemoWorkerFactory(
 			}
 			return { title: updated.name ?? '', description: updated.description ?? '' };
 		},
-
-		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null,
 
 		// Group invite links & join requests
 		parseInviteLinkUrl: async (rawUrlOrFragment: string): Promise<ParsedInviteLink> => {

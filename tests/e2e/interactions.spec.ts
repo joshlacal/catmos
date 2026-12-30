@@ -173,7 +173,8 @@ test.describe('Interactive chat workspace flows', () => {
 				hasText: 'History synced and backup queue flushed.'
 			})
 		).toBeVisible();
-		await expect(settingsDialog.getByRole('alert')).toHaveCount(0);
+		// StatusBannerRegion keeps an empty role="alert" live container persistently mounted.
+		await expect(settingsDialog.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);
@@ -189,18 +190,42 @@ test.describe('Interactive chat workspace flows', () => {
 		const paletteDialog = page.locator('dialog[open][aria-labelledby="command-palette-title"]');
 		await expect(paletteDialog).toBeVisible();
 
-		const searchInput = paletteDialog.getByRole('searchbox', {
+		const searchInput = paletteDialog.getByRole('combobox', {
 			name: 'Search conversations and messages'
 		});
 		await expect(searchInput).toBeFocused();
 
 		await searchInput.fill('Maya');
-		const mayaOption = paletteDialog.getByRole('button', { name: /Maya Lin/i }).first();
+		const mayaOption = paletteDialog.getByRole('option', { name: /Maya Lin/i }).first();
 		await expect(mayaOption).toBeVisible();
 		await mayaOption.click();
 
 		await expect(paletteDialog).toHaveCount(0);
 		await expect(page.locator('.chat-header .chat-title')).toHaveText('Maya Lin');
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('lazily mounts and opens the shared conversation row action menu on demand', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const sharedMenu = page.locator('.convo-menu');
+		await expect(sharedMenu).toHaveCount(0);
+
+		const firstMoreBtn = page.locator('.convo-row .convo-more-btn').first();
+		await expect(firstMoreBtn).toBeVisible();
+		await firstMoreBtn.click();
+
+		await expect(sharedMenu).toHaveCount(1);
+		await expect(sharedMenu).toBeVisible();
+		await expect(sharedMenu.locator('.convo-menu-item').first()).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(sharedMenu).toHaveCount(0);
+		await expect(firstMoreBtn).toBeFocused();
 
 		expect(pageErrors).toEqual([]);
 		expect(consoleErrors).toEqual([]);

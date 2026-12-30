@@ -1,13 +1,23 @@
+<script module lang="ts">
+	import type { Conversation } from '#lib/wasm.ts';
+
+	export interface ConversationMenuRequest {
+		conversation: Conversation;
+		pinned: boolean;
+		muted: boolean;
+		triggerEl: HTMLElement | null;
+		point?: { x: number; y: number };
+	}
+</script>
+
 <script lang="ts">
-	import type { Conversation, ProfileView } from '#lib/wasm.ts';
-	import { stripDidFragment } from '#lib/did.ts';
+	import type { ProfileView } from '#lib/wasm.ts';
+	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import { auth } from '#lib/stores/auth.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { drafts } from '#lib/stores/drafts.ts';
+	import { typingFor } from '#lib/stores/messages.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
-	import {
-		positionPopoverFallback,
-		positionPopoverAtPoint,
-		useRovingMenu
-	} from '#lib/utils/popover.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 
@@ -17,43 +27,28 @@
 		pinned = false,
 		muted = false,
 		quarantined = false,
-		typingNames = [],
-		draftText = '',
+		menuOpen = false,
 		otherProfile = null,
 		displayName,
 		onSelect,
-		onMarkRead,
-		onTogglePin,
-		onToggleMute,
-		onOpenDetails,
-		onRequestLeave
+		onOpenMenu
 	}: {
 		conversation: Conversation;
 		selected?: boolean;
 		pinned?: boolean;
 		muted?: boolean;
 		quarantined?: boolean;
-		typingNames?: string[];
-		draftText?: string;
+		menuOpen?: boolean;
 		otherProfile?: ProfileView | null;
 		displayName: string;
 		onSelect: (convoId: string) => void;
-		onMarkRead: (convoId: string) => void;
-		onTogglePin: (convoId: string) => void;
-		onToggleMute: (convoId: string) => void;
-		onOpenDetails: (convoId: string) => void;
-		onRequestLeave: (convo: Conversation) => void;
+		onOpenMenu: (req: ConversationMenuRequest) => void;
 	} = $props();
 
 	let triggerEl: HTMLButtonElement | null = $state(null);
-	let popoverEl: HTMLDivElement | null = $state(null);
-	let anchored = $state(true);
-	let menuOpen = $state(false);
-	let openedAtPoint = false;
 
-	const safeId = $derived(conversation.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
-	const menuId = $derived(`convo-menu-${safeId}`);
-	const anchorName = $derived(`--convo-anchor-${safeId}`);
+	const draftStore = $derived(drafts.draftFor(conversation.id));
+	const typingStore = $derived(typingFor(conversation.id));
 
 	const avatarSrc = $derived(
 		conversation.isGroup
@@ -65,57 +60,29 @@
 	);
 
 	const timeLabel = $derived(formatSidebarTime(conversation.lastMessageAt));
-	const trimmedDraft = $derived(draftText.trim());
+	const trimmedDraft = $derived($draftStore.trim());
 	const messagePreview = $derived(extractMessagePreview(conversation.lastMessage ?? ''));
-	const isTyping = $derived(typingNames.length > 0);
+	const isTyping = $derived($typingStore.some((did) => !isSameAccountDid(did, $auth.user?.did)));
 	const hasUnread = $derived(conversation.unreadCount > 0);
 
-	function resetInlinePosition(el: HTMLElement) {
-		el.style.position = '';
-		el.style.inset = '';
-		el.style.margin = '';
-		el.style.left = '';
-		el.style.top = '';
-	}
-
 	function handleContextMenu(event: MouseEvent) {
-		if (!popoverEl) return;
 		event.preventDefault();
-		openedAtPoint = true;
-		anchored = false;
-		if (!popoverEl.matches(':popover-open')) {
-			popoverEl.showPopover();
-		}
-		positionPopoverAtPoint(popoverEl, event.clientX, event.clientY);
+		onOpenMenu({
+			conversation,
+			pinned,
+			muted,
+			triggerEl,
+			point: { x: event.clientX, y: event.clientY }
+		});
 	}
 
-	function handleMenuToggle(event: Event) {
-		if (!popoverEl) return;
-		const toggleEvent = event as ToggleEvent;
-		if (toggleEvent.newState === 'open') {
-			menuOpen = true;
-			if (!openedAtPoint) {
-				anchored = true;
-				resetInlinePosition(popoverEl);
-				if (triggerEl) {
-					positionPopoverFallback(popoverEl, triggerEl, 'bottom-end', 6);
-				}
-			}
-			const firstBtn = popoverEl.querySelector<HTMLButtonElement>('button:not([disabled])');
-			firstBtn?.focus({ preventScroll: true });
-		} else {
-			menuOpen = false;
-			openedAtPoint = false;
-			anchored = true;
-			resetInlinePosition(popoverEl);
-		}
-	}
-
-	function runMenuAction(action: () => void) {
-		if (popoverEl?.matches(':popover-open')) {
-			popoverEl.hidePopover();
-		}
-		action();
+	function handleMoreClick() {
+		onOpenMenu({
+			conversation,
+			pinned,
+			muted,
+			triggerEl
+		});
 	}
 </script>
 
@@ -196,69 +163,14 @@
 		bind:this={triggerEl}
 		type="button"
 		class="convo-more-btn"
-		popovertarget={menuId}
+		aria-haspopup="menu"
+		aria-expanded={menuOpen ? 'true' : 'false'}
 		aria-label={`More actions for ${displayName}`}
 		title="Conversation actions"
-		style={`anchor-name: ${anchorName};`}
+		onclick={handleMoreClick}
 	>
 		<Icon name="more-horizontal" size={16} />
 	</button>
-
-	<div
-		bind:this={popoverEl}
-		id={menuId}
-		class="catmos-popover convo-menu"
-		popover="auto"
-		data-anchored={anchored ? 'true' : undefined}
-		data-placement="bottom-end"
-		style={anchored ? `position-anchor: ${anchorName};` : undefined}
-		ontoggle={handleMenuToggle}
-		use:useRovingMenu={{ orientation: 'vertical', loop: true }}
-	>
-		{#if hasUnread}
-			<button
-				type="button"
-				class="convo-menu-item"
-				onclick={() => runMenuAction(() => onMarkRead(conversation.id))}
-			>
-				<Icon name="check" size={15} />
-				<span>Mark as read</span>
-			</button>
-		{/if}
-		<button
-			type="button"
-			class="convo-menu-item"
-			onclick={() => runMenuAction(() => onTogglePin(conversation.id))}
-		>
-			<Icon name="pin" size={15} />
-			<span>{pinned ? 'Unpin' : 'Pin'}</span>
-		</button>
-		<button
-			type="button"
-			class="convo-menu-item"
-			onclick={() => runMenuAction(() => onToggleMute(conversation.id))}
-		>
-			<Icon name={muted ? 'bell' : 'bell-off'} size={15} />
-			<span>{muted ? 'Unmute' : 'Mute'}</span>
-		</button>
-		<button
-			type="button"
-			class="convo-menu-item"
-			onclick={() => runMenuAction(() => onOpenDetails(conversation.id))}
-		>
-			<Icon name="info" size={15} />
-			<span>Conversation details</span>
-		</button>
-		<hr class="convo-menu-sep" />
-		<button
-			type="button"
-			class="convo-menu-item convo-menu-item--danger"
-			onclick={() => runMenuAction(() => onRequestLeave(conversation))}
-		>
-			<Icon name="log-out" size={15} />
-			<span>Leave conversation</span>
-		</button>
-	</div>
 </li>
 
 <style>
@@ -267,8 +179,12 @@
 		display: flex;
 		align-items: center;
 		gap: 2px;
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-md);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.convo-row:hover {
@@ -277,6 +193,8 @@
 
 	.convo-row.selected {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
 	}
 
 	.convo-main-btn {
@@ -346,8 +264,16 @@
 		line-height: 1.3;
 	}
 
+	.convo-row.selected .convo-name {
+		color: var(--text-on-selected);
+	}
+
 	.convo-row.selected .convo-time {
-		color: var(--text-secondary);
+		color: var(--text-on-selected-muted);
+	}
+
+	.convo-row.selected .status-icon {
+		color: var(--text-on-selected-muted);
 	}
 
 	.convo-bottom-row {
@@ -387,6 +313,33 @@
 
 	.convo-preview.preview-empty {
 		color: var(--text-muted);
+	}
+
+	.convo-row.selected .convo-preview,
+	.convo-row.selected .convo-preview.preview-empty {
+		color: var(--text-on-selected-muted);
+	}
+
+	.convo-row.selected .convo-preview.unread-preview {
+		color: var(--text-on-selected);
+	}
+
+	.convo-row.selected .convo-preview.preview-typing,
+	.convo-row.selected .preview-draft-prefix {
+		color: var(--text-link-on-selected);
+	}
+
+	@media (forced-colors: active) {
+		.convo-row.selected {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.convo-row.selected,
+		.convo-row.selected * {
+			color: HighlightText;
+		}
 	}
 
 	.unread-badge {
@@ -437,49 +390,5 @@
 	.convo-more-btn:hover {
 		background: var(--bg-active);
 		color: var(--text-primary);
-	}
-
-	.convo-menu:popover-open {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-
-	.convo-menu-item {
-		display: flex;
-		align-items: center;
-		gap: var(--space-2);
-		width: 100%;
-		min-block-size: max(2.25rem, var(--touch-min));
-		padding-inline: var(--space-3);
-		padding-block: var(--space-1);
-		border-radius: var(--radius-xs);
-		font-size: var(--text-sm);
-		font-weight: 500;
-		color: var(--text-primary);
-		text-align: start;
-		transition:
-			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
-	}
-
-	.convo-menu-item:hover,
-	.convo-menu-item:focus-visible {
-		background: var(--bg-hover);
-	}
-
-	.convo-menu-item--danger {
-		color: var(--danger-text);
-	}
-
-	.convo-menu-item--danger:hover,
-	.convo-menu-item--danger:focus-visible {
-		background: var(--danger-bg);
-	}
-
-	.convo-menu-sep {
-		border: none;
-		border-block-start: 1px solid var(--border);
-		margin-block: var(--space-1);
 	}
 </style>
