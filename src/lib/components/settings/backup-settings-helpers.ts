@@ -65,6 +65,65 @@ export function deriveBackupEnrollmentFlags(
 	};
 }
 
+export type RecoveryAttentionAckOutcome =
+	| {
+			ok: true;
+			nextStatus: LabyrinthBackupStatusView;
+			clearDisplayedCode: true;
+			statusBanner: string;
+			errorBanner: null;
+	  }
+	| {
+			ok: false;
+			clearDisplayedCode: false;
+			statusBanner: null;
+			errorBanner: string;
+	  };
+
+export async function executeRecoveryAttentionAcknowledgement(params: {
+	did: string;
+	canAcknowledge: boolean;
+	acknowledge: (did: string) => Promise<LabyrinthBackupStatusView | null>;
+}): Promise<RecoveryAttentionAckOutcome> {
+	if (!params.canAcknowledge) {
+		return {
+			ok: false,
+			clearDisplayedCode: false,
+			statusBanner: null,
+			errorBanner: 'Confirming a saved recovery code is not supported on this build yet.'
+		};
+	}
+	try {
+		const nextStatus = await params.acknowledge(params.did);
+		if (!nextStatus || nextStatus.recovery_needs_attention) {
+			return {
+				ok: false,
+				clearDisplayedCode: false,
+				statusBanner: null,
+				errorBanner:
+					'Your backup status still needs recovery code confirmation. Save your code and try again.'
+			};
+		}
+		return {
+			ok: true,
+			nextStatus,
+			clearDisplayedCode: true,
+			statusBanner: 'Recovery code confirmed.',
+			errorBanner: null
+		};
+	} catch (err) {
+		return {
+			ok: false,
+			clearDisplayedCode: false,
+			statusBanner: null,
+			errorBanner: plainBackupMessage(
+				err,
+				'We could not confirm your recovery code. Keep your code safe and try again.'
+			)
+		};
+	}
+}
+
 export function formatDeviceTimestamp(iso: string | null): string {
 	if (!iso) return '—';
 	const parsed = new Date(iso);
@@ -148,4 +207,18 @@ export function validateLiveOtcResponseInput(
 		};
 	}
 	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
+}
+
+export function formatPendingSessionPrefix(sessionIdHex: string): string {
+	return sessionIdHex.slice(0, 16);
+}
+
+export function getPendingSessionButtonLabel(sessionIdHex: string, selected: boolean): string {
+	const prefix = formatPendingSessionPrefix(sessionIdHex);
+	return selected ? `Selected pairing request ${prefix}` : `Select pairing request ${prefix}`;
+}
+
+export function getPendingSessionSelectedMessage(sessionIdHex: string): string {
+	const prefix = formatPendingSessionPrefix(sessionIdHex);
+	return `Selected pairing request ${prefix}. Enter the 6-digit approval code below.`;
 }

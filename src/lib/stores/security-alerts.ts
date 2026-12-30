@@ -9,8 +9,15 @@ import {
 	crossCheckWitness,
 	getCurrentLabyrinthDeviceId,
 	listRegisteredLabyrinthDevices,
+	type LabyrinthDeviceMetadataView,
 	type WitnessCrossCheckReportView
 } from '#lib/wasm.ts';
+
+export interface SecurityAlertsRefreshSnapshot {
+	currentDeviceId?: string | null;
+	devices?: readonly LabyrinthDeviceMetadataView[];
+	witnessReport?: WitnessCrossCheckReportView | null;
+}
 
 export type PeerSecurityNoticeKind =
 	'peer_device_added' | 'peer_key_changed' | 'unexpected_own_leaf' | 'witness_anomaly';
@@ -63,8 +70,19 @@ function nextNoticeId(prefix: string): string {
 	return `${prefix}:${Date.now()}:${noticeSeq}`;
 }
 
+interface InFlightDidState {
+	generation: number;
+	latestPromise: Promise<void> | null;
+	suppliedSnapshot: SecurityAlertsRefreshSnapshot;
+	inFlightCurrentDeviceId: Promise<string | null> | null;
+	inFlightDevices: Promise<readonly LabyrinthDeviceMetadataView[]> | null;
+	inFlightWitnessReport: Promise<WitnessCrossCheckReportView | null> | null;
+}
+
 function createSecurityAlertsStore() {
 	const { subscribe, set, update } = writable<SecurityAlertsState>(createInitialState());
+	const inFlightByDid = new Map<string, InFlightDidState>();
+	let resetEpoch = 0;
 
 	function appendConversationNotice(
 		state: SecurityAlertsState,
@@ -88,30 +106,107 @@ function createSecurityAlertsStore() {
 	return {
 		subscribe,
 
-		async refreshDevicesAndWitness(did: string): Promise<void> {
+		refreshDevicesAndWitness(did: string, snapshot?: SecurityAlertsRefreshSnapshot): Promise<void> {
 			const cleanDid = did.trim();
-			if (!cleanDid) return;
-			try {
-				const [currentId, rawDevices, witnessReport] = await Promise.all([
-					getCurrentLabyrinthDeviceId(cleanDid).catch(() => null),
-					listRegisteredLabyrinthDevices(cleanDid).catch(() => []),
-					crossCheckWitness(cleanDid).catch(() => null)
-				]);
-				const normalized = normalizeLabyrinthDeviceList({ devices: rawDevices }, currentId);
-				const alertDevices = getSecurityAlertDevices(normalized);
-				update((state) => ({
-					...state,
-					accountDid: cleanDid,
-					alertDevices,
-					witnessReport:
-						witnessReport && witnessReport.witness_available && witnessReport.anomalies_detected
-							? witnessReport
-							: null,
-					lastCheckedAt: new Date().toISOString()
-				}));
-			} catch {
-				// Keep last known alerts if refresh fails offline.
+			if (!cleanDid) return Promise.resolve();
+
+			const hasCurrentDeviceId = snapshot !== undefined && snapshot.currentDeviceId !== undefined;
+			const hasDevices = snapshot !== undefined && snapshot.devices !== undefined;
+			const hasWitnessReport = snapshot !== undefined && snapshot.witnessReport !== undefined;
+			const hasAnySnapshotField = hasCurrentDeviceId || hasDevices || hasWitnessReport;
+
+			let entry = inFlightByDid.get(cleanDid);
+			if (entry && !hasAnySnapshotField && entry.latestPromise) {
+				return entry.latestPromise;
 			}
+
+			if (!entry) {
+				entry = {
+					generation: 0,
+					latestPromise: null,
+					suppliedSnapshot: {},
+					inFlightCurrentDeviceId: null,
+					inFlightDevices: null,
+					inFlightWitnessReport: null
+				};
+				inFlightByDid.set(cleanDid, entry);
+			}
+
+			const currentEntry = entry;
+			const epoch = resetEpoch;
+			currentEntry.generation += 1;
+			const myGeneration = currentEntry.generation;
+
+			if (hasCurrentDeviceId) {
+				currentEntry.suppliedSnapshot.currentDeviceId = snapshot.currentDeviceId;
+			}
+			if (hasDevices) {
+				currentEntry.suppliedSnapshot.devices = snapshot.devices;
+			}
+			if (hasWitnessReport) {
+				currentEntry.suppliedSnapshot.witnessReport = snapshot.witnessReport;
+			}
+
+			const currentIdPromise =
+				currentEntry.suppliedSnapshot.currentDeviceId !== undefined
+					? Promise.resolve(currentEntry.suppliedSnapshot.currentDeviceId ?? null)
+					: (currentEntry.inFlightCurrentDeviceId ??= getCurrentLabyrinthDeviceId(cleanDid).catch(
+							() => null
+						));
+
+			const devicesPromise =
+				currentEntry.suppliedSnapshot.devices !== undefined
+					? Promise.resolve(currentEntry.suppliedSnapshot.devices)
+					: (currentEntry.inFlightDevices ??= listRegisteredLabyrinthDevices(cleanDid).catch(
+							() => []
+						));
+
+			const witnessPromise =
+				currentEntry.suppliedSnapshot.witnessReport !== undefined
+					? Promise.resolve(currentEntry.suppliedSnapshot.witnessReport ?? null)
+					: (currentEntry.inFlightWitnessReport ??= crossCheckWitness(cleanDid).catch(() => null));
+
+			const promise: Promise<void> = (async () => {
+				try {
+					const [currentId, rawDevices, witnessReport] = await Promise.all([
+						currentIdPromise,
+						devicesPromise,
+						witnessPromise
+					]);
+					if (
+						epoch !== resetEpoch ||
+						inFlightByDid.get(cleanDid) !== currentEntry ||
+						currentEntry.generation !== myGeneration
+					) {
+						return;
+					}
+					const normalized = normalizeLabyrinthDeviceList({ devices: rawDevices }, currentId);
+					const alertDevices = getSecurityAlertDevices(normalized);
+					update((state) => ({
+						...state,
+						accountDid: cleanDid,
+						alertDevices,
+						witnessReport:
+							witnessReport && witnessReport.witness_available && witnessReport.anomalies_detected
+								? witnessReport
+								: null,
+						lastCheckedAt: new Date().toISOString()
+					}));
+				} catch {
+					// Keep last known alerts if refresh fails offline.
+				} finally {
+					if (
+						epoch === resetEpoch &&
+						inFlightByDid.get(cleanDid) === currentEntry &&
+						currentEntry.generation === myGeneration
+					) {
+						inFlightByDid.delete(cleanDid);
+					}
+				}
+			})();
+
+			currentEntry.latestPromise = promise;
+			return promise;
 		},
 
 		applyPlatformChangeEvent(
@@ -270,6 +365,8 @@ function createSecurityAlertsStore() {
 		},
 
 		reset(): void {
+			resetEpoch += 1;
+			inFlightByDid.clear();
 			set(createInitialState());
 		}
 	};

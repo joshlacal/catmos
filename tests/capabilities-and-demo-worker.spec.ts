@@ -26,7 +26,8 @@ describe('runtime capability manifest', () => {
 			manualQuarantineReset: true,
 			inviteLinks: true,
 			imageReplies: true,
-			localDelete: true
+			localDelete: true,
+			recoveryAttentionAcknowledgement: false
 		});
 	});
 
@@ -38,7 +39,8 @@ describe('runtime capability manifest', () => {
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			imageReplies: false,
-			localDelete: false
+			localDelete: false,
+			recoveryAttentionAcknowledgement: false
 		});
 
 		const wrapperOnlyWeb = resolveRuntimeCapabilities({
@@ -48,7 +50,8 @@ describe('runtime capability manifest', () => {
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
 				demoteMember: async () => {},
-				deleteMessageLocally: async () => {}
+				deleteMessageLocally: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			}
 		});
 		assert.equal(wrapperOnlyWeb.inviteLinks, true);
@@ -62,16 +65,23 @@ describe('runtime capability manifest', () => {
 			false,
 			'worker wrapper method alone must not enable localDelete without underlying WASM deleteLocalMessage'
 		);
+		assert.equal(
+			wrapperOnlyWeb.recoveryAttentionAcknowledgement,
+			false,
+			'worker wrapper methods alone must not enable recoveryAttentionAcknowledgement without underlying WASM support'
+		);
 
 		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: { ping: () => 'pong' },
 			hasRoleManagementExport: true,
-			hasLocalDeleteSupport: true
+			hasLocalDeleteSupport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
 		assert.equal(missingInvitesAndRoles.localDelete, false);
+		assert.equal(missingInvitesAndRoles.recoveryAttentionAcknowledgement, false);
 
 		const withWasmExports = resolveRuntimeCapabilities({
 			isTauri: false,
@@ -80,16 +90,19 @@ describe('runtime capability manifest', () => {
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
 				demoteMember: async () => {},
-				deleteMessageLocally: async () => {}
+				deleteMessageLocally: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			},
 			hasRoleManagementExport: true,
 			hasImageRepliesSupport: true,
-			hasLocalDeleteSupport: true
+			hasLocalDeleteSupport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
 		assert.equal(withWasmExports.imageReplies, true);
 		assert.equal(withWasmExports.localDelete, true);
+		assert.equal(withWasmExports.recoveryAttentionAcknowledgement, true);
 	});
 
 	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {
@@ -169,7 +182,8 @@ describe('runtime capability manifest', () => {
 				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
 					...(await origOpen(...args)),
 					roleManagementSupported,
-					localDeleteSupported: roleManagementSupported
+					localDeleteSupported: roleManagementSupported,
+					supportsRecoveryAttentionAcknowledgement: roleManagementSupported
 				})
 			});
 			return base;
@@ -247,14 +261,18 @@ describe('demo fixture worker invite links & capabilities', () => {
 		});
 		assert.equal(openResult.roleManagementSupported, true);
 		assert.equal(openResult.localDeleteSupported, true);
+		assert.equal(openResult.supportsRecoveryAttentionAcknowledgement, true);
 		const afterOpenCaps = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker,
 			hasRoleManagementExport: openResult.roleManagementSupported,
-			hasLocalDeleteSupport: openResult.localDeleteSupported
+			hasLocalDeleteSupport: openResult.localDeleteSupported,
+			hasRecoveryAttentionAcknowledgementSupport:
+				openResult.supportsRecoveryAttentionAcknowledgement
 		});
 		assert.equal(afterOpenCaps.roleManagement, true);
 		assert.equal(afterOpenCaps.localDelete, true);
+		assert.equal(afterOpenCaps.recoveryAttentionAcknowledgement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');

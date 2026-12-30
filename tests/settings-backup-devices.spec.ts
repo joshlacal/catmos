@@ -526,4 +526,143 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 			''
 		);
 	});
+
+	it('parallelizes independent settings RPCs, reuses prefetched status, and passes snapshots to securityAlerts', () => {
+		const backupTab = read('lib/components/settings/BackupSettingsTab.svelte');
+		const refreshBackupFn =
+			backupTab.match(/async function refreshDeviceIdentityAndStatus\([\s\S]*?\n\t\}/)?.[0] ?? '';
+
+		assert.ok(
+			refreshBackupFn.includes('prefetchedStatus?: LabyrinthBackupStatusView | null'),
+			'refreshDeviceIdentityAndStatus must accept optional prefetchedStatus'
+		);
+		assert.ok(
+			refreshBackupFn.includes('await Promise.all(['),
+			'refreshDeviceIdentityAndStatus must run independent RPCs in parallel via Promise.all'
+		);
+		for (const rpc of [
+			'getCurrentLabyrinthDeviceId(did)',
+			'getLabyrinthStatus(did)',
+			'isLabyrinthDevicePendingApproval(did).catch(() => false)',
+			'listRegisteredLabyrinthDevices(did).catch(() => null)',
+			'checkMatchingPasskeyBundlesForRestore(did).catch(',
+			'crossCheckWitness(did).catch(() => null)'
+		]) {
+			assert.ok(
+				refreshBackupFn.includes(rpc),
+				`refreshDeviceIdentityAndStatus must include ${rpc} inside Promise.all`
+			);
+		}
+		assert.ok(
+			refreshBackupFn.includes('if (activeDid !== did || session !== accountSession) return;'),
+			'refreshDeviceIdentityAndStatus must guard against stale account sessions after Promise.all'
+		);
+		assert.match(
+			refreshBackupFn,
+			/securityAlerts\.refreshDevicesAndWitness\(did,\s*\{[\s\S]*?currentDeviceId:[\s\S]*?devices:[\s\S]*?witnessReport:/,
+			'refreshDeviceIdentityAndStatus must pass currentDeviceId, devices, and witnessReport snapshot to securityAlerts'
+		);
+
+		// Verify prefetched status reuse in BackupSettingsTab callers.
+		const loadBackupFn =
+			backupTab.match(/async function loadAccountLabyrinthState\([\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			loadBackupFn.includes('await refreshDeviceIdentityAndStatus(did, prefetchedStatus);'),
+			'loadAccountLabyrinthState must reuse prefetched Tauri status'
+		);
+
+		const syncHandler =
+			backupTab.match(/async function handleSyncBackfillNow\(\)[\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			!syncHandler.includes('applyAccountStatus('),
+			'handleSyncBackfillNow must not duplicate getCurrentLabyrinthDeviceId via applyAccountStatus'
+		);
+		assert.ok(
+			!syncHandler.includes('getLabyrinthStatus(did)'),
+			'handleSyncBackfillNow must not repeat getLabyrinthStatus before refreshDeviceIdentityAndStatus'
+		);
+		assert.ok(
+			syncHandler.includes('await refreshDeviceIdentityAndStatus(did, result.status);'),
+			'handleSyncBackfillNow must pass syncLabyrinthBackfill result.status into refreshDeviceIdentityAndStatus'
+		);
+
+		const restoreCodeFn =
+			backupTab.match(/async function handleRestoreRecoveryCode\([\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			!restoreCodeFn.includes('applyAccountStatus(') &&
+				restoreCodeFn.includes('await refreshDeviceIdentityAndStatus(did, nextStatus);'),
+			'handleRestoreRecoveryCode must reuse nextStatus without duplicate applyAccountStatus'
+		);
+
+		const restorePasskeyFn =
+			backupTab.match(/async function handleRestorePasskeyPrf\(\)[\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			!restorePasskeyFn.includes('applyAccountStatus(') &&
+				restorePasskeyFn.includes(
+					'await refreshDeviceIdentityAndStatus(canonicalDid, nextStatus);'
+				),
+			'handleRestorePasskeyPrf must reuse nextStatus without duplicate applyAccountStatus'
+		);
+
+		const saveWitnessFn =
+			backupTab.match(/async function handleSaveWitnessEndpoint\([\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.match(
+			saveWitnessFn,
+			/securityAlerts\.refreshDevicesAndWitness\(activeDid,\s*\{[\s\S]*?witnessReport[\s\S]*?\}\)/,
+			'handleSaveWitnessEndpoint must pass fetched witnessReport snapshot to securityAlerts'
+		);
+
+		// Verify DevicesSettingsTab parallelization and partial snapshot reuse.
+		const devicesTab = read('lib/components/settings/DevicesSettingsTab.svelte');
+		const refreshDevicesFn =
+			devicesTab.match(/async function refreshDeviceState\([\s\S]*?\n\t\}/)?.[0] ?? '';
+
+		assert.ok(
+			refreshDevicesFn.includes('prefetchedStatus?: LabyrinthBackupStatusView | null'),
+			'refreshDeviceState must accept optional prefetchedStatus'
+		);
+		assert.ok(
+			refreshDevicesFn.includes('await Promise.all(['),
+			'refreshDeviceState must run independent RPCs in parallel via Promise.all'
+		);
+		for (const rpc of [
+			'getCurrentLabyrinthDeviceId(did)',
+			'getLabyrinthStatus(did)',
+			'isLabyrinthDevicePendingApproval(did).catch(() => false)',
+			'listRegisteredLabyrinthDevices(did).catch(() => null)',
+			'listPendingOtcSessions(did).catch(() => [])'
+		]) {
+			assert.ok(
+				refreshDevicesFn.includes(rpc),
+				`refreshDeviceState must include ${rpc} inside Promise.all`
+			);
+		}
+		assert.ok(
+			refreshDevicesFn.includes('if (activeDid !== did || session !== accountSession) return;'),
+			'refreshDeviceState must guard against stale account sessions after Promise.all'
+		);
+		assert.match(
+			refreshDevicesFn,
+			/securityAlerts\.refreshDevicesAndWitness\(did,\s*\{[\s\S]*?currentDeviceId:[\s\S]*?devices:/,
+			'refreshDeviceState must pass currentDeviceId and devices snapshot to securityAlerts'
+		);
+		assert.ok(
+			!refreshDevicesFn.includes('witnessReport'),
+			'refreshDeviceState must omit witnessReport so securityAlerts still runs crossCheckWitness'
+		);
+
+		const loadDevicesFn =
+			devicesTab.match(/async function loadDevicesForDid\([\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			loadDevicesFn.includes('await refreshDeviceState(did, prefetchedStatus);'),
+			'loadDevicesForDid must reuse prefetched Tauri status'
+		);
+
+		const approveDeviceFn =
+			devicesTab.match(/async function handleApproveSiblingDevice\([\s\S]*?\n\t\}/)?.[0] ?? '';
+		assert.ok(
+			approveDeviceFn.includes('await refreshDeviceState(did, nextStatus);'),
+			'handleApproveSiblingDevice must reuse nextStatus'
+		);
+	});
 });

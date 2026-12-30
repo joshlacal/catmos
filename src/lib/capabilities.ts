@@ -19,6 +19,8 @@ export interface RuntimeCapabilities {
 	imageReplies: boolean;
 	/** Delete a message from local device storage only (`deleteMessageLocally`). */
 	localDelete: boolean;
+	/** Persist acknowledgement that a newly created or rotated recovery code was saved. */
+	recoveryAttentionAcknowledgement: boolean;
 }
 
 export interface RuntimeCapabilityContext {
@@ -49,11 +51,19 @@ export interface RuntimeCapabilityContext {
 	 * stays disabled until the active runtime supports persisting local deletes.
 	 */
 	hasLocalDeleteSupport?: boolean;
+	/**
+	 * Explicit indicator for whether the active browser WASM client (or demo
+	 * harness) implements `acknowledgeRecoveryAttention()`. Defaults to `false`
+	 * so confirmation controls stay hidden unless the active runtime can persist
+	 * the acknowledgement.
+	 */
+	hasRecoveryAttentionAcknowledgementSupport?: boolean;
 }
 
 const REQUIRED_INVITE_WORKER_METHODS = ['listInviteLinks', 'listJoinRequests'] as const;
 const REQUIRED_ROLE_WORKER_METHODS = ['promoteMember', 'demoteMember'] as const;
 const REQUIRED_LOCAL_DELETE_WORKER_METHODS = ['deleteMessageLocally'] as const;
+const REQUIRED_RECOVERY_ACK_WORKER_METHODS = ['acknowledgeRecoveryAttention'] as const;
 
 /**
  * Safely check whether a worker object exposes a callable method by name.
@@ -81,7 +91,9 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 			manualQuarantineReset: true,
 			inviteLinks: true,
 			imageReplies: true,
-			localDelete: true
+			localDelete: true,
+			// Desktop Tauri builds do not expose a recovery-attention acknowledgement command yet.
+			recoveryAttentionAcknowledgement: false
 		};
 	}
 
@@ -96,6 +108,11 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		: true;
 
 	const imageReplies = Boolean(ctx.hasImageRepliesSupport);
+	const recoveryAttentionAcknowledgement =
+		Boolean(ctx.hasRecoveryAttentionAcknowledgementSupport) &&
+		(ctx.worker
+			? REQUIRED_RECOVERY_ACK_WORKER_METHODS.every((method) => hasWorkerMethod(ctx.worker, method))
+			: true);
 
 	const localDelete =
 		Boolean(ctx.hasLocalDeleteSupport) &&
@@ -109,6 +126,7 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 		manualQuarantineReset: false,
 		inviteLinks,
 		imageReplies,
-		localDelete
+		localDelete,
+		recoveryAttentionAcknowledgement
 	};
 }
