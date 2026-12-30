@@ -39,7 +39,7 @@ export function resolveTypingTtlMs(expiresAt?: string, nowMs = Date.now()): numb
 	const parsed = Date.parse(expiresAt);
 	if (!Number.isFinite(parsed)) return TYPING_TTL_MS;
 	const remaining = parsed - nowMs;
-	if (remaining <= 0) return TYPING_TTL_MS;
+	if (remaining <= 0) return 0;
 	return Math.min(remaining, TYPING_TTL_MS);
 }
 
@@ -52,6 +52,7 @@ function createTypingStore() {
 	const mapStore = writable<Map<string, string[]>>(new Map());
 	const roomSubscribers = new Map<string, Set<TypingSubscriber>>();
 	const timers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+	const activeExpiresAt = new Map<string, Map<string, number>>();
 	let epoch = Symbol();
 
 	function notifyRoom(cid: string) {
@@ -74,14 +75,22 @@ function createTypingStore() {
 
 	function clearTimer(conversationId: string, senderDid: string) {
 		const roomTimers = timers.get(conversationId);
-		if (!roomTimers) return;
-		const existing = roomTimers.get(senderDid);
-		if (existing !== undefined) {
-			clearTimeout(existing);
-			roomTimers.delete(senderDid);
+		if (roomTimers) {
+			const existing = roomTimers.get(senderDid);
+			if (existing !== undefined) {
+				clearTimeout(existing);
+				roomTimers.delete(senderDid);
+			}
+			if (roomTimers.size === 0) {
+				timers.delete(conversationId);
+			}
 		}
-		if (roomTimers.size === 0) {
-			timers.delete(conversationId);
+		const roomExpiries = activeExpiresAt.get(conversationId);
+		if (roomExpiries) {
+			roomExpiries.delete(senderDid);
+			if (roomExpiries.size === 0) {
+				activeExpiresAt.delete(conversationId);
+			}
 		}
 	}
 
@@ -92,6 +101,7 @@ function createTypingStore() {
 			}
 		}
 		timers.clear();
+		activeExpiresAt.clear();
 	}
 
 	function removeSender(conversationId: string, senderDid: string) {
@@ -117,14 +127,23 @@ function createTypingStore() {
 		const accountDidStr = stripDidFragment(event.senderDid);
 		if (!accountDidStr || !event.conversationId) return;
 
+		const nowMs = Date.now();
+		const ttlMs = resolveTypingTtlMs(event.expiresAt, nowMs);
+		if (ttlMs <= 0) return;
+
 		if (!event.isTyping) {
 			removeSender(event.conversationId, accountDidStr);
 			return;
 		}
 
+		const nextExpiresAtMs = nowMs + ttlMs;
+		const currentExpiresAtMs = activeExpiresAt.get(event.conversationId)?.get(accountDidStr);
+		if (currentExpiresAtMs !== undefined && nextExpiresAtMs <= currentExpiresAtMs) {
+			return;
+		}
+
 		clearTimer(event.conversationId, accountDidStr);
 		const owner = epoch;
-		const ttlMs = resolveTypingTtlMs(event.expiresAt);
 		const timer = setTimeout(() => {
 			if (owner !== epoch) return;
 			removeSender(event.conversationId, accountDidStr);
@@ -138,6 +157,13 @@ function createTypingStore() {
 			timers.set(event.conversationId, roomTimers);
 		}
 		roomTimers.set(accountDidStr, timer);
+
+		let roomExpiries = activeExpiresAt.get(event.conversationId);
+		if (!roomExpiries) {
+			roomExpiries = new Map();
+			activeExpiresAt.set(event.conversationId, roomExpiries);
+		}
+		roomExpiries.set(accountDidStr, nextExpiresAtMs);
 
 		const existing = map.get(event.conversationId) ?? EMPTY_TYPING_DIDS;
 		const next = existing.map((did) => stripDidFragment(did)).filter(Boolean);

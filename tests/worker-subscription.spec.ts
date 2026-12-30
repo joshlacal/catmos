@@ -80,6 +80,9 @@ test('subscriptions observe changes committed by full sync, including partial fa
 		{ type: 'messagesChanged', conversationId: 'room' },
 		{ type: 'messagesChanged' }
 	]);
+	// Pinned WASM client builds without sendTyping must resolve cleanly via the optional capability check.
+	await assert.doesNotReject(() => api.sendTyping('room', true));
+	await assert.doesNotReject(() => api.sendTyping('room', false));
 });
 
 test('worker forwards sendTyping to unified client as best-effort and relays typingEvent expiresAt', async (t) => {

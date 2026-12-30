@@ -221,14 +221,104 @@ describe('Redesigned Catmos stores, validation, formatting, and CSP-safe bootstr
 		assert.ok(fs.statSync(path.join(CATMOS_ROOT, 'static/icon-512.png')).size > 0);
 	});
 
-	it('clamps typing TTL to the 8-second ceiling and falls back on missing, malformed, or past expiresAt', () => {
+	it('clamps typing TTL to the 8-second ceiling, returns 0 for valid past/current expiresAt, and falls back on missing or malformed timestamps', () => {
 		const now = Date.parse('2026-12-28T12:00:00.000Z');
 		assert.equal(TYPING_TTL_MS, 8_000);
 		assert.equal(resolveTypingTtlMs(undefined, now), 8_000);
+		assert.equal(resolveTypingTtlMs('', now), 8_000);
 		assert.equal(resolveTypingTtlMs('not-a-timestamp', now), 8_000);
-		assert.equal(resolveTypingTtlMs('2026-12-28T11:59:55.000Z', now), 8_000);
+		// Valid past and exact-reception expiries must not receive a fresh 8s fallback.
+		assert.equal(resolveTypingTtlMs('2026-12-28T11:59:51.000Z', now), 0); // 9s before reception
+		assert.equal(resolveTypingTtlMs('2026-12-28T11:59:59.900Z', now), 0); // 100ms before reception
+		assert.equal(resolveTypingTtlMs('2026-12-28T12:00:00.000Z', now), 0); // exact reception
 		assert.equal(resolveTypingTtlMs('2026-12-28T12:00:03.500Z', now), 3_500);
 		assert.equal(resolveTypingTtlMs('2026-12-28T12:01:00.000Z', now), 8_000);
+	});
+
+	it('ignores delayed past/current typing expiries and out-of-order earlier updates without disturbing newer active indicators', (t) => {
+		t.mock.timers.enable({
+			apis: ['setTimeout', 'Date'],
+			now: Date.parse('2026-12-28T12:00:00.000Z')
+		});
+
+		// Delayed events expiring 9s before, 100ms before, or exactly at reception are ignored.
+		for (const staleExpiry of [
+			'2026-12-28T11:59:51.000Z',
+			'2026-12-28T11:59:59.900Z',
+			'2026-12-28T12:00:00.000Z'
+		]) {
+			messages.applyTyping({
+				conversationId: 'room-delayed',
+				senderDid: 'did:plc:alice',
+				isTyping: true,
+				expiresAt: staleExpiry
+			});
+			assert.equal(get(typingByConversation).get('room-delayed'), undefined);
+		}
+
+		// Establish a newer active indicator expiring at t+6s.
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:06.000Z'
+		});
+		assert.deepEqual(get(typingByConversation).get('room-delayed'), ['did:plc:alice']);
+
+		// Advance to t+1s; delayed past-expiry events (both true and false) must be ignored
+		// and must neither clear nor extend the newer active indicator.
+		t.mock.timers.tick(1_000);
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T11:59:52.000Z'
+		});
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:00.900Z'
+		});
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:01.000Z'
+		});
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: false,
+			expiresAt: '2026-12-28T12:00:00.500Z'
+		});
+		assert.deepEqual(get(typingByConversation).get('room-delayed'), ['did:plc:alice']);
+
+		// Out-of-order still-future event with an earlier expiry (t+3s < active t+6s) must not shorten the timer.
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:alice',
+			isTyping: true,
+			expiresAt: '2026-12-28T12:00:03.000Z'
+		});
+		t.mock.timers.tick(3_000); // t+4s: past t+3s, still before active t+6s
+		assert.deepEqual(get(typingByConversation).get('room-delayed'), ['did:plc:alice']);
+
+		t.mock.timers.tick(2_000); // t+6s: original active deadline fires (not extended to 8s)
+		assert.equal(get(typingByConversation).get('room-delayed'), undefined);
+
+		// Malformed expiresAt still falls back to the 8-second TTL.
+		messages.applyTyping({
+			conversationId: 'room-delayed',
+			senderDid: 'did:plc:bob',
+			isTyping: true,
+			expiresAt: 'not-a-timestamp'
+		});
+		assert.deepEqual(get(typingByConversation).get('room-delayed'), ['did:plc:bob']);
+		t.mock.timers.tick(TYPING_TTL_MS - 1);
+		assert.deepEqual(get(typingByConversation).get('room-delayed'), ['did:plc:bob']);
+		t.mock.timers.tick(1);
+		assert.equal(get(typingByConversation).get('room-delayed'), undefined);
 	});
 
 	it('expires typing indicators after TTL, refreshes on repeat events, clears on message arrival, and cleans up timers on reset/setAccount', (t) => {
