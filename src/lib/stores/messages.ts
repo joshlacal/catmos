@@ -13,11 +13,14 @@ import { mediaCache } from '#lib/media-cache.ts';
 import {
 	computeMessageWindowLimit,
 	DEFAULT_MESSAGE_PAGE_SIZE,
+	extractRawPageCursor,
+	hasCursorAdvanced,
 	isControlMutationRow,
 	isHiddenRow,
-	readMessageWindow,
+	readMessageWindowWithMeta,
 	reconcileCommittedSend,
-	reconcileMessages
+	reconcileMessages,
+	type RawPageCursor
 } from '../message-window.ts';
 import { conversations } from './conversations.ts';
 import * as api from '#lib/wasm.ts';
@@ -283,43 +286,6 @@ function createMessagesStore() {
 	let accountDid: string | undefined;
 	let session = Symbol();
 
-	type RawPageCursor = { cursor: string; seq: number | null };
-
-	function extractRawPageCursor(rows: Message[]): RawPageCursor | null {
-		let minSeq = Infinity;
-		let fallbackId: string | null = null;
-		for (let i = 0; i < rows.length; i += 1) {
-			const row = rows[i];
-			const seq = row.sequenceNumber;
-			if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0 && seq < minSeq) {
-				minSeq = seq;
-			}
-			if (fallbackId === null && row.id && !row.id.startsWith('temp-')) {
-				fallbackId = row.id;
-			}
-		}
-		if (Number.isFinite(minSeq)) {
-			return { cursor: String(minSeq), seq: minSeq };
-		}
-		if (fallbackId !== null) {
-			return { cursor: fallbackId, seq: null };
-		}
-		return null;
-	}
-
-	function hasCursorAdvanced(
-		prev: RawPageCursor | null,
-		next: RawPageCursor | null,
-		seenCursors: Set<string>
-	): next is RawPageCursor {
-		if (!next) return false;
-		if (seenCursors.has(next.cursor)) return false;
-		if (prev !== null && prev.seq !== null && next.seq !== null && next.seq >= prev.seq) {
-			return false;
-		}
-		return true;
-	}
-
 	function resolveBeforeCursor(conversationId: string, existing: Message[]): RawPageCursor | null {
 		const oldestVisible = existing.find((m) => !m.id.startsWith('temp-'));
 		const oldestVisibleSeq =
@@ -493,8 +459,18 @@ function createMessagesStore() {
 					inFlightLocal.delete(conversationId);
 					inFlightLocalSameTick.delete(conversationId);
 				}
-				let stored = await readMessageWindow(previous, page, (before, limit) =>
-					api.getMessages(conversationId, before, false, limit)
+				const windowResult = await readMessageWindowWithMeta(
+					previous,
+					page,
+					async (before, limit) => {
+						if (latest.get(conversationId) !== request) return [];
+						return api.getMessages(
+							conversationId,
+							before,
+							false,
+							limit === DEFAULT_PAGE_SIZE ? undefined : limit
+						);
+					}
 				);
 				if (latest.get(conversationId) !== request) {
 					// A parallel local read may have completed before the server sync committed.
@@ -502,76 +478,26 @@ function createMessagesStore() {
 						await refresh(conversationId, 'local', true);
 					return;
 				}
+				const stored = windowResult.rows;
 				recordRoomControls(conversationId, stored);
-
-				let lastRawPage = page;
-				let cursorStalled = false;
-				let pagedThroughEmpty = false;
-				const settled = settledByRoom.get(conversationId);
-				const currentWithoutSettled = settled
-					? previous.filter((row) => !settled.has(row.id))
-					: previous;
-				let hasVisibleRows =
-					reconcileMessages(currentWithoutSettled, withRetainedRoomControls(conversationId, stored))
-						.length > 0;
-
-				let nextCursor = extractRawPageCursor(stored);
-				if (!hasVisibleRows && lastRawPage.length >= DEFAULT_PAGE_SIZE && nextCursor) {
-					pagedThroughEmpty = true;
-					const seenCursors = new Set<string>();
-					const mergedById = new Map<string, Message>();
-					for (let i = 0; i < stored.length; i += 1) {
-						mergedById.set(stored[i].id, stored[i]);
-					}
-					while (!hasVisibleRows && lastRawPage.length >= DEFAULT_PAGE_SIZE && nextCursor) {
-						if (seenCursors.has(nextCursor.cursor)) {
-							cursorStalled = true;
-							break;
-						}
-						seenCursors.add(nextCursor.cursor);
-						const olderPage = await api.getMessages(conversationId, nextCursor.cursor, false);
-						if (latest.get(conversationId) !== request) {
-							if (owner === session && source === 'server')
-								await refresh(conversationId, 'local', true);
-							return;
-						}
-						recordRoomControls(conversationId, olderPage);
-						lastRawPage = olderPage;
-						if (olderPage.length === 0) break;
-						for (let i = 0; i < olderPage.length; i += 1) {
-							mergedById.set(olderPage[i].id, olderPage[i]);
-						}
-						stored = Array.from(mergedById.values());
-						hasVisibleRows =
-							reconcileMessages(
-								currentWithoutSettled,
-								withRetainedRoomControls(conversationId, stored)
-							).length > 0;
-						if (olderPage.length < DEFAULT_PAGE_SIZE) break;
-						const candidateCursor = extractRawPageCursor(olderPage);
-						if (!hasCursorAdvanced(nextCursor, candidateCursor, seenCursors)) {
-							cursorStalled = true;
-							break;
-						}
-						if (hasVisibleRows) break;
-						nextCursor = candidateCursor;
-					}
-				}
 
 				dirtyRooms.delete(conversationId);
 				if (source === 'server') {
 					lastSyncedAtByRoom.set(conversationId, Date.now());
 				}
 				const existingHasMore = get(store).hasMoreByConversation.get(conversationId);
-				const hasMore = pagedThroughEmpty
-					? !cursorStalled && lastRawPage.length >= DEFAULT_PAGE_SIZE
-					: source === 'open'
-						? previous.length === 0 || existingHasMore === undefined
-							? lastRawPage.length >= DEFAULT_PAGE_SIZE
-							: stored.length < DEFAULT_PAGE_SIZE
-								? false
+				const hasMore =
+					windowResult.cursorStalled || windowResult.exhausted
+						? source === 'open' || previous.length === 0 || windowResult.paged
+							? false
+							: undefined
+						: source === 'open'
+							? previous.length === 0 || existingHasMore === undefined
+								? true
 								: existingHasMore
-						: undefined;
+							: previous.length === 0 && windowResult.paged
+								? true
+								: undefined;
 				updateRoom(conversationId, (rows) => reconcileRoom(conversationId, rows, stored), {
 					loading: false,
 					error: null,

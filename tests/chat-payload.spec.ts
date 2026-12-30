@@ -2425,3 +2425,256 @@ test('messages store stops cleanly on deleted target with no remaining history a
 	assert.equal(get(messages).hasMoreByConversation.get(convoStalledLoadOlder), false);
 	assert.equal(get(messages).loadingOlderByConversation.get(convoStalledLoadOlder), false);
 });
+
+test('messages store handles 49 edits normally and pages past 50 edits, 100 edits, 50 reactions, 50 deletes, and 50 mixed controls targeting distinct messages', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	const makeVisibleRows = (cid: string, count: number): Message[] =>
+		Array.from({ length: count }, (_, i) => {
+			const seq = i + 1;
+			return msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+				conversationId: cid,
+				senderDid: 'did:plc:alice',
+				isOwn: true,
+				content: `original #${seq}`
+			});
+		});
+
+	const makeEditRow = (cid: string, seq: number, targetSeq: number): Message =>
+		msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+			conversationId: cid,
+			senderDid: 'did:plc:alice',
+			isOwn: true,
+			content: '',
+			messageType: 'edit',
+			edit: {
+				messageId: `00000000-0000-4000-8000-${String(targetSeq).padStart(12, '0')}`,
+				targetSeq,
+				replacementText: `edited #${targetSeq} at ${seq}`
+			}
+		});
+
+	const makeReactionRow = (cid: string, seq: number, targetSeq: number): Message =>
+		msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+			conversationId: cid,
+			senderDid: 'did:plc:bob',
+			isOwn: false,
+			content: '',
+			messageType: 'reaction',
+			reaction: {
+				messageId: `00000000-0000-4000-8000-${String(targetSeq).padStart(12, '0')}`,
+				emoji: '🔥',
+				action: 'add'
+			}
+		});
+
+	const makeTombstoneRow = (cid: string, seq: number, targetSeq: number): Message =>
+		msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+			conversationId: cid,
+			senderDid: 'did:plc:alice',
+			isOwn: true,
+			content: '',
+			messageType: 'tombstone',
+			tombstone: {
+				messageId: `00000000-0000-4000-8000-${String(targetSeq).padStart(12, '0')}`,
+				targetSeq
+			}
+		});
+
+	const makeControlRow = (cid: string, seq: number): Message =>
+		msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+			conversationId: cid,
+			senderDid: 'did:plc:bob',
+			isOwn: false,
+			content: '',
+			messageType: 'control'
+		});
+
+	const convo49Edits = 'd1000000-0000-4000-8000-000000000049';
+	const convo50Edits = 'd1000000-0000-4000-8000-000000000050';
+	const convo100Edits = 'd1000000-0000-4000-8000-000000000100';
+	const convo50Reactions = 'd2000000-0000-4000-8000-000000000050';
+	const convo50Deletes = 'd3000000-0000-4000-8000-000000000050';
+	const convo50Mixed = 'd4000000-0000-4000-8000-000000000050';
+
+	const rowsByRoom = new Map<string, Message[]>([
+		[
+			convo49Edits,
+			[
+				...makeVisibleRows(convo49Edits, 50),
+				...Array.from({ length: 49 }, (_, i) => makeEditRow(convo49Edits, 51 + i, i + 1))
+			]
+		],
+		[
+			convo50Edits,
+			[
+				...makeVisibleRows(convo50Edits, 50),
+				...Array.from({ length: 50 }, (_, i) => makeEditRow(convo50Edits, 51 + i, i + 1))
+			]
+		],
+		[
+			convo100Edits,
+			[
+				...makeVisibleRows(convo100Edits, 50),
+				...Array.from({ length: 100 }, (_, i) => makeEditRow(convo100Edits, 51 + i, (i % 50) + 1))
+			]
+		],
+		[
+			convo50Reactions,
+			[
+				...makeVisibleRows(convo50Reactions, 50),
+				...Array.from({ length: 50 }, (_, i) => makeReactionRow(convo50Reactions, 51 + i, i + 1))
+			]
+		],
+		[
+			convo50Deletes,
+			[
+				...makeVisibleRows(convo50Deletes, 50),
+				...Array.from({ length: 50 }, (_, i) => makeTombstoneRow(convo50Deletes, 51 + i, i + 1))
+			]
+		],
+		[
+			convo50Mixed,
+			[
+				...makeVisibleRows(convo50Mixed, 50),
+				...Array.from({ length: 15 }, (_, i) => makeEditRow(convo50Mixed, 51 + i, i + 1)),
+				...Array.from({ length: 15 }, (_, i) => makeReactionRow(convo50Mixed, 66 + i, 16 + i)),
+				...Array.from({ length: 10 }, (_, i) => makeTombstoneRow(convo50Mixed, 81 + i, 31 + i)),
+				...Array.from({ length: 10 }, (_, i) => makeControlRow(convo50Mixed, 91 + i))
+			]
+		]
+	]);
+
+	const cursorsByRoom = new Map<string, Array<string | undefined>>();
+	const worker = {
+		openUnifiedClient: async () => ({
+			did: 'did:plc:alice',
+			deviceId: 'device-1',
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
+			localDeleteSupported: true
+		}),
+		getMessages: async (cid: string, before?: string, _markRead?: boolean, limit = 50) => {
+			const list = cursorsByRoom.get(cid) ?? [];
+			list.push(before);
+			cursorsByRoom.set(cid, list);
+			const rows = rowsByRoom.get(cid) ?? [];
+			const beforeSeq = before && /^\d+$/.test(before) ? Number(before) : undefined;
+			return rows
+				.filter((row) => beforeSeq == null || (row.sequenceNumber ?? 0) < beforeSeq)
+				.sort((a, b) => (b.sequenceNumber ?? 0) - (a.sequenceNumber ?? 0))
+				.slice(0, limit)
+				.reverse();
+		},
+		syncMessages: async () => 0,
+		markRead: async () => {}
+	};
+
+	__setWorkerFactoryForTests(() => ({
+		worker: worker as unknown as import('comlink').Remote<WorkerApi>,
+		terminate: () => {}
+	}));
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+
+	// 49 edits targeting 49 different messages: page 1 has 1 visible row (seq 50) + 49 edits,
+	// so load issues a single fetch, sets hasMore=true, and loadOlder pages back cleanly.
+	await messages.load(convo49Edits);
+	assert.deepEqual(cursorsByRoom.get(convo49Edits), [undefined]);
+	assert.equal((get(messages).byConversation.get(convo49Edits) ?? []).length, 1);
+	assert.equal(get(messages).byConversation.get(convo49Edits)?.[0]?.sequenceNumber, 50);
+	assert.equal(get(messages).hasMoreByConversation.get(convo49Edits), true);
+	const added49 = await messages.loadOlder(convo49Edits);
+	assert.equal(added49, 49);
+	assert.deepEqual(cursorsByRoom.get(convo49Edits), [undefined, '50']);
+	const rowsAfter49 = get(messages).byConversation.get(convo49Edits) ?? [];
+	assert.equal(rowsAfter49.length, 50);
+	assert.equal(rowsAfter49[0]?.content, 'edited #1 at 51');
+	assert.equal(rowsAfter49[48]?.content, 'edited #49 at 99');
+	assert.equal(rowsAfter49[49]?.content, 'original #50');
+	assert.equal(get(messages).hasMoreByConversation.get(convo49Edits), false);
+
+	// 50 edits targeting 50 different messages: load automatically fetches page 2 with cursor '51'.
+	await messages.load(convo50Edits);
+	assert.deepEqual(cursorsByRoom.get(convo50Edits), [undefined, '51']);
+	const rowsAfter50 = get(messages).byConversation.get(convo50Edits) ?? [];
+	assert.equal(rowsAfter50.length, 50);
+	assert.equal(rowsAfter50[0]?.content, 'edited #1 at 51');
+	assert.equal(rowsAfter50[49]?.content, 'edited #50 at 100');
+	assert.equal(
+		rowsAfter50.every((row) => row.edited === true),
+		true
+	);
+
+	// 100 edits across two full control pages: load fetches '101' then '51' and folds latest edits.
+	await messages.load(convo100Edits);
+	assert.deepEqual(cursorsByRoom.get(convo100Edits), [undefined, '101', '51']);
+	const rowsAfter100 = get(messages).byConversation.get(convo100Edits) ?? [];
+	assert.equal(rowsAfter100.length, 50);
+	assert.equal(rowsAfter100[0]?.content, 'edited #1 at 101');
+	assert.equal(rowsAfter100[49]?.content, 'edited #50 at 150');
+
+	// 50 reactions targeting 50 different messages.
+	await messages.load(convo50Reactions);
+	assert.deepEqual(cursorsByRoom.get(convo50Reactions), [undefined, '51']);
+	const rowsAfterReactions = get(messages).byConversation.get(convo50Reactions) ?? [];
+	assert.equal(rowsAfterReactions.length, 50);
+	assert.equal(
+		rowsAfterReactions.every((row) => row.reactions?.['🔥']?.includes('did:plc:bob')),
+		true
+	);
+
+	// 50 deletes (tombstones) targeting 50 different messages.
+	await messages.load(convo50Deletes);
+	assert.deepEqual(cursorsByRoom.get(convo50Deletes), [undefined, '51']);
+	const rowsAfterDeletes = get(messages).byConversation.get(convo50Deletes) ?? [];
+	assert.equal(rowsAfterDeletes.length, 50);
+	assert.equal(
+		rowsAfterDeletes.every((row) => row.deleted === true && row.content === ''),
+		true
+	);
+
+	// 50 mixed controls (15 edits + 15 reactions + 10 tombstones + 10 generic control rows).
+	await messages.load(convo50Mixed);
+	assert.deepEqual(cursorsByRoom.get(convo50Mixed), [undefined, '51']);
+	const rowsAfterMixed = get(messages).byConversation.get(convo50Mixed) ?? [];
+	assert.equal(rowsAfterMixed.length, 50);
+	assert.equal(rowsAfterMixed[0]?.edited, true);
+	assert.equal(rowsAfterMixed[0]?.content, 'edited #1 at 51');
+	assert.deepEqual(rowsAfterMixed[15]?.reactions?.['🔥'], ['did:plc:bob']);
+	assert.equal(rowsAfterMixed[30]?.deleted, true);
+	assert.equal(rowsAfterMixed[49]?.content, 'original #50');
+});

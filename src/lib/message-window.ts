@@ -106,12 +106,66 @@ export function computeMessageWindowLimit(previous: Message[]): number {
 	return Math.max(DEFAULT_MESSAGE_PAGE_SIZE, Math.min(MAX_MESSAGE_WINDOW_LIMIT, target));
 }
 
-/** Reload the full range already visible, including rows beyond the most recent page. */
-export async function readMessageWindow(
+export interface RawPageCursor {
+	cursor: string;
+	seq: number | null;
+}
+
+export interface ReadMessageWindowResult {
+	rows: Message[];
+	lastPage: Message[];
+	paged: boolean;
+	cursorStalled: boolean;
+	exhausted: boolean;
+}
+
+/** Extract the oldest raw sequence (or non-temp row id) cursor from a fetched page. */
+export function extractRawPageCursor(rows: Message[]): RawPageCursor | null {
+	let minSeq = Infinity;
+	let fallbackId: string | null = null;
+	for (let i = 0; i < rows.length; i += 1) {
+		const row = rows[i];
+		const seq = row.sequenceNumber;
+		if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0 && seq < minSeq) {
+			minSeq = seq;
+		}
+		if (fallbackId === null && row.id && !row.id.startsWith('temp-')) {
+			fallbackId = row.id;
+		}
+	}
+	if (Number.isFinite(minSeq)) {
+		return { cursor: String(minSeq), seq: minSeq };
+	}
+	if (fallbackId !== null) {
+		return { cursor: fallbackId, seq: null };
+	}
+	return null;
+}
+
+/** Verify that a newly extracted raw page cursor strictly advances and has not been seen before. */
+export function hasCursorAdvanced(
+	prev: RawPageCursor | null,
+	next: RawPageCursor | null,
+	seenCursors: Set<string>
+): next is RawPageCursor {
+	if (!next) return false;
+	if (seenCursors.has(next.cursor)) return false;
+	if (prev !== null && prev.seq !== null && next.seq !== null && next.seq >= prev.seq) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Reload the full range already visible, and keep paging past all-hidden/control pages using
+ * the last raw sequence cursor until at least one visible row is found or a terminal response
+ * (short/empty page, repeated/non-advancing cursor, or window cap) is reached.
+ */
+export async function readMessageWindowWithMeta(
 	previous: Message[],
 	first: Message[],
 	readOlder: ReadPage
-) {
+): Promise<ReadMessageWindowResult> {
 	let floor = Infinity;
 	for (let i = 0; i < previous.length; i += 1) {
 		const seq = previous[i].sequenceNumber;
@@ -119,27 +173,72 @@ export async function readMessageWindow(
 	}
 	const rows = new Map<string, Message>();
 	let page = first;
-	let before = Infinity;
+	let lastPage = first;
+	let hasVisible = false;
+	let paged = false;
+	let cursorStalled = false;
+	let exhausted = first.length < DEFAULT_MESSAGE_PAGE_SIZE;
+	let prevCursor: RawPageCursor | null = null;
+	const seenCursors = new Set<string>();
+
 	while (page.length) {
+		lastPage = page;
 		for (let i = 0; i < page.length; i += 1) {
-			rows.set(page[i].id, page[i]);
+			const row = page[i];
+			rows.set(row.id, row);
+			if (!hasVisible && !isHiddenRow(row)) {
+				hasVisible = true;
+			}
 		}
-		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) break;
-		let oldest = Infinity;
-		for (let i = 0; i < page.length; i += 1) {
-			const seq = page[i].sequenceNumber || Infinity;
-			if (seq < oldest) oldest = seq;
+		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE) {
+			exhausted = true;
+			break;
 		}
-		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE || oldest <= floor || oldest >= before) break;
-		before = oldest;
+		const cursor = extractRawPageCursor(page);
+		if (!hasCursorAdvanced(prevCursor, cursor, seenCursors)) {
+			cursorStalled = true;
+			break;
+		}
+		const reachedFloor = !Number.isFinite(floor) || (cursor.seq !== null && cursor.seq <= floor);
+		if (hasVisible && reachedFloor) {
+			break;
+		}
+		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) {
+			break;
+		}
+		seenCursors.add(cursor.cursor);
+		prevCursor = cursor;
 		const remainingBudget = MAX_MESSAGE_WINDOW_LIMIT - rows.size;
-		const neededSpan = Number.isFinite(floor)
-			? Math.max(DEFAULT_MESSAGE_PAGE_SIZE, oldest - floor)
-			: DEFAULT_MESSAGE_PAGE_SIZE;
+		const neededSpan =
+			Number.isFinite(floor) && cursor.seq !== null
+				? Math.max(DEFAULT_MESSAGE_PAGE_SIZE, cursor.seq - floor)
+				: DEFAULT_MESSAGE_PAGE_SIZE;
 		const nextLimit = Math.max(1, Math.min(remainingBudget, neededSpan));
-		page = await readOlder(String(before), nextLimit);
+		paged = true;
+		page = await readOlder(cursor.cursor, nextLimit);
+		if (page.length === 0) {
+			lastPage = page;
+			exhausted = true;
+			break;
+		}
 	}
-	return Array.from(rows.values());
+	return {
+		rows: Array.from(rows.values()),
+		lastPage,
+		paged,
+		cursorStalled,
+		exhausted
+	};
+}
+
+/** Reload the full range already visible, including rows beyond the most recent page. */
+export async function readMessageWindow(
+	previous: Message[],
+	first: Message[],
+	readOlder: ReadPage
+) {
+	const result = await readMessageWindowWithMeta(previous, first, readOlder);
+	return result.rows;
 }
 
 /** A control mutation row that folds onto another message across pages and reloads. */
