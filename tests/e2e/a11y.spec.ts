@@ -84,6 +84,11 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		}
 	});
 
+	test('passes axe-core WCAG 2.2 AA on settings view (light theme)', async ({ page }) => {
+		await bootDemo(page, '/?demo=settings&theme=light');
+		await expectNoAxeViolations(page, '?demo=settings&theme=light');
+	});
+
 	test('skip-link is keyboard focusable and moves focus to #main-thread landmark', async ({
 		page
 	}) => {
@@ -239,9 +244,7 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		await expect(memberTrigger).toHaveAttribute('aria-haspopup', 'menu');
 		await expect(memberTrigger).toHaveAttribute('aria-expanded', 'false');
 
-		const popoverId = await memberTrigger.getAttribute('popovertarget');
-		expect(popoverId).toBeTruthy();
-		const popover = page.locator(`#${popoverId}`);
+		const popover = page.locator('.member-popover');
 
 		await memberTrigger.click();
 		await expect(popover).toBeVisible();
@@ -264,13 +267,18 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 	}) => {
 		await bootDemo(page, '/?demo=inbox&theme=dim');
 
-		const firstMoreBtn = page.locator('button.action-btn--more').first();
+		const targetMessageId = await page
+			.locator('[data-message-id]')
+			.last()
+			.getAttribute('data-message-id');
+		expect(targetMessageId).toBeTruthy();
+		const targetRow = page.locator(`[data-message-id="${targetMessageId}"]`);
+
+		const firstMoreBtn = targetRow.locator('button.action-btn--more');
 		await firstMoreBtn.focus();
 		await firstMoreBtn.click();
 
-		const moreId = await firstMoreBtn.getAttribute('popovertarget');
-		expect(moreId).toBeTruthy();
-		const morePopover = page.locator(`#${moreId}`);
+		const morePopover = page.locator('.more-menu-popover');
 		await expect(morePopover).toBeVisible();
 		await expect(morePopover).toHaveAttribute('role', 'menu');
 		await expect(firstMoreBtn).toHaveAttribute('aria-haspopup', 'menu');
@@ -305,17 +313,18 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		await expect(firstMoreBtn).toBeFocused();
 
 		// Also verify quick-react toolbar popover semantics
-		const reactTrigger = page
-			.locator('button.action-btn--secondary[aria-label="Add reaction"]')
-			.first();
-		const reactId = await reactTrigger.getAttribute('popovertarget');
-		expect(reactId).toBeTruthy();
-		const reactPopover = page.locator(`#${reactId}`);
-		await expect(reactPopover).toHaveAttribute('role', 'toolbar');
-		await expect(reactPopover).toHaveAttribute('aria-label', 'Quick reactions');
+		const reactTrigger = targetRow.locator(
+			'button.action-btn--secondary[aria-label="Add reaction"]'
+		);
+		await expect(reactTrigger).toHaveAttribute('aria-haspopup', 'true');
+		await expect(reactTrigger).toHaveAttribute('aria-expanded', 'false');
 
+		const reactPopover = page.locator('.quick-react-popover');
+		await reactTrigger.focus();
 		await reactTrigger.click();
 		await expect(reactPopover).toBeVisible();
+		await expect(reactPopover).toHaveAttribute('role', 'toolbar');
+		await expect(reactPopover).toHaveAttribute('aria-label', 'Quick reactions');
 		await expect(reactTrigger).toHaveAttribute('aria-expanded', 'true');
 		await expect(reactPopover.locator('button').nth(0)).toBeFocused();
 		await page.keyboard.press('ArrowRight');
@@ -334,9 +343,7 @@ test.describe('Accessibility (WCAG 2.2 AA, focus management, dialogs, landmarks,
 		await expect(rowTrigger).toHaveAttribute('aria-haspopup', 'menu');
 		await expect(rowTrigger).toHaveAttribute('aria-expanded', 'false');
 
-		const menuId = await rowTrigger.getAttribute('popovertarget');
-		expect(menuId).toBeTruthy();
-		const menu = page.locator(`#${menuId}`);
+		const menu = page.locator('.convo-menu');
 
 		await rowTrigger.focus();
 		await rowTrigger.click();

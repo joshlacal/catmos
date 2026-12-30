@@ -471,36 +471,24 @@ describe('Composite ARIA widget component contracts', () => {
 		);
 		assert.match(inspector, /use:useRovingMenu=\{\{\s*role:\s*'menu'/);
 
-		const convoRow = fs.readFileSync(
-			path.join(SRC_ROOT, 'lib/components/ConversationRow.svelte'),
-			'utf8'
-		);
-		assert.match(convoRow, /use:useRovingMenu=\{\{\s*role:\s*'menu'/);
-		assert.match(convoRow, /<hr class="convo-menu-sep" role="separator"\s*\/>/);
+		const sidebar = fs.readFileSync(path.join(SRC_ROOT, 'lib/components/Sidebar.svelte'), 'utf8');
+		assert.match(sidebar, /use:useRovingMenu=\{\{\s*role:\s*'menu'/);
+		assert.match(sidebar, /<hr class="convo-menu-sep" role="separator"\s*\/>/);
 
-		const reactions = fs.readFileSync(
-			path.join(SRC_ROOT, 'lib/components/Reactions.svelte'),
+		const messageList = fs.readFileSync(
+			path.join(SRC_ROOT, 'lib/components/MessageList.svelte'),
 			'utf8'
 		);
-		assert.match(reactions, /aria-label="Quick reactions"/);
+		assert.match(messageList, /aria-label="Quick reactions"/);
 		assert.match(
-			reactions,
-			/use:useRovingMenu=\{\{\s*role:\s*'toolbar',\s*orientation:\s*'horizontal'\s*\}\}/
-		);
-
-		const messageBubble = fs.readFileSync(
-			path.join(SRC_ROOT, 'lib/components/MessageBubble.svelte'),
-			'utf8'
-		);
-		assert.match(
-			messageBubble,
+			messageList,
 			/use:useRovingMenu=\{\{\s*role:\s*'toolbar',\s*orientation:\s*'horizontal'\s*\}\}/
 		);
 		assert.match(
-			messageBubble,
+			messageList,
 			/use:useRovingMenu=\{\{[\s\S]*?role:\s*'menu'[\s\S]*?horizontalGroupSelector:\s*'\.more-quick-react'/
 		);
-		assert.match(messageBubble, /role="menuitemcheckbox"/);
+		assert.match(messageList, /role="menuitemcheckbox"/);
 
 		const chatHeader = fs.readFileSync(
 			path.join(SRC_ROOT, 'lib/components/ChatHeader.svelte'),

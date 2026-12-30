@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import CopyablePayloadBar from '#lib/components/CopyablePayloadBar.svelte';
 	import FieldError from '#lib/components/FieldError.svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import QrApprovalSheet from '#lib/components/QrApprovalSheet.svelte';
@@ -7,6 +8,9 @@
 	import QrScannerPanel from '#lib/components/QrScannerPanel.svelte';
 	import { announce } from '#lib/utils/announcer.ts';
 	import {
+		formatPendingSessionPrefix,
+		getPendingSessionButtonLabel,
+		getPendingSessionSelectedMessage,
 		validateLiveOtcResponseInput,
 		validateOtcCompletionInput
 	} from './backup-settings-helpers.ts';
@@ -295,6 +299,14 @@
 		await onLinkedOrApproved();
 	}
 
+	function selectPendingSession(sessionIdHex: string) {
+		otcResponderSessionId = sessionIdHex;
+		otcResponderSessionIdError = null;
+		const message = getPendingSessionSelectedMessage(sessionIdHex);
+		announce(message);
+		onStatus(message);
+	}
+
 	async function handleRespondLiveOtc(event: SubmitEvent) {
 		event.preventDefault();
 		if (!did) {
@@ -398,6 +410,12 @@
 				<div class="qr-wrap">
 					<QrCodeSvg value={otcPairingUri} size={184} label="Scan to pair this device" />
 				</div>
+				<CopyablePayloadBar
+					value={otcPairingUri}
+					label="Pairing link (no camera)"
+					subjectLabel="Pairing link"
+					testId="device-linking-pairing-uri"
+				/>
 			{/if}
 
 			{#if liveOtcSession}
@@ -466,20 +484,28 @@
 					<span class="field-heading">Waiting devices discovered</span>
 					<ul class="pending-list" role="list">
 						{#each pendingOtcSessions as pending (pending.session_id_hex)}
-							<li class="pending-row">
-								<div class="pending-details">
-									<span class="pending-name">Pairing request</span>
-									<code class="mono-inline">{pending.session_id_hex.slice(0, 16)}…</code>
+							{@const shortId = formatPendingSessionPrefix(pending.session_id_hex)}
+							{@const isSelected = otcResponderSessionId.trim() === pending.session_id_hex}
+							<li class="pending-row" class:pending-row--selected={isSelected}>
+								<div class="pending-row-main">
+									<div class="pending-details">
+										<span class="pending-name">Pairing request</span>
+										<code class="mono-inline">{shortId}…</code>
+									</div>
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										class:pending-select-btn--selected={isSelected}
+										aria-label={getPendingSessionButtonLabel(pending.session_id_hex, isSelected)}
+										aria-pressed={isSelected}
+										onclick={() => selectPendingSession(pending.session_id_hex)}
+									>
+										{isSelected ? 'Selected' : 'Select'}
+									</button>
 								</div>
-								<button
-									type="button"
-									class="catmos-btn-secondary btn-compact"
-									onclick={() => {
-										otcResponderSessionId = pending.session_id_hex;
-									}}
-								>
-									Select
-								</button>
+								{#if isSelected}
+									<p class="pending-selected-note">Selected pairing request {shortId}.</p>
+								{/if}
 							</li>
 						{/each}
 					</ul>
@@ -668,18 +694,45 @@
 		padding: 0;
 		display: flex;
 		flex-direction: column;
+		gap: var(--space-2);
 	}
 
 	.pending-row {
 		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-app);
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.pending-row--selected {
+		border-color: var(--accent);
+		background: color-mix(in oklab, var(--bg-selected) 55%, var(--bg-app));
+	}
+
+	.pending-row-main {
+		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
-		padding-block: var(--space-2);
 	}
 
-	.pending-row + .pending-row {
-		border-block-start: 1px solid var(--border);
+	.pending-select-btn--selected {
+		border-color: var(--accent);
+		background: var(--bg-selected);
+		color: var(--text-link);
+	}
+
+	.pending-selected-note {
+		margin: 0;
+		font-size: var(--text-xs);
+		color: var(--text-link);
+		line-height: 1.4;
 	}
 
 	.pending-details {

@@ -18,8 +18,13 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import {
+		createRequestConsentGate,
+		shouldRefreshConversationMessages
+	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -94,6 +99,8 @@
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
 	const lastOnMessageAtByConvo = new Map<string, number>();
+	const requestConsentGate = createRequestConsentGate();
+	const platformWatermarks = new ConversationSeqWatermarkTracker();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
@@ -234,10 +241,51 @@
 		return null;
 	}
 
-	function refreshRequestConsent() {
+	function refreshRequestConsent(options?: { conversationId?: string | null; throttle?: boolean }) {
+		if (options?.throttle) {
+			const knownIds = new Set(get(conversations).items.map((c) => c.id));
+			if (!requestConsentGate.shouldRefresh(options.conversationId, knownIds)) {
+				return;
+			}
+		}
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
+	}
+
+	async function handlePlatformMessagesUpdated(convoId: string) {
+		await messages.refreshLocal(convoId);
+		if (!mounted) return;
+		const currentUserDid = get(auth).user?.did;
+		if (!currentUserDid) return;
+
+		const rows = get(messages).byConversation.get(convoId) ?? [];
+		const freshMessages = platformWatermarks.observeMessages(convoId, rows);
+		const convoKnown = get(conversations).items.some((c) => c.id === convoId);
+		if (!convoKnown) {
+			void conversations.load(false).then(() => {
+				if (mounted && get(auth).user?.did === currentUserDid) {
+					platformWatermarks.seedFromConversations(get(conversations).items);
+				}
+			});
+		}
+
+		for (const msg of freshMessages) {
+			saveCursor(convoId, msg.id);
+			conversations.applyMessageActivity(convoId, {
+				text: msg.content,
+				timestamp: msg.timestamp,
+				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
+				isSelected: get(conversations).selectedId === convoId
+			});
+			if (isSilentIncoming(msg)) continue;
+			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
+			notifyIncomingMessage(senderLabel, msg.content, convoId, {
+				senderDid: msg.senderDid,
+				currentUserDid,
+				onSelectConversation: handleSelectConvo
+			});
+		}
 	}
 
 	async function subscribeGlobalEvents(options: { throwOnError?: boolean } = {}) {
@@ -265,8 +313,13 @@
 					const incoming = msg as Message;
 					const convoId = incoming.conversationId;
 					if (!convoId) return;
-					lastOnMessageAtByConvo.set(convoId, Date.now());
-					void messages.refreshLocal(convoId);
+					const selectedId = get(conversations).selectedId;
+					const isSelected = selectedId === convoId;
+					const isCached = get(messages).byConversation.has(convoId);
+					if (isSelected || isCached) {
+						lastOnMessageAtByConvo.set(convoId, Date.now());
+						void messages.refreshLocal(convoId);
+					}
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
 					conversations.applyMessageActivity(convoId, {
@@ -307,14 +360,25 @@
 					} else if (e?.type === 'joinRequestsUpdated') {
 						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 					} else if (e?.type === 'messagesChanged') {
-						refreshRequestConsent();
 						const changedId =
 							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+						refreshRequestConsent({ conversationId: changedId, throttle: true });
 						if (changedId) {
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
-							if (!justRefreshed) {
-								void messages.refreshLocal(changedId);
+							if (
+								!justRefreshed &&
+								shouldRefreshConversationMessages(
+									changedId,
+									selectedId,
+									get(messages).byConversation
+								)
+							) {
+								if (changedId === selectedId) {
+									void messages.refreshLocal(changedId);
+								} else {
+									messages.markRoomDirty(changedId);
+								}
 							}
 						} else if (selectedId) {
 							void messages.refreshCached(selectedId);
@@ -413,7 +477,7 @@
 		if (checkingWelcome) return;
 		checkingWelcome = true;
 		try {
-			await conversations.load();
+			await conversations.load({ forceSync: true });
 		} finally {
 			checkingWelcome = false;
 		}
@@ -421,7 +485,7 @@
 
 	async function handleQuarantineReset(convoId: string) {
 		await quarantine.refresh(convoId);
-		await conversations.load();
+		await conversations.load({ forceSync: true });
 		await messages.fetchFromServer(convoId);
 	}
 
@@ -458,6 +522,8 @@
 			subscription = Symbol();
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
@@ -508,6 +574,7 @@
 		}
 
 		listenForEvent<Message>('mls-incoming-message', (payload) => {
+			platformWatermarks.recordMessage(payload.conversationId, payload.sequenceNumber);
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
@@ -543,14 +610,22 @@
 			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
 		>('mls://platform-change', (event) => {
 			if (event === 'ConversationsUpdated') {
-				refreshRequestConsent();
+				const activeDid = get(auth).user?.did;
 				const current = get(selectedConversation);
-				if (current?.awaitingLeaf) void checkWelcome();
-				else void messages.refreshCached(current?.id);
+				if (current?.awaitingLeaf) {
+					void checkWelcome();
+				} else {
+					void conversations.load(false).then(() => {
+						if (mounted && activeDid && get(auth).user?.did === activeDid) {
+							platformWatermarks.seedFromConversations(get(conversations).items);
+						}
+					});
+					void messages.refreshCached(current?.id);
+				}
 			} else if (typeof event === 'object' && event !== null) {
 				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					void handlePlatformMessagesUpdated(event.MessagesUpdated.conversation_id);
 				}
 				if (
 					event.UnrecognizedOwnDeviceDetected ||
@@ -591,7 +666,7 @@
 
 		listenForEvent<GroupResetEvent>('mls:group-reset', (payload) => {
 			console.log('[catmos] Group reset event:', payload);
-			conversations.load();
+			conversations.load({ forceSync: true });
 			if (get(conversations).selectedId === payload.convoId) {
 				messages.fetchFromServer(payload.convoId);
 			}
@@ -649,6 +724,8 @@
 		if (!activeDid) {
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
 			return;
@@ -659,12 +736,16 @@
 		}
 		if (lastInitializedDid === activeDid) return;
 		lastInitializedDid = activeDid;
+		platformWatermarks.reset();
 
 		void subscribeGlobalEvents();
 
 		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
 		conversations.load().then(() => {
+			if (mounted && get(auth).user?.did === activeDid) {
+				platformWatermarks.seedFromConversations(get(conversations).items);
+			}
 			if (!blockReconcileRan) {
 				blockReconcileRan = true;
 				reconcileBlockedConversations().catch((err) => {
@@ -725,7 +806,9 @@
 			if (!demo) {
 				void api.warmSendServiceAuth(selectedId);
 			}
-			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
+			const wsConnected = get(connection).state === 'connected';
+			const shouldFetch = !demo && messages.shouldFetchFromServer(selectedId, wsConnected);
+			const serverCatchup = shouldFetch ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
 			if (!active || switchToken !== activeSwitchToken) return;
 			await serverCatchup;
@@ -812,6 +895,7 @@
 		unlistenRecovery?.();
 		globalSubscription = Symbol();
 		lastOnMessageAtByConvo.clear();
+		platformWatermarks.reset();
 		if (subscribedConvoId) {
 			if (isTauri) {
 				api.unsubscribeConversation(subscribedConvoId).catch(() => {});
@@ -935,17 +1019,19 @@
 						{/if}
 					</div>
 
-					<ConversationInspector
-						conversation={currentConversation}
-						open={$ui.showInspector}
-						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => {
-							inviteAdminConversationId = id;
-						}}
-						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
-						onClose={() => setShowInspector(false)}
-						onLeftConversation={handleLeftConversation}
-					/>
+					{#if $ui.showInspector}
+						<ConversationInspector
+							conversation={currentConversation}
+							open={$ui.showInspector}
+							focusSection={$ui.inspectorFocusSection}
+							onInviteAdminChange={(id) => {
+								inviteAdminConversationId = id;
+							}}
+							onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
+							onClose={() => setShowInspector(false)}
+							onLeftConversation={handleLeftConversation}
+						/>
+					{/if}
 				</div>
 			{:else}
 				<div class="empty-column">

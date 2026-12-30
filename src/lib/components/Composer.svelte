@@ -3,6 +3,7 @@
 	import type { AudioAttachment, Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import { mediaCache } from '#lib/media-cache.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -177,12 +178,17 @@
 		return url;
 	}
 
+	function releaseTrackedObjectUrl(url: string | null | undefined) {
+		if (!url) return;
+		ownedObjectUrls.delete(url);
+	}
+
 	function revokeTrackedObjectUrl(url: string | null | undefined) {
 		if (!url) return;
 		if (ownedObjectUrls.has(url)) {
 			ownedObjectUrls.delete(url);
 		}
-		if (url.startsWith('blob:')) {
+		if (url.startsWith('blob:') && !mediaCache.ownsUrl(url)) {
 			URL.revokeObjectURL(url);
 		}
 	}
@@ -795,11 +801,15 @@
 					uploadError = err instanceof Error ? err.message : 'Could not send message.';
 				}
 			} finally {
-				// Failed optimistic bubbles still need their preview, even while
-				// a different room is visible. Unused preparations have no owner.
+				// Hand off ownership to the shared media cache when seeded on commit; failed
+				// optimistic bubbles still need their preview, while unused preparations are revoked.
 				const url = prepared?.previewUrl;
-				if (url && !$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
-					revokeTrackedObjectUrl(url);
+				if (url) {
+					if (mediaCache.ownsUrl(url)) {
+						releaseTrackedObjectUrl(url);
+					} else if (!$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
+						revokeTrackedObjectUrl(url);
+					}
 				}
 				if (imageAttempt === attempt) cancelImageAttempt();
 			}
@@ -855,7 +865,8 @@
 		const blob = new Blob([payload.data as BlobPart], { type: payload.contentType });
 		const previewUrl = createTrackedObjectUrl(blob);
 		const audio: AudioAttachment = {
-			blobId: previewUrl,
+			blobId: '',
+			localUrl: previewUrl,
 			key: new Uint8Array(),
 			iv: new Uint8Array(),
 			sha256: '',
@@ -886,8 +897,13 @@
 				staged.data,
 				staged.durationMs,
 				staged.waveform,
-				staged.contentType
+				staged.contentType,
+				undefined,
+				staged.previewUrl
 			);
+			if (mediaCache.ownsUrl(staged.previewUrl)) {
+				releaseTrackedObjectUrl(staged.previewUrl);
+			}
 			if (session === composerSession) {
 				clearPendingVoice();
 				announce('Voice message sent');
@@ -920,7 +936,9 @@
 		emitTyping(prevConvoId ?? conversationId, false);
 		resetComposerSession();
 		for (const url of Array.from(ownedObjectUrls)) {
-			URL.revokeObjectURL(url);
+			if (!mediaCache.ownsUrl(url)) {
+				URL.revokeObjectURL(url);
+			}
 		}
 		ownedObjectUrls.clear();
 	});
@@ -1491,6 +1509,7 @@
 	}
 
 	.mention-option {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -1498,15 +1517,25 @@
 		min-block-size: max(2.75rem, var(--touch-min));
 		padding-inline: var(--space-2);
 		padding-block: var(--space-1);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-sm);
 		text-align: start;
 		color: var(--text-primary);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
-	.mention-option:hover,
+	.mention-option:hover {
+		background: var(--bg-hover);
+	}
+
 	.mention-option.is-active {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
 	}
 
 	.mention-option-text {
@@ -1527,6 +1556,10 @@
 		text-overflow: ellipsis;
 	}
 
+	.mention-option.is-active .mention-display-name {
+		color: var(--text-on-selected);
+	}
+
 	.mention-handle {
 		font-size: var(--text-sm);
 		line-height: 1.25;
@@ -1534,6 +1567,23 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+
+	.mention-option.is-active .mention-handle {
+		color: var(--text-on-selected-muted);
+	}
+
+	@media (forced-colors: active) {
+		.mention-option.is-active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.mention-option.is-active,
+		.mention-option.is-active * {
+			color: HighlightText;
+		}
 	}
 
 	/* Drag-and-drop overlay */
