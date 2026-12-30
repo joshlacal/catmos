@@ -641,7 +641,7 @@ function createMessagesStore() {
 			audioData: Uint8Array,
 			durationMs: number,
 			waveform: number[],
-			contentType = 'audio/webm;codecs=opus',
+			contentType = 'audio/mp4',
 			transcript?: string,
 			previewUrl?: string
 		) {

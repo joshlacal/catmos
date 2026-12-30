@@ -1559,7 +1559,7 @@ pub async fn send_voice(
     let mime = meta
         .content_type
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "audio/webm;codecs=opus".to_string());
+        .unwrap_or_else(|| "audio/mp4".to_string());
     let duration_ms = meta.duration_ms;
     log_catmos!(
         " send_voice (Space attachment): bytes={} duration_ms={}",

@@ -452,7 +452,7 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 		}
 	});
 
-	it('verifies pinned catbird-mls-web declaration and exercises real mls-worker.ts for pinned (missing) and upgraded (present) labyrinthRecoveryPresence', async () => {
+	it('verifies pinned catbird-mls-web declaration and exercises real mls-worker.ts for legacy (missing) and pinned (present) labyrinthRecoveryPresence', async () => {
 		const root = path.resolve(import.meta.dirname, '..');
 		const qualifiedInputs = JSON.parse(
 			fs.readFileSync(path.join(root, 'scripts/qualified-inputs.json'), 'utf8')
@@ -468,11 +468,11 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 		assert.notEqual(classStart, -1, 'pinned .d.ts must declare WasmMlsClient');
 		const classEnd = pinnedDts.indexOf('\n}', classStart);
 		const wasmMlsClientDts = pinnedDts.slice(classStart, classEnd);
-		const pinnedDeclaresPresence = wasmMlsClientDts.includes('labyrinthRecoveryPresence');
-		assert.equal(
-			pinnedDeclaresPresence,
-			false,
-			`pinned catbird-mls-web (${pinnedSha}) does not yet declare labyrinthRecoveryPresence; update this assertion once qualified-inputs.json bumps past catbird-mls-web PR #93`
+		assert.notEqual(classEnd, -1, 'pinned WasmMlsClient declaration must be complete');
+		assert.match(
+			wasmMlsClientDts,
+			/^\s*labyrinthRecoveryPresence\(\): Promise<.+>;/m,
+			`pinned catbird-mls-web (${pinnedSha}) must declare async labyrinthRecoveryPresence`
 		);
 
 		const remotePresence = {
@@ -487,11 +487,11 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 			recovery_methods: ['passkey']
 		};
 
-		async function loadRealWorker(mode: 'pinned' | 'upgraded'): Promise<WorkerApi> {
+		async function loadRealWorker(mode: 'legacy' | 'pinned'): Promise<WorkerApi> {
 			let workerApi!: WorkerApi;
 			const didHash = await accountDidHashHex(DID);
 
-			class PinnedWasmMlsClient {
+			class LegacyWasmMlsClient {
 				accountDid() {
 					return DID;
 				}
@@ -542,16 +542,16 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 				}
 				close() {}
 				static async openAsync() {
-					return new PinnedWasmMlsClient();
+					return new LegacyWasmMlsClient();
 				}
 			}
 
-			class UpgradedWasmMlsClient extends PinnedWasmMlsClient {
+			class PinnedWasmMlsClient extends LegacyWasmMlsClient {
 				async labyrinthRecoveryPresence() {
 					return new Map(Object.entries(remotePresence));
 				}
 				static override async openAsync() {
-					return new UpgradedWasmMlsClient();
+					return new PinnedWasmMlsClient();
 				}
 			}
 
@@ -561,7 +561,7 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 					capture: (api: WorkerApi) => {
 						workerApi = api;
 					},
-					WasmMlsClient: mode === 'pinned' ? PinnedWasmMlsClient : UpgradedWasmMlsClient
+					WasmMlsClient: mode === 'legacy' ? LegacyWasmMlsClient : PinnedWasmMlsClient
 				}
 			});
 
@@ -603,17 +603,17 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 			};
 		}
 
-		// 1. Pinned surface (without labyrinthRecoveryPresence): real worker returns null and enrollment fails open.
-		const pinnedWorker = await loadRealWorker('pinned');
+		// 1. Legacy surface (without labyrinthRecoveryPresence): real worker returns null and enrollment fails open.
+		const legacyWorker = await loadRealWorker('legacy');
 		__setWorkerFactoryForTests(() => ({
-			worker: pinnedWorker as unknown as Remote<WorkerApi>,
+			worker: legacyWorker as unknown as Remote<WorkerApi>,
 			rawWorker: { terminate() {} }
 		}));
-		const pinnedEnrollment = await ensureChatEnrolled(DID, FULL);
-		assert.equal(await pinnedWorker.labyrinthRecoveryPresence(), null);
-		assert.equal(pinnedEnrollment.state, 'active');
-		assert.equal(pinnedEnrollment.firstDevice, true);
-		assert.equal(pinnedEnrollment.recoveryPresence, undefined);
+		const legacyEnrollment = await ensureChatEnrolled(DID, FULL);
+		assert.equal(await legacyWorker.labyrinthRecoveryPresence(), null);
+		assert.equal(legacyEnrollment.state, 'active');
+		assert.equal(legacyEnrollment.firstDevice, true);
+		assert.equal(legacyEnrollment.recoveryPresence, undefined);
 
 		await logout().catch(() => {});
 		resetChatEnrollment();
@@ -623,17 +623,17 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 			grantedScopes: FULL
 		});
 
-		// 2. Upgraded surface (with labyrinthRecoveryPresence): real worker normalizes Map -> plain object and classifies needs_restore.
-		const upgradedWorker = await loadRealWorker('upgraded');
+		// 2. Pinned surface (with labyrinthRecoveryPresence): real worker normalizes Map -> plain object and classifies needs_restore.
+		const pinnedWorker = await loadRealWorker('pinned');
 		__setWorkerFactoryForTests(() => ({
-			worker: upgradedWorker as unknown as Remote<WorkerApi>,
+			worker: pinnedWorker as unknown as Remote<WorkerApi>,
 			rawWorker: { terminate() {} }
 		}));
-		const upgradedEnrollment = await ensureChatEnrolled(DID, FULL);
-		assert.deepEqual(await upgradedWorker.labyrinthRecoveryPresence(), remotePresence);
-		assert.equal(upgradedEnrollment.state, 'needs_restore');
-		assert.equal(upgradedEnrollment.firstDevice, false);
-		assert.equal(upgradedEnrollment.approverAvailable, false);
-		assert.deepEqual(upgradedEnrollment.recoveryPresence, remotePresence);
+		const pinnedEnrollment = await ensureChatEnrolled(DID, FULL);
+		assert.deepEqual(await pinnedWorker.labyrinthRecoveryPresence(), remotePresence);
+		assert.equal(pinnedEnrollment.state, 'needs_restore');
+		assert.equal(pinnedEnrollment.firstDevice, false);
+		assert.equal(pinnedEnrollment.approverAvailable, false);
+		assert.deepEqual(pinnedEnrollment.recoveryPresence, remotePresence);
 	});
 });

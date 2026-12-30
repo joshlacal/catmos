@@ -981,7 +981,7 @@
 		clearPendingVoice();
 		const blob = new Blob([payload.data as BlobPart], { type: payload.contentType });
 		const previewUrl = createTrackedObjectUrl(blob);
-		const audio: AudioAttachment = {
+		const audio: AudioAttachment & { localBytes?: Uint8Array } = {
 			blobId: '',
 			localUrl: previewUrl,
 			key: new Uint8Array(),
@@ -990,7 +990,8 @@
 			contentType: payload.contentType,
 			size: payload.data.byteLength,
 			durationMs: payload.durationMs,
-			waveform: payload.waveform
+			waveform: payload.waveform,
+			localBytes: payload.data
 		};
 		pendingVoice = {
 			...payload,
