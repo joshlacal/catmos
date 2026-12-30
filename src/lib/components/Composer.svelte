@@ -3,12 +3,14 @@
 	import type { AudioAttachment, Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import { mediaCache } from '#lib/media-cache.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { profiles } from '#lib/stores/profiles.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import {
 		applyMentionSelection,
 		buildLocalMentionCandidates,
@@ -73,6 +75,8 @@
 
 	let formEl: HTMLFormElement | undefined = $state();
 	let inputEl: HTMLTextAreaElement | undefined = $state();
+	let voiceTriggerEl: HTMLButtonElement | undefined = $state();
+	let pendingVoiceSendBtn: HTMLButtonElement | undefined = $state();
 	let fileInputEl: HTMLInputElement | undefined = $state();
 	let mentionListEl: HTMLDivElement | undefined = $state();
 
@@ -174,12 +178,17 @@
 		return url;
 	}
 
+	function releaseTrackedObjectUrl(url: string | null | undefined) {
+		if (!url) return;
+		ownedObjectUrls.delete(url);
+	}
+
 	function revokeTrackedObjectUrl(url: string | null | undefined) {
 		if (!url) return;
 		if (ownedObjectUrls.has(url)) {
 			ownedObjectUrls.delete(url);
 		}
-		if (url.startsWith('blob:')) {
+		if (url.startsWith('blob:') && !mediaCache.ownsUrl(url)) {
 			URL.revokeObjectURL(url);
 		}
 	}
@@ -223,7 +232,7 @@
 	function removeVoice() {
 		clearPendingVoice();
 		announce('Voice recording discarded');
-		inputEl?.focus();
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	function removeReply() {
@@ -792,11 +801,15 @@
 					uploadError = err instanceof Error ? err.message : 'Could not send message.';
 				}
 			} finally {
-				// Failed optimistic bubbles still need their preview, even while
-				// a different room is visible. Unused preparations have no owner.
+				// Hand off ownership to the shared media cache when seeded on commit; failed
+				// optimistic bubbles still need their preview, while unused preparations are revoked.
 				const url = prepared?.previewUrl;
-				if (url && !$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
-					revokeTrackedObjectUrl(url);
+				if (url) {
+					if (mediaCache.ownsUrl(url)) {
+						releaseTrackedObjectUrl(url);
+					} else if (!$messages.byConversation.get(room)?.some((m) => m.image?.localUrl === url)) {
+						revokeTrackedObjectUrl(url);
+					}
 				}
 				if (imageAttempt === attempt) cancelImageAttempt();
 			}
@@ -851,15 +864,17 @@
 		clearPendingVoice();
 		const blob = new Blob([payload.data as BlobPart], { type: payload.contentType });
 		const previewUrl = createTrackedObjectUrl(blob);
-		const audio: AudioAttachment = {
-			blobId: previewUrl,
+		const audio: AudioAttachment & { localBytes?: Uint8Array } = {
+			blobId: '',
+			localUrl: previewUrl,
 			key: new Uint8Array(),
 			iv: new Uint8Array(),
 			sha256: '',
 			contentType: payload.contentType,
 			size: payload.data.byteLength,
 			durationMs: payload.durationMs,
-			waveform: payload.waveform
+			waveform: payload.waveform,
+			localBytes: payload.data
 		};
 		pendingVoice = {
 			...payload,
@@ -867,6 +882,7 @@
 			audio
 		};
 		announce('Voice message ready to review. Play, discard, or send.');
+		void focusAfterTick(() => pendingVoiceSendBtn ?? inputEl);
 	}
 
 	async function sendPendingVoice() {
@@ -882,8 +898,13 @@
 				staged.data,
 				staged.durationMs,
 				staged.waveform,
-				staged.contentType
+				staged.contentType,
+				undefined,
+				staged.previewUrl
 			);
+			if (mediaCache.ownsUrl(staged.previewUrl)) {
+				releaseTrackedObjectUrl(staged.previewUrl);
+			}
 			if (session === composerSession) {
 				clearPendingVoice();
 				announce('Voice message sent');
@@ -903,6 +924,12 @@
 		isRecordingVoice = false;
 		uploadError = message;
 		showToast({ message, tone: 'error' });
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
+	}
+
+	function handleVoiceCancel() {
+		isRecordingVoice = false;
+		void focusAfterTick(() => voiceTriggerEl ?? inputEl);
 	}
 
 	onDestroy(() => {
@@ -910,7 +937,9 @@
 		emitTyping(prevConvoId ?? conversationId, false);
 		resetComposerSession();
 		for (const url of Array.from(ownedObjectUrls)) {
-			URL.revokeObjectURL(url);
+			if (!mediaCache.ownsUrl(url)) {
+				URL.revokeObjectURL(url);
+			}
 		}
 		ownedObjectUrls.clear();
 	});
@@ -986,9 +1015,7 @@
 				autoStart={true}
 				maxDurationMs={MAX_VOICE_DURATION_MS}
 				onRecorded={handleVoiceRecorded}
-				onCancel={() => {
-					isRecordingVoice = false;
-				}}
+				onCancel={handleVoiceCancel}
 				onError={handleVoiceError}
 			/>
 		{:else}
@@ -1028,6 +1055,7 @@
 								<Icon name="trash" size={16} />
 							</button>
 							<button
+								bind:this={pendingVoiceSendBtn}
 								type="button"
 								class="composer-btn send-btn pending-voice-send-btn"
 								onclick={sendPendingVoice}
@@ -1114,6 +1142,7 @@
 					</button>
 
 					<button
+						bind:this={voiceTriggerEl}
 						type="button"
 						class="composer-btn icon-action"
 						onclick={handleStartVoice}
@@ -1196,7 +1225,7 @@
 
 	.composer-dock {
 		background: var(--bg-input);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: 1.5rem;
 		box-shadow: var(--shadow-sm);
 		overflow: hidden;
@@ -1481,6 +1510,7 @@
 	}
 
 	.mention-option {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -1488,15 +1518,25 @@
 		min-block-size: max(2.75rem, var(--touch-min));
 		padding-inline: var(--space-2);
 		padding-block: var(--space-1);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-sm);
 		text-align: start;
 		color: var(--text-primary);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
-	.mention-option:hover,
+	.mention-option:hover {
+		background: var(--bg-hover);
+	}
+
 	.mention-option.is-active {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
 	}
 
 	.mention-option-text {
@@ -1517,6 +1557,10 @@
 		text-overflow: ellipsis;
 	}
 
+	.mention-option.is-active .mention-display-name {
+		color: var(--text-on-selected);
+	}
+
 	.mention-handle {
 		font-size: var(--text-sm);
 		line-height: 1.25;
@@ -1524,6 +1568,23 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+
+	.mention-option.is-active .mention-handle {
+		color: var(--text-on-selected-muted);
+	}
+
+	@media (forced-colors: active) {
+		.mention-option.is-active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.mention-option.is-active,
+		.mention-option.is-active * {
+			color: HighlightText;
+		}
 	}
 
 	/* Drag-and-drop overlay */

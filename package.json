@@ -13,9 +13,10 @@
     "brand:gen": "bash scripts/generate-brand.sh",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc --project src/service-worker/tsconfig.json",
     "tauri": "tauri",
-    "tauri:dev": "tauri dev",
+    "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "verify:inputs": "python3 scripts/verify-qualified-inputs.py",
-    "tauri:build": "tauri build",
+    "verify:macos-signing": "bash scripts/verify-macos-signing.sh",
+    "tauri:build": "bash scripts/tauri-build.sh",
     "check:rust": "cd src-tauri && cargo check --locked",
     "check:android": "bash ./scripts/check-android.sh",
     "check:linux": "cd src-tauri && cargo check --locked --target x86_64-unknown-linux-gnu",
@@ -38,8 +39,8 @@
     "@eslint/js": "9.39.5",
     "@opentelemetry/api": "1.10.0",
     "@playwright/test": "1.65.1",
-    "@sveltejs/adapter-static": "4.0.0",
-    "@sveltejs/kit": "3.1.0",
+    "@sveltejs/adapter-static": "4.0.1",
+    "@sveltejs/kit": "3.5.3",
     "@sveltejs/vite-plugin-svelte": "7.3.1",
     "@tauri-apps/cli": "2.12.4",
     "@types/node": "24.19.2",
@@ -53,14 +54,15 @@
     "svelte-check": "4.7.7",
     "typescript": "6.0.3",
     "typescript-eslint": "8.77.0",
-    "vite": "8.3.5"
+    "vite": "8.4.4"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",
     "@tauri-apps/plugin-deep-link": "2.6.2",
     "@tauri-apps/plugin-notification": "2.8.1",
     "@tauri-apps/plugin-shell": "2.5.0",
-    "comlink": "4.4.2"
+    "comlink": "4.4.2",
+    "opus-decoder": "0.7.12"
   },
   "engines": {
     "node": ">=24.22.1 <25",

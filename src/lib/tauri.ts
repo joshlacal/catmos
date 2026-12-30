@@ -19,6 +19,7 @@ export interface Conversation {
 	members: string[];
 	lastMessage?: string;
 	lastMessageAt?: string;
+	lastMessageSeq?: number;
 	unreadCount: number;
 	isGroup: boolean;
 	mutedUntil?: string;
@@ -84,6 +85,25 @@ export interface AudioAttachment {
 	durationMs: number;
 	waveform: number[];
 	transcript?: string;
+	localUrl?: string;
+}
+
+export interface SendImageIpcMeta {
+	conversationId: string;
+	content: string;
+	contentType: string;
+	width: number;
+	height: number;
+	altText?: string;
+	reply?: ReplyReference;
+}
+
+export interface SendVoiceIpcMeta {
+	conversationId: string;
+	durationMs: number;
+	waveform: number[];
+	contentType?: string;
+	transcript?: string;
 }
 
 export interface PreparedImageUpload {
@@ -107,6 +127,7 @@ export interface TypingEvent {
 	conversationId: string;
 	senderDid: string;
 	isTyping: boolean;
+	expiresAt?: string;
 }
 
 export interface GroupResetEvent {
@@ -169,8 +190,7 @@ export interface GroupMetadataView {
 
 // ── Layer 3 quarantine ───────────────────────────────────────────────────────
 // Wire format mirrors the Rust serde camelCase output from
-// `quarantine_observer::QuarantineEnteredPayload` /
-// `commands::QuarantineStateView`.
+// `quarantine_observer::QuarantineEnteredPayload`.
 
 export type QuarantineReasonTag =
 	'peer_bad_commit' | 'multi_peer_bad_commits' | 'repeated_framing_failures';

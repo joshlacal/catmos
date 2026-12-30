@@ -6,7 +6,20 @@
 use keyring::api::CredentialStoreApi;
 use keyring::{Entry, Result};
 
+#[cfg(test)]
+thread_local! {
+    static NATIVE_KEYRING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn call_count() -> usize {
+    NATIVE_KEYRING_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
+    #[cfg(test)]
+    NATIVE_KEYRING_CALLS.with(|count| count.set(count.get() + 1));
+
     #[cfg(target_os = "macos")]
     {
         apple_native_keyring_store::keychain::Store::new()?.build(service, user, None)

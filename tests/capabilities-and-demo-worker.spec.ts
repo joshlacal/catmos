@@ -9,7 +9,6 @@ import type { WorkerApi } from '#lib/mls-worker.ts';
 import * as wasmBridge from '#lib/wasm.ts';
 import {
 	__setWorkerFactoryForTests,
-	bootstrapGroupMetadata,
 	clearBrowserAuth,
 	getMessages,
 	getRuntimeCapabilities,
@@ -19,15 +18,15 @@ import {
 } from '#lib/wasm.ts';
 
 describe('runtime capability manifest', () => {
-	it('enables desktop-only actions on Tauri and disables legacy browser metadata bootstrap', () => {
+	it('advertises only working desktop actions on Tauri', () => {
 		const caps = resolveRuntimeCapabilities({ isTauri: true });
 		assert.deepEqual(caps, {
 			roleManagement: true,
-			encryptionReset: true,
-			manualQuarantineReset: true,
+			encryptionReset: false,
+			manualQuarantineReset: false,
 			inviteLinks: true,
-			metadataBootstrap: false,
-			imageReplies: true
+			imageReplies: true,
+			recoveryAttentionAcknowledgement: false
 		});
 	});
 
@@ -38,8 +37,8 @@ describe('runtime capability manifest', () => {
 			encryptionReset: false,
 			manualQuarantineReset: false,
 			inviteLinks: true,
-			metadataBootstrap: false,
-			imageReplies: false
+			imageReplies: false,
+			recoveryAttentionAcknowledgement: false
 		});
 
 		const wrapperOnlyWeb = resolveRuntimeCapabilities({
@@ -48,7 +47,8 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			}
 		});
 		assert.equal(wrapperOnlyWeb.inviteLinks, true);
@@ -57,14 +57,21 @@ describe('runtime capability manifest', () => {
 			false,
 			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
 		);
+		assert.equal(
+			wrapperOnlyWeb.recoveryAttentionAcknowledgement,
+			false,
+			'worker wrapper methods alone must not enable recoveryAttentionAcknowledgement without underlying WASM support'
+		);
 
 		const missingInvitesAndRoles = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker: { ping: () => 'pong' },
-			hasRoleManagementExport: true
+			hasRoleManagementExport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
+		assert.equal(missingInvitesAndRoles.recoveryAttentionAcknowledgement, false);
 
 		const withWasmExports = resolveRuntimeCapabilities({
 			isTauri: false,
@@ -72,36 +79,23 @@ describe('runtime capability manifest', () => {
 				listInviteLinks: async () => [],
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
-				demoteMember: async () => {}
+				demoteMember: async () => {},
+				acknowledgeRecoveryAttention: async () => ({})
 			},
 			hasRoleManagementExport: true,
-			hasMetadataBootstrapExport: true,
-			hasImageRepliesSupport: true
+			hasImageRepliesSupport: true,
+			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
-		assert.equal(withWasmExports.metadataBootstrap, true);
 		assert.equal(withWasmExports.imageReplies, true);
+		assert.equal(withWasmExports.recoveryAttentionAcknowledgement, true);
 	});
 
-	it('short-circuits bootstrapGroupMetadata on web without calling worker when unsupported', async () => {
-		let bootstrapCalls = 0;
-		__setWorkerFactoryForTests(() => ({
-			worker: {
-				bootstrapGroupMetadata: async () => {
-					bootstrapCalls += 1;
-					throw new Error('wasm_bootstrap_group_metadata should not be called');
-				}
-			} as unknown as Remote<WorkerApi>
-		}));
-		try {
-			assert.equal(getRuntimeCapabilities().metadataBootstrap, false);
-			const result = await bootstrapGroupMetadata('deadbeef');
-			assert.equal(result, null);
-			assert.equal(bootstrapCalls, 0);
-		} finally {
-			__setWorkerFactoryForTests(null);
-		}
+	it('omits removed dead metadata bootstrap and republish wrappers from wasm.ts', () => {
+		const exportsMap = wasmBridge as Record<string, unknown>;
+		assert.equal('bootstrapGroupMetadata' in exportsMap, false);
+		assert.equal('republishMetadataAfterReset' in exportsMap, false);
 	});
 
 	it('guards missing invite link worker methods without throwing raw TypeError', async () => {
@@ -174,7 +168,8 @@ describe('runtime capability manifest', () => {
 			Object.assign(base.worker, {
 				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
 					...(await origOpen(...args)),
-					roleManagementSupported
+					roleManagementSupported,
+					supportsRecoveryAttentionAcknowledgement: roleManagementSupported
 				})
 			});
 			return base;
@@ -228,9 +223,11 @@ describe('demo fixture worker invite links & capabilities', () => {
 		const { worker } = factory();
 		const plainWorker = worker as unknown as Record<string, unknown>;
 
-		// Dead voice stubs removed
+		// Dead voice and metadata bootstrap stubs removed
 		assert.equal(plainWorker.prepareVoice, undefined);
 		assert.equal(plainWorker.decodeOpus, undefined);
+		assert.equal(plainWorker.bootstrapGroupMetadata, undefined);
+		assert.equal(plainWorker.republishMetadataAfterReset, undefined);
 		assert.equal(typeof plainWorker.sendVoice, 'function');
 
 		// Wrapper alone keeps roleManagement false until openUnifiedClient confirms runtime support
@@ -249,12 +246,16 @@ describe('demo fixture worker invite links & capabilities', () => {
 			dbKeyHex: '00'.repeat(32)
 		});
 		assert.equal(openResult.roleManagementSupported, true);
+		assert.equal(openResult.supportsRecoveryAttentionAcknowledgement, true);
 		const afterOpenCaps = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker,
-			hasRoleManagementExport: openResult.roleManagementSupported
+			hasRoleManagementExport: openResult.roleManagementSupported,
+			hasRecoveryAttentionAcknowledgementSupport:
+				openResult.supportsRecoveryAttentionAcknowledgement
 		});
 		assert.equal(afterOpenCaps.roleManagement, true);
+		assert.equal(afterOpenCaps.recoveryAttentionAcknowledgement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);
 		assert.ok(group, 'demo dataset should include a group conversation');
@@ -316,11 +317,14 @@ describe('semantic capability gating in UI templates and worker', () => {
 		assert.doesNotMatch(quarantineSrc, /\bisTauri\b/);
 
 		const pageSrc = readFileSync(new URL('../src/routes/+page.svelte', import.meta.url), 'utf8');
-		assert.match(pageSrc, /getRuntimeCapabilities\(\)\.metadataBootstrap/);
+		assert.doesNotMatch(pageSrc, /bootstrapMetadataIfNeeded/);
+		assert.doesNotMatch(pageSrc, /bootstrapGroupMetadata/);
 
 		const workerSrc = readFileSync(new URL('../src/lib/mls-worker.ts', import.meta.url), 'utf8');
 		assert.doesNotMatch(workerSrc, /catbird_mls_prepare_voice/);
 		assert.doesNotMatch(workerSrc, /catbird_mls_decode_opus/);
-		assert.match(workerSrc, /typeof bootstrapFn !== 'function'/);
+		assert.doesNotMatch(workerSrc, /wasm_bootstrap_group_metadata/);
+		assert.doesNotMatch(workerSrc, /wasm_republish_metadata_after_reset/);
+		assert.doesNotMatch(workerSrc, /wasm as any/);
 	});
 });
