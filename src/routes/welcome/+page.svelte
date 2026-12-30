@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { signedInPageGate } from '#lib/auth-gate.ts';
 	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { chatEnrollment, type ChatEnrollment } from '#lib/stores/enrollment.ts';
 	import {
@@ -136,12 +137,22 @@
 		}
 	}
 
+	const gate = $derived(
+		signedInPageGate({
+			hasUser: Boolean(user),
+			loading: $auth.loading,
+			waitingForOAuth: $auth.waitingForOAuth,
+			error: $auth.error,
+			restoreSettled: $authRestoreSettled
+		})
+	);
+
 	// Guard: a hard load of /welcome briefly has no user while the session restores.
 	// Leave only when there is clearly no session to restore.
 	let guardTimer: ReturnType<typeof setTimeout> | undefined;
 	$effect(() => {
 		clearTimeout(guardTimer);
-		if (user || $auth.loading || $auth.waitingForOAuth || !$authRestoreSettled) return;
+		if (gate === 'signed_in' || gate === 'restoring') return;
 		const demo = import.meta.env.DEV && new URLSearchParams(location.search).has('demo');
 		const noSession = !isTauri && !readBrowserAuth()?.did;
 		guardTimer = setTimeout(() => void goto('/'), demo ? 4000 : noSession ? 0 : 2500);
