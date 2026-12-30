@@ -11,7 +11,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -1223,6 +1225,7 @@ impl PlatformTransport for TauriTransport {
 
 pub struct TauriChangeObserver {
     app_handle: RwLock<Option<AppHandle>>,
+    cache_epoch: Arc<AtomicU64>,
 }
 
 impl Default for TauriChangeObserver {
@@ -1233,8 +1236,13 @@ impl Default for TauriChangeObserver {
 
 impl TauriChangeObserver {
     pub fn new() -> Self {
+        Self::with_cache_epoch(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_cache_epoch(cache_epoch: Arc<AtomicU64>) -> Self {
         Self {
             app_handle: RwLock::new(None),
+            cache_epoch,
         }
     }
 
@@ -1247,6 +1255,9 @@ impl TauriChangeObserver {
 
 impl PlatformChangeObserver for TauriChangeObserver {
     fn on_change(&self, event: PlatformChangeEvent) {
+        // Invalidate the in-memory conversation summary cache before emitting the UI event
+        // so listeners immediately observe fresh SQLCipher state on reload.
+        self.cache_epoch.fetch_add(1, Ordering::Release);
         if let Ok(guard) = self.app_handle.read() {
             if let Some(ref app) = *guard {
                 let _ = app.emit("mls://platform-change", &event);
@@ -1254,6 +1265,56 @@ impl PlatformChangeObserver for TauriChangeObserver {
         }
     }
 }
+
+/// Short per-account cooldown after a successful remote sync so bursty startup
+/// and navigation triggers coalesce without redundant network round-trips.
+const DEFAULT_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct AccountSyncState {
+    in_flight: bool,
+    last_completed_at: Option<Instant>,
+    last_result: Option<Result<u32, String>>,
+    generation: u64,
+}
+
+type AccountSyncSlot = Arc<(Mutex<AccountSyncState>, Condvar)>;
+
+struct SyncFlightGuard {
+    slot: AccountSyncSlot,
+    completed: bool,
+}
+
+impl Drop for SyncFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut state) = self.slot.0.lock() {
+                state.in_flight = false;
+                state.generation = state.generation.wrapping_add(1);
+                state.last_result = Some(Err("sync aborted".to_string()));
+                self.slot.1.notify_all();
+            }
+        }
+    }
+}
+
+/// Cached projection of a conversation row, its members, group metadata, and latest message.
+#[derive(Debug, Clone)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub group_id: Vec<u8>,
+    pub title: Option<String>,
+    pub unread_count: u32,
+    pub members: Vec<String>,
+    pub meta_title: Option<String>,
+    pub meta_description: Option<String>,
+    pub has_meta: bool,
+    pub last_message_plaintext_json: Option<String>,
+    pub last_message_created_at_ms: Option<i64>,
+    pub last_message_seq: Option<u64>,
+}
+
+type SummaryCacheMap = HashMap<(String, u32), (u64, Vec<ConversationSummary>)>;
 
 #[cfg(test)]
 type LiveTestTransportOverride = (Arc<dyn PlatformTransport>, String, String, String);
@@ -1301,8 +1362,15 @@ pub struct TauriMlsManager {
     keystore: Arc<TauriKeyStore>,
     transport: Arc<TauriTransport>,
     observer: Arc<TauriChangeObserver>,
+    active_session_did: RwLock<Option<String>>,
     clients: Mutex<HashMap<String, Arc<CatbirdMlsClient>>>,
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
+    sync_states: Mutex<HashMap<String, AccountSyncSlot>>,
+    sync_cooldown: Duration,
+    summary_cache_epoch: Arc<AtomicU64>,
+    summary_cache: Mutex<SummaryCacheMap>,
+    #[cfg(test)]
+    enforce_session_did_binding: bool,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1470,13 +1538,24 @@ impl TauriMlsManager {
         let transport = Arc::new(TauriTransport::new(None));
         #[cfg(not(test))]
         let transport = Arc::new(TauriTransport::new());
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_os_keyring()),
             transport,
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            enforce_session_did_binding: true,
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1484,16 +1563,36 @@ impl TauriMlsManager {
 
     #[cfg(test)]
     pub fn new_for_testing(data_dir: PathBuf, pds_supports_spaces: bool) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(Some(pds_supports_spaces))),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            enforce_session_did_binding: false,
             live_test_transport: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_session_did_binding(mut self) -> Self {
+        self.enforce_session_did_binding = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_client_count(&self) -> usize {
+        self.clients.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -1504,13 +1603,23 @@ impl TauriMlsManager {
         home_ds_endpoint: impl Into<String>,
         home_ds_did: impl Into<String>,
     ) -> Self {
+        let summary_cache_epoch = Arc::new(AtomicU64::new(0));
+        let observer = Arc::new(TauriChangeObserver::with_cache_epoch(Arc::clone(
+            &summary_cache_epoch,
+        )));
         Self {
             data_dir,
             keystore: Arc::new(TauriKeyStore::new_in_memory()),
             transport: Arc::new(TauriTransport::new(None)),
-            observer: Arc::new(TauriChangeObserver::new()),
+            observer,
+            active_session_did: RwLock::new(None),
             clients: Mutex::new(HashMap::new()),
             read_state_watermarks: Mutex::new(HashMap::new()),
+            sync_states: Mutex::new(HashMap::new()),
+            sync_cooldown: DEFAULT_SYNC_COOLDOWN,
+            summary_cache_epoch,
+            summary_cache: Mutex::new(HashMap::new()),
+            enforce_session_did_binding: false,
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1535,8 +1644,18 @@ impl TauriMlsManager {
             None => {
                 self.transport.set_account_auth(None);
                 self.transport.set_pds_endpoint("");
+                if let Ok(mut clients) = self.clients.lock() {
+                    clients.clear();
+                }
                 if let Ok(mut wm) = self.read_state_watermarks.lock() {
                     wm.clear();
+                }
+                if let Ok(mut states) = self.sync_states.lock() {
+                    states.clear();
+                }
+                self.invalidate_conversation_summary_cache();
+                if let Ok(mut cache) = self.summary_cache.lock() {
+                    cache.clear();
                 }
             }
         }
@@ -1563,7 +1682,33 @@ impl TauriMlsManager {
     }
 
     pub fn set_account_did(&self, did: Option<String>) {
-        self.transport.set_account_did(did);
+        let normalized = did.and_then(|d| {
+            let bare = d.split('#').next().unwrap_or(&d);
+            normalize_account_did(bare).ok()
+        });
+        if let Ok(mut guard) = self.active_session_did.write() {
+            *guard = normalized.clone();
+        }
+        self.transport.set_account_did(normalized);
+    }
+
+    fn verify_active_session_did(&self, normalized_did: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if !self.enforce_session_did_binding {
+            return Ok(());
+        }
+        let active = self
+            .active_session_did
+            .read()
+            .map_err(|_| "MLS session state lock poisoned".to_string())?
+            .clone();
+        match active {
+            None => Err("Not authenticated".to_string()),
+            Some(session_did) if session_did != normalized_did => Err(
+                "Unauthorized: requested account DID does not match the active session".to_string(),
+            ),
+            Some(_) => Ok(()),
+        }
     }
 
     fn opt_in_marker_path(&self, did: &str) -> Result<PathBuf, String> {
@@ -1614,6 +1759,7 @@ impl TauriMlsManager {
 
     pub fn open_or_get_client(&self, did: &str) -> Result<Arc<CatbirdMlsClient>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
 
         let mut guard = self
@@ -1633,7 +1779,6 @@ impl TauriMlsManager {
 
         self.transport
             .configure_endpoints(&pds_endpoint, &home_ds_endpoint, &home_ds_did);
-        self.transport.set_account_did(Some(normalized.clone()));
 
         #[cfg(test)]
         if let Some((ref live_tx, ref pds_url, ref ds_url, ref ds_did)) = self.live_test_transport {
@@ -1810,6 +1955,13 @@ impl TauriMlsManager {
             .lock()
             .map_err(|_| "MLS client map mutex poisoned".to_string())?
             .remove(&did_hash);
+        if let Ok(mut states) = self.sync_states.lock() {
+            states.remove(&did_hash);
+        }
+        self.invalidate_conversation_summary_cache();
+        if let Ok(mut cache) = self.summary_cache.lock() {
+            cache.retain(|(cached_did_hash, _), _| cached_did_hash != &did_hash);
+        }
         if let Some(client) = removed {
             client.sign_out_and_wipe().map_err(|e| e.to_string())?;
         }
@@ -1856,18 +2008,93 @@ impl TauriMlsManager {
         client.is_device_pending_approval().unwrap_or(false)
     }
 
-    pub fn sync(&self, did: &str) -> Result<u32, String> {
-        let client = self.open_or_get_client(did)?;
-        if self.refresh_pending_device_approval_if_needed(&client) {
-            return Ok(0);
+    fn sync_slot_for_did(&self, did: &str) -> Result<AccountSyncSlot, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let mut states = self
+            .sync_states
+            .lock()
+            .map_err(|_| "MLS sync state map mutex poisoned".to_string())?;
+        Ok(Arc::clone(states.entry(did_hash).or_insert_with(|| {
+            Arc::new((Mutex::new(AccountSyncState::default()), Condvar::new()))
+        })))
+    }
+
+    fn run_single_flight_sync<F>(&self, did: &str, work: F) -> Result<u32, String>
+    where
+        F: FnOnce() -> Result<u32, String>,
+    {
+        let slot = self.sync_slot_for_did(did)?;
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            if state.in_flight {
+                let target_gen = state.generation;
+                while state.in_flight && state.generation == target_gen {
+                    state = slot
+                        .1
+                        .wait(state)
+                        .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+                }
+                return state.last_result.clone().unwrap_or(Ok(0));
+            }
+            if state
+                .last_completed_at
+                .is_some_and(|completed| completed.elapsed() < self.sync_cooldown)
+            {
+                return Ok(0);
+            }
+            state.in_flight = true;
         }
-        let applied = client.sync().map_err(|e| e.to_string())?;
-        let _ = client.fulfill_pending_group_leaves();
-        Ok(applied)
+
+        let mut guard = SyncFlightGuard {
+            slot: Arc::clone(&slot),
+            completed: false,
+        };
+        let result = work();
+        if matches!(result, Ok(applied) if applied > 0) {
+            self.invalidate_conversation_summary_cache();
+        }
+        {
+            let mut state = slot
+                .0
+                .lock()
+                .map_err(|_| "MLS sync state mutex poisoned".to_string())?;
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            if result.is_ok() {
+                state.last_completed_at = Some(Instant::now());
+            }
+            state.last_result = Some(result.clone());
+            guard.completed = true;
+            slot.1.notify_all();
+        }
+        result
+    }
+
+    pub fn sync(&self, did: &str) -> Result<u32, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        self.run_single_flight_sync(&normalized, || {
+            let client = self.open_or_get_client(&normalized)?;
+            if self.refresh_pending_device_approval_if_needed(&client) {
+                return Ok(0);
+            }
+            let applied = client.sync().map_err(|e| e.to_string())?;
+            let _ = client.fulfill_pending_group_leaves();
+            Ok(applied)
+        })
+    }
+
+    pub fn invalidate_conversation_summary_cache(&self) {
+        self.summary_cache_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn current_device_id(&self, did: &str) -> Result<Option<String>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
         let path = self
             .data_dir
@@ -2234,6 +2461,7 @@ impl TauriMlsManager {
                 client
                     .decline_direct_request(&pending.request_id)
                     .map_err(|e| e.to_string())?;
+                self.invalidate_conversation_summary_cache();
                 return Ok(LeaveConversationOutcome {
                     left_immediately: true,
                     leave_request_id: None,
@@ -2241,9 +2469,11 @@ impl TauriMlsManager {
                 });
             }
         }
-        client
+        let outcome = client
             .leave_conversation(conversation_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(outcome)
     }
 
     pub fn upload_conversation_attachment(
@@ -2572,6 +2802,7 @@ impl TauriMlsManager {
         if let Ok(mut wm) = self.read_state_watermarks.lock() {
             wm.insert(wm_key, out.clone());
         }
+        self.invalidate_conversation_summary_cache();
         Ok(out)
     }
 
@@ -2616,16 +2847,53 @@ impl TauriMlsManager {
             .map_err(|e| e.to_string())
     }
 
-    /// Resolves a conversation's display name lazily (metadata title -> row
-    /// title -> member DIDs -> sender DIDs from already-loaded messages ->
-    /// conversation_id). Intended to be called only when a conversation has at
-    /// least one search hit.
+    /// Lightweight listing of conversation IDs (single SQLCipher query without N+1 member,
+    /// metadata, or message lookups).
+    pub fn list_conversation_ids(&self, did: &str, limit: u32) -> Result<Vec<String>, String> {
+        let rows = self.list_conversations_lean(did, limit)?;
+        Ok(rows.into_iter().map(|row| row.conversation_id).collect())
+    }
+
+    /// Resolves a conversation's display name lazily (summary cache -> metadata
+    /// title -> row title -> member DIDs -> sender DIDs from already-loaded
+    /// messages -> conversation_id). Intended to be called only when a
+    /// conversation has at least one search hit.
     pub fn resolve_conversation_name(
         &self,
         did: &str,
         row: &catbird_mls::storage::ConversationRow,
         fallback_msgs: &[catbird_mls::storage::MessageRow],
     ) -> String {
+        if let Ok(normalized) = normalize_account_did(did) {
+            if let Ok(did_hash) = account_did_hash_hex(&normalized) {
+                let epoch = self.summary_cache_epoch.load(Ordering::Acquire);
+                if let Ok(cache) = self.summary_cache.lock() {
+                    for ((cached_did, _), (cached_epoch, summaries)) in cache.iter() {
+                        if cached_did == &did_hash && *cached_epoch == epoch {
+                            if let Some(summary) = summaries
+                                .iter()
+                                .find(|s| s.conversation_id == row.conversation_id)
+                            {
+                                return summary
+                                    .meta_title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        summary.title.clone().filter(|t| !t.trim().is_empty())
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if summary.members.is_empty() {
+                                            summary.conversation_id.clone()
+                                        } else {
+                                            summary.members.join(", ")
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(client) = self.open_or_get_client(did) {
             if let Some(title) = client
                 .get_group_metadata(&row.conversation_id)
@@ -2662,6 +2930,64 @@ impl TauriMlsManager {
             return title.to_string();
         }
         row.conversation_id.clone()
+    }
+
+    /// Cached conversation summaries invalidated automatically by `TauriChangeObserver` events.
+    pub fn list_conversation_summaries(
+        &self,
+        did: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        self.verify_active_session_did(&normalized)?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        let cache_key = (did_hash, limit);
+        let epoch_before = self.summary_cache_epoch.load(Ordering::Acquire);
+
+        if let Ok(cache) = self.summary_cache.lock() {
+            if let Some((cached_epoch, summaries)) = cache.get(&cache_key) {
+                if *cached_epoch == epoch_before {
+                    return Ok(summaries.clone());
+                }
+            }
+        }
+
+        let detailed = self.list_conversations_detailed(did, limit)?;
+        let summaries: Vec<ConversationSummary> = detailed
+            .into_iter()
+            .map(|(row, members, meta, last_msg)| {
+                let (last_message_plaintext_json, last_message_created_at_ms, last_message_seq) =
+                    match last_msg {
+                        Some(m) => (
+                            Some(m.plaintext_json),
+                            Some(m.created_at_ms),
+                            Some(m.seq.max(0) as u64),
+                        ),
+                        None => (None, None, None),
+                    };
+                ConversationSummary {
+                    conversation_id: row.conversation_id,
+                    group_id: row.group_id,
+                    title: row.title,
+                    unread_count: row.unread_count.max(0) as u32,
+                    members,
+                    meta_title: meta.as_ref().and_then(|m| m.title.clone()),
+                    meta_description: meta.as_ref().and_then(|m| m.description.clone()),
+                    has_meta: meta.is_some(),
+                    last_message_plaintext_json,
+                    last_message_created_at_ms,
+                    last_message_seq,
+                }
+            })
+            .collect();
+
+        let epoch_after = self.summary_cache_epoch.load(Ordering::Acquire);
+        if epoch_after == epoch_before {
+            if let Ok(mut cache) = self.summary_cache.lock() {
+                cache.insert(cache_key, (epoch_before, summaries.clone()));
+            }
+        }
+        Ok(summaries)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2755,6 +3081,7 @@ impl TauriMlsManager {
             .get_group_metadata(&row.conversation_id)
             .ok()
             .flatten();
+        self.invalidate_conversation_summary_cache();
         Ok((row, members, meta))
     }
 
@@ -2778,6 +3105,7 @@ impl TauriMlsManager {
         std::thread::spawn(move || {
             let _ = client.flush_labyrinth_queue();
         });
+        self.invalidate_conversation_summary_cache();
         Ok(row)
     }
 
@@ -3272,9 +3600,11 @@ impl TauriMlsManager {
         description: String,
     ) -> Result<catbird_mls::storage::GroupMetadataRow, String> {
         let client = self.open_or_get_client(did)?;
-        client
+        let out = client
             .update_group_metadata(conversation_id, title, description, None)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(out)
     }
 
     pub fn list_requests(
@@ -3292,14 +3622,18 @@ impl TauriMlsManager {
         let client = self.open_or_get_client(did)?;
         client
             .accept_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn decline_direct_request(&self, did: &str, request_id: &str) -> Result<(), String> {
         let client = self.open_or_get_client(did)?;
         client
             .decline_direct_request(request_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.invalidate_conversation_summary_cache();
+        Ok(())
     }
 
     pub fn acknowledge_entries_up_to(
@@ -4691,6 +5025,10 @@ pub(crate) fn split_attachment_locator(locator: &str) -> Option<(&str, &str, &st
 #[cfg(test)]
 mod attachment_locator_tests {
     use super::split_attachment_locator;
+    use catbird_mls::{PlatformChangeEvent, PlatformChangeObserver};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     const SPACE: &str =
         "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/abc";
@@ -4814,6 +5152,96 @@ mod attachment_locator_tests {
     }
 
     #[test]
+    fn single_flight_sync_coalesces_concurrent_callers_and_enforces_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(super::TauriMlsManager::new_for_testing(
+            tmp.path().to_path_buf(),
+            true,
+        ));
+        let did = "did:plc:singleflightsync000001";
+        let executions = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mgr_a = Arc::clone(&mgr);
+        let exec_a = Arc::clone(&executions);
+        let started_a = Arc::clone(&started);
+        let release_a = Arc::clone(&release);
+        let t1 = std::thread::spawn(move || {
+            mgr_a.run_single_flight_sync(did, move || {
+                exec_a.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut s = started_a.0.lock().unwrap();
+                    *s = true;
+                    started_a.1.notify_all();
+                }
+                let mut r = release_a.0.lock().unwrap();
+                while !*r {
+                    r = release_a.1.wait(r).unwrap();
+                }
+                Ok(7)
+            })
+        });
+
+        {
+            let mut s = started.0.lock().unwrap();
+            while !*s {
+                s = started.1.wait(s).unwrap();
+            }
+        }
+
+        let mgr_b = Arc::clone(&mgr);
+        let exec_b = Arc::clone(&executions);
+        let t2 = std::thread::spawn(move || {
+            mgr_b.run_single_flight_sync(did, move || {
+                exec_b.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+        });
+
+        // Give waiter thread a moment to enter the condvar wait before releasing the leader.
+        std::thread::sleep(Duration::from_millis(25));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        assert_eq!(t1.join().unwrap(), Ok(7));
+        assert_eq!(t2.join().unwrap(), Ok(7));
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            1,
+            "concurrent sync calls for the same DID must share one remote sync"
+        );
+
+        // Immediate follow-up call within cooldown returns Ok(0) without executing work.
+        let exec_c = Arc::clone(&executions);
+        let cooldown_res = mgr.run_single_flight_sync(did, move || {
+            exec_c.fetch_add(1, Ordering::SeqCst);
+            Ok(42)
+        });
+        assert_eq!(cooldown_res, Ok(0));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn change_observer_invalidates_conversation_summary_cache_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = super::TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let before = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        mgr.observer
+            .on_change(PlatformChangeEvent::ConversationsUpdated);
+        let after = mgr.summary_cache_epoch.load(Ordering::Acquire);
+        assert!(
+            after > before,
+            "TauriChangeObserver::on_change must bump summary_cache_epoch"
+        );
+    }
+
+    #[test]
     fn desktop_role_transition_validation_blocks_direct_pending_non_admin_and_last_admin() {
         let roster = serde_json::json!({
             "did:plc:alice": { "role": "admin", "status": "active" },
@@ -4874,5 +5302,141 @@ mod attachment_locator_tests {
             "admin",
         )
         .expect("active admin promoting active member should validate");
+    }
+}
+
+#[cfg(test)]
+mod session_did_binding_tests {
+    use super::*;
+
+    #[test]
+    fn open_or_get_client_enforces_active_session_did_and_preserves_transport_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice_mixed = "did:web:Alice.Example";
+        let alice_norm = "did:web:alice.example";
+        let bob = "did:plc:catmossessionbob00000001";
+
+        // No active session -> rejected before opening client or mutating transport.
+        let unauth = mgr
+            .open_or_get_client(alice_mixed)
+            .err()
+            .expect("unauthenticated open_or_get_client must fail");
+        assert!(
+            unauth.contains("Not authenticated"),
+            "unexpected error: {unauth}"
+        );
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        // Activate Alice's session -> normalized DID stored in manager and transport.
+        mgr.set_account_did(Some(alice_mixed.to_string()));
+        assert_eq!(
+            mgr.active_session_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Cross-account request -> rejected without opening DB or overwriting transport DID.
+        let cross = mgr
+            .open_or_get_client(bob)
+            .err()
+            .expect("non-session DID must be rejected");
+        assert!(cross.contains("Unauthorized"), "unexpected error: {cross}");
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Active session DID (even with different did:web host casing) -> succeeds.
+        mgr.open_or_get_client("did:web:ALICE.EXAMPLE")
+            .expect("active session DID must succeed");
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice_norm)
+        );
+
+        // Sign-out clears cached clients, active_session_did, and transport DID.
+        mgr.set_account_did(None);
+        mgr.set_account_auth(None);
+        assert!(mgr.clients.lock().unwrap().is_empty());
+        assert!(mgr.read_state_watermarks.lock().unwrap().is_empty());
+        assert_eq!(mgr.active_session_did.read().unwrap().as_deref(), None);
+        assert_eq!(mgr.transport.account_did.read().unwrap().as_deref(), None);
+
+        let after_signout = mgr
+            .open_or_get_client(alice_norm)
+            .err()
+            .expect("signed-out open_or_get_client must fail");
+        assert!(
+            after_signout.contains("Not authenticated"),
+            "unexpected error: {after_signout}"
+        );
+    }
+
+    #[test]
+    fn session_bound_manager_rejects_cross_account_labyrinth_partridge_and_lifecycle_calls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true)
+            .with_session_did_binding();
+        let alice = "did:plc:catmossessionalice000001";
+        let bob = "did:plc:catmossessionbob00000002";
+
+        mgr.set_account_did(Some(alice.to_string()));
+        mgr.enable_and_enroll(alice, None)
+            .expect("alice enroll succeeds");
+
+        // Mark Bob opted-in on disk to simulate another local account on the same device.
+        mgr.set_opted_in(bob, true).expect("mark bob opted in");
+
+        // Labyrinth, backfill, Partridge, and lifecycle calls targeting Bob must all fail.
+        assert!(mgr.status(bob).is_err());
+        assert!(mgr.current_device_id(bob).is_err());
+        assert!(mgr.list_devices(bob).is_err());
+        assert!(mgr.list_read_states(bob).is_err());
+        assert!(mgr.restore_archived_conversations(bob).is_err());
+        assert!(mgr.list_pending_otc(bob).is_err());
+        assert!(mgr
+            .set_witness_endpoint(bob, Some("https://evil.example".to_string()))
+            .is_err());
+        assert!(mgr.retire_current_device(bob).is_err());
+        assert!(mgr.delete_account_data(bob).is_err());
+
+        // Only Alice's client was ever opened, and transport identity stayed bound to Alice.
+        assert_eq!(mgr.clients.lock().unwrap().len(), 1);
+        assert_eq!(
+            mgr.transport.account_did.read().unwrap().as_deref(),
+            Some(alice)
+        );
+
+        // Active session calls for Alice pass authorization and execute for the signed-in account.
+        assert!(mgr.status(alice).expect("alice status").is_some());
+        assert!(mgr
+            .current_device_id(alice)
+            .expect("alice device id")
+            .is_some());
+        assert!(!mgr
+            .setup_recovery_code(alice)
+            .expect("alice recovery code")
+            .is_empty());
+        assert!(mgr.list_pending_otc(alice).is_ok());
+        assert!(mgr.set_witness_endpoint(alice, None).is_ok());
+        for (name, res) in [
+            ("list_devices", mgr.list_devices(alice).map(|_| ())),
+            ("list_read_states", mgr.list_read_states(alice).map(|_| ())),
+        ] {
+            if let Err(err) = res {
+                assert!(
+                    !err.contains("Unauthorized") && !err.contains("Not authenticated"),
+                    "active session {name} must not fail authorization: {err}"
+                );
+            }
+        }
     }
 }

@@ -19,6 +19,7 @@ export interface Conversation {
 	members: string[];
 	lastMessage?: string;
 	lastMessageAt?: string;
+	lastMessageSeq?: number;
 	unreadCount: number;
 	isGroup: boolean;
 	mutedUntil?: string;
@@ -94,6 +95,25 @@ export interface AudioAttachment {
 	size: number;
 	durationMs: number;
 	waveform: number[];
+	transcript?: string;
+	localUrl?: string;
+}
+
+export interface SendImageIpcMeta {
+	conversationId: string;
+	content: string;
+	contentType: string;
+	width: number;
+	height: number;
+	altText?: string;
+	reply?: ReplyReference;
+}
+
+export interface SendVoiceIpcMeta {
+	conversationId: string;
+	durationMs: number;
+	waveform: number[];
+	contentType?: string;
 	transcript?: string;
 }
 

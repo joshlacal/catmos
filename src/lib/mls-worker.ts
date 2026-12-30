@@ -1,18 +1,21 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
-import { expose } from 'comlink';
+import * as Comlink from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
 import {
 	decodeBase64Bytes,
 	extractMessageDetails,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import { buildEditPayloadJson, buildTombstonePayloadJson } from './chat-payload.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
+import { isSameAccountDid } from './did.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -798,11 +801,15 @@ const api = {
 	// client; `clientLifecycle` keeps them from interleaving at await points (I-B QA fix).
 	oauthCompleteLogin: (
 		callbackUrl: string,
-		config?: BrowserOAuthConfig
+		config?: BrowserOAuthConfig,
+		expectedDid?: string
 	): Promise<BrowserSignedInAccount> =>
 		clientLifecycle(async () => {
 			const client = await ensurePetrelAuthClient(config);
 			const result = plain(await client.completeLogin(callbackUrl)) as BrowserSignedInAccount;
+			if (expectedDid && !isSameAccountDid(result.did, expectedDid)) {
+				return result;
+			}
 			activeOAuthDid = result.did;
 			activeOAuthPds = result.pds;
 			if (unifiedClient && unifiedClient.accountDid() === result.did.trim().toLowerCase()) {
@@ -1143,6 +1150,9 @@ const api = {
 		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (!isSafeAttachmentBlobId(blobId)) {
+			throw new Error('Invalid attachment locator');
+		}
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 			throw new Error(
 				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
@@ -1954,7 +1964,7 @@ const api = {
 			);
 		}
 		const client = requireUnified();
-		const mime = contentType || 'audio/webm;codecs=opus';
+		const mime = sanitizeAudioMime(contentType);
 		const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 		const uploaded = await client.uploadConversationAttachment(convoId, audioData, mime);
 		const msgId = crypto.randomUUID().toLowerCase();
@@ -1981,6 +1991,9 @@ const api = {
 		declaredSize = 0
 	) => {
 		await wasmReady;
+		if (!isSafeAttachmentBlobId(blobId)) {
+			throw new Error('Invalid attachment locator');
+		}
 		if (declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 			throw new Error(
 				`Attachment exceeds maximum allowed size (${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
@@ -1999,7 +2012,15 @@ const api = {
 				`Decrypted attachment (${bytes.byteLength} bytes) exceeds declared size (${declaredSize} bytes)`
 			);
 		}
-		return bytes;
+		const transferable =
+			bytes.byteOffset === 0 &&
+			bytes.byteLength === bytes.buffer.byteLength &&
+			bytes.buffer instanceof ArrayBuffer
+				? bytes
+				: bytes.slice();
+		return typeof Comlink.transfer === 'function'
+			? Comlink.transfer(transferable, [transferable.buffer])
+			: transferable;
 	},
 
 	// -----------------------------------------------------------------------
@@ -2559,4 +2580,4 @@ const api = {
 };
 
 export type WorkerApi = typeof api;
-expose(api);
+Comlink.expose(api);
