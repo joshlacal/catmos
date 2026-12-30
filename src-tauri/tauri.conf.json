@@ -38,7 +38,7 @@
     ],
     "macOS": {
       "entitlements": "Entitlements.plist",
-      "signingIdentity": "Apple Development"
+      "hardenedRuntime": true
     }
   },
   "plugins": {}

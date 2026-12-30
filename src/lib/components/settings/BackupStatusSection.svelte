@@ -4,8 +4,7 @@
 	import type { ChatEnrollmentState } from '#lib/stores/enrollment.ts';
 	import type { StoragePersistence } from '#lib/storage-persistence.ts';
 	import type { LabyrinthBackupStatusView } from '#lib/wasm.ts';
-	import type { evaluateSpacesGateForUi } from '#lib/labyrinth-ui.ts';
-	import { formatDeviceTimestamp } from './backup-settings-helpers.ts';
+	import type { BackupHealthSummary, evaluateSpacesGateForUi } from '#lib/labyrinth-ui.ts';
 
 	let {
 		probingPds,
@@ -17,12 +16,17 @@
 		status,
 		isProtected,
 		protectedBy,
+		protectionBlocked = false,
+		canRegisterPasskeyPrf = false,
 		storagePersistence,
-		backfillSummary,
+		healthSummary,
 		busy,
 		onSyncNow,
 		onUpgradeScopes,
-		onRetryEnroll
+		onRetryEnroll,
+		onCreateRecoveryCode,
+		onAddPasskey,
+		onAcknowledgeRecoveryAttention
 	}: {
 		probingPds: boolean;
 		needsAttention: boolean;
@@ -33,31 +37,56 @@
 		status: LabyrinthBackupStatusView | null;
 		isProtected: boolean;
 		protectedBy: string | null;
+		protectionBlocked?: boolean;
+		canRegisterPasskeyPrf?: boolean;
 		storagePersistence: StoragePersistence | null;
-		backfillSummary: { label: string; lastSyncedAt: string | null };
+		healthSummary: BackupHealthSummary;
 		busy: boolean;
 		onSyncNow: () => void;
 		onUpgradeScopes: () => void;
 		onRetryEnroll: () => void;
+		onCreateRecoveryCode?: () => void;
+		onAddPasskey?: () => void;
+		onAcknowledgeRecoveryAttention?: () => void;
 	} = $props();
 
 	const showStorageWarning = $derived(
 		storagePersistence === 'best_effort' || storagePersistence === 'unsupported'
 	);
+	const showHealthState = $derived(
+		!probingPds && !(needsAttention || !spacesGate.eligible) && optedIn && Boolean(status)
+	);
+	const statusIconName = $derived(
+		healthSummary.level === 'stalled'
+			? 'shield-alert'
+			: healthSummary.level === 'attention'
+				? 'alert-triangle'
+				: 'shield-filled'
+	);
+	const statusIconTone = $derived(
+		healthSummary.level === 'stalled' ? 'err' : healthSummary.level === 'attention' ? 'warn' : 'ok'
+	);
 </script>
 
-<section class="settings-card" aria-labelledby="backup-status-heading">
+<section
+	class="settings-card"
+	class:settings-card--warn={showHealthState && healthSummary.level === 'attention'}
+	class:settings-card--err={showHealthState && healthSummary.level === 'stalled'}
+	aria-labelledby="backup-status-heading"
+>
 	<div class="card-head">
 		<h2 id="backup-status-heading">Backup status</h2>
-		{#if !probingPds && !(needsAttention || !spacesGate.eligible) && optedIn && status}
+		{#if showHealthState}
 			<button
 				type="button"
-				class="catmos-btn-secondary btn-compact"
+				class={healthSummary.level === 'stalled'
+					? 'catmos-btn-primary btn-compact'
+					: 'catmos-btn-secondary btn-compact'}
 				disabled={busy}
 				onclick={onSyncNow}
 			>
 				<Icon name="refresh" size={14} />
-				<span>Sync now</span>
+				<span>{healthSummary.level === 'stalled' ? 'Retry sync' : 'Sync now'}</span>
 			</button>
 		{/if}
 	</div>
@@ -83,18 +112,26 @@
 	{:else if optedIn && status}
 		<ul class="summary-list">
 			<li class="summary-item">
-				<span class="summary-icon ok" aria-hidden="true">
-					<Icon name="shield-filled" size={15} />
+				<span class="summary-icon {statusIconTone}" aria-hidden="true">
+					<Icon name={statusIconName} size={15} />
 				</span>
-				<span>Backup is on</span>
+				<span>{healthSummary.headline}</span>
 			</li>
 			<li class="summary-item">
-				<span class="summary-icon {isProtected ? 'ok' : 'warn'}" aria-hidden="true">
-					<Icon name={isProtected ? 'check' : 'alert-triangle'} size={15} />
+				<span
+					class="summary-icon {isProtected && !healthSummary.recoveryMethodStale ? 'ok' : 'warn'}"
+					aria-hidden="true"
+				>
+					<Icon
+						name={isProtected && !healthSummary.recoveryMethodStale ? 'check' : 'alert-triangle'}
+						size={15}
+					/>
 				</span>
 				<span>
-					{#if isProtected}
+					{#if isProtected && !healthSummary.recoveryMethodStale}
 						Protected with {protectedBy ?? 'a recovery method'}
+					{:else if isProtected && healthSummary.recoveryMethodStale}
+						Recovery method needs updating — create a new recovery code or add a passkey below.
 					{:else}
 						Not protected yet — add a passkey or recovery code below.
 					{/if}
@@ -116,10 +153,89 @@
 				</li>
 			{/if}
 		</ul>
+
+		{#if healthSummary.issues.length > 0}
+			<div class="issue-stack">
+				{#each healthSummary.issues as issue (issue.kind)}
+					<div
+						class="health-callout {issue.severity === 'error'
+							? 'health-callout--err'
+							: 'health-callout--warn'}"
+						role={issue.severity === 'error' ? 'alert' : 'status'}
+					>
+						<div class="health-callout-head">
+							<span
+								class="summary-icon {issue.severity === 'error' ? 'err' : 'warn'}"
+								aria-hidden="true"
+							>
+								<Icon
+									name={issue.severity === 'error' ? 'shield-alert' : 'alert-triangle'}
+									size={15}
+								/>
+							</span>
+							<div class="health-callout-copy">
+								<p class="health-callout-title">{issue.title}</p>
+								<p class="health-callout-detail">{issue.detail}</p>
+							</div>
+						</div>
+						{#if issue.kind === 'recovery_attention' && (onAcknowledgeRecoveryAttention || (!protectionBlocked && onCreateRecoveryCode))}
+							<div class="button-row health-callout-actions">
+								{#if onAcknowledgeRecoveryAttention}
+									<button
+										type="button"
+										class="catmos-btn-primary btn-compact"
+										disabled={busy}
+										onclick={onAcknowledgeRecoveryAttention}
+									>
+										I've saved my recovery code
+									</button>
+								{/if}
+								{#if !protectionBlocked && onCreateRecoveryCode}
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										disabled={busy}
+										onclick={onCreateRecoveryCode}
+									>
+										Create a new recovery code
+									</button>
+								{/if}
+							</div>
+						{:else if (issue.kind === 'recovery_stale' || issue.kind === 'rotation_exclusions') && !protectionBlocked && (onCreateRecoveryCode || (canRegisterPasskeyPrf && onAddPasskey))}
+							<div class="button-row health-callout-actions">
+								{#if onCreateRecoveryCode}
+									<button
+										type="button"
+										class="catmos-btn-primary btn-compact"
+										disabled={busy}
+										onclick={onCreateRecoveryCode}
+									>
+										Create a new recovery code
+									</button>
+								{/if}
+								{#if canRegisterPasskeyPrf && onAddPasskey}
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										disabled={busy}
+										onclick={onAddPasskey}
+									>
+										Add a passkey
+									</button>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{/if}
+
 		<p class="summary-meta tabular-nums">
-			<span>Last synced {formatDeviceTimestamp(backfillSummary.lastSyncedAt)}</span>
-			<span aria-hidden="true">·</span>
-			<span>{backfillSummary.label}</span>
+			<span>{healthSummary.syncLabel}</span>
+			{#if status.epoch_seq > 0}
+				<span aria-hidden="true">·</span>
+				<span>Version {status.epoch_seq}</span>
+			{/if}
 		</p>
 	{:else}
 		<p class="card-desc">Setting up your backup…</p>
@@ -136,6 +252,14 @@
 		flex-direction: column;
 		gap: var(--space-3);
 		min-inline-size: 0;
+	}
+
+	.settings-card--warn {
+		border-color: color-mix(in oklab, var(--warning-border) 55%, var(--border));
+	}
+
+	.settings-card--err {
+		border-color: color-mix(in oklab, var(--danger) 55%, var(--border));
 	}
 
 	.card-head {
@@ -203,6 +327,65 @@
 
 	.summary-icon.warn {
 		color: var(--warning-text);
+	}
+
+	.summary-icon.err {
+		color: var(--danger-text);
+	}
+
+	.issue-stack {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.health-callout {
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+
+	.health-callout--warn {
+		background: var(--warning-bg);
+		border: 1px solid color-mix(in oklab, var(--warning-border) 45%, transparent);
+	}
+
+	.health-callout--err {
+		background: var(--danger-bg);
+		border: 1px solid color-mix(in oklab, var(--danger) 40%, transparent);
+	}
+
+	.health-callout-head {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+	}
+
+	.health-callout-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-inline-size: 0;
+	}
+
+	.health-callout-title {
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-primary);
+		line-height: 1.4;
+	}
+
+	.health-callout-detail {
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
+		line-height: 1.45;
+		overflow-wrap: anywhere;
+	}
+
+	.health-callout-actions {
+		padding-inline-start: calc(15px + var(--space-2));
 	}
 
 	.summary-meta {

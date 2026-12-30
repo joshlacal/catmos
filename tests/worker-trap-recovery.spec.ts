@@ -4,7 +4,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { get } from 'svelte/store';
-import type { Remote } from 'comlink';
 
 import { REQUIRED_LABYRINTH_OAUTH_SCOPES, setMlsOptedInForDid } from '../src/lib/labyrinth-ui.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
@@ -29,28 +28,8 @@ import {
 	accountDidHashHex,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
+import { installMockWorker } from './helpers/mock-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const DID = 'did:plc:postlogintrap0001';
 const SCOPES = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
@@ -78,13 +57,7 @@ function makeMessage(id: string, conversationId: string, content: string): Messa
 
 describe('Centralized worker trap recovery and error translation', () => {
 	beforeEach(() => {
-		for (const name of ['localStorage', 'sessionStorage']) {
-			Object.defineProperty(globalThis, name, {
-				value: new MemoryStorage(),
-				configurable: true,
-				writable: true
-			});
-		}
+		installMemoryStorage();
 		resetKeyStoreMemoryFallbackForTests();
 		persistBrowserAuth(DID, 'petrel-oauth', {
 			handle: 'alice.example.test',
@@ -106,7 +79,7 @@ describe('Centralized worker trap recovery and error translation', () => {
 		const workers: RecordedWorker[] = [];
 		let trapNextGetMessages = false;
 
-		__setWorkerFactoryForTests(() => {
+		installMockWorker(() => {
 			const record: RecordedWorker = {
 				index: workers.length,
 				terminated: false,
@@ -115,46 +88,40 @@ describe('Centralized worker trap recovery and error translation', () => {
 			};
 			workers.push(record);
 
-			const api: Partial<WorkerApi> = {
-				oauthRestoreSession: async () => {
-					record.calls.push('oauthRestoreSession');
-					return {
-						did: DID,
-						handle: 'alice.example.test',
-						pds: 'https://pds.example.test',
-						grantedScopes: SCOPES
-					};
-				},
-				openUnifiedClient: async (params) => {
-					record.calls.push('openUnifiedClient');
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: await accountDidHashHex(params.accountDid)
-					};
-				},
-				subscribe: async (cid: string) => {
-					record.calls.push(`subscribe:${cid}`);
-					record.subscribedRooms.push(cid);
-				},
-				unsubscribe: async (cid: string) => {
-					record.calls.push(`unsubscribe:${cid}`);
-				},
-				getMessages: (async (cid: string) => {
-					record.calls.push(`getMessages:${cid}`);
-					if (trapNextGetMessages) {
-						trapNextGetMessages = false;
-						throw new WebAssembly.RuntimeError('unreachable');
-					}
-					return [makeMessage('m-1', cid, 'Hello before trap')];
-				}) as unknown as WorkerApi['getMessages']
-			};
-
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
 			return {
-				worker: worker as unknown as Remote<WorkerApi>,
+				api: {
+					oauthRestoreSession: async () => {
+						record.calls.push('oauthRestoreSession');
+						return {
+							did: DID,
+							handle: 'alice.example.test',
+							pds: 'https://pds.example.test',
+							grantedScopes: SCOPES
+						};
+					},
+					openUnifiedClient: async (params) => {
+						record.calls.push('openUnifiedClient');
+						return {
+							accountDid: params.accountDid,
+							accountDidHash: await accountDidHashHex(params.accountDid)
+						};
+					},
+					subscribe: async (cid: string) => {
+						record.calls.push(`subscribe:${cid}`);
+						record.subscribedRooms.push(cid);
+					},
+					unsubscribe: async (cid: string) => {
+						record.calls.push(`unsubscribe:${cid}`);
+					},
+					getMessages: (async (cid: string) => {
+						record.calls.push(`getMessages:${cid}`);
+						if (trapNextGetMessages) {
+							trapNextGetMessages = false;
+							throw new WebAssembly.RuntimeError('unreachable');
+						}
+						return [makeMessage('m-1', cid, 'Hello before trap')];
+					}) as unknown as WorkerApi['getMessages']
+				},
 				rawWorker: {
 					terminate() {
 						record.terminated = true;
@@ -202,7 +169,7 @@ describe('Centralized worker trap recovery and error translation', () => {
 		const workers: RecordedWorker[] = [];
 		let sendAttempts = 0;
 
-		__setWorkerFactoryForTests(() => {
+		installMockWorker(() => {
 			const record: RecordedWorker = {
 				index: workers.length,
 				terminated: false,
@@ -211,43 +178,37 @@ describe('Centralized worker trap recovery and error translation', () => {
 			};
 			workers.push(record);
 
-			const api: Partial<WorkerApi> = {
-				oauthRestoreSession: async () => {
-					record.calls.push('oauthRestoreSession');
-					return {
-						did: DID,
-						handle: 'alice.example.test',
-						pds: 'https://pds.example.test',
-						grantedScopes: SCOPES
-					};
-				},
-				openUnifiedClient: async (params) => {
-					record.calls.push('openUnifiedClient');
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: await accountDidHashHex(params.accountDid)
-					};
-				},
-				sendMessage: (async (cid: string, content: string) => {
-					sendAttempts += 1;
-					record.calls.push(`sendMessage:${cid}`);
-					if (record.index === 0) {
-						throw new Error('BorrowMutError: already mutably borrowed');
-					}
-					return makeMessage('m-sent', cid, content);
-				}) as unknown as WorkerApi['sendMessage'],
-				getMembers: async (cid: string) => {
-					record.calls.push(`getMembers:${cid}`);
-					return [];
-				}
-			};
-
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
 			return {
-				worker: worker as unknown as Remote<WorkerApi>,
+				api: {
+					oauthRestoreSession: async () => {
+						record.calls.push('oauthRestoreSession');
+						return {
+							did: DID,
+							handle: 'alice.example.test',
+							pds: 'https://pds.example.test',
+							grantedScopes: SCOPES
+						};
+					},
+					openUnifiedClient: async (params) => {
+						record.calls.push('openUnifiedClient');
+						return {
+							accountDid: params.accountDid,
+							accountDidHash: await accountDidHashHex(params.accountDid)
+						};
+					},
+					sendMessage: (async (cid: string, content: string) => {
+						sendAttempts += 1;
+						record.calls.push(`sendMessage:${cid}`);
+						if (record.index === 0) {
+							throw new Error('BorrowMutError: already mutably borrowed');
+						}
+						return makeMessage('m-sent', cid, content);
+					}) as unknown as WorkerApi['sendMessage'],
+					getMembers: async (cid: string) => {
+						record.calls.push(`getMembers:${cid}`);
+						return [];
+					}
+				},
 				rawWorker: {
 					terminate() {
 						record.terminated = true;
@@ -275,7 +236,7 @@ describe('Centralized worker trap recovery and error translation', () => {
 	it('coalesces parallel post-login calls (getConversations) onto a single recovery open after a trap', async () => {
 		const workers: RecordedWorker[] = [];
 
-		__setWorkerFactoryForTests(() => {
+		installMockWorker(() => {
 			const record: RecordedWorker = {
 				index: workers.length,
 				terminated: false,
@@ -284,40 +245,34 @@ describe('Centralized worker trap recovery and error translation', () => {
 			};
 			workers.push(record);
 
-			const api: Partial<WorkerApi> = {
-				oauthRestoreSession: async () => {
-					record.calls.push('oauthRestoreSession');
-					return {
-						did: DID,
-						handle: 'alice.example.test',
-						pds: 'https://pds.example.test',
-						grantedScopes: SCOPES
-					};
-				},
-				openUnifiedClient: async (params) => {
-					record.calls.push('openUnifiedClient');
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: await accountDidHashHex(params.accountDid)
-					};
-				},
-				listConversations: async () => {
-					record.calls.push('listConversations');
-					if (record.index === 0) throw new WebAssembly.RuntimeError('unreachable');
-					return [];
-				},
-				listDirectRequests: async () => {
-					record.calls.push('listDirectRequests');
-					return [];
-				}
-			};
-
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
 			return {
-				worker: worker as unknown as Remote<WorkerApi>,
+				api: {
+					oauthRestoreSession: async () => {
+						record.calls.push('oauthRestoreSession');
+						return {
+							did: DID,
+							handle: 'alice.example.test',
+							pds: 'https://pds.example.test',
+							grantedScopes: SCOPES
+						};
+					},
+					openUnifiedClient: async (params) => {
+						record.calls.push('openUnifiedClient');
+						return {
+							accountDid: params.accountDid,
+							accountDidHash: await accountDidHashHex(params.accountDid)
+						};
+					},
+					listConversations: async () => {
+						record.calls.push('listConversations');
+						if (record.index === 0) throw new WebAssembly.RuntimeError('unreachable');
+						return [];
+					},
+					listDirectRequests: async () => {
+						record.calls.push('listDirectRequests');
+						return [];
+					}
+				},
 				rawWorker: {
 					terminate() {
 						record.terminated = true;
@@ -349,7 +304,7 @@ describe('Centralized worker trap recovery and error translation', () => {
 		const workers: RecordedWorker[] = [];
 		let failWithTrap = false;
 
-		__setWorkerFactoryForTests(() => {
+		installMockWorker(() => {
 			const record: RecordedWorker = {
 				index: workers.length,
 				terminated: false,
@@ -358,42 +313,36 @@ describe('Centralized worker trap recovery and error translation', () => {
 			};
 			workers.push(record);
 
-			const api: Partial<WorkerApi> = {
-				oauthRestoreSession: async () => {
-					record.calls.push('oauthRestoreSession');
-					return {
-						did: DID,
-						handle: 'alice.example.test',
-						pds: 'https://pds.example.test',
-						grantedScopes: SCOPES
-					};
-				},
-				openUnifiedClient: async (params) => {
-					record.calls.push('openUnifiedClient');
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: await accountDidHashHex(params.accountDid)
-					};
-				},
-				getMessages: (async (cid: string) => {
-					record.calls.push(`getMessages:${cid}`);
-					if (failWithTrap) {
-						failWithTrap = false;
-						throw new WebAssembly.RuntimeError('unreachable');
-					}
-					return [
-						makeMessage('m-1', cid, 'First loaded message'),
-						makeMessage('m-2', cid, 'Second loaded message')
-					];
-				}) as unknown as WorkerApi['getMessages']
-			};
-
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
 			return {
-				worker: worker as unknown as Remote<WorkerApi>,
+				api: {
+					oauthRestoreSession: async () => {
+						record.calls.push('oauthRestoreSession');
+						return {
+							did: DID,
+							handle: 'alice.example.test',
+							pds: 'https://pds.example.test',
+							grantedScopes: SCOPES
+						};
+					},
+					openUnifiedClient: async (params) => {
+						record.calls.push('openUnifiedClient');
+						return {
+							accountDid: params.accountDid,
+							accountDidHash: await accountDidHashHex(params.accountDid)
+						};
+					},
+					getMessages: (async (cid: string) => {
+						record.calls.push(`getMessages:${cid}`);
+						if (failWithTrap) {
+							failWithTrap = false;
+							throw new WebAssembly.RuntimeError('unreachable');
+						}
+						return [
+							makeMessage('m-1', cid, 'First loaded message'),
+							makeMessage('m-2', cid, 'Second loaded message')
+						];
+					}) as unknown as WorkerApi['getMessages']
+				},
 				rawWorker: {
 					terminate() {
 						record.terminated = true;
@@ -431,24 +380,17 @@ describe('Centralized worker trap recovery and error translation', () => {
 	});
 
 	it('attaches plain-language errorReason to failed optimistic messages in submit()', async () => {
-		__setWorkerFactoryForTests(() => {
-			const api: Partial<WorkerApi> = {
-				openUnifiedClient: async (params) => ({
-					accountDid: params.accountDid,
-					accountDidHash: await accountDidHashHex(params.accountDid)
-				}),
-				sendMessage: async () => {
-					throw new Error(
-						'Internal error: POST blue.catbird.chat.sendMessage returned HTTP 429: {"error":"RateLimited"}'
-					);
-				}
-			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
-		});
+		installMockWorker(() => ({
+			openUnifiedClient: async (params) => ({
+				accountDid: params.accountDid,
+				accountDidHash: await accountDidHashHex(params.accountDid)
+			}),
+			sendMessage: async () => {
+				throw new Error(
+					'Internal error: POST blue.catbird.chat.sendMessage returned HTTP 429: {"error":"RateLimited"}'
+				);
+			}
+		}));
 
 		await messages.send('room-send-fail', 'Hello there');
 		const rows = get(messages).byConversation.get('room-send-fail') ?? [];
