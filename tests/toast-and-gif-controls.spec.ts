@@ -14,10 +14,12 @@ import {
 } from '../src/lib/utils/announcer.ts';
 import {
 	ALLOWED_GIF_CDN_HOSTS,
+	DESKTOP_CONNECT_HTTPS_ORIGINS,
 	isAllowedGifHost,
 	isAllowedGifMediaMime,
 	isPrivateOrInvalidGifHostname,
-	normalizeGifEmbed
+	normalizeGifEmbed,
+	readBoundedResponseBlob
 } from '../src/lib/message-embed.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -206,12 +208,15 @@ describe('ToastHost and MessageBubble accessibility markup (WCAG 2.2 SC 2.2.1 / 
 			'MessageBubble must catch rejected video.play() promises and sync gifPaused to video.paused'
 		);
 		assert.match(source, /redirect:\s*'error'/);
+		assert.match(source, /credentials:\s*'omit'/);
 		assert.match(source, /response\.redirected/);
+		assert.match(source, /readBoundedResponseBlob/);
 		assert.match(source, /IntersectionObserver/);
 		assert.match(source, /requireClickToLoadGifs/);
 		assert.match(source, /class="gif-click-to-load"/);
 		assert.match(source, /class="gif-load-btn"/);
 		assert.match(source, /gifEmbed\.hostname/);
+		assert.match(source, /desktop:\s*isDesktopGifPolicy/);
 	});
 });
 
@@ -332,5 +337,171 @@ describe('GIF media source classification under media-src self blob: data:', () 
 		assert.equal(isAllowedGifMediaMime('text/html; charset=utf-8'), false);
 		assert.equal(isAllowedGifMediaMime('image/svg+xml'), false);
 		assert.equal(isAllowedGifMediaMime('application/json'), false);
+	});
+
+	it('classifies uncontactable external origins as unsupported on desktop while keeping direct and existing desktop origins', () => {
+		const dataGif = normalizeGifEmbed(
+			{ mp4_url: 'data:video/webm;base64,AAAA', title: 'Local Wave', width: 320, height: 240 },
+			'tauri://localhost',
+			{ desktop: true }
+		);
+		assert.equal(dataGif?.sourceKind, 'direct');
+
+		const sameOriginGif = normalizeGifEmbed(
+			{ mp4_url: 'http://localhost:1420/fixtures/loop.webm' },
+			'http://localhost:1420',
+			{ desktop: true }
+		);
+		assert.equal(sameOriginGif?.sourceKind, 'direct');
+
+		// External GIF CDNs and arbitrary public hosts are outside desktop connect-src
+		for (const host of [...ALLOWED_GIF_CDN_HOSTS, 'cdn.example.com']) {
+			const res = normalizeGifEmbed(
+				{ mp4_url: `https://${host}/clip.webm`, title: 'External' },
+				'tauri://localhost',
+				{ desktop: true }
+			);
+			assert.equal(
+				res?.sourceKind,
+				'unsupported',
+				`desktop policy must classify uncontactable origin https://${host} as unsupported`
+			);
+			assert.equal(res?.directSrc, null);
+		}
+
+		// Existing desktop HTTPS origins remain contactable (requiring click-to-load if not in CDN allowlist)
+		for (const origin of DESKTOP_CONNECT_HTTPS_ORIGINS) {
+			const res = normalizeGifEmbed(
+				{ mp4_url: `${origin}/media/clip.webm`, title: 'Existing Desktop Origin' },
+				'tauri://localhost',
+				{ desktop: true }
+			);
+			assert.equal(
+				res?.sourceKind,
+				'click-to-load',
+				`existing desktop origin ${origin} should remain contactable via click-to-load`
+			);
+		}
+	});
+
+	it('enforces maxBytes while streaming response bodies, including when Content-Length is absent or understated', async () => {
+		// 1. Bounded streamed response with NO Content-Length succeeds and preserves bytes + MIME
+		const chunkA = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]);
+		const chunkB = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+		const okStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(chunkA);
+				controller.enqueue(chunkB);
+				controller.close();
+			}
+		});
+		const okResponse = new Response(okStream, {
+			status: 200,
+			headers: { 'Content-Type': 'video/webm' }
+		});
+		assert.equal(okResponse.headers.get('content-length'), null);
+		const okBlob = await readBoundedResponseBlob(okResponse, 16, { mimeType: 'video/webm' });
+		assert.equal(okBlob.size, 8);
+		assert.equal(okBlob.type, 'video/webm');
+		assert.deepEqual(
+			new Uint8Array(await okBlob.arrayBuffer()),
+			new Uint8Array([...chunkA, ...chunkB])
+		);
+
+		// 2. Oversized streamed response with NO Content-Length cancels mid-stream before remaining chunks are pulled
+		let pulledChunks = 0;
+		let streamCancelled = false;
+		let abortCalled = false;
+		const oversizedStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				pulledChunks += 1;
+				if (pulledChunks > 20) {
+					controller.close();
+					return;
+				}
+				controller.enqueue(new Uint8Array(1024));
+			},
+			cancel() {
+				streamCancelled = true;
+			}
+		});
+		const oversizedResponse = new Response(oversizedStream, {
+			status: 200,
+			headers: { 'Content-Type': 'video/webm' }
+		});
+		assert.equal(oversizedResponse.headers.get('content-length'), null);
+		await assert.rejects(
+			() =>
+				readBoundedResponseBlob(oversizedResponse, 3000, {
+					mimeType: 'video/webm',
+					onAbort: () => {
+						abortCalled = true;
+					}
+				}),
+			/Media exceeds maximum size/
+		);
+		assert.equal(streamCancelled, true, 'oversized stream must be cancelled immediately');
+		assert.equal(abortCalled, true, 'onAbort callback must fire when limit is exceeded');
+		assert.ok(
+			pulledChunks <= 4,
+			`reader must stop pulling chunks once limit is crossed (pulled ${pulledChunks})`
+		);
+
+		// 3. Oversized Content-Length rejects before reading any chunks
+		let headerRejectPulls = 0;
+		let headerRejectCancelled = false;
+		const headerRejectStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				headerRejectPulls += 1;
+				controller.enqueue(new Uint8Array(512));
+			},
+			cancel() {
+				headerRejectCancelled = true;
+			}
+		});
+		const headerRejectResponse = new Response(headerRejectStream, {
+			status: 200,
+			headers: { 'Content-Type': 'video/webm', 'Content-Length': '999999' }
+		});
+		await assert.rejects(
+			() => readBoundedResponseBlob(headerRejectResponse, 4096),
+			/Media exceeds maximum size/
+		);
+		assert.equal(headerRejectPulls, 0, 'oversized Content-Length must reject without reading body');
+		assert.equal(headerRejectCancelled, true);
+
+		// 4. Misleadingly small Content-Length still enforces the streaming byte ceiling
+		let liedCancelled = false;
+		const liedStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.enqueue(new Uint8Array(2048));
+			},
+			cancel() {
+				liedCancelled = true;
+			}
+		});
+		const liedResponse = new Response(liedStream, {
+			status: 200,
+			headers: { 'Content-Type': 'video/webm', 'Content-Length': '10' }
+		});
+		await assert.rejects(
+			() => readBoundedResponseBlob(liedResponse, 3000),
+			/Media exceeds maximum size/
+		);
+		assert.equal(liedCancelled, true);
+
+		// 5. Empty streamed body rejects
+		const emptyResponse = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				}
+			}),
+			{ status: 200, headers: { 'Content-Type': 'video/webm' } }
+		);
+		await assert.rejects(
+			() => readBoundedResponseBlob(emptyResponse, 4096),
+			/Invalid media payload size/
+		);
 	});
 });

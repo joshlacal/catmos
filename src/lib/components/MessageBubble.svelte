@@ -45,7 +45,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import type { Message } from '#lib/wasm.ts';
+	import { isTauri, type Message } from '#lib/wasm.ts';
 	import { foldReactionsByAccount, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -56,7 +56,8 @@
 		isAllowedGifMediaMime,
 		MAX_GIF_EMBED_BYTES,
 		normalizeGifEmbed,
-		normalizeLinkEmbed
+		normalizeLinkEmbed,
+		readBoundedResponseBlob
 	} from '#lib/message-embed.ts';
 	import { formatClockTime } from '#lib/utils/time.ts';
 	import type { PopoverPlacement } from '#lib/utils/popover.ts';
@@ -213,23 +214,21 @@
 					signal: abortController.signal
 				});
 				if (!response.ok || response.redirected) {
+					await response.body?.cancel().catch(() => {});
+					abortController.abort();
 					throw new Error(`HTTP ${response.status}`);
 				}
 				const responseMime = response.headers.get('content-type');
 				if (!isAllowedGifMediaMime(responseMime)) {
+					await response.body?.cancel().catch(() => {});
+					abortController.abort();
 					throw new Error('Unsupported media content type');
 				}
-				const contentLengthHeader = response.headers.get('content-length');
-				if (contentLengthHeader) {
-					const declaredLength = Number(contentLengthHeader);
-					if (Number.isFinite(declaredLength) && declaredLength > MAX_GIF_EMBED_BYTES) {
-						throw new Error('Media exceeds maximum size');
-					}
-				}
-				const blob = await response.blob();
-				if (blob.size === 0 || blob.size > MAX_GIF_EMBED_BYTES) {
-					throw new Error('Invalid media payload size');
-				}
+				const blob = await readBoundedResponseBlob(response, MAX_GIF_EMBED_BYTES, {
+					mimeType: responseMime ?? undefined,
+					signal: abortController.signal,
+					onAbort: () => abortController.abort()
+				});
 				const finalMime = blob.type || responseMime;
 				if (!isAllowedGifMediaMime(finalMime)) {
 					throw new Error('Unsupported media content type');
@@ -243,7 +242,7 @@
 				gifResolvedSrc = objectUrl;
 				gifLoading = false;
 			} catch {
-				if (!active || abortController.signal.aborted) return;
+				if (!active) return;
 				gifResolvedSrc = '';
 				gifLoading = false;
 				gifError = 'GIF unavailable';
@@ -390,9 +389,15 @@
 		return normalizeLinkEmbed(embed.data);
 	});
 
+	const isDesktopGifPolicy =
+		isTauri ||
+		(import.meta.env.DEV &&
+			typeof document !== 'undefined' &&
+			document.documentElement.dataset.catmosDesktopRuntime === 'true');
+
 	let gifEmbed = $derived.by(() => {
 		if (embed?.type !== 'gif') return null;
-		return normalizeGifEmbed(embed.data);
+		return normalizeGifEmbed(embed.data, undefined, { desktop: isDesktopGifPolicy });
 	});
 
 	let gifNeedsClickToLoad = $derived.by(() => {

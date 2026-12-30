@@ -1,5 +1,4 @@
 import type { Config } from '@sveltejs/kit/vite';
-import { ALLOWED_GIF_CDN_ORIGINS } from './message-embed.ts';
 
 type SvelteKitCspDirectives = NonNullable<NonNullable<Config['csp']>['directives']>;
 
@@ -19,11 +18,11 @@ type SvelteKitCspDirectives = NonNullable<NonNullable<Config['csp']>['directives
  *   (`https://cloudflare-dns.com`), and our delivery service
  *   (`https://chat.catbird.blue` / `wss://chat.catbird.blue`). Until browser ATProto
  *   PDS traffic routes through a fixed proxy origin, arbitrary remote GIF fetches are
- *   blocked client-side via `ALLOWED_GIF_CDN_HOSTS`, private/loopback host rejection,
+ *   controlled client-side via `ALLOWED_GIF_CDN_HOSTS`, private/loopback host rejection,
  *   and the click-to-load gate in `src/lib/message-embed.ts` and `MessageBubble.svelte`.
- * - Desktop (`CATMOS_TAURI_CONNECT_ORIGINS` and `src-tauri/tauri.conf.json`) omits
- *   wildcard `'https:'` and explicitly allows only the exact `ALLOWED_GIF_CDN_ORIGINS`
- *   for cross-platform parity.
+ * - Desktop (`CATMOS_TAURI_CONNECT_ORIGINS` and `src-tauri/tauri.conf.json`) keeps its
+ *   existing explicit origins without wildcard `'https:'` or external GIF CDN hosts;
+ *   origins outside `CATMOS_TAURI_CONNECT_ORIGINS` render an unavailable state on desktop.
  * - `media-src 'self' blob: data:` ensures `<video>` never loads remote origins directly.
  * - `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, and
  *   `frame-ancestors 'none'` block plugin execution, base-tag hijacking,
@@ -36,8 +35,7 @@ export const CATMOS_WEB_CONNECT_ORIGINS = [
 	'https://chat.catbird.blue',
 	'wss://chat.catbird.blue',
 	'https://public.api.bsky.app',
-	'https://cloudflare-dns.com',
-	...ALLOWED_GIF_CDN_ORIGINS
+	'https://cloudflare-dns.com'
 ] as const;
 
 export const CATMOS_TAURI_CONNECT_ORIGINS = [
@@ -48,8 +46,7 @@ export const CATMOS_TAURI_CONNECT_ORIGINS = [
 	'wss://api.catbird.blue',
 	'https://chat.catbird.blue',
 	'wss://chat.catbird.blue',
-	'https://public.api.bsky.app',
-	...ALLOWED_GIF_CDN_ORIGINS
+	'https://public.api.bsky.app'
 ] as const;
 
 export const CATMOS_SVELTEKIT_CSP_DIRECTIVES = {

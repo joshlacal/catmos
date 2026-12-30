@@ -480,8 +480,8 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		);
 		for (const gifOrigin of ALLOWED_GIF_CDN_ORIGINS) {
 			assert.ok(
-				(CATMOS_TAURI_CONNECT_ORIGINS as readonly string[]).includes(gifOrigin),
-				`CATMOS_TAURI_CONNECT_ORIGINS must include ${gifOrigin}`
+				!(CATMOS_TAURI_CONNECT_ORIGINS as readonly string[]).includes(gifOrigin),
+				`CATMOS_TAURI_CONNECT_ORIGINS must not broaden desktop permissions with ${gifOrigin}`
 			);
 		}
 
@@ -502,8 +502,8 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		assert.ok(tauriCsp.includes('wss://chat.catbird.blue'));
 		for (const gifOrigin of ALLOWED_GIF_CDN_ORIGINS) {
 			assert.ok(
-				tauriCsp.includes(gifOrigin),
-				`tauri.conf.json CSP connect-src must include ${gifOrigin}`
+				!tauriCsp.includes(gifOrigin),
+				`tauri.conf.json CSP connect-src must not broaden desktop permissions with ${gifOrigin}`
 			);
 		}
 		assert.ok(tauriCsp.includes("object-src 'none'"));
