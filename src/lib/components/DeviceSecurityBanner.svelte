@@ -296,13 +296,13 @@
 	}
 
 	.security-pill--danger {
-		background: color-mix(in oklab, var(--danger) 18%, transparent);
+		background: var(--danger-bg);
 		color: var(--danger-text);
 	}
 
 	.security-pill--warn {
-		background: color-mix(in oklab, var(--accent) 18%, transparent);
-		color: var(--text-link);
+		background: var(--warning-bg);
+		color: var(--warning-text);
 	}
 
 	.security-device-id {
