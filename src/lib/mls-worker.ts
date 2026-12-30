@@ -23,6 +23,7 @@ import {
 	type RoomSnapshot
 } from './worker-room-snapshot.ts';
 import { isSameAccountDid } from './did.ts';
+import { encodeUserTextPayloadJson } from './chat-payload.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -1240,7 +1241,8 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const msgId = crypto.randomUUID().toLowerCase();
-		const row = await client.sendMessage(convoId, msgId, content);
+		const encodedContent = encodeUserTextPayloadJson(content);
+		const row = await client.sendMessage(convoId, msgId, encodedContent);
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});

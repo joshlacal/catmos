@@ -334,6 +334,46 @@ pub fn canonical_edit_payload_json(
     serde_json::to_string(&payload).map_err(|e| format!("serialize edit payload: {e}"))
 }
 
+/// Explicitly mark user-authored text as a `messageType: "text"` payload before native
+/// submission so pasted JSON examples describing edits or tombstones are never misinterpreted as
+/// control frames by `canonical_labyrinth_frame_for_text`.
+///
+/// Only an explicit Composer reply envelope (`{"text": string, "reply": ReplyReference}` with no
+/// other keys) preserves its top-level `reply` object alongside `messageType: "text"`.
+pub fn encode_user_text_payload_json(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            if obj.len() == 2 && obj.contains_key("text") && obj.contains_key("reply") {
+                if let (Some(text), Some(reply)) = (
+                    obj.get("text").and_then(Value::as_str),
+                    obj.get("reply").and_then(Value::as_object),
+                ) {
+                    let valid_reply = non_empty_str(reply.get("messageId")).is_some()
+                        && non_empty_str(reply.get("senderDid")).is_some();
+                    if valid_reply {
+                        let payload = json!({
+                            "version": 1,
+                            "messageType": "text",
+                            "text": text,
+                            "reply": Value::Object(reply.clone()),
+                        });
+                        if let Ok(encoded) = serde_json::to_string(&payload) {
+                            return encoded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "version": 1,
+        "messageType": "text",
+        "text": content,
+    })
+    .to_string()
+}
+
 /// Build a canonical `blue.catbird.chat.defs#tombstoneFrameBody`-backed payload JSON string.
 pub fn canonical_tombstone_payload_json(
     target_message_id: &str,
@@ -506,10 +546,31 @@ pub fn classify_control_payload(plaintext_json: &str) -> Option<ControlDisplay> 
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn bare_account_did(did: &str) -> &str {
     let trimmed = did.trim();
     trimmed.split('#').next().unwrap_or(trimmed).trim()
+}
+
+pub(crate) fn matches_mutation_target_parts(
+    mutation_seq: u64,
+    mutation_sender_did: &str,
+    target_seq_actual: u64,
+    target_sender_did: &str,
+    target_seq_claimed: Option<u64>,
+) -> bool {
+    let Some(expected_seq) = target_seq_claimed else {
+        return false;
+    };
+    if !is_valid_safe_seq(expected_seq)
+        || !is_valid_safe_seq(target_seq_actual)
+        || !is_valid_safe_seq(mutation_seq)
+    {
+        return false;
+    }
+    if expected_seq != target_seq_actual || target_seq_actual >= mutation_seq {
+        return false;
+    }
+    bare_account_did(mutation_sender_did) == bare_account_did(target_sender_did)
 }
 
 /// Resolved message state produced by applying edit, tombstone, and reaction payloads
@@ -533,19 +594,13 @@ fn matches_mutation_target(
     target: &ResolvedMessage,
     target_seq: Option<u64>,
 ) -> bool {
-    let Some(expected_seq) = target_seq else {
-        return false;
-    };
-    if !is_valid_safe_seq(expected_seq)
-        || !is_valid_safe_seq(target.seq)
-        || !is_valid_safe_seq(mutation_seq)
-    {
-        return false;
-    }
-    if expected_seq != target.seq || target.seq >= mutation_seq {
-        return false;
-    }
-    bare_account_did(mutation_sender_did) == bare_account_did(&target.sender_did)
+    matches_mutation_target_parts(
+        mutation_seq,
+        mutation_sender_did,
+        target.seq,
+        &target.sender_did,
+        target_seq,
+    )
 }
 
 /// Fold raw `(id, seq, sender_did, plaintext_json)` rows into resolved message states, enforcing:
@@ -1302,6 +1357,88 @@ mod tests {
                 44,
                 "did:plc:alice".to_string(),
                 pasted_tombstone_payload.clone(),
+            ),
+        ];
+        let resolved = resolve_payload_rows(&rows);
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].content, "original body");
+        assert!(!resolved[0].edited);
+        assert!(!resolved[0].deleted);
+        assert_eq!(resolved[1].content, edit_json);
+        assert_eq!(resolved[2].content, tombstone_json);
+    }
+
+    #[test]
+    fn encode_user_text_payload_json_preserves_pasted_edit_and_tombstone_json_through_wire_framing()
+    {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        let edit_json =
+            canonical_edit_payload_json(target_id, Some(42), "spoofed edit").expect("edit json");
+        let tombstone_json =
+            canonical_tombstone_payload_json(target_id, Some(42)).expect("tombstone json");
+        let shorthand_edit = r#"{"messageType":"edit","edit":{"messageId":"032abf74-1111-4222-8333-444455556666","text":"shorthand"}}"#;
+
+        for literal in [edit_json.as_str(), tombstone_json.as_str(), shorthand_edit] {
+            let encoded = encode_user_text_payload_json(literal);
+            let framed = chat_wire::canonical_labyrinth_frame_json(&encoded);
+            assert!(
+                classify_control_payload(&framed).is_none(),
+                "encoded literal JSON must not classify as control: {literal}"
+            );
+            match parse_chat_payload(&framed) {
+                ParsedChatPayload::ContentJson(val) => {
+                    assert_eq!(val["messageType"].as_str(), Some("text"));
+                    assert_eq!(val["text"].as_str(), Some(literal));
+                }
+                other => panic!("expected ContentJson for encoded literal JSON, got {other:?}"),
+            }
+        }
+
+        // Strict Composer reply envelope with pasted edit JSON keeps reply metadata AND literal text.
+        let reply_envelope = serde_json::json!({
+            "text": edit_json,
+            "reply": {
+                "messageId": target_id,
+                "senderDid": "did:plc:bob",
+                "preview": "original body"
+            }
+        })
+        .to_string();
+        let encoded_reply = encode_user_text_payload_json(&reply_envelope);
+        let framed_reply = chat_wire::canonical_labyrinth_frame_json(&encoded_reply);
+        assert!(classify_control_payload(&framed_reply).is_none());
+        match parse_chat_payload(&framed_reply) {
+            ParsedChatPayload::ContentJson(val) => {
+                assert_eq!(val["messageType"].as_str(), Some("text"));
+                assert_eq!(val["text"].as_str(), Some(edit_json.as_str()));
+                assert_eq!(val["reply"]["messageId"].as_str(), Some(target_id));
+            }
+            other => panic!("expected ContentJson for encoded reply envelope, got {other:?}"),
+        }
+
+        // Resolving rows containing the framed encoded payloads leaves target seq 42 untouched.
+        let rows = vec![
+            (
+                target_id.to_string(),
+                42,
+                "did:plc:alice".to_string(),
+                r#"{"version":1,"messageType":"text","text":"original body"}"#.to_string(),
+            ),
+            (
+                "032abf74-1111-4222-8333-444455556667".to_string(),
+                43,
+                "did:plc:alice".to_string(),
+                chat_wire::canonical_labyrinth_frame_json(&encode_user_text_payload_json(
+                    &edit_json,
+                )),
+            ),
+            (
+                "032abf74-1111-4222-8333-444455556668".to_string(),
+                44,
+                "did:plc:alice".to_string(),
+                chat_wire::canonical_labyrinth_frame_json(&encode_user_text_payload_json(
+                    &tombstone_json,
+                )),
             ),
         ];
         let resolved = resolve_payload_rows(&rows);

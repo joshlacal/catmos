@@ -12,8 +12,8 @@ use tokio::net::TcpListener;
 
 use crate::auth::{AuthFailure, DesktopAuth, SessionSigner, SignedIn};
 use crate::chat_payload::{
-    canonical_edit_payload_json, canonical_tombstone_payload_json, parse_chat_payload, EditRef,
-    ParsedChatPayload, ReactionRef, TombstoneRef,
+    canonical_edit_payload_json, canonical_tombstone_payload_json, encode_user_text_payload_json,
+    parse_chat_payload, EditRef, ParsedChatPayload, ReactionRef, TombstoneRef,
 };
 use crate::recovery::actionable_error;
 use crate::{AppState, SyncLoopHandle};
@@ -1420,13 +1420,15 @@ pub async fn send_message(
 
     let mgr = state.mls_manager.clone();
     let convo_id = conversation_id.clone();
-    let row = tokio::task::spawn_blocking(move || mgr.send_message(&did, &convo_id, &content))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-        .map_err(|e| {
-            log_catmos!(" send_message error: {}", e);
-            actionable_error(e)
-        })?;
+    let encoded_content = encode_user_text_payload_json(&content);
+    let row =
+        tokio::task::spawn_blocking(move || mgr.send_message(&did, &convo_id, &encoded_content))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(|e| {
+                log_catmos!(" send_message error: {}", e);
+                actionable_error(e)
+            })?;
 
     Ok(ui_message_from_row(row))
 }

@@ -13,6 +13,7 @@ import { mediaCache } from '#lib/media-cache.ts';
 import {
 	computeMessageWindowLimit,
 	DEFAULT_MESSAGE_PAGE_SIZE,
+	isControlMutationRow,
 	isHiddenRow,
 	readMessageWindow,
 	reconcileCommittedSend,
@@ -175,10 +176,53 @@ function createMessagesStore() {
 	const retryPayloads = new Map<string, RetryAction>();
 	const sendQueues = new Map<string, Promise<void>>();
 	const settledByRoom = new Map<string, Set<string>>();
+	const controlsByRoom = new Map<string, Map<string, Message>>();
+	const oldestFetchedSeqByRoom = new Map<string, number>();
 	const lastSyncedAtByRoom = new Map<string, number>();
 	const dirtyRooms = new Set<string>();
 	let accountDid: string | undefined;
 	let session = Symbol();
+
+	function recordRoomControls(cid: string, rows: Message[]) {
+		const normalizedCid = cid.trim().toLowerCase();
+		let roomControls = controlsByRoom.get(cid);
+		let minSeq = oldestFetchedSeqByRoom.get(cid) ?? Infinity;
+		for (let i = 0; i < rows.length; i += 1) {
+			const row = rows[i];
+			const seq = row.sequenceNumber;
+			if (typeof seq === 'number' && seq > 0 && seq < minSeq) {
+				minSeq = seq;
+			}
+			if (!isControlMutationRow(row)) continue;
+			const rowCid = row.conversationId?.trim().toLowerCase() ?? '';
+			if (rowCid && normalizedCid && rowCid !== normalizedCid) continue;
+			if (!roomControls) {
+				roomControls = new Map();
+				controlsByRoom.set(cid, roomControls);
+			}
+			roomControls.set(row.id, row);
+		}
+		if (Number.isFinite(minSeq)) {
+			oldestFetchedSeqByRoom.set(cid, minSeq);
+		}
+	}
+
+	function withRetainedRoomControls(cid: string, rows: Message[]): Message[] {
+		const roomControls = controlsByRoom.get(cid);
+		if (!roomControls || roomControls.size === 0) return rows;
+		const seen = new Set<string>();
+		for (let i = 0; i < rows.length; i += 1) {
+			seen.add(rows[i].id);
+		}
+		let extra: Message[] | null = null;
+		for (const ctrl of roomControls.values()) {
+			if (!seen.has(ctrl.id)) {
+				if (!extra) extra = [...rows];
+				extra.push(ctrl);
+			}
+		}
+		return extra ?? rows;
+	}
 
 	function rowsReferenceEqual(a: Message[], b: Message[]): boolean {
 		if (a === b) return true;
@@ -232,9 +276,10 @@ function createMessagesStore() {
 	}
 
 	function reconcileRoom(cid: string, rows: Message[], stored: Message[]) {
+		recordRoomControls(cid, stored);
 		const settled = settledByRoom.get(cid);
 		const current = settled ? rows.filter((row) => !settled.has(row.id)) : rows;
-		const reconciled = reconcileMessages(current, stored);
+		const reconciled = reconcileMessages(current, withRetainedRoomControls(cid, stored));
 		settledByRoom.delete(cid);
 		return reconciled;
 	}
@@ -384,7 +429,9 @@ function createMessagesStore() {
 						: ''),
 			timestamp: optimistic.timestamp,
 			isOwn: true,
-			isSelected: true
+			isSelected: true,
+			isSilent: false,
+			isProjected: true
 		});
 
 		const priorSend = sendQueues.get(cid) ?? Promise.resolve();
@@ -463,6 +510,8 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			controlsByRoom.clear();
+			oldestFetchedSeqByRoom.clear();
 			lastSyncedAtByRoom.clear();
 			dirtyRooms.clear();
 			typingStore.clear();
@@ -512,18 +561,39 @@ function createMessagesStore() {
 			});
 
 			try {
-				const beforeCursor =
-					oldest.sequenceNumber && oldest.sequenceNumber > 0
-						? String(oldest.sequenceNumber)
-						: oldest.id;
+				const oldestVisibleSeq =
+					oldest.sequenceNumber && oldest.sequenceNumber > 0 ? oldest.sequenceNumber : Infinity;
+				const oldestFetchedSeq = oldestFetchedSeqByRoom.get(conversationId) ?? Infinity;
+				const effectiveBeforeSeq = Math.min(oldestVisibleSeq, oldestFetchedSeq);
+				const beforeCursor = Number.isFinite(effectiveBeforeSeq)
+					? String(effectiveBeforeSeq)
+					: oldest.id;
 				const older = await api.getMessages(conversationId, beforeCursor, false);
+				recordRoomControls(conversationId, older);
 				const hasMore = older.length >= DEFAULT_PAGE_SIZE;
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
 					const cur = byConversation.get(conversationId) ?? [];
-					const seen = new Set(cur.map((m) => m.id));
-					const uniqueOlder = older.filter((m) => !seen.has(m.id));
-					byConversation.set(conversationId, [...uniqueOlder, ...cur]);
+					const mergedInput: Message[] = [];
+					const seen = new Set<string>();
+					for (let i = 0; i < cur.length; i += 1) {
+						const row = cur[i];
+						if (row.id.startsWith('temp-')) continue;
+						seen.add(row.id);
+						mergedInput.push(row);
+					}
+					for (let i = 0; i < older.length; i += 1) {
+						const row = older[i];
+						if (!seen.has(row.id)) {
+							seen.add(row.id);
+							mergedInput.push(row);
+						}
+					}
+					const folded = reconcileMessages(
+						cur,
+						withRetainedRoomControls(conversationId, mergedInput)
+					);
+					byConversation.set(conversationId, folded);
 					const hasMoreByConversation = new Map(s.hasMoreByConversation);
 					hasMoreByConversation.set(conversationId, hasMore);
 					const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
@@ -835,6 +905,8 @@ function createMessagesStore() {
 			retryPayloads.clear();
 			sendQueues.clear();
 			settledByRoom.clear();
+			controlsByRoom.clear();
+			oldestFetchedSeqByRoom.clear();
 			lastSyncedAtByRoom.clear();
 			dirtyRooms.clear();
 			typingStore.clear();

@@ -6,7 +6,7 @@
 	import { MAX_EDIT_REPLACEMENT_BYTES, utf8ByteLength } from '#lib/chat-payload.ts';
 	import { mediaCache } from '#lib/media-cache.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { conversations, extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { profiles } from '#lib/stores/profiles.ts';
@@ -405,7 +405,7 @@
 			clearPendingVoice();
 			isRecordingVoice = false;
 			uploadError = null;
-			const plain = extractMessagePreview(target.content);
+			const plain = extractProjectedMessageText(target.content);
 			text = plain;
 			cursorPos = plain.length;
 			hasRangeSelection = false;
@@ -796,7 +796,7 @@
 
 	function buildReplyReference(target: Message) {
 		const replyPreview =
-			extractMessagePreview(target.content) ||
+			extractProjectedMessageText(target.content) ||
 			(target.image
 				? 'Photo'
 				: (target.audio ?? target.audioAttachment)
@@ -835,7 +835,7 @@
 				uploadError = 'Edited message exceeds the 16 KB limit.';
 				return;
 			}
-			const originalPlain = extractMessagePreview(editingMessage.content).trim();
+			const originalPlain = extractProjectedMessageText(editingMessage.content).trim();
 			if (trimmed === originalPlain) {
 				cancelEdit();
 				return;

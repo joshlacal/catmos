@@ -2,7 +2,7 @@
 	import type { Message } from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
-	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -35,7 +35,7 @@
 	});
 
 	let previewText = $derived.by(() => {
-		const plain = extractMessagePreview(message.content);
+		const plain = extractProjectedMessageText(message.content);
 		if (plain) {
 			return plain.length > 140 ? `${plain.slice(0, 140)}...` : plain;
 		}

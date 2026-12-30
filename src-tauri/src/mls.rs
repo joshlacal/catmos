@@ -3039,7 +3039,14 @@ impl TauriMlsManager {
                 }
             }
             let last_msg = if deleted_ids.is_empty() {
-                recent_msgs.into_iter().max_by_key(|m| m.seq)
+                let newest = recent_msgs.into_iter().max_by_key(|m| m.seq);
+                match newest {
+                    Some(msg) if !Self::is_silent_control_row(&msg) => Some(msg),
+                    Some(_) => {
+                        Self::find_last_visible_message(&client, &row.conversation_id, &deleted_ids)
+                    }
+                    None => None,
+                }
             } else {
                 Self::find_last_visible_message(&client, &row.conversation_id, &deleted_ids)
             };
@@ -3133,17 +3140,68 @@ impl TauriMlsManager {
         limit: u32,
     ) -> Result<Vec<catbird_mls::storage::MessageRow>, String> {
         let client = self.open_or_get_client(did)?;
-        let rows = client
-            .list_messages(conversation_id, before_seq, limit)
-            .map_err(|e| e.to_string())?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let deleted_ids = Self::load_local_deleted_message_ids(&client, conversation_id);
         if deleted_ids.is_empty() {
-            return Ok(rows);
+            return client
+                .list_messages(conversation_id, before_seq, limit)
+                .map_err(|e| e.to_string());
         }
-        Ok(rows
-            .into_iter()
-            .filter(|row| !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id)))
-            .collect())
+
+        let target = limit as usize;
+        let mut visible: Vec<catbird_mls::storage::MessageRow> = Vec::with_capacity(target);
+        let mut cursor = before_seq;
+        loop {
+            let remaining = target - visible.len();
+            if remaining == 0 {
+                break;
+            }
+            let batch_limit = (remaining as u32).max(limit.min(50));
+            let mut page = client
+                .list_messages(conversation_id, cursor, batch_limit)
+                .map_err(|e| e.to_string())?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            let earliest_seq = page.iter().map(|row| row.seq).min();
+            // Ensure deterministic newest-first refill order before truncating at `target`.
+            page.sort_by(|a, b| {
+                b.seq
+                    .cmp(&a.seq)
+                    .then_with(|| b.message_id.cmp(&a.message_id))
+            });
+            for row in page {
+                if !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id)) {
+                    visible.push(row);
+                    if visible.len() >= target {
+                        break;
+                    }
+                }
+            }
+            if visible.len() >= target || page_len < batch_limit as usize {
+                break;
+            }
+            let Some(next_cursor) = earliest_seq else {
+                break;
+            };
+            if let Some(prev_cursor) = cursor {
+                if next_cursor >= prev_cursor {
+                    break;
+                }
+            }
+            cursor = Some(next_cursor);
+        }
+        Ok(visible)
+    }
+
+    fn is_silent_control_row(row: &catbird_mls::storage::MessageRow) -> bool {
+        matches!(
+            crate::chat_payload::parse_chat_payload(&row.plaintext_json),
+            crate::chat_payload::ParsedChatPayload::Control(control) if control.content.is_empty()
+        )
     }
 
     fn canonical_local_message_id(message_id: &str) -> String {
@@ -3183,30 +3241,116 @@ impl TauriMlsManager {
         conversation_id: &str,
         deleted_ids: &std::collections::HashSet<String>,
     ) -> Option<catbird_mls::storage::MessageRow> {
+        use crate::chat_payload::{
+            encode_user_text_payload_json, matches_mutation_target_parts, parse_chat_payload,
+            EditRef, ParsedChatPayload, TombstoneRef,
+        };
+
         let mut before_seq: Option<i64> = None;
         let page_size: u32 = 50;
+        let mut pending_tombstones: Vec<(u64, String, TombstoneRef)> = Vec::new();
+        let mut pending_edits: Vec<(String, u64, String, EditRef)> = Vec::new();
+
         loop {
-            let page = client
+            let mut page = client
                 .list_messages(conversation_id, before_seq, page_size)
                 .unwrap_or_default();
             if page.is_empty() {
                 return None;
             }
-            if let Some(msg) = page
-                .iter()
-                .filter(|row| {
-                    !deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
-                })
-                .max_by_key(|row| row.seq)
-            {
-                return Some(msg.clone());
-            }
-            if page.len() < page_size as usize {
-                return None;
-            }
+            let page_len = page.len();
             let earliest_seq = page.iter().map(|row| row.seq).min()?;
-            if before_seq == Some(earliest_seq) {
+            page.sort_by(|a, b| {
+                b.seq
+                    .cmp(&a.seq)
+                    .then_with(|| b.message_id.cmp(&a.message_id))
+            });
+
+            for mut row in page {
+                match parse_chat_payload(&row.plaintext_json) {
+                    ParsedChatPayload::Control(control) => {
+                        if let Some(tombstone) = control.tombstone {
+                            pending_tombstones.push((
+                                row.seq.max(0) as u64,
+                                row.sender_did.clone(),
+                                tombstone,
+                            ));
+                            continue;
+                        }
+                        if let Some(edit) = control.edit {
+                            pending_edits.push((
+                                row.message_id.clone(),
+                                row.seq.max(0) as u64,
+                                row.sender_did.clone(),
+                                edit,
+                            ));
+                            continue;
+                        }
+                        if control.content.is_empty() {
+                            continue;
+                        }
+                        if deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
+                        {
+                            continue;
+                        }
+                        return Some(row);
+                    }
+                    ParsedChatPayload::ContentJson(_) | ParsedChatPayload::PlainText => {
+                        if deleted_ids.contains(&Self::canonical_local_message_id(&row.message_id))
+                        {
+                            continue;
+                        }
+                        let row_id_lower = row.message_id.to_ascii_lowercase();
+                        let row_seq = row.seq.max(0) as u64;
+                        let is_tombstoned =
+                            pending_tombstones
+                                .iter()
+                                .any(|(t_seq, t_sender, tombstone)| {
+                                    tombstone.message_id == row_id_lower
+                                        && matches_mutation_target_parts(
+                                            *t_seq,
+                                            t_sender,
+                                            row_seq,
+                                            &row.sender_did,
+                                            tombstone.target_seq,
+                                        )
+                                });
+                        if is_tombstoned {
+                            row.plaintext_json =
+                                encode_user_text_payload_json("This message was deleted");
+                            return Some(row);
+                        }
+                        let winning_edit = pending_edits
+                            .iter()
+                            .filter(|(_, e_seq, e_sender, edit)| {
+                                edit.message_id == row_id_lower
+                                    && matches_mutation_target_parts(
+                                        *e_seq,
+                                        e_sender,
+                                        row_seq,
+                                        &row.sender_did,
+                                        edit.target_seq,
+                                    )
+                            })
+                            .max_by(|(a_id, a_seq, _, _), (b_id, b_seq, _, _)| {
+                                a_seq.cmp(b_seq).then_with(|| a_id.cmp(b_id))
+                            });
+                        if let Some((_, _, _, edit)) = winning_edit {
+                            row.plaintext_json =
+                                encode_user_text_payload_json(&edit.replacement_text);
+                        }
+                        return Some(row);
+                    }
+                }
+            }
+
+            if page_len < page_size as usize {
                 return None;
+            }
+            if let Some(prev) = before_seq {
+                if earliest_seq >= prev {
+                    return None;
+                }
             }
             before_seq = Some(earliest_seq);
         }
@@ -5753,5 +5897,120 @@ mod session_did_binding_tests {
             .expect("summary A when all messages locally deleted");
         assert_eq!(empty_a.last_message_plaintext_json, None);
         assert_eq!(empty_a.last_message_seq, None);
+    }
+
+    #[test]
+    fn list_messages_refills_past_local_deletions_for_70_messages_and_keeps_preview_visible() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = TauriMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        let alice = "did:plc:alice-refill";
+        let convo_id = "c1111111-1111-4111-8111-111111111111";
+        mgr.set_account_did(Some(alice.to_string()));
+        let client = mgr.open_or_get_client(alice).expect("open client");
+
+        let msg_ids: Vec<String> = (1..=70)
+            .map(|seq| format!("00000000-0000-4000-8000-{seq:012}"))
+            .collect();
+
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: convo_id.to_string(),
+                    group_id: vec![0x42; 16],
+                    generation: 0,
+                    epoch: 1,
+                    last_seq: 70,
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: Some("Refill Room".to_string()),
+                    unread_count: 0,
+                    updated_at_ms: 70_000,
+                })?;
+                for (idx, mid) in msg_ids.iter().enumerate() {
+                    let seq = (idx + 1) as i64;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: mid.clone(),
+                        conversation_id: convo_id.to_string(),
+                        group_id: vec![0x42; 16],
+                        epoch: 1,
+                        seq,
+                        sender_did: alice.to_string(),
+                        sender_device_id: "dev-1".to_string(),
+                        plaintext_json: crate::chat_payload::encode_user_text_payload_json(
+                            &format!("message #{seq}"),
+                        ),
+                        created_at_ms: seq * 1_000,
+                        is_own: true,
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("seed 70 messages");
+
+        // Locally delete message #55 (inside the latest 50 rows: 21..=70).
+        let deleted_mid = &msg_ids[54];
+        mgr.delete_local_message(alice, convo_id, deleted_mid)
+            .expect("delete message #55 locally");
+
+        // Page 1 must refill to a full 50 visible rows (70..=56, 54..=20) so `hasMore` stays true.
+        let page1 = mgr
+            .list_messages(alice, convo_id, None, 50)
+            .expect("page 1 after local delete");
+        assert_eq!(page1.len(), 50);
+        assert!(page1.iter().all(|m| m.message_id != *deleted_mid));
+        assert_eq!(page1.iter().map(|m| m.seq).max(), Some(70));
+        assert_eq!(page1.iter().map(|m| m.seq).min(), Some(20));
+
+        // Page 2 using before_seq=20 must reach the remaining 19 older messages (19..=1).
+        let page2 = mgr
+            .list_messages(alice, convo_id, Some(20), 50)
+            .expect("page 2 after refill");
+        assert_eq!(page2.len(), 19);
+        assert_eq!(page2.iter().map(|m| m.seq).max(), Some(19));
+        assert_eq!(page2.iter().map(|m| m.seq).min(), Some(1));
+
+        // Deleting seq 70 locally + editing seq 69 at seq 71 must keep preview on edited seq 69.
+        mgr.delete_local_message(alice, convo_id, &msg_ids[69])
+            .expect("delete message #70 locally");
+        let edit_json = crate::chat_payload::canonical_edit_payload_json(
+            &msg_ids[68],
+            Some(69),
+            "edited message #69",
+        )
+        .expect("canonical edit");
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: "00000000-0000-4000-8000-000000000071".to_string(),
+                    conversation_id: convo_id.to_string(),
+                    group_id: vec![0x42; 16],
+                    epoch: 1,
+                    seq: 71,
+                    sender_did: alice.to_string(),
+                    sender_device_id: "dev-1".to_string(),
+                    plaintext_json: edit_json,
+                    created_at_ms: 71_000,
+                    is_own: true,
+                })?;
+                Ok(())
+            })
+            .expect("insert edit control at seq 71");
+        mgr.invalidate_conversation_summary_cache();
+
+        let summaries = mgr
+            .list_conversation_summaries(alice, 50)
+            .expect("summaries after local delete + edit");
+        let summary = summaries
+            .iter()
+            .find(|s| s.conversation_id == convo_id)
+            .expect("summary for refill room");
+        assert!(summary
+            .last_message_plaintext_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("edited message #69"));
+        assert_eq!(summary.last_message_seq, Some(69));
     }
 }

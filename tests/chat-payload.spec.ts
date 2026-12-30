@@ -5,6 +5,7 @@ import {
 	buildEditPayloadJson,
 	buildTombstonePayloadJson,
 	controlPayloadPreview,
+	encodeUserTextPayloadJson,
 	isSilentIncoming,
 	MAX_EDIT_REPLACEMENT_BYTES
 } from '../src/lib/chat-payload.ts';
@@ -15,7 +16,11 @@ import {
 	reconcileMessages
 } from '../src/lib/message-window.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
-import { extractMessagePreview } from '../src/lib/stores/conversations.ts';
+import {
+	conversations,
+	extractMessagePreview,
+	extractProjectedMessageText
+} from '../src/lib/stores/conversations.ts';
 import type { Message } from '../src/lib/tauri.ts';
 
 const target = '032abf74-1111-2222-3333-444455556666';
@@ -1570,4 +1575,433 @@ test('incoming and local edit/delete persist across refetch and reload, and loca
 			configurable: true
 		});
 	}
+});
+
+test('cross-page and reload mutation folding applies edit and tombstone at seq 51 to seq 1 while enforcing bare DID and room', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	const convoA = '11111111-1111-4111-8111-111111111111';
+	const convoB = '22222222-2222-4222-8222-222222222222';
+	const seq1Id = '032abf74-1111-4222-8333-444455550001';
+
+	const makeHistory = (mode: 'edit' | 'tombstone'): Map<string, Message[]> => {
+		const roomA: Message[] = [
+			msg(seq1Id, 1, {
+				conversationId: convoA,
+				senderDid: 'did:plc:alice#device-1',
+				isOwn: true,
+				content: 'original seq 1 message'
+			})
+		];
+		for (let seq = 2; seq <= 50; seq += 1) {
+			roomA.push(
+				msg(`032abf74-1111-4222-8333-44445555${String(seq).padStart(4, '0')}`, seq, {
+					conversationId: convoA,
+					senderDid: seq % 2 === 0 ? 'did:plc:bob#device-1' : 'did:plc:alice#device-1',
+					isOwn: seq % 2 === 1,
+					content: `filler message ${seq}`
+				})
+			);
+		}
+		// Spoofed mutation at seq 52 by a different sender DID (must be ignored)
+		roomA.push(
+			msg('032abf74-1111-4222-8333-444455550052', 52, {
+				conversationId: convoA,
+				senderDid: 'did:plc:mallory#device-1',
+				isOwn: false,
+				...(extractMessageDetails(
+					mode === 'edit'
+						? buildEditPayloadJson(seq1Id, 'spoofed edit', 1)
+						: buildTombstonePayloadJson(seq1Id, 1)
+				) as Partial<Message>)
+			})
+		);
+		// Valid author mutation at seq 51 (different device fragment, same bare DID)
+		roomA.push(
+			msg('032abf74-1111-4222-8333-444455550051', 51, {
+				conversationId: convoA,
+				senderDid: 'did:plc:alice#device-2',
+				isOwn: true,
+				...(extractMessageDetails(
+					mode === 'edit'
+						? buildEditPayloadJson(seq1Id, 'edited across page boundary', 1)
+						: buildTombstonePayloadJson(seq1Id, 1)
+				) as Partial<Message>)
+			})
+		);
+
+		// Room B has a message with the SAME id & seq 1 and sender, but NO mutation in room B.
+		const roomB: Message[] = [
+			msg(seq1Id, 1, {
+				conversationId: convoB,
+				senderDid: 'did:plc:alice#device-1',
+				isOwn: true,
+				content: 'room B untouched seq 1'
+			})
+		];
+		return new Map([
+			[convoA, roomA],
+			[convoB, roomB]
+		]);
+	};
+
+	for (const mode of ['edit', 'tombstone'] as const) {
+		const storedByConvo = makeHistory(mode);
+		const worker = {
+			openUnifiedClient: async () => ({
+				did: 'did:plc:alice',
+				deviceId: 'device-1',
+				messageEditSupported: true,
+				deleteForEveryoneSupported: true,
+				localDeleteSupported: true
+			}),
+			getMessages: async (cid: string, before?: string) => {
+				const beforeSeq = before && /^\d+$/.test(before) ? Number(before) : undefined;
+				const all = (storedByConvo.get(cid) ?? [])
+					.filter((r) => beforeSeq == null || (r.sequenceNumber ?? 0) < beforeSeq)
+					.sort((a, b) => (b.sequenceNumber ?? 0) - (a.sequenceNumber ?? 0));
+				return all.slice(0, 50).reverse();
+			},
+			syncMessages: async () => 0,
+			markRead: async () => {}
+		};
+
+		__setWorkerFactoryForTests(() => ({
+			worker: worker as unknown as import('comlink').Remote<WorkerApi>,
+			terminate: () => {}
+		}));
+
+		messages.reset();
+		messages.setAccount('did:plc:alice');
+
+		// First page loads latest 50 rows (seqs 3..52, which includes the control row at seq 51,
+		// while seq 1 is NOT on the first page).
+		await messages.load(convoA);
+		await messages.load(convoB);
+		assert.equal(
+			(get(messages).byConversation.get(convoA) ?? []).some((m) => m.id === seq1Id),
+			false,
+			`${mode}: seq 1 should not be on the first page`
+		);
+
+		// Paginate older: seq 1 arrives on the older page and must fold the retained seq 51 mutation.
+		await messages.loadOlder(convoA);
+		const afterPage = get(messages).byConversation.get(convoA) ?? [];
+		const targetAfterPage = afterPage.find((m) => m.id === seq1Id);
+		assert.ok(targetAfterPage, `${mode}: seq 1 must be present after loadOlder`);
+		if (mode === 'edit') {
+			assert.equal(targetAfterPage.content, 'edited across page boundary');
+			assert.equal(targetAfterPage.edited, true);
+			assert.notEqual(targetAfterPage.deleted, true);
+		} else {
+			assert.equal(targetAfterPage.deleted, true);
+			assert.equal(targetAfterPage.content, '');
+		}
+
+		// Reload (refreshLocal + full store reset/reload/loadOlder) preserves the folded state.
+		await messages.refreshLocal(convoA);
+		const afterRefresh = (get(messages).byConversation.get(convoA) ?? []).find(
+			(m) => m.id === seq1Id
+		);
+		if (mode === 'edit') {
+			assert.equal(afterRefresh?.content, 'edited across page boundary');
+			assert.equal(afterRefresh?.edited, true);
+		} else {
+			assert.equal(afterRefresh?.deleted, true);
+		}
+
+		messages.reset();
+		messages.setAccount('did:plc:alice');
+		await messages.load(convoA);
+		await messages.loadOlder(convoA);
+		const afterReload = (get(messages).byConversation.get(convoA) ?? []).find(
+			(m) => m.id === seq1Id
+		);
+		if (mode === 'edit') {
+			assert.equal(afterReload?.content, 'edited across page boundary');
+			assert.equal(afterReload?.edited, true);
+		} else {
+			assert.equal(afterReload?.deleted, true);
+		}
+
+		// Room B isolation: room A's mutation at seq 51 must never affect room B's seq 1.
+		await messages.load(convoB);
+		const roomBTarget = (get(messages).byConversation.get(convoB) ?? []).find(
+			(m) => m.id === seq1Id
+		);
+		assert.equal(roomBTarget?.content, 'room B untouched seq 1');
+		assert.notEqual(roomBTarget?.edited, true);
+		assert.notEqual(roomBTarget?.deleted, true);
+	}
+});
+
+test('pasted edit and tombstone JSON examples survive as literal text through worker send, projection, previews, reload, and pagination', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	const convoId = '11111111-1111-4111-8111-111111111111';
+	const targetId = '032abf74-1111-4222-8333-444455556666';
+	const pastedEditJson = buildEditPayloadJson(targetId, 'spoofed edit', 42);
+	const pastedTombstoneJson = buildTombstonePayloadJson(targetId, 42);
+
+	// 1. encodeUserTextPayloadJson always wraps literal JSON as messageType: "text"
+	for (const literal of [pastedEditJson, pastedTombstoneJson]) {
+		const encoded = encodeUserTextPayloadJson(literal);
+		assert.deepEqual(JSON.parse(encoded), {
+			version: 1,
+			messageType: 'text',
+			text: literal
+		});
+		const details = extractMessageDetails(encoded);
+		assert.equal(details.messageType, 'text');
+		assert.equal(details.content, literal);
+		assert.equal(details.edit, undefined);
+		assert.equal(details.tombstone, undefined);
+		assert.equal(extractProjectedMessageText(details.content), literal);
+	}
+
+	// 2. Worker sendMessage wraps pasted edit/tombstone JSON before WasmMlsClient.sendMessage,
+	//    and the stored rows survive reload, pagination, and conversation preview updates literally.
+	let workerApi!: WorkerApi;
+	const bindingKey = `catmosPastedJsonBindings_${Date.now()}`;
+	const sentWirePayloads: string[] = [];
+	const storedRows: Array<{
+		message_id: string;
+		conversation_id: string;
+		sender_did: string;
+		plaintext_json: string;
+		created_at_ms: number;
+		seq: number;
+		is_own: boolean;
+	}> = [
+		{
+			message_id: targetId,
+			conversation_id: convoId,
+			sender_did: 'did:plc:alice',
+			plaintext_json: encodeUserTextPayloadJson('original target message'),
+			created_at_ms: 1_700_000_042_000,
+			seq: 42,
+			is_own: true
+		}
+	];
+	let nextSeq = 43;
+
+	const mockWasmClient = {
+		accountDid: () => 'did:plc:alice',
+		accountDidHash: () => 'alice-hash',
+		setAuthToken: () => {},
+		sendMessage: async (cid: string, mid: string, payload: string) => {
+			sentWirePayloads.push(payload);
+			const seq = nextSeq++;
+			storedRows.push({
+				message_id: mid,
+				conversation_id: cid,
+				sender_did: 'did:plc:alice',
+				plaintext_json: payload,
+				created_at_ms: 1_700_000_000_000 + seq * 1000,
+				seq,
+				is_own: true
+			});
+			return { message_id: mid, seq, epoch: 1 };
+		},
+		listMessages: (_cid: string, beforeSeq: bigint | null | undefined, limit: number) => {
+			const cutoff = beforeSeq != null ? Number(beforeSeq) : undefined;
+			return storedRows
+				.filter((r) => cutoff == null || r.seq < cutoff)
+				.sort((a, b) => b.seq - a.seq)
+				.slice(0, limit);
+		},
+		listMembers: () => [{ did: 'did:plc:alice' }],
+		getGroupMetadata: () => ({ name: 'Core Engineering', description: '' }),
+		listRequests: () => [],
+		listConversations: () => [
+			{
+				conversation_id: convoId,
+				group_id: new Uint8Array([1, 2, 3, 4]),
+				title: 'Core Engineering',
+				members: [{ did: 'did:plc:alice' }],
+				unread_count: 0
+			}
+		],
+		syncMessages: async () => 0,
+		flushLabyrinthQueue: async () => 0,
+		advanceReadState: async () => ({ readThroughSeq: nextSeq })
+	};
+
+	Object.assign(globalThis, {
+		[bindingKey]: {
+			capture: (w: WorkerApi) => {
+				workerApi = w;
+			},
+			client: mockWasmClient
+		}
+	});
+	const modules: Record<string, string> = {
+		comlink: `export const expose = globalThis.${bindingKey}.capture;`,
+		'catbird-mls-web': `export default async function init() {} export class WasmAuthClient { constructor() {} } export const WasmMlsClient = { openAsync: async () => globalThis.${bindingKey}.client };`
+	};
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const source = modules[specifier];
+			return source
+				? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+				: nextResolve(specifier, context);
+		}
+	});
+
+	t.after(() => {
+		hooks.deregister();
+		Reflect.deleteProperty(globalThis, bindingKey);
+		messages.reset();
+		conversations.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	await import(`../src/lib/mls-worker.ts?pasted-json=${Date.now()}`);
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+	__setWorkerFactoryForTests(() => ({
+		worker: workerApi as unknown as import('comlink').Remote<WorkerApi>,
+		terminate: () => {}
+	}));
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+	await messages.load(convoId);
+
+	// Send both pasted edit JSON and pasted tombstone JSON as ordinary user messages.
+	await messages.send(convoId, pastedEditJson);
+	await messages.send(convoId, pastedTombstoneJson);
+
+	assert.equal(sentWirePayloads.length, 2);
+	assert.deepEqual(JSON.parse(sentWirePayloads[0]), {
+		version: 1,
+		messageType: 'text',
+		text: pastedEditJson
+	});
+	assert.deepEqual(JSON.parse(sentWirePayloads[1]), {
+		version: 1,
+		messageType: 'text',
+		text: pastedTombstoneJson
+	});
+
+	// Projected conversation preview preserves literal pasted JSON via isProjected: true.
+	await conversations.load({ sync: false });
+	assert.equal(
+		get(conversations).items.find((c) => c.id === convoId)?.lastMessage,
+		pastedTombstoneJson
+	);
+	conversations.applyMessageActivity(convoId, {
+		text: pastedEditJson,
+		timestamp: new Date().toISOString(),
+		isOwn: true,
+		isProjected: true
+	});
+	assert.equal(get(conversations).items.find((c) => c.id === convoId)?.lastMessage, pastedEditJson);
+	conversations.applyMessageActivity(convoId, {
+		text: pastedTombstoneJson,
+		timestamp: new Date().toISOString(),
+		isOwn: true,
+		isProjected: true
+	});
+	assert.equal(
+		get(conversations).items.find((c) => c.id === convoId)?.lastMessage,
+		pastedTombstoneJson
+	);
+
+	// Reloading conversations from worker also preserves projected literal JSON preview.
+	await conversations.load({ sync: false });
+	assert.equal(
+		get(conversations).items.find((c) => c.id === convoId)?.lastMessage,
+		pastedTombstoneJson
+	);
+
+	// Add 50 newer messages so the pasted JSON messages are pushed to an older page,
+	// then reload and paginate via loadOlder.
+	for (let i = 0; i < 50; i += 1) {
+		const seq = nextSeq++;
+		storedRows.push({
+			message_id: `032abf74-1111-4222-8333-44445556${String(i).padStart(4, '0')}`,
+			conversation_id: convoId,
+			sender_did: 'did:plc:bob',
+			plaintext_json: encodeUserTextPayloadJson(`later message ${i}`),
+			created_at_ms: 1_700_000_000_000 + seq * 1000,
+			seq,
+			is_own: false
+		});
+	}
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+	await messages.load(convoId);
+	await messages.loadOlder(convoId);
+
+	const allLoaded = get(messages).byConversation.get(convoId) ?? [];
+	const originalTarget = allLoaded.find((m) => m.id === targetId);
+	assert.equal(originalTarget?.content, 'original target message');
+	assert.notEqual(originalTarget?.edited, true);
+	assert.notEqual(originalTarget?.deleted, true);
+	assert.ok(
+		allLoaded.some((m) => m.content === pastedEditJson),
+		'pasted edit JSON must survive reload and pagination as literal text'
+	);
+	assert.ok(
+		allLoaded.some((m) => m.content === pastedTombstoneJson),
+		'pasted tombstone JSON must survive reload and pagination as literal text'
+	);
 });

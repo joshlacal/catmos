@@ -173,6 +173,93 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	test('preserves pasted edit and tombstone JSON examples as literal text in bubbles, preview, edit field, and reload', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const composerRegion = page.getByRole('region', { name: 'Message composer' });
+		const input = composerRegion.locator('textarea');
+		const sendButton = composerRegion.getByRole('button', { name: 'Send message' });
+
+		const editExample = JSON.stringify({
+			version: 1,
+			messageType: 'edit',
+			edit: {
+				$type: 'blue.catbird.chat.defs#editFrameBody',
+				target: {
+					targetSeq: 42,
+					targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+				},
+				replacementText: 'Fixed typo'
+			}
+		});
+		const tombstoneExample = JSON.stringify({
+			version: 1,
+			messageType: 'tombstone',
+			tombstone: {
+				$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+				target: {
+					targetSeq: 42,
+					targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+				}
+			}
+		});
+
+		// Paste & send edit JSON example: appears literally in thread and active sidebar preview
+		await input.fill(editExample);
+		await sendButton.click();
+		const editBubbleRow = page.locator('article.message-row', { hasText: editExample }).first();
+		await expect(editBubbleRow).toBeVisible();
+		const activeConvoRow = page.locator('.convo-row.selected').first();
+		await expect(activeConvoRow).toContainText('"messageType":"edit"');
+
+		// Open inline Edit on the pasted edit JSON message: both EditPreview and textarea keep the literal JSON
+		const messageActionsMenu = page.getByRole('menu', { name: 'Message actions' });
+		await editBubbleRow.hover();
+		await editBubbleRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
+
+		const editBanner = composerRegion.getByRole('region', { name: 'Editing message' });
+		await expect(editBanner).toBeVisible();
+		await expect(editBanner).toContainText('"messageType":"edit"');
+		await expect(input).toHaveValue(editExample);
+		await input.press('Escape');
+		await expect(editBanner).toHaveCount(0);
+
+		// Paste & send tombstone JSON example: appears literally in thread and active sidebar preview
+		await input.fill(tombstoneExample);
+		await sendButton.click();
+		const tombstoneBubbleRow = page
+			.locator('article.message-row', { hasText: tombstoneExample })
+			.first();
+		await expect(tombstoneBubbleRow).toBeVisible();
+		await expect(activeConvoRow).toContainText('"messageType":"tombstone"');
+
+		// Trigger a local store reload (refreshLocal) and verify both pasted JSON bubbles & preview survive
+		await page.evaluate(async () => {
+			const load = (p: string) => import(/* @vite-ignore */ `/src/lib/${p}`);
+			const msgStore = (await load(
+				'stores/messages.ts'
+			)) as typeof import('../../src/lib/stores/messages.ts');
+			const convoStore = (await load(
+				'stores/conversations.ts'
+			)) as typeof import('../../src/lib/stores/conversations.ts');
+			await msgStore.messages.refreshLocal('convo-eng');
+			await convoStore.conversations.load();
+		});
+		await expect(
+			page.locator('article.message-row', { hasText: editExample }).first()
+		).toBeVisible();
+		await expect(
+			page.locator('article.message-row', { hasText: tombstoneExample }).first()
+		).toBeVisible();
+		await expect(activeConvoRow).toContainText('"messageType":"tombstone"');
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
 	test('toggles the conversation inspector panel open and closed', async ({ page }) => {
 		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
 

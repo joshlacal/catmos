@@ -946,10 +946,19 @@ export function createDemoDataset(options?: {
 function extractPlainText(raw: string): string {
 	if (!raw) return '';
 	const trimmed = raw.trim();
-	if (trimmed.startsWith('{')) {
+	if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
 		try {
-			const parsed = JSON.parse(trimmed) as { text?: unknown };
-			if (typeof parsed.text === 'string') return parsed.text;
+			const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+			const keys = Object.keys(parsed);
+			if (
+				keys.length === 2 &&
+				keys.every((k) => k === 'text' || k === 'reply') &&
+				typeof parsed.text === 'string' &&
+				parsed.reply &&
+				typeof parsed.reply === 'object'
+			) {
+				return parsed.text;
+			}
 		} catch {
 			// Plain text
 		}

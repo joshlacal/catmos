@@ -92,6 +92,69 @@ export interface TombstonePayload {
 	targetSeq?: number;
 }
 
+export interface StrictReplyEnvelope {
+	text: string;
+	reply: {
+		messageId: string;
+		senderDid: string;
+		preview: string;
+	};
+}
+
+/**
+ * Unwrap ONLY an explicit Composer reply envelope (`{"text": string, "reply": ReplyReference}`
+ * with no other keys). Pasted JSON examples (including edit/tombstone payloads or arbitrary JSON
+ * objects containing a `text` key) return `null` so they survive as literal user text.
+ */
+export function unwrapStrictReplyEnvelope(content: string): StrictReplyEnvelope | null {
+	const trimmed = content.trim();
+	if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+	let parsed: Record<string, unknown> | null;
+	try {
+		parsed = asObject(JSON.parse(trimmed));
+	} catch {
+		return null;
+	}
+	if (!parsed) return null;
+	const keys = Object.keys(parsed);
+	if (keys.length !== 2 || !keys.every((k) => k === 'text' || k === 'reply')) {
+		return null;
+	}
+	if (typeof parsed.text !== 'string') return null;
+	const replyObj = asObject(parsed.reply);
+	if (!replyObj) return null;
+	const messageId = nonEmptyString(replyObj.messageId)?.trim();
+	const senderDid = nonEmptyString(replyObj.senderDid)?.trim();
+	if (!messageId || !senderDid) return null;
+	const preview = typeof replyObj.preview === 'string' ? replyObj.preview : '';
+	return {
+		text: parsed.text,
+		reply: { messageId, senderDid, preview }
+	};
+}
+
+/**
+ * Explicitly mark user-authored text as a `messageType: "text"` payload before native/WASM
+ * submission so pasted JSON examples describing edits or tombstones are never misinterpreted as
+ * control frames by `canonical_labyrinth_frame_for_text`.
+ */
+export function encodeUserTextPayloadJson(content: string): string {
+	const replyEnvelope = unwrapStrictReplyEnvelope(content);
+	if (replyEnvelope) {
+		return JSON.stringify({
+			version: 1,
+			messageType: 'text',
+			text: replyEnvelope.text,
+			reply: replyEnvelope.reply
+		});
+	}
+	return JSON.stringify({
+		version: 1,
+		messageType: 'text',
+		text: content
+	});
+}
+
 /** Control payload kinds that never render as a bubble. */
 const REACTION_TYPE = 'reaction';
 const EDIT_TYPE = 'edit';

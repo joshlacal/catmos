@@ -4,7 +4,7 @@
 	import type { Conversation, ProfileView, SearchHit } from '#lib/wasm.ts';
 	import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { conversations, extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
 	import { announceStatus, cancelStatusAnnouncement } from '#lib/utils/announcer.ts';
@@ -215,7 +215,7 @@
 				? `${memberCount} members`
 				: otherProfile?.handle && !otherProfile.handle.startsWith('did:')
 					? `@${otherProfile.handle}`
-					: extractMessagePreview(convo.lastMessage ?? '') || 'Direct message';
+					: extractProjectedMessageText(convo.lastMessage ?? '') || 'Direct message';
 
 			return {
 				id: `palette-convo-${convo.id}`,
@@ -260,7 +260,7 @@
 				hit,
 				conversationTitle,
 				senderName: resolveProfileName($profiles.cache, hit.senderDid),
-				previewText: extractMessagePreview(hit.content) || hit.content,
+				previewText: extractProjectedMessageText(hit.content) || hit.content,
 				timeLabel: formatSidebarTime(hit.timestamp)
 			};
 		});

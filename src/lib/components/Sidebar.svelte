@@ -6,7 +6,7 @@
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { chatEnrollment, chatUsable } from '#lib/stores/enrollment.ts';
-	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { conversations, extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName, shortDid } from '#lib/stores/profiles.ts';
 	import { quarantine } from '#lib/stores/quarantine.ts';
@@ -224,7 +224,7 @@
 			if (otherProfile?.handle?.toLowerCase().includes(q)) return true;
 			if (convo.description?.toLowerCase().includes(q)) return true;
 
-			const preview = extractMessagePreview(convo.lastMessage ?? '').toLowerCase();
+			const preview = extractProjectedMessageText(convo.lastMessage ?? '').toLowerCase();
 			if (preview.includes(q)) return true;
 
 			return false;

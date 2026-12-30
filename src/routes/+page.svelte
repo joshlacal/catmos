@@ -315,14 +315,16 @@
 				timestamp: msg.timestamp,
 				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
 				isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
-				isSilent: silent
+				isSilent: silent,
+				isProjected: true
 			});
 			if (silent) continue;
 			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
 			notifyIncomingMessage(senderLabel, msg.content, convoId, {
 				senderDid: msg.senderDid,
 				currentUserDid,
-				onSelectConversation: handleSelectConvo
+				onSelectConversation: handleSelectConvo,
+				isProjected: true
 			});
 		}
 	}
@@ -367,7 +369,8 @@
 						timestamp: incoming.timestamp,
 						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
 						isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
-						isSilent: silent
+						isSilent: silent,
+						isProjected: true
 					});
 					const senderLabel = resolveProfileName(
 						get(profiles).cache,
@@ -379,7 +382,8 @@
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
-							onSelectConversation: handleSelectConvo
+							onSelectConversation: handleSelectConvo,
+							isProjected: true
 						});
 					}
 				},
@@ -630,7 +634,8 @@
 				isOwn: isSameAccountDid(payload.senderDid, currentUserDid),
 				isSelected:
 					get(conversations).selectedId === payload.conversationId && isWindowActiveForRead(),
-				isSilent: silent
+				isSilent: silent,
+				isProjected: true
 			});
 			const senderLabel = resolveProfileName(
 				get(profiles).cache,
@@ -643,7 +648,8 @@
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
-				onSelectConversation: handleSelectConvo
+				onSelectConversation: handleSelectConvo,
+				isProjected: true
 			});
 		}).then((unlisten) => {
 			if (!mounted) {

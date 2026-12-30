@@ -1,7 +1,6 @@
 import type { Message } from './tauri.ts';
-import { MAX_SAFE_TARGET_SEQ } from './chat-payload.ts';
+import { MAX_SAFE_TARGET_SEQ, unwrapStrictReplyEnvelope } from './chat-payload.ts';
 import { applyReactionToMap, foldReactionsByAccount, isSameAccountDid } from './did.ts';
-import { parseReplyReference } from './message-embed.ts';
 
 type ReadPage = (before: string, limit?: number) => Promise<Message[]>;
 
@@ -143,6 +142,13 @@ export async function readMessageWindow(
 	return Array.from(rows.values());
 }
 
+/** A control mutation row that folds onto another message across pages and reloads. */
+export function isControlMutationRow(row: Message): boolean {
+	return (
+		row.messageType === 'edit' || row.messageType === 'tombstone' || row.messageType === 'reaction'
+	);
+}
+
 /** A row that carries nothing a person can read or see: control payloads and empty text. */
 export function isHiddenRow(row: Message): boolean {
 	if (
@@ -171,7 +177,15 @@ function isValidSafeSeq(seq: number | undefined): seq is number {
 	);
 }
 
+function isSameConversation(a: string | undefined, b: string | undefined): boolean {
+	const left = a?.trim().toLowerCase() ?? '';
+	const right = b?.trim().toLowerCase() ?? '';
+	if (!left || !right) return true;
+	return left === right;
+}
+
 function matchesMutationTarget(mutationRow: Message, target: Message, targetSeq?: number): boolean {
+	if (!isSameConversation(mutationRow.conversationId, target.conversationId)) return false;
 	if (!isSameAccountDid(mutationRow.senderDid, target.senderDid)) return false;
 	if (
 		!isValidSafeSeq(targetSeq) ||
@@ -242,6 +256,7 @@ export function foldReactionRows(rows: Message[]): Message[] {
 	for (const r of reactionRows) {
 		const target = byId.get(r.reaction!.messageId.toLowerCase());
 		if (!target || tombstonedIds.has(target.id)) continue;
+		if (!isSameConversation(r.conversationId, target.conversationId)) continue;
 		const base = folded.get(target.id) ?? foldReactionsByAccount(target.reactions);
 		folded.set(
 			target.id,
@@ -270,15 +285,10 @@ export function foldReactionRows(rows: Message[]): Message[] {
 		if (!edit && !reactions) return row;
 		const next: Message = { ...row };
 		if (edit?.edit) {
-			if (!next.reply && row.content.trim().startsWith('{')) {
-				try {
-					const parsed = JSON.parse(row.content) as { reply?: unknown };
-					const parsedReply = parseReplyReference(parsed.reply);
-					if (parsedReply) {
-						next.reply = parsedReply;
-					}
-				} catch {
-					// Plain text starting with '{'
+			if (!next.reply) {
+				const envelope = unwrapStrictReplyEnvelope(row.content);
+				if (envelope?.reply) {
+					next.reply = envelope.reply;
 				}
 			}
 			next.content = edit.edit.replacementText;

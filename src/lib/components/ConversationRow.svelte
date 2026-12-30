@@ -14,7 +14,7 @@
 	import type { ProfileView } from '#lib/wasm.ts';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { typingFor } from '#lib/stores/messages.ts';
 	import { formatSidebarTime } from '#lib/utils/time.ts';
@@ -61,7 +61,7 @@
 
 	const timeLabel = $derived(formatSidebarTime(conversation.lastMessageAt));
 	const trimmedDraft = $derived($draftStore.trim());
-	const messagePreview = $derived(extractMessagePreview(conversation.lastMessage ?? ''));
+	const messagePreview = $derived(extractProjectedMessageText(conversation.lastMessage ?? ''));
 	const isTyping = $derived($typingStore.some((did) => !isSameAccountDid(did, $auth.user?.did)));
 	const hasUnread = $derived(conversation.unreadCount > 0);
 

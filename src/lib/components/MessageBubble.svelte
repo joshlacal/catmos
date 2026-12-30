@@ -53,7 +53,8 @@
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
-	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { extractProjectedMessageText } from '#lib/stores/conversations.ts';
+	import { unwrapStrictReplyEnvelope } from '#lib/chat-payload.ts';
 	import {
 		isAllowedGifMediaMime,
 		MAX_GIF_EMBED_BYTES,
@@ -274,30 +275,7 @@
 
 	let parsedEnvelope = $derived.by(() => {
 		if (!message.content) return null;
-		const trimmed = message.content.trim();
-		if (!trimmed.startsWith('{')) return null;
-		try {
-			const obj = JSON.parse(trimmed) as {
-				text?: unknown;
-				reply?: { messageId?: unknown; senderDid?: unknown; preview?: unknown };
-			};
-			if (obj && typeof obj === 'object' && typeof obj.text === 'string') {
-				const reply: ReplyReference | undefined =
-					obj.reply &&
-					typeof obj.reply.messageId === 'string' &&
-					typeof obj.reply.senderDid === 'string'
-						? {
-								messageId: obj.reply.messageId,
-								senderDid: obj.reply.senderDid,
-								preview: typeof obj.reply.preview === 'string' ? obj.reply.preview : ''
-							}
-						: undefined;
-				return { text: obj.text, reply };
-			}
-		} catch {
-			// Plain text starting with '{'
-		}
-		return null;
+		return unwrapStrictReplyEnvelope(message.content);
 	});
 
 	let rawContent = $derived(parsedEnvelope ? parsedEnvelope.text : message.content);
@@ -316,7 +294,7 @@
 		return resolveProfileName($profiles.cache, replyAccountDid || replyRef.senderDid);
 	});
 
-	let replyPreviewText = $derived(replyRef ? extractMessagePreview(replyRef.preview) : '');
+	let replyPreviewText = $derived(replyRef ? extractProjectedMessageText(replyRef.preview) : '');
 
 	// Structured post, link, and GIF embeds hydrated from MLS payload
 	let embed = $derived(message.embed ?? null);
