@@ -58,6 +58,7 @@ import {
 	doesDeviceMatchRequestedJkt,
 	isBackupUnlockedForHandoff,
 	isCompletePartridgeAppHandoff,
+	isPendingApprovalDevice,
 	normalizePublicKeyBytes,
 	verifyIssuedSiblingLeafApprovalCert,
 	type QrApprovalTargetDevice
@@ -4380,9 +4381,7 @@ export async function buildQrPartridgeHandoff(
 	if (liveTarget.is_current || liveTarget.is_current_device) {
 		throw new Error(`Target device ${canonicalTarget} cannot be the current approving device.`);
 	}
-	const isPendingTarget =
-		liveTarget.status === 'pending_approval' || liveTarget.pending_approval === true;
-	if (!isPendingTarget) {
+	if (!isPendingApprovalDevice(liveTarget)) {
 		throw new Error(`Target device ${canonicalTarget} is not pending approval.`);
 	}
 	const livePk = normalizePublicKeyBytes(liveTarget.signature_public_key);

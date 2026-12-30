@@ -1498,6 +1498,106 @@ mod tests {
     }
 
     #[test]
+    fn qr_confirm_handoff_rejects_missing_or_already_active_target_with_zero_approval_calls() {
+        let did = "did:plc:alice0000000000000000001";
+        let target_id = "22222222-2222-4222-8222-222222222222";
+        let target_pk = [0x3bu8; 32];
+        let offer_jkt = compute_device_key_id(&target_pk);
+
+        // 1. Target missing from live inventory -> fail closed with zero approve_device calls.
+        let mut deleted = 0usize;
+        let mut approved = 0usize;
+        let mut sealed = 0usize;
+        let err = super::confirm_qr_rendezvous_handoff_flow(
+            did,
+            "https://chat.catbird.blue/rendezvous/chan-missing-target",
+            "47",
+            "47",
+            &offer_jkt,
+            Some(super::QrApprovalTargetInput {
+                target_device_id: target_id.to_string(),
+                expected_signature_public_key: target_pk,
+                expected_auth_generation: 2,
+            }),
+            || deleted += 1,
+            || Ok(Some(make_backup_status(did, 7, true, true))),
+            || Ok(false),
+            || Ok(None),
+            || Ok(vec![]),
+            |_| {
+                approved += 1;
+                Ok(())
+            },
+            |_| Ok(Some(VALID_SIBLING_CERT_VECTOR.to_string())),
+            |_, _| {
+                sealed += 1;
+                Ok(vec![1])
+            },
+            |_| Ok(()),
+        )
+        .expect_err("target missing from inventory must fail closed");
+        assert!(
+            err.contains("no longer present in device list"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            deleted, 1,
+            "relay channel must be deleted on missing target"
+        );
+        assert_eq!(
+            approved, 0,
+            "must never call approve_device when target is missing from inventory"
+        );
+        assert_eq!(sealed, 0, "must never seal when target is missing");
+
+        // 2. Target already active -> fail closed with zero approve_device calls.
+        let mut active_device = make_registered_device(target_id, &target_pk, 2);
+        active_device.status = "active".to_string();
+
+        let mut deleted = 0usize;
+        let mut approved = 0usize;
+        let mut sealed = 0usize;
+        let err = super::confirm_qr_rendezvous_handoff_flow(
+            did,
+            "https://chat.catbird.blue/rendezvous/chan-active-target",
+            "47",
+            "47",
+            &offer_jkt,
+            Some(super::QrApprovalTargetInput {
+                target_device_id: target_id.to_string(),
+                expected_signature_public_key: target_pk,
+                expected_auth_generation: 2,
+            }),
+            || deleted += 1,
+            || Ok(Some(make_backup_status(did, 7, true, true))),
+            || Ok(false),
+            || Ok(None),
+            || Ok(vec![active_device.clone()]),
+            |_| {
+                approved += 1;
+                Ok(())
+            },
+            |_| Ok(Some(VALID_SIBLING_CERT_VECTOR.to_string())),
+            |_, _| {
+                sealed += 1;
+                Ok(vec![1])
+            },
+            |_| Ok(()),
+        )
+        .expect_err("already-active target must fail closed");
+        assert!(
+            err.contains("is not pending approval"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(deleted, 1, "relay channel must be deleted on active target");
+        assert_eq!(
+            approved, 0,
+            "must never call approve_device when target is already active"
+        );
+        assert_eq!(sealed, 0, "must never seal when target is already active");
+    }
+
+    #[test]
     fn qr_confirm_handoff_fails_closed_on_key_rotation_gen_change_ds_error_or_tampered_cert() {
         let did = "did:plc:alice0000000000000000001";
         let target_id = "22222222-2222-4222-8222-222222222222";

@@ -770,7 +770,88 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			/Backup status is unavailable after approving/
 		);
 
-		// 6. Key rotation, auth_generation change, DS/PDS failure, tampered cert -> fail closed.
+		// 6. Missing target from inventory or already-active target -> fail closed with ZERO
+		//    approveSiblingDevice calls and clean up via fetchQrRelay.
+		const approvalsBeforeMissingAndActive = approvedTargets.length;
+		liveDevices = [];
+		statusQueue = [defaultStatus(8)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/no longer present in the device list/
+		);
+		assert.equal(
+			approvedTargets.length,
+			approvalsBeforeMissingAndActive,
+			'missing target from inventory must result in zero approveSiblingDevice calls'
+		);
+
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(targetPk),
+				key_id: targetJkt,
+				auth_generation: 2,
+				status: 'active',
+				pending_approval: false
+			}
+		];
+		statusQueue = [defaultStatus(8)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/is not pending approval/
+		);
+		assert.equal(
+			approvedTargets.length,
+			approvalsBeforeMissingAndActive,
+			'already-active target must result in zero approveSiblingDevice calls'
+		);
+
+		liveDevices = [
+			{
+				device_id: targetDeviceId,
+				signature_public_key: Array.from(targetPk),
+				key_id: targetJkt,
+				auth_generation: 2,
+				status: 'active',
+				pending_approval: true
+			}
+		];
+		statusQueue = [defaultStatus(8)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/is not pending approval/
+		);
+		assert.equal(
+			approvedTargets.length,
+			approvalsBeforeMissingAndActive,
+			'active target with stale pending_approval flag must result in zero approveSiblingDevice calls'
+		);
+
+		// 7. Key rotation, auth_generation change, DS/PDS failure, tampered cert -> fail closed.
 		liveDevices = [
 			{
 				device_id: targetDeviceId,
@@ -791,6 +872,11 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 					}
 				}),
 			/signing public key changed/
+		);
+		assert.equal(
+			approvedTargets.length,
+			approvalsBeforeMissingAndActive,
+			'key rotation must result in zero approveSiblingDevice calls'
 		);
 
 		liveDevices = [
@@ -813,6 +899,11 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 					}
 				}),
 			/authGeneration/
+		);
+		assert.equal(
+			approvedTargets.length,
+			approvalsBeforeMissingAndActive,
+			'auth_generation mismatch must result in zero approveSiblingDevice calls'
 		);
 
 		liveDevices = [

@@ -281,6 +281,21 @@ export async function doesDeviceMatchRequestedJkt(
 }
 
 /**
+ * Returns true iff the live device record represents a device currently pending approval.
+ * When an explicit `status` string is present, it must equal `'pending_approval'` (so an
+ * `'active'` or `'revoked'` device cannot be treated as pending even if a stale boolean is set).
+ */
+export function isPendingApprovalDevice(
+	device: Pick<QrBindableDeviceCandidate, 'status' | 'pending_approval'>
+): boolean {
+	const status = typeof device.status === 'string' ? device.status.trim() : '';
+	if (status.length > 0) {
+		return status === 'pending_approval';
+	}
+	return device.pending_approval === true;
+}
+
+/**
  * Resolves the unique pending enrolled sibling device that cryptographically matches a scanned QR
  * offer's `requestedJkt`. Returns `null` if no matching enrolled pending device can be established
  * (keeping ordinary pre-OAuth QR sign-in independent) or if matching is ambiguous.
@@ -292,8 +307,7 @@ export async function findMatchingPendingDeviceForOffer(
 	const matches: QrApprovalTargetDevice[] = [];
 	for (const dev of devices) {
 		if (dev.is_current || dev.is_current_device) continue;
-		const isPending = dev.status === 'pending_approval' || dev.pending_approval === true;
-		if (!isPending) continue;
+		if (!isPendingApprovalDevice(dev)) continue;
 		const pk = normalizePublicKeyBytes(dev.signature_public_key);
 		if (!pk) continue;
 		if (
