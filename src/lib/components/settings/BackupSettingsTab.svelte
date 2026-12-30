@@ -250,7 +250,7 @@
 				await refreshDeviceIdentityAndStatus(did, prefetchedStatus);
 				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
 					if (activeDid === did && session === accountSession) {
-						errorBanner = plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE);
+						errorBanner = DEVICE_RECORD_PENDING_MESSAGE;
 					}
 				}
 			} catch (err) {
@@ -267,7 +267,7 @@
 	onMount(() =>
 		onDeviceRecordSaved((did) => {
 			if (!activeDid || normalizeAccountDid(activeDid) !== did) return;
-			if (errorBanner === plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE)) errorBanner = null;
+			if (errorBanner === DEVICE_RECORD_PENDING_MESSAGE) errorBanner = null;
 			statusBanner = 'Encrypted backup is on for this device.';
 			void refreshDeviceIdentityAndStatus(activeDid).catch(() => {});
 			void conversations.load();

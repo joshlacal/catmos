@@ -174,12 +174,12 @@ test('image and audio embeds reject crafted URI schemes in blobId and normalize 
 		})
 	);
 	assert.equal(craftedAudio.audio?.blobId, '');
-	assert.equal(craftedAudio.audio?.contentType, 'audio/webm;codecs=opus');
+	assert.equal(craftedAudio.audio?.contentType, 'audio/mp4');
 
 	assert.equal(isSafeAttachmentBlobId('demo:voice-blob-1'), true);
 	assert.equal(sanitizeAttachmentBlobId('javascript:alert(1)'), '');
 	assert.equal(sanitizeAudioMime('audio/ogg; codecs=opus'), 'audio/ogg;codecs=opus');
-	assert.equal(sanitizeAudioMime('image/svg+xml'), 'audio/webm;codecs=opus');
+	assert.equal(sanitizeAudioMime('image/svg+xml'), 'audio/mp4');
 });
 
 test('historical double-wrapped reaction payloads classify as reaction and fold cleanly', () => {

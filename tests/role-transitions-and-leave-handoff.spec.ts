@@ -245,7 +245,7 @@ describe('role transition error copy and cross-surface wiring', () => {
 		);
 
 		const commandsSrc = readFileSync(
-			new URL('../src-tauri/src/commands.rs', import.meta.url),
+			new URL('../src-tauri/src/commands/groups.rs', import.meta.url),
 			'utf8'
 		);
 		assert.match(commandsSrc, /mgr\.promote_member\(&did, &conversation_id, &target_did\)/);
