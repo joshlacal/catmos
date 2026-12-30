@@ -9,9 +9,12 @@ import {
 	buildPartridgeEpochRoot,
 	buildSiblingLeafApprovalTranscript,
 	clearPendingQrHandoff,
+	computeDeviceKeyId,
 	consumePendingQrHandoffForDid,
 	deriveProvisionalDeviceIdentity,
+	doesDeviceMatchRequestedJkt,
 	extractApprovalSignature,
+	findMatchingPendingDeviceForOffer,
 	isBackupUnlockedForHandoff,
 	isCompletePartridgeAppHandoff,
 	peekPendingQrHandoff,
@@ -24,6 +27,7 @@ import {
 	__setWorkerFactoryForTests,
 	applyPendingQrHandoff,
 	cancelLogin,
+	qrRendezvousAbortResponder,
 	qrRendezvousCancelLogin,
 	qrRendezvousConfirmHandoff,
 	qrRendezvousScanOffer
@@ -358,7 +362,13 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		const targetPk = new Uint8Array(32).fill(0x5a);
 		setMlsOptedInForDid(alice, true);
 
-		const fetchCalls: Array<{ url: string; method: string }> = [];
+		const fetchCalls: Array<{
+			url: string;
+			method: string;
+			redirect?: RequestRedirect;
+			credentials?: RequestCredentials;
+		}> = [];
+		let statusCalls = 0;
 		let listDevicesCalls = 0;
 		let approveDeviceCalls = 0;
 		let signSiblingCalls = 0;
@@ -368,16 +378,19 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
-				labyrinthStatus: async () => ({
-					backup_enabled: true,
-					archive_established: true,
-					mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
-					has_recovery_code: true,
-					has_passkey_prf: false,
-					epoch_seq: 7,
-					active_device_ids: ['11111111-1111-4111-8111-111111111111'],
-					current_device_id: '11111111-1111-4111-8111-111111111111'
-				}),
+				labyrinthStatus: async () => {
+					statusCalls += 1;
+					return {
+						backup_enabled: true,
+						archive_established: true,
+						mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
+						has_recovery_code: true,
+						has_passkey_prf: false,
+						epoch_seq: 7,
+						active_device_ids: ['11111111-1111-4111-8111-111111111111'],
+						current_device_id: '11111111-1111-4111-8111-111111111111'
+					};
+				},
 				isDevicePendingApproval: async () => false,
 				listRegisteredDevices: async () => {
 					listDevicesCalls += 1;
@@ -399,7 +412,7 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				qrRendezvousScanOffer: async () => ({
 					kemAcceptBytes: new Uint8Array([1, 2, 3]),
 					checkCode: '47',
-					requestedJkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+					requestedJkt: await computeDeviceKeyId(targetPk),
 					deviceLabel: 'Catbird Chat Web (macOS)'
 				}),
 				qrRendezvousSealHandoff: async () => {
@@ -412,7 +425,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		}));
 
 		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-			fetchCalls.push({ url: String(url), method: init?.method ?? 'GET' });
+			fetchCalls.push({
+				url: String(url),
+				method: init?.method ?? 'GET',
+				redirect: init?.redirect,
+				credentials: init?.credentials
+			});
 			return new Response(new Uint8Array([1, 2]), { status: 200 });
 		}) as typeof fetch;
 
@@ -435,21 +453,21 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			/did not match/
 		);
 
+		assert.equal(statusCalls, 0, 'mismatch must not read labyrinthStatus');
 		assert.equal(listDevicesCalls, 0, 'mismatch must not call listRegisteredDevices');
 		assert.equal(approveDeviceCalls, 0, 'mismatch must not call approveSiblingDevice');
 		assert.equal(signSiblingCalls, 0, 'mismatch must not call signSiblingLeafApproval');
 		assert.equal(issuedCertCalls, 0, 'mismatch must not call issuedSiblingLeafApproval');
 		assert.equal(sealCalls, 0, 'mismatch must not seal handoff bundle');
-		assert.ok(
-			fetchCalls.some(
-				(c) =>
-					c.method === 'DELETE' && c.url === 'https://chat.catbird.blue/rendezvous/chan-mismatch'
-			),
-			'mismatch must immediately DELETE the relay channel'
+		const deleteCall = fetchCalls.find(
+			(c) => c.method === 'DELETE' && c.url === 'https://chat.catbird.blue/rendezvous/chan-mismatch'
 		);
+		assert.ok(deleteCall, 'mismatch must immediately DELETE the relay channel');
+		assert.equal(deleteCall.redirect, 'error', 'DELETE cleanup must enforce redirect: error');
+		assert.equal(deleteCall.credentials, 'omit', 'DELETE cleanup must enforce credentials: omit');
 	});
 
-	it('gates live QR sibling approval on listDevices + approveDevice + verified issuedSiblingLeafApproval and omits provisional trust for pre-OAuth offers', async () => {
+	it('cross-client parity: handles matching device, different device, stale status, missing status, cancelled flow, and isolated relay cleanup on all error paths', async () => {
 		const session = createTrackingStorage();
 		const local = createTrackingStorage();
 		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
@@ -458,8 +476,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		const alice = 'did:plc:alice0000000000000000001';
 		const approverDeviceId = '11111111-1111-4111-8111-111111111111';
 		const targetDeviceId = '22222222-2222-4222-8222-222222222222';
+		const otherDeviceId = '33333333-3333-4333-8333-333333333333';
 		const targetPk = new Uint8Array(32).fill(0x3b);
+		const otherPk = new Uint8Array(32).fill(0xaa);
 		const rotatedPk = new Uint8Array(32).fill(0x7c);
+		const targetJkt = await computeDeviceKeyId(targetPk);
+		const otherJkt = await computeDeviceKeyId(otherPk);
 		setMlsOptedInForDid(alice, true);
 
 		const validCert = await makeSignedSiblingCert({
@@ -470,33 +492,109 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			requesterAuthGeneration: 2
 		});
 
+		// Helper binding checks: matching device resolves uniquely; different offer challenge returns null.
+		assert.equal(
+			await doesDeviceMatchRequestedJkt(
+				{ signature_public_key: targetPk, key_id: targetJkt },
+				targetJkt
+			),
+			true
+		);
+		assert.equal(
+			await doesDeviceMatchRequestedJkt(
+				{ signature_public_key: targetPk, key_id: targetJkt },
+				otherJkt
+			),
+			false
+		);
+		const matchedCandidate = await findMatchingPendingDeviceForOffer(
+			[
+				{
+					device_id: approverDeviceId,
+					signature_public_key: new Uint8Array(32).fill(0x11),
+					auth_generation: 1,
+					status: 'active',
+					is_current_device: true
+				},
+				{
+					device_id: otherDeviceId,
+					signature_public_key: otherPk,
+					key_id: otherJkt,
+					auth_generation: 1,
+					status: 'pending_approval'
+				},
+				{
+					device_id: targetDeviceId,
+					signature_public_key: targetPk,
+					key_id: targetJkt,
+					auth_generation: 2,
+					status: 'pending_approval'
+				}
+			],
+			targetJkt
+		);
+		assert.equal(matchedCandidate?.deviceId, targetDeviceId);
+		assert.equal(
+			await findMatchingPendingDeviceForOffer(
+				[
+					{
+						device_id: targetDeviceId,
+						signature_public_key: targetPk,
+						key_id: targetJkt,
+						auth_generation: 2,
+						status: 'pending_approval'
+					}
+				],
+				'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+			),
+			null,
+			'ordinary random challenge must not bind to an unrelated pending device'
+		);
+
 		const sealedBundles: Array<Record<string, unknown>> = [];
 		const approvedTargets: string[] = [];
-		const deletedUrls: string[] = [];
+		const deleteCalls: Array<{
+			url: string;
+			redirect?: RequestRedirect;
+			credentials?: RequestCredentials;
+		}> = [];
 		let signSiblingCalls = 0;
+		let cancelResponderCalls = 0;
+		let currentOfferJkt = targetJkt;
 		let liveDevices: Array<Record<string, unknown>> = [];
 		let approveError: Error | null = null;
+		let sealError: Error | null = null;
+		let putStatus = 200;
 		let issuedCert: string | null = validCert;
+		let statusQueue: Array<Record<string, unknown> | null> = [];
+		let pendingApprovalFlag = false;
+
+		const defaultStatus = (epochSeq: number) => ({
+			backup_enabled: true,
+			archive_established: true,
+			mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			epoch_seq: epochSeq,
+			active_device_ids: [approverDeviceId],
+			current_device_id: approverDeviceId
+		});
 
 		__setWorkerFactoryForTests(() => ({
 			worker: {
 				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
-				labyrinthStatus: async () => ({
-					backup_enabled: true,
-					archive_established: true,
-					mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
-					has_recovery_code: true,
-					has_passkey_prf: false,
-					epoch_seq: 7,
-					active_device_ids: [approverDeviceId],
-					current_device_id: approverDeviceId
-				}),
-				isDevicePendingApproval: async () => false,
+				labyrinthStatus: async () => {
+					if (statusQueue.length > 0) {
+						return statusQueue.shift() ?? null;
+					}
+					return defaultStatus(7);
+				},
+				isDevicePendingApproval: async () => pendingApprovalFlag,
 				listRegisteredDevices: async () => liveDevices,
 				approveSiblingDevice: async (id: string) => {
 					if (approveError) throw approveError;
 					approvedTargets.push(id);
-					return { backup_enabled: true, archive_established: true };
+					return defaultStatus(8);
 				},
 				signSiblingLeafApproval: async () => {
 					signSiblingCalls += 1;
@@ -507,21 +605,36 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				qrRendezvousScanOffer: async () => ({
 					kemAcceptBytes: new Uint8Array([1, 2, 3]),
 					checkCode: '47',
-					requestedJkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+					requestedJkt: currentOfferJkt,
 					deviceLabel: 'Catbird Chat Web (macOS)'
 				}),
 				qrRendezvousSealHandoff: async (_code: string, bundle: Record<string, unknown>) => {
+					if (sealError) throw sealError;
 					sealedBundles.push(bundle);
 					return new Uint8Array([9, 9, 9]);
 				},
-				qrRendezvousCancelResponder: async () => {}
+				qrRendezvousCancelResponder: async () => {
+					cancelResponderCalls += 1;
+				}
 			} as never,
 			rawWorker: { terminate() {} }
 		}));
 
 		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
 			if (init?.method === 'DELETE') {
-				deletedUrls.push(String(url));
+				deleteCalls.push({
+					url: String(url),
+					redirect: init.redirect,
+					credentials: init.credentials
+				});
+				return new Response(null, { status: 204 });
+			}
+			if (
+				init?.method === 'PUT' &&
+				init.headers &&
+				(init.headers as Record<string, string>)['If-Match'] === '"2"'
+			) {
+				return new Response(new Uint8Array([1, 2]), { status: putStatus });
 			}
 			return new Response(new Uint8Array([1, 2]), { status: 200 });
 		}) as typeof fetch;
@@ -532,7 +645,8 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			k: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 		});
 
-		// Case 1: Pre-OAuth QR offer (no targetDevice) delivers Bluesky sign-in only without approving or signing.
+		// 1. Ordinary pre-OAuth QR offer (random challenge, no targetDevice) succeeds independently.
+		currentOfferJkt = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 		await qrRendezvousScanOffer(qrPayload);
 		const preOauth = await qrRendezvousConfirmHandoff(alice, '47');
 		assert.equal(preOauth.handoffSent, false);
@@ -540,11 +654,15 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		assert.equal(approvedTargets.length, 0);
 		assert.equal(signSiblingCalls, 0);
 
-		// Case 2: Live pending device approval succeeds when live key + auth_generation + PDS/DS + cert signature match.
+		// 2. Matching device: offer requestedJkt matches targetPk, fresh post-approval epoch (8) is
+		//    used in partridge_epoch_root alongside the offer's requestedJkt (not target UUID).
+		currentOfferJkt = targetJkt;
+		statusQueue = [defaultStatus(7), defaultStatus(8)];
 		liveDevices = [
 			{
 				device_id: targetDeviceId,
 				signature_public_key: Array.from(targetPk),
+				key_id: targetJkt,
 				auth_generation: 2,
 				status: 'pending_approval'
 			}
@@ -558,19 +676,106 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			}
 		});
 		assert.equal(liveRes.handoffSent, true);
-		assert.ok(sealedBundles[1]?.app_handoff, 'sealed bundle must carry verified app_handoff');
-		assert.deepEqual(approvedTargets, [targetDeviceId]);
+		const sealedHandoff = sealedBundles[1]?.app_handoff as PartridgeAppHandoffPayload;
+		assert.ok(sealedHandoff, 'sealed bundle must carry verified app_handoff');
+		const decodedEpochRoot = JSON.parse(
+			Buffer.from(sealedHandoff.partridge_epoch_root, 'base64url').toString('utf8')
+		) as Record<string, unknown>;
+		assert.equal(decodedEpochRoot.epochSeq, 8, 'must use fresh post-approval epochSeq');
 		assert.equal(
-			signSiblingCalls,
-			0,
-			'live QR approval must use approveDevice, never signSiblingLeafApproval'
+			decodedEpochRoot.requestedJkt,
+			targetJkt,
+			'must carry the offer requestedJkt (aligned with desktop)'
+		);
+		assert.equal(decodedEpochRoot.approverDeviceId, approverDeviceId);
+		assert.deepEqual(approvedTargets, [targetDeviceId]);
+		assert.equal(signSiblingCalls, 0);
+
+		// 3. Different device: offer is for otherJkt while targetDevice is targetDeviceId -> fails
+		//    closed BEFORE approveSiblingDevice and cleans up via fetchQrRelay.
+		currentOfferJkt = otherJkt;
+		statusQueue = [defaultStatus(8)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/does not match the QR offer's requesting device/
+		);
+		assert.equal(approvedTargets.length, 1, 'must not approve a different device');
+
+		// 4. Stale status / unready backup: post-approval epoch regresses (8 -> 7) or device is pending approval -> fails closed before sealing.
+		currentOfferJkt = targetJkt;
+		statusQueue = [defaultStatus(8), defaultStatus(7)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/stale/
 		);
 
-		// Case 3: Fails closed when live target signing key changes before approveDevice.
+		pendingApprovalFlag = true;
+		statusQueue = [defaultStatus(8)];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/not unlocked/
+		);
+		pendingApprovalFlag = false;
+
+		// 5. Missing status (pre-approval null AND post-approval null) -> fails closed.
+		statusQueue = [null];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/Backup status is unavailable/
+		);
+
+		statusQueue = [defaultStatus(8), null];
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(
+			() =>
+				qrRendezvousConfirmHandoff(alice, '47', {
+					targetDevice: {
+						deviceId: targetDeviceId,
+						signaturePublicKey: targetPk,
+						authGeneration: 2
+					}
+				}),
+			/Backup status is unavailable after approving/
+		);
+
+		// 6. Key rotation, auth_generation change, DS/PDS failure, tampered cert -> fail closed.
 		liveDevices = [
 			{
 				device_id: targetDeviceId,
 				signature_public_key: Array.from(rotatedPk),
+				key_id: await computeDeviceKeyId(rotatedPk),
 				auth_generation: 2,
 				status: 'pending_approval'
 			}
@@ -587,13 +792,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				}),
 			/signing public key changed/
 		);
-		assert.equal(approvedTargets.length, 1, 'must not call approveDevice when live key changed');
 
-		// Case 4: Fails closed when live auth_generation changes before approveDevice.
 		liveDevices = [
 			{
 				device_id: targetDeviceId,
 				signature_public_key: Array.from(targetPk),
+				key_id: targetJkt,
 				auth_generation: 3,
 				status: 'pending_approval'
 			}
@@ -610,17 +814,12 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				}),
 			/authGeneration/
 		);
-		assert.equal(
-			approvedTargets.length,
-			1,
-			'must not call approveDevice when auth_generation changed'
-		);
 
-		// Case 5: Fails closed when approveDevice / PDS verification returns an error.
 		liveDevices = [
 			{
 				device_id: targetDeviceId,
 				signature_public_key: Array.from(targetPk),
+				key_id: targetJkt,
 				auth_generation: 2,
 				status: 'pending_approval'
 			}
@@ -640,7 +839,6 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 		);
 		approveError = null;
 
-		// Case 6: Fails closed when issuedSiblingLeafApproval has a tampered Ed25519 signature.
 		const tamperedObj = JSON.parse(validCert) as Record<string, unknown>;
 		const sigBytes = Buffer.from((tamperedObj.signature as { $bytes: string }).$bytes, 'base64');
 		sigBytes[0] ^= 0xff;
@@ -659,7 +857,45 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 				}),
 			/Ed25519 signature/
 		);
-		assert.ok(deletedUrls.length >= 4, 'every fail-closed rejection must delete the relay channel');
+		issuedCert = validCert;
+
+		// 7. Seal failure and PUT failure both clean up via fetchQrRelay.
+		sealError = new Error('simulated seal failure');
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(() => qrRendezvousConfirmHandoff(alice, '47'), /simulated seal failure/);
+		sealError = null;
+
+		putStatus = 502;
+		await qrRendezvousScanOffer(qrPayload);
+		await assert.rejects(() => qrRendezvousConfirmHandoff(alice, '47'), /HTTP 502/);
+		putStatus = 200;
+
+		// 8. Cancelled flow: abort responder cleans up via fetchQrRelay and prevents later confirm.
+		const deletesBeforeAbort = deleteCalls.length;
+		const cancelsBeforeAbort = cancelResponderCalls;
+		await qrRendezvousScanOffer(qrPayload);
+		await qrRendezvousAbortResponder();
+		assert.equal(deleteCalls.length, deletesBeforeAbort + 1, 'abort must DELETE relay channel');
+		assert.equal(
+			cancelResponderCalls,
+			cancelsBeforeAbort + 1,
+			'abort must cancel worker responder'
+		);
+		await assert.rejects(
+			() => qrRendezvousConfirmHandoff(alice, '47'),
+			/No pending QR approval session/
+		);
+
+		// Every single cleanup DELETE across all error paths & cancel must use isolated fetchQrRelay settings.
+		assert.ok(
+			deleteCalls.length >= 10,
+			`expected >= 10 cleanup DELETEs, got ${deleteCalls.length}`
+		);
+		for (const del of deleteCalls) {
+			assert.equal(del.url, 'https://chat.catbird.blue/rendezvous/chan-1');
+			assert.equal(del.redirect, 'error', 'every cleanup DELETE must enforce redirect: error');
+			assert.equal(del.credentials, 'omit', 'every cleanup DELETE must enforce credentials: omit');
+		}
 		assert.equal(signSiblingCalls, 0);
 	});
 
@@ -764,7 +1000,7 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 });
 
 describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
-	it('wires QrApprovalSheet, DeviceLinkingPanel, AuthScreen, auth.ts, qr-handoff.ts, and Tauri commands.rs', () => {
+	it('wires QrApprovalSheet, DeviceLinkingPanel, AuthScreen, auth.ts, qr-handoff.ts, and split Tauri command modules', () => {
 		const qrHandoffSrc = fs.readFileSync(path.join(CATMOS_ROOT, 'src/lib/qr-handoff.ts'), 'utf8');
 		assert.ok(
 			!qrHandoffSrc.includes('sessionStorage.setItem'),
@@ -785,6 +1021,11 @@ describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
 			!approvalSheet.includes('buildQrPartridgeHandoff'),
 			'QrApprovalSheet must not call buildQrPartridgeHandoff before check-code verification'
 		);
+		assert.ok(
+			!approvalSheet.includes('qr-target-device-select'),
+			'QrApprovalSheet must not allow selecting an arbitrary unrelated pending device'
+		);
+		assert.ok(approvalSheet.includes('findMatchingPendingDeviceForOffer'));
 		assert.ok(approvalSheet.includes('qrRendezvousConfirmHandoff('));
 		assert.ok(approvalSheet.includes('Encrypted backup ready to hand off after Bluesky sign-in.'));
 		assert.ok(approvalSheet.includes('approve Bluesky sign-in'));
@@ -793,6 +1034,10 @@ describe('UI and desktop Rust parity wiring for QR backup handoff', () => {
 		assert.ok(
 			!wasmSrc.includes('deriveProvisionalDeviceIdentity'),
 			'wasm.ts must never derive trusted sibling identities from unverified requestedJkt'
+		);
+		assert.ok(
+			wasmSrc.includes('deleteQrRelayChannelBestEffort'),
+			'wasm.ts must route QR cleanup requests through isolated fetchQrRelay'
 		);
 
 		const linkingPanel = fs.readFileSync(

@@ -21,7 +21,11 @@
 		type QrRendezvousConfirmView,
 		type QrRendezvousScannedView
 	} from '#lib/wasm.ts';
-	import { isBackupUnlockedForHandoff, normalizePublicKeyBytes } from '#lib/qr-handoff.ts';
+	import {
+		doesDeviceMatchRequestedJkt,
+		findMatchingPendingDeviceForOffer,
+		isBackupUnlockedForHandoff
+	} from '#lib/qr-handoff.ts';
 	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 
@@ -46,65 +50,64 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let probedBackupUnlocked = $state<boolean | null>(null);
-	let pendingDevices = $state<LabyrinthDeviceMetadataView[]>([]);
-	let selectedPendingDeviceId = $state<string>('');
+	let matchedTargetDevice = $state<QrApprovalTargetDevice | null>(null);
 
-	const backupReady = $derived(backupUnlocked !== null ? backupUnlocked : probedBackupUnlocked);
+	const backupReady = $derived(
+		probedBackupUnlocked !== null ? probedBackupUnlocked : backupUnlocked
+	);
 
-	const selectedTargetDevice = $derived.by((): QrApprovalTargetDevice | null => {
-		if (backupReady === false) return null;
-		if (targetDevice) return targetDevice;
-		if (!selectedPendingDeviceId) return null;
-		const match = pendingDevices.find((d) => d.device_id === selectedPendingDeviceId);
-		if (!match) return null;
-		const pk = normalizePublicKeyBytes(match.signature_public_key);
-		if (!pk || typeof match.auth_generation !== 'number' || match.auth_generation < 1) {
-			return null;
-		}
-		return {
-			deviceId: match.device_id,
-			signaturePublicKey: pk,
-			authGeneration: match.auth_generation
-		};
+	const boundTargetDevice = $derived.by((): QrApprovalTargetDevice | null => {
+		if (backupReady !== true) return null;
+		return matchedTargetDevice;
 	});
 
 	$effect(() => {
 		let cancelled = false;
-		if (backupUnlocked !== null) {
-			probedBackupUnlocked = backupUnlocked;
-		} else {
-			probedBackupUnlocked = null;
-		}
-		pendingDevices = [];
-		selectedPendingDeviceId = '';
+		const currentDid = did;
+		const requestedJkt = scanned.requestedJkt;
+		const explicitTarget = targetDevice;
+		probedBackupUnlocked = null;
+		matchedTargetDevice = null;
 		void (async () => {
 			try {
 				const [status, pendingApproval, registered] = await Promise.all([
-					backupUnlocked !== null
-						? Promise.resolve(null)
-						: getLabyrinthStatus(did).catch(() => null),
-					backupUnlocked !== null
-						? Promise.resolve(false)
-						: isLabyrinthDevicePendingApproval(did).catch(() => false),
-					listRegisteredLabyrinthDevices(did).catch(() => [] as LabyrinthDeviceMetadataView[])
+					getLabyrinthStatus(currentDid).catch(() => null),
+					isLabyrinthDevicePendingApproval(currentDid).catch(() => true),
+					listRegisteredLabyrinthDevices(currentDid).catch(
+						() => [] as LabyrinthDeviceMetadataView[]
+					)
 				]);
-				if (!cancelled) {
-					if (backupUnlocked === null) {
-						probedBackupUnlocked = isBackupUnlockedForHandoff(status, pendingApproval);
+				const freshReady =
+					isBackupUnlockedForHandoff(status, pendingApproval) &&
+					Boolean(status?.mailbox_space_uri?.trim());
+				let resolvedTarget: QrApprovalTargetDevice | null = null;
+				if (freshReady) {
+					if (explicitTarget) {
+						const explicitMatches = await doesDeviceMatchRequestedJkt(
+							{ signature_public_key: explicitTarget.signaturePublicKey },
+							requestedJkt
+						);
+						if (explicitMatches) {
+							const liveMatch = await findMatchingPendingDeviceForOffer(registered, requestedJkt);
+							if (
+								liveMatch &&
+								liveMatch.deviceId.toLowerCase() === explicitTarget.deviceId.trim().toLowerCase()
+							) {
+								resolvedTarget = liveMatch;
+							}
+						}
+					} else {
+						resolvedTarget = await findMatchingPendingDeviceForOffer(registered, requestedJkt);
 					}
-					pendingDevices = registered.filter(
-						(d) =>
-							!d.is_current &&
-							!d.is_current_device &&
-							(d.status === 'pending_approval' || d.pending_approval === true) &&
-							normalizePublicKeyBytes(d.signature_public_key) !== null &&
-							typeof d.auth_generation === 'number' &&
-							d.auth_generation >= 1
-					);
+				}
+				if (!cancelled) {
+					probedBackupUnlocked = freshReady;
+					matchedTargetDevice = resolvedTarget;
 				}
 			} catch {
-				if (!cancelled && backupUnlocked === null) {
+				if (!cancelled) {
 					probedBackupUnlocked = false;
+					matchedTargetDevice = null;
 				}
 			}
 		})();
@@ -129,11 +132,11 @@
 		error = null;
 		try {
 			// Verify the 2-digit check code FIRST inside qrRendezvousConfirmHandoff before any
-			// device approval or signing occurs.
+			// status check, device approval, or signing occurs.
 			const res = await qrRendezvousConfirmHandoff(
 				did,
 				cleaned,
-				selectedTargetDevice ? { targetDevice: selectedTargetDevice } : undefined
+				boundTargetDevice ? { targetDevice: boundTargetDevice } : undefined
 			);
 			onApproved(res);
 		} catch (err) {
@@ -166,7 +169,7 @@
 		<h3 id="qr-approval-heading" class="approval-title">
 			Approve {scanned.deviceLabel || 'new device'}?
 		</h3>
-		{#if backupReady === true && selectedTargetDevice}
+		{#if backupReady === true && boundTargetDevice}
 			<div class="readiness-pill readiness-pill--ready" data-testid="qr-backup-ready-pill">
 				<Icon name="shield-filled" size={15} />
 				<span>Encrypted backup ready to hand off after Bluesky sign-in.</span>
@@ -203,26 +206,6 @@
 	</div>
 
 	<form class="approval-form" onsubmit={handleConfirm}>
-		{#if backupReady === true && !targetDevice && pendingDevices.length > 0}
-			<div class="approval-target-field">
-				<label for="qr-target-device-select" class="approval-target-label">
-					Optional: approve an enrolled pending device
-				</label>
-				<select
-					id="qr-target-device-select"
-					bind:value={selectedPendingDeviceId}
-					disabled={busy}
-					data-testid="qr-target-device-select"
-				>
-					<option value="">Bluesky sign-in only (approve device after enrollment)</option>
-					{#each pendingDevices as dev (dev.device_id)}
-						<option value={dev.device_id}>
-							{dev.device_name || dev.device_id} ({dev.device_id.slice(0, 8)}…)
-						</option>
-					{/each}
-				</select>
-			</div>
-		{/if}
 		<div class="approval-field">
 			<label for="qr-check-code-input" class="visually-hidden">
 				2-digit security check code shown on the new device
@@ -352,28 +335,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
-	}
-
-	.approval-target-field {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
-	}
-
-	.approval-target-label {
-		font-size: var(--text-xs);
-		font-weight: 500;
-		color: var(--text-secondary);
-	}
-
-	.approval-target-field select {
-		width: 100%;
-		padding: var(--space-2) var(--space-3);
-		border: 1px solid var(--border-input);
-		border-radius: var(--radius-md);
-		background: var(--bg-input);
-		color: var(--text-primary);
-		font-size: var(--text-sm);
 	}
 
 	.approval-field {

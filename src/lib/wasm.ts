@@ -55,6 +55,7 @@ import {
 	bytesEqual,
 	clearPendingQrHandoff,
 	consumePendingQrHandoffForDid,
+	doesDeviceMatchRequestedJkt,
 	isBackupUnlockedForHandoff,
 	isCompletePartridgeAppHandoff,
 	normalizePublicKeyBytes,
@@ -4350,21 +4351,39 @@ export async function buildQrPartridgeHandoff(
 	if (!Number.isInteger(target.authGeneration) || target.authGeneration < 1) {
 		throw new Error('Target device authGeneration must be >= 1.');
 	}
+	const canonicalRequestedJkt = requestedJkt.trim();
+	if (!canonicalRequestedJkt) {
+		throw new Error('QR offer requestedJkt is required to bind sibling device approval.');
+	}
 
-	const status = await getLabyrinthStatus(accountDid).catch(() => null);
-	const pendingApproval = await isLabyrinthDevicePendingApproval(accountDid).catch(() => false);
-	if (!isBackupUnlockedForHandoff(status, pendingApproval) || !status) {
+	const preStatus = await getLabyrinthStatus(accountDid);
+	if (!preStatus) {
+		throw new Error('Backup status is unavailable on this device.');
+	}
+	const prePendingApproval = await isLabyrinthDevicePendingApproval(accountDid);
+	if (
+		!isBackupUnlockedForHandoff(preStatus, prePendingApproval) ||
+		!preStatus.mailbox_space_uri?.trim()
+	) {
 		throw new Error('Encrypted backup is not unlocked on this device.');
 	}
 
-	// Re-verify live DS device key and auth generation BEFORE submitting approveDevice
-	// so a key rotation or substitution between prompt and confirmation fails closed.
+	// Re-verify live DS device identity, key, generation, pending status, and cryptographic
+	// binding to the scanned QR offer's requestedJkt BEFORE submitting approveDevice.
 	const liveDevices = await listRegisteredLabyrinthDevices(accountDid);
 	const liveTarget = liveDevices.find(
 		(d) => d.device_id.trim().toLowerCase() === canonicalTarget.toLowerCase()
 	);
 	if (!liveTarget) {
 		throw new Error(`Target device ${canonicalTarget} is no longer present in the device list.`);
+	}
+	if (liveTarget.is_current || liveTarget.is_current_device) {
+		throw new Error(`Target device ${canonicalTarget} cannot be the current approving device.`);
+	}
+	const isPendingTarget =
+		liveTarget.status === 'pending_approval' || liveTarget.pending_approval === true;
+	if (!isPendingTarget) {
+		throw new Error(`Target device ${canonicalTarget} is not pending approval.`);
 	}
 	const livePk = normalizePublicKeyBytes(liveTarget.signature_public_key);
 	if (!livePk || !bytesEqual(livePk, expectedPk)) {
@@ -4378,8 +4397,33 @@ export async function buildQrPartridgeHandoff(
 			`Live target device ${canonicalTarget} authGeneration ${String(liveAuthGen)} changed from confirmed ${target.authGeneration}.`
 		);
 	}
+	const matchesOffer = await doesDeviceMatchRequestedJkt(liveTarget, canonicalRequestedJkt);
+	if (!matchesOffer) {
+		throw new Error(
+			`Target device ${canonicalTarget} does not match the QR offer's requesting device (requestedJkt).`
+		);
+	}
 
 	await approveLabyrinthSiblingDevice(accountDid, canonicalTarget);
+
+	// Re-fetch fresh post-approval backup status so partridge_epoch_root never uses stale state.
+	const freshStatus = await getLabyrinthStatus(accountDid);
+	if (!freshStatus) {
+		throw new Error('Backup status is unavailable after approving the device.');
+	}
+	const postPendingApproval = await isLabyrinthDevicePendingApproval(accountDid);
+	if (
+		!isBackupUnlockedForHandoff(freshStatus, postPendingApproval) ||
+		!freshStatus.mailbox_space_uri?.trim()
+	) {
+		throw new Error('Encrypted backup is not ready after approving the device.');
+	}
+	if (Number(freshStatus.epoch_seq ?? 0) < Number(preStatus.epoch_seq ?? 0)) {
+		throw new Error('Backup status is stale (epoch regressed after approval).');
+	}
+	if (freshStatus.mailbox_space_uri.trim() !== preStatus.mailbox_space_uri.trim()) {
+		throw new Error('Backup mailbox space changed unexpectedly during approval.');
+	}
 
 	const siblingLeafCertJson = await issuedSiblingLeafApproval(accountDid, canonicalTarget);
 	if (!siblingLeafCertJson?.trim()) {
@@ -4393,7 +4437,7 @@ export async function buildQrPartridgeHandoff(
 		signaturePublicKey: expectedPk,
 		authGeneration: target.authGeneration
 	});
-	const partridgeEpochRoot = buildPartridgeEpochRoot(status, requestedJkt || canonicalTarget);
+	const partridgeEpochRoot = buildPartridgeEpochRoot(freshStatus, canonicalRequestedJkt);
 	const handoff: PartridgeAppHandoffView = {
 		partridge_epoch_root: partridgeEpochRoot,
 		sibling_approve_sig: verified.signatureBase64Url,
@@ -4501,6 +4545,199 @@ function ctEqCheckCode(a: string, b: string): boolean {
 	return diff === 0;
 }
 
+/** Maximum response body size accepted from the QR rendezvous relay (64 KiB). */
+export const QR_RELAY_MAX_RESPONSE_BYTES = 64 * 1024;
+const QR_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
+
+function parseHttpsQrOrigin(raw: string): { parsed: URL; origin: string } {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		throw new Error('QR rendezvous URL must not be empty.');
+	}
+	if (/\s/.test(trimmed)) {
+		throw new Error('QR rendezvous URL must not contain whitespace.');
+	}
+	if (trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) {
+		throw new Error('QR rendezvous URL must not contain query strings, fragments, or backslashes.');
+	}
+	const schemeIdx = trimmed.indexOf('://');
+	if (schemeIdx !== -1) {
+		const afterScheme = trimmed.slice(schemeIdx + 3);
+		const slashIdx = afterScheme.indexOf('/');
+		const authority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
+		if (authority.includes('@')) {
+			throw new Error('QR rendezvous URL must not contain userinfo.');
+		}
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		throw new Error('QR rendezvous URL is not a valid URL.');
+	}
+	if (parsed.protocol !== 'https:') {
+		throw new Error('QR rendezvous URL must use the https scheme.');
+	}
+	if (parsed.username !== '' || parsed.password !== '') {
+		throw new Error('QR rendezvous URL must not contain userinfo.');
+	}
+	if (parsed.search !== '' || parsed.hash !== '') {
+		throw new Error('QR rendezvous URL must not contain query strings or fragments.');
+	}
+	if (!parsed.hostname) {
+		throw new Error('QR rendezvous URL must include a host.');
+	}
+	return { parsed, origin: parsed.origin };
+}
+
+function assertSafeRawQrPath(trimmed: string): void {
+	const schemeIdx = trimmed.indexOf('://');
+	if (schemeIdx === -1) return;
+	const afterScheme = trimmed.slice(schemeIdx + 3);
+	const slashIdx = afterScheme.indexOf('/');
+	if (slashIdx === -1) return;
+	const rawPath = afterScheme.slice(slashIdx);
+	const lower = rawPath.toLowerCase();
+	if (lower.includes('/xrpc/') || lower.endsWith('/xrpc')) {
+		throw new Error('QR rendezvous URL must not target /xrpc/ endpoints.');
+	}
+	if (lower.includes('%2e') || lower.includes('%2f') || lower.includes('%5c')) {
+		throw new Error(
+			'QR rendezvous URL must not contain encoded path traversal or separator characters.'
+		);
+	}
+	if (rawPath.split('/').some((seg) => seg === '.' || seg === '..')) {
+		throw new Error('QR rendezvous URL must not contain path traversal segments.');
+	}
+}
+
+export function getAllowedQrRelayOrigins(): string[] {
+	return [new URL(HOME_DS_URL).origin];
+}
+
+function normalizeAllowedQrRelayOrigins(allowedOrigins?: readonly string[]): Set<string> {
+	const set = new Set<string>();
+	for (const candidate of allowedOrigins ?? getAllowedQrRelayOrigins()) {
+		try {
+			const { origin } = parseHttpsQrOrigin(candidate);
+			set.add(origin);
+		} catch {
+			// Ignore invalid or non-HTTPS allowlist entries.
+		}
+	}
+	return set;
+}
+
+export function validateQrRelayBaseUrl(
+	rawUrl: string,
+	allowedOrigins?: readonly string[]
+): { baseUrl: string; origin: string } {
+	const trimmed = rawUrl.trim();
+	const { parsed, origin } = parseHttpsQrOrigin(trimmed);
+	assertSafeRawQrPath(trimmed);
+	const allowed = normalizeAllowedQrRelayOrigins(allowedOrigins);
+	if (!allowed.has(origin)) {
+		throw new Error('QR rendezvous relay origin is not in the trusted allowlist.');
+	}
+	if (parsed.pathname !== '' && parsed.pathname !== '/') {
+		throw new Error('QR rendezvous relay base URL must not include a path.');
+	}
+	return { baseUrl: trimmed.replace(/\/+$/, ''), origin };
+}
+
+export function validateQrChannelUrl(
+	rawUrl: string,
+	allowedOrigins?: readonly string[],
+	expectedOrigin?: string
+): string {
+	const trimmed = rawUrl.trim();
+	const { parsed, origin } = parseHttpsQrOrigin(trimmed);
+	assertSafeRawQrPath(trimmed);
+	const allowed = normalizeAllowedQrRelayOrigins(allowedOrigins);
+	if (!allowed.has(origin)) {
+		throw new Error('QR rendezvous channel origin is not in the trusted allowlist.');
+	}
+	if (expectedOrigin !== undefined && origin !== expectedOrigin) {
+		throw new Error('QR rendezvous channel origin does not match the requested relay origin.');
+	}
+	if (!parsed.pathname.startsWith('/rendezvous/')) {
+		throw new Error('QR rendezvous channel URL must use the /rendezvous/<id> path format.');
+	}
+	const channelId = parsed.pathname.slice('/rendezvous/'.length);
+	if (!QR_CHANNEL_ID_RE.test(channelId)) {
+		throw new Error('QR rendezvous channel URL contains an invalid channel identifier.');
+	}
+	return trimmed;
+}
+
+export async function readBoundedResponseBytes(
+	resp: Response,
+	maxBytes: number = QR_RELAY_MAX_RESPONSE_BYTES
+): Promise<Uint8Array> {
+	const contentLengthHeader = resp.headers?.get?.('content-length');
+	if (contentLengthHeader) {
+		const declaredLength = Number(contentLengthHeader);
+		if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+			await resp.body?.cancel().catch(() => {});
+			throw new Error(`QR rendezvous relay response exceeded ${maxBytes}-byte limit.`);
+		}
+	}
+	if (resp.body) {
+		const reader = resp.body.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value) continue;
+				total += value.byteLength;
+				if (total > maxBytes) {
+					await reader.cancel().catch(() => {});
+					throw new Error(`QR rendezvous relay response exceeded ${maxBytes}-byte limit.`);
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return merged;
+	}
+	const bytes = new Uint8Array(await resp.arrayBuffer());
+	if (bytes.byteLength > maxBytes) {
+		throw new Error(`QR rendezvous relay response exceeded ${maxBytes}-byte limit.`);
+	}
+	return bytes;
+}
+
+async function fetchQrRelay(url: string, init: RequestInit): Promise<Response> {
+	const resp = await fetch(url, {
+		...init,
+		redirect: 'error',
+		credentials: 'omit'
+	});
+	if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
+		await resp.body?.cancel().catch(() => {});
+		throw new Error(`QR rendezvous relay returned disallowed redirect (HTTP ${resp.status}).`);
+	}
+	return resp;
+}
+
+function deleteQrRelayChannelBestEffort(rawChannelUrl: string): void {
+	try {
+		const channelUrl = validateQrChannelUrl(rawChannelUrl);
+		void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
+	} catch {
+		// Never send DELETE to an invalid or non-allowlisted channel URL.
+	}
+}
+
 export async function qrRendezvousStartLogin(
 	relayUrl?: string,
 	deviceLabel?: string
@@ -4511,6 +4748,11 @@ export async function qrRendezvousStartLogin(
 			deviceLabel: deviceLabel ?? null
 		});
 	}
+	const allowedOrigins = getAllowedQrRelayOrigins();
+	const { baseUrl: relayBase, origin: relayOrigin } = validateQrRelayBaseUrl(
+		relayUrl?.trim() || HOME_DS_URL,
+		allowedOrigins
+	);
 	await qrRendezvousCancelLogin();
 	const jkt = randomBase64Url32();
 	const label = deviceLabel?.trim() || defaultWebDeviceLabel();
@@ -4519,8 +4761,7 @@ export async function qrRendezvousStartLogin(
 	const offerBytes = await callWorker((w) => w.qrRendezvousStart(jkt, clientId, label), {
 		mode: 'raw'
 	});
-	const relayBase = (relayUrl?.trim() || HOME_DS_URL).replace(/\/+$/, '');
-	const resp = await fetch(`${relayBase}/rendezvous`, {
+	const resp = await fetchQrRelay(`${relayBase}/rendezvous`, {
 		method: 'POST',
 		headers: {
 			'Content-Type': 'application/octet-stream',
@@ -4532,20 +4773,36 @@ export async function qrRendezvousStartLogin(
 		await callWorker((w) => w.qrRendezvousCancelInitiator(), { mode: 'raw' });
 		throw new Error(`Could not open QR rendezvous channel (HTTP ${resp.status}).`);
 	}
-	const created = (await resp.json()) as {
+	let created: {
 		id: string;
 		url: string;
 		expires_in: number;
 		etag: string;
 	};
-	const qrJson = await callWorker((w) => w.qrRendezvousQrPayloadJson(created.url), { mode: 'raw' });
+	let validatedChannelUrl: string;
+	try {
+		const rawBody = await readBoundedResponseBytes(resp);
+		created = JSON.parse(new TextDecoder().decode(rawBody)) as {
+			id: string;
+			url: string;
+			expires_in: number;
+			etag: string;
+		};
+		validatedChannelUrl = validateQrChannelUrl(created?.url ?? '', allowedOrigins, relayOrigin);
+	} catch (err) {
+		await callWorker((w) => w.qrRendezvousCancelInitiator(), { mode: 'raw' }).catch(() => {});
+		throw err;
+	}
+	const qrJson = await callWorker((w) => w.qrRendezvousQrPayloadJson(validatedChannelUrl), {
+		mode: 'raw'
+	});
 	_webQrInitiator = {
-		channelUrl: created.url,
+		channelUrl: validatedChannelUrl,
 		lastEtag: created.etag || '"1"',
 		checkCode: null
 	};
 	return {
-		channelUrl: created.url,
+		channelUrl: validatedChannelUrl,
 		qrJson,
 		expiresIn: created.expires_in ?? 180,
 		jkt
@@ -4560,7 +4817,8 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 		return { stage: 'expired' };
 	}
 	const current = _webQrInitiator;
-	const resp = await fetch(current.channelUrl, {
+	const channelUrl = validateQrChannelUrl(current.channelUrl);
+	const resp = await fetchQrRelay(channelUrl, {
 		method: 'GET',
 		headers: { 'If-None-Match': current.lastEtag }
 	});
@@ -4578,7 +4836,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 		throw new Error(`QR rendezvous poll failed (HTTP ${resp.status}).`);
 	}
 	const etag = resp.headers.get('etag') || (current.checkCode ? '"3"' : '"2"');
-	const body = new Uint8Array(await resp.arrayBuffer());
+	const body = await readBoundedResponseBytes(resp);
 	if (!current.checkCode) {
 		const code = await callWorker((w) => w.qrRendezvousAcceptKemReply(body), { mode: 'raw' });
 		current.lastEtag = etag;
@@ -4586,7 +4844,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 		return { stage: 'check_code', checkCode: code };
 	}
 	_webQrInitiator = null;
-	void fetch(current.channelUrl, { method: 'DELETE' }).catch(() => {});
+	deleteQrRelayChannelBestEffort(channelUrl);
 	const bundle = (await callWorker((w) => w.qrRendezvousFinishHandoff(body), { mode: 'raw' })) as {
 		did: string;
 		app_handoff?: PartridgeAppHandoffView | null;
@@ -4622,7 +4880,7 @@ export async function qrRendezvousCancelLogin(): Promise<void> {
 	const prev = _webQrInitiator;
 	_webQrInitiator = null;
 	if (prev) {
-		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(prev.channelUrl);
 	}
 	if (_worker) {
 		await _worker.qrRendezvousCancelInitiator().catch(() => {});
@@ -4643,15 +4901,16 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 			'OwnerMailbox QR payload detected — use the 6-digit pairing or Space link flow.'
 		);
 	}
-	const getResp = await fetch(parsed.r, { method: 'GET' });
+	const channelUrl = validateQrChannelUrl(parsed.r);
+	const getResp = await fetchQrRelay(channelUrl, { method: 'GET' });
 	if (!getResp.ok) {
 		throw new Error('QR code expired or was not found on the relay.');
 	}
-	const offerBytes = new Uint8Array(await getResp.arrayBuffer());
+	const offerBytes = await readBoundedResponseBytes(getResp);
 	const scanned = await callWorker((w) => w.qrRendezvousScanOffer(qrJson, offerBytes), {
 		mode: 'raw'
 	});
-	const putResp = await fetch(parsed.r, {
+	const putResp = await fetchQrRelay(channelUrl, {
 		method: 'PUT',
 		headers: {
 			'Content-Type': 'application/octet-stream',
@@ -4664,13 +4923,13 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 		throw new Error(`Could not accept QR offer (HTTP ${putResp.status}).`);
 	}
 	_webQrResponder = {
-		channelUrl: parsed.r,
+		channelUrl,
 		checkCode: scanned.checkCode,
 		requestedJkt: scanned.requestedJkt,
 		deviceLabel: scanned.deviceLabel
 	};
 	return {
-		channelUrl: parsed.r,
+		channelUrl,
 		checkCode: scanned.checkCode,
 		deviceLabel: scanned.deviceLabel,
 		requestedJkt: scanned.requestedJkt
@@ -4680,8 +4939,9 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 export interface QrRendezvousConfirmOptions {
 	/**
 	 * Confirmed live enrolled target device to approve on the delivery service AFTER the 2-digit
-	 * check code matches. Omit for pre-OAuth QR offers (delivers Bluesky sign-in only without
-	 * persisting any provisional sibling trust).
+	 * check code matches. Must cryptographically match the scanned offer's `requestedJkt`. Omit for
+	 * pre-OAuth QR offers (delivers Bluesky sign-in only without persisting any provisional sibling
+	 * trust).
 	 */
 	targetDevice?: QrApprovalTargetDevice | null;
 }
@@ -4706,10 +4966,11 @@ export async function qrRendezvousConfirmHandoff(
 	if (!active) {
 		throw new Error('No pending QR approval session.');
 	}
-	// Verify the 2-digit check code in constant time BEFORE any device list, PDS/DS approval,
-	// or signing runs. On mismatch, immediately destroy the relay channel.
+	const channelUrl = validateQrChannelUrl(active.channelUrl);
+	// Verify the 2-digit check code in constant time BEFORE any status check, device list,
+	// PDS/DS approval, or signing runs. On mismatch, immediately destroy the relay channel.
 	if (!ctEqCheckCode(enteredCheckCode, active.checkCode)) {
-		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(channelUrl);
 		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error(
 			'The 2-digit security check code did not match. Approval aborted for your safety.'
@@ -4721,7 +4982,7 @@ export async function qrRendezvousConfirmHandoff(
 		try {
 			completeHandoff = await buildQrPartridgeHandoff(did, targetDevice, active.requestedJkt);
 		} catch (err) {
-			void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+			deleteQrRelayChannelBestEffort(channelUrl);
 			if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 			throw err;
 		}
@@ -4742,22 +5003,32 @@ export async function qrRendezvousConfirmHandoff(
 			mode: 'raw'
 		});
 	} catch (err) {
-		void fetch(active.channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw err;
 	}
-	const putResp = await fetch(active.channelUrl, {
-		method: 'PUT',
-		headers: {
-			'Content-Type': 'application/octet-stream',
-			'If-Match': '"2"'
-		},
-		body: new Uint8Array(sealed)
-	});
+	let putResp: Response;
+	try {
+		putResp = await fetchQrRelay(channelUrl, {
+			method: 'PUT',
+			headers: {
+				'Content-Type': 'application/octet-stream',
+				'If-Match': '"2"'
+			},
+			body: new Uint8Array(sealed)
+		});
+	} catch (err) {
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
+		throw err;
+	}
 	if (!putResp.ok) {
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
-		channelUrl: active.channelUrl,
+		channelUrl,
 		handoffSent: completeHandoff !== null
 	};
 }
@@ -4770,7 +5041,7 @@ export async function qrRendezvousAbortResponder(): Promise<void> {
 	const prev = _webQrResponder;
 	_webQrResponder = null;
 	if (prev) {
-		void fetch(prev.channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(prev.channelUrl);
 	}
 	if (_worker) {
 		await _worker.qrRendezvousCancelResponder().catch(() => {});

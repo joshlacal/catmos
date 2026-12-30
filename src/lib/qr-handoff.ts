@@ -219,6 +219,101 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 	return diff === 0;
 }
 
+function ctEqString(a: string, b: string): boolean {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i += 1) {
+		diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	}
+	return diff === 0;
+}
+
+/**
+ * Computes the canonical base64url (no-pad) SHA-256 key identifier (`key_id`) for a 32-byte
+ * Ed25519 device signing public key, matching `RegisteredDeviceInfo.key_id` and `QrRendezvousOffer.jkt_new`.
+ */
+export async function computeDeviceKeyId(
+	signaturePublicKey: Uint8Array | number[]
+): Promise<string> {
+	const pk = normalizePublicKeyBytes(signaturePublicKey);
+	if (!pk) {
+		throw new Error('Device signaturePublicKey must be 32 bytes.');
+	}
+	return encodeBase64Url(await sha256Bytes(pk));
+}
+
+export interface QrBindableDeviceCandidate {
+	device_id: string;
+	signature_public_key?: Uint8Array | number[];
+	key_id?: string | null;
+	auth_generation?: number;
+	status?: string;
+	is_current?: boolean;
+	is_current_device?: boolean;
+	pending_approval?: boolean;
+}
+
+/**
+ * Returns true iff the device's 32-byte `signature_public_key` thumbprint (`base64url(SHA-256(pk))`)
+ * matches the QR offer's `requestedJkt` in constant time (and agrees with `device.key_id` when
+ * present).
+ */
+export async function doesDeviceMatchRequestedJkt(
+	device: Pick<QrBindableDeviceCandidate, 'signature_public_key' | 'key_id'>,
+	requestedJkt: string
+): Promise<boolean> {
+	const trimmedJkt = requestedJkt.trim();
+	const decodedJkt = decodeBase64Url(trimmedJkt);
+	if (!decodedJkt || decodedJkt.length !== 32) {
+		return false;
+	}
+	const pk = normalizePublicKeyBytes(device.signature_public_key);
+	if (!pk) {
+		return false;
+	}
+	const derivedKeyId = encodeBase64Url(await sha256Bytes(pk));
+	if (typeof device.key_id === 'string' && device.key_id.trim().length > 0) {
+		if (!ctEqString(device.key_id.trim(), derivedKeyId)) {
+			return false;
+		}
+	}
+	return ctEqString(derivedKeyId, trimmedJkt);
+}
+
+/**
+ * Resolves the unique pending enrolled sibling device that cryptographically matches a scanned QR
+ * offer's `requestedJkt`. Returns `null` if no matching enrolled pending device can be established
+ * (keeping ordinary pre-OAuth QR sign-in independent) or if matching is ambiguous.
+ */
+export async function findMatchingPendingDeviceForOffer(
+	devices: readonly QrBindableDeviceCandidate[],
+	requestedJkt: string
+): Promise<QrApprovalTargetDevice | null> {
+	const matches: QrApprovalTargetDevice[] = [];
+	for (const dev of devices) {
+		if (dev.is_current || dev.is_current_device) continue;
+		const isPending = dev.status === 'pending_approval' || dev.pending_approval === true;
+		if (!isPending) continue;
+		const pk = normalizePublicKeyBytes(dev.signature_public_key);
+		if (!pk) continue;
+		if (
+			typeof dev.auth_generation !== 'number' ||
+			!Number.isInteger(dev.auth_generation) ||
+			dev.auth_generation < 1
+		) {
+			continue;
+		}
+		if (await doesDeviceMatchRequestedJkt(dev, requestedJkt)) {
+			matches.push({
+				deviceId: dev.device_id.trim(),
+				signaturePublicKey: pk,
+				authGeneration: dev.auth_generation
+			});
+		}
+	}
+	return matches.length === 1 ? matches[0] : null;
+}
+
 /**
  * Builds the canonical `CATBIRD-CHAT-SIBLING-LEAF-APPROVAL-V1\0` transcript bytes matching
  * `catbird_mls::client::chat_wire::sibling_leaf_approval_transcript`.
