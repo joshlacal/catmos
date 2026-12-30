@@ -1,8 +1,19 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import CopyablePayloadBar from '#lib/components/CopyablePayloadBar.svelte';
+	import FieldError from '#lib/components/FieldError.svelte';
+	import FormField from '#lib/components/FormField.svelte';
 	import QrApprovalSheet from '#lib/components/QrApprovalSheet.svelte';
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import QrScannerPanel from '#lib/components/QrScannerPanel.svelte';
+	import { announce } from '#lib/utils/announcer.ts';
+	import {
+		formatPendingSessionPrefix,
+		getPendingSessionButtonLabel,
+		getPendingSessionSelectedMessage,
+		validateLiveOtcResponseInput,
+		validateOtcCompletionInput
+	} from './backup-settings-helpers.ts';
 	import {
 		buildPairingUri,
 		parsePairingUri,
@@ -58,8 +69,14 @@
 	let otcPollTimer: ReturnType<typeof setInterval> | null = null;
 	let scannedQrOffer = $state<QrRendezvousScannedView | null>(null);
 	let otcInput = $state('');
+	let otcInputError = $state<string | null>(null);
+	let otcInputEl = $state<HTMLInputElement | null>(null);
 	let otcResponderSessionId = $state('');
+	let otcResponderSessionIdError = $state<string | null>(null);
+	let otcResponderSessionIdEl = $state<HTMLInputElement | null>(null);
 	let otcResponderCode = $state('');
+	let otcResponderCodeError = $state<string | null>(null);
+	let otcResponderCodeEl = $state<HTMLInputElement | null>(null);
 	let lastDid = $state<string | null>(null);
 	let sessionSeq = 0;
 
@@ -84,8 +101,11 @@
 			otcPairingUri = '';
 			scannedQrOffer = null;
 			otcInput = '';
+			otcInputError = null;
 			otcResponderSessionId = '';
+			otcResponderSessionIdError = null;
 			otcResponderCode = '';
+			otcResponderCodeError = null;
 		}
 	});
 
@@ -199,7 +219,20 @@
 
 	async function handleCompleteOtc(event: SubmitEvent) {
 		event.preventDefault();
-		if (!did || !otcInput.trim()) return;
+		if (!did) {
+			onError('Sign in to finish linking this device.');
+			return;
+		}
+		const validation = validateOtcCompletionInput(otcInput);
+		if (!validation.valid) {
+			otcInputError = validation.errors.otcCode ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			otcInputEl?.focus();
+			return;
+		}
+		otcInputError = null;
 		busy = true;
 		onError(null);
 		try {
@@ -266,9 +299,36 @@
 		await onLinkedOrApproved();
 	}
 
+	function selectPendingSession(sessionIdHex: string) {
+		otcResponderSessionId = sessionIdHex;
+		otcResponderSessionIdError = null;
+		const message = getPendingSessionSelectedMessage(sessionIdHex);
+		announce(message);
+		onStatus(message);
+	}
+
 	async function handleRespondLiveOtc(event: SubmitEvent) {
 		event.preventDefault();
-		if (!did || !otcResponderSessionId.trim() || !otcResponderCode.trim()) return;
+		if (!did) {
+			onError('Sign in to approve another device.');
+			return;
+		}
+		const validation = validateLiveOtcResponseInput(otcResponderSessionId, otcResponderCode);
+		if (!validation.valid) {
+			otcResponderSessionIdError = validation.errors.sessionId ?? null;
+			otcResponderCodeError = validation.errors.code ?? null;
+			if (validation.announcement) {
+				announce(validation.announcement, 'assertive');
+			}
+			if (validation.firstInvalidField === 'sessionId') {
+				otcResponderSessionIdEl?.focus();
+			} else if (validation.firstInvalidField === 'code') {
+				otcResponderCodeEl?.focus();
+			}
+			return;
+		}
+		otcResponderSessionIdError = null;
+		otcResponderCodeError = null;
 		busy = true;
 		onError(null);
 		try {
@@ -350,6 +410,12 @@
 				<div class="qr-wrap">
 					<QrCodeSvg value={otcPairingUri} size={184} label="Scan to pair this device" />
 				</div>
+				<CopyablePayloadBar
+					value={otcPairingUri}
+					label="Pairing link (no camera)"
+					subjectLabel="Pairing link"
+					testId="device-linking-pairing-uri"
+				/>
 			{/if}
 
 			{#if liveOtcSession}
@@ -358,26 +424,36 @@
 				</p>
 			{/if}
 
-			<form class="inline-form form-divider" onsubmit={handleCompleteOtc}>
-				<label for="otc-code-input">Finish linking on this device (6-digit code)</label>
-				<div class="input-row">
-					<input
-						id="otc-code-input"
-						type="text"
-						inputmode="numeric"
-						maxlength="7"
-						placeholder="123-456"
-						bind:value={otcInput}
-						disabled={!optedIn || busy}
-					/>
-					<button
-						type="submit"
-						class="catmos-btn-secondary"
-						disabled={!optedIn || busy || !otcInput.trim()}
-					>
-						Finish linking
-					</button>
-				</div>
+			<form class="inline-form form-divider" onsubmit={handleCompleteOtc} novalidate>
+				<FormField
+					id="otc-code-input"
+					label="Finish linking on this device (6-digit code)"
+					labelClass="inline-form-label"
+					error={otcInputError}
+				>
+					{#snippet children(field)}
+						<div class="input-row">
+							<input
+								bind:this={otcInputEl}
+								id={field.id}
+								type="text"
+								inputmode="numeric"
+								maxlength="7"
+								placeholder="123-456"
+								bind:value={otcInput}
+								oninput={() => {
+									otcInputError = null;
+								}}
+								aria-invalid={field.ariaInvalid}
+								aria-describedby={field.describedBy}
+								disabled={!optedIn || busy}
+							/>
+							<button type="submit" class="catmos-btn-secondary" disabled={!optedIn || busy}>
+								Finish linking
+							</button>
+						</div>
+					{/snippet}
+				</FormField>
 			</form>
 		</div>
 	{:else}
@@ -408,58 +484,76 @@
 					<span class="field-heading">Waiting devices discovered</span>
 					<ul class="pending-list" role="list">
 						{#each pendingOtcSessions as pending (pending.session_id_hex)}
-							<li class="pending-row">
-								<div class="pending-details">
-									<span class="pending-name">Pairing request</span>
-									<code class="mono-inline">{pending.session_id_hex.slice(0, 16)}…</code>
+							{@const shortId = formatPendingSessionPrefix(pending.session_id_hex)}
+							{@const isSelected = otcResponderSessionId.trim() === pending.session_id_hex}
+							<li class="pending-row" class:pending-row--selected={isSelected}>
+								<div class="pending-row-main">
+									<div class="pending-details">
+										<span class="pending-name">Pairing request</span>
+										<code class="mono-inline">{shortId}…</code>
+									</div>
+									<button
+										type="button"
+										class="catmos-btn-secondary btn-compact"
+										class:pending-select-btn--selected={isSelected}
+										aria-label={getPendingSessionButtonLabel(pending.session_id_hex, isSelected)}
+										aria-pressed={isSelected}
+										onclick={() => selectPendingSession(pending.session_id_hex)}
+									>
+										{isSelected ? 'Selected' : 'Select'}
+									</button>
 								</div>
-								<button
-									type="button"
-									class="catmos-btn-secondary btn-compact"
-									onclick={() => {
-										otcResponderSessionId = pending.session_id_hex;
-									}}
-								>
-									Select
-								</button>
+								{#if isSelected}
+									<p class="pending-selected-note">Selected pairing request {shortId}.</p>
+								{/if}
 							</li>
 						{/each}
 					</ul>
 				</div>
 			{/if}
 
-			<form class="inline-form form-divider" onsubmit={handleRespondLiveOtc}>
+			<form class="inline-form form-divider" onsubmit={handleRespondLiveOtc} novalidate>
 				<label for="otc-session-id-input">Approve with a session ID and 6-digit code</label>
 				<div class="input-row">
 					<input
+						bind:this={otcResponderSessionIdEl}
 						id="otc-session-id-input"
 						type="text"
 						autocomplete="off"
 						spellcheck="false"
 						placeholder="Session ID"
 						bind:value={otcResponderSessionId}
+						oninput={() => {
+							otcResponderSessionIdError = null;
+						}}
+						aria-invalid={otcResponderSessionIdError ? 'true' : 'false'}
+						aria-describedby={otcResponderSessionIdError ? 'otc-session-id-input-error' : undefined}
 						disabled={!optedIn || busy}
 					/>
 					<label class="visually-hidden" for="otc-responder-code-input">
 						6-digit approval code
 					</label>
 					<input
+						bind:this={otcResponderCodeEl}
 						id="otc-responder-code-input"
 						type="text"
 						inputmode="numeric"
 						maxlength="7"
 						placeholder="123-456"
 						bind:value={otcResponderCode}
+						oninput={() => {
+							otcResponderCodeError = null;
+						}}
+						aria-invalid={otcResponderCodeError ? 'true' : 'false'}
+						aria-describedby={otcResponderCodeError ? 'otc-responder-code-input-error' : undefined}
 						disabled={!optedIn || busy}
 					/>
-					<button
-						type="submit"
-						class="catmos-btn-primary"
-						disabled={!optedIn || busy || !otcResponderSessionId.trim() || !otcResponderCode.trim()}
-					>
+					<button type="submit" class="catmos-btn-primary" disabled={!optedIn || busy}>
 						Send code
 					</button>
 				</div>
+				<FieldError id="otc-session-id-input-error" message={otcResponderSessionIdError} />
+				<FieldError id="otc-responder-code-input-error" message={otcResponderCodeError} />
 			</form>
 		</div>
 	{/if}
@@ -567,6 +661,7 @@
 	}
 
 	.inline-form label,
+	.inline-form :global(.inline-form-label),
 	.field-heading {
 		font-size: var(--text-sm);
 		font-weight: 600;
@@ -580,7 +675,7 @@
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
 		border-radius: var(--radius-md);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		background: var(--bg-input);
 		color: var(--text-primary);
 		font-family: var(--font-mono);
@@ -599,18 +694,45 @@
 		padding: 0;
 		display: flex;
 		flex-direction: column;
+		gap: var(--space-2);
 	}
 
 	.pending-row {
 		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-app);
+		transition:
+			border-color var(--dur-fast) var(--ease-out),
+			background-color var(--dur-fast) var(--ease-out);
+	}
+
+	.pending-row--selected {
+		border-color: var(--accent);
+		background: color-mix(in oklab, var(--bg-selected) 55%, var(--bg-app));
+	}
+
+	.pending-row-main {
+		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
-		padding-block: var(--space-2);
 	}
 
-	.pending-row + .pending-row {
-		border-block-start: 1px solid var(--border);
+	.pending-select-btn--selected {
+		border-color: var(--accent);
+		background: var(--bg-selected);
+		color: var(--text-link);
+	}
+
+	.pending-selected-note {
+		margin: 0;
+		font-size: var(--text-xs);
+		color: var(--text-link);
+		line-height: 1.4;
 	}
 
 	.pending-details {

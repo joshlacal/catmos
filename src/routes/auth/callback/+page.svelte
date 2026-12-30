@@ -27,6 +27,7 @@
 		try {
 			const validated = validateWebOAuthCallbackUrl(rawHref, expectedOrigin);
 			if (validated.kind === 'error') {
+				void auth.cancelLogin();
 				const detail = validated.errorDescription
 					? `${validated.error}: ${validated.errorDescription}`
 					: validated.error;
@@ -36,12 +37,14 @@
 			}
 
 			if (validated.kind !== 'code') {
+				void auth.cancelLogin();
 				phase = 'error';
 				errorMessage = 'Sign-in failed: expected an OAuth authorization code callback.';
 				return;
 			}
 
 			if (!validated.state || !validated.iss) {
+				void auth.cancelLogin();
 				if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
 					void navigator.serviceWorker
 						.getRegistration()
@@ -105,12 +108,11 @@
 		min-block-size: 100dvh;
 		inline-size: 100%;
 		display: flex;
-		align-items: center;
+		align-items: safe center;
 		justify-content: center;
 		padding: var(--space-6) var(--space-4);
 		background: var(--bg-app);
 		color: var(--text-primary);
-		overflow-y: auto;
 	}
 
 	.callback-card {

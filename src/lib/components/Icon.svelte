@@ -18,6 +18,7 @@
 		'x',
 		'check',
 		'check-double',
+		'check-double-read',
 		'chevron-left',
 		'chevron-down',
 		'chevron-right',
@@ -169,6 +170,10 @@
 		{:else if name === 'check-double'}
 			<path d="M18 6 7 17l-5-5" />
 			<path d="m22 10-7.5 7.5L13 16" />
+		{:else if name === 'check-double-read'}
+			<circle cx="12" cy="12" r="10" />
+			<path d="M15 8.5 9.5 14 7 11.5" />
+			<path d="m17.5 10.5-4.5 4.5-1-1" />
 		{:else if name === 'chevron-left'}
 			<path d="m15 18-6-6 6-6" />
 		{:else if name === 'chevron-down'}

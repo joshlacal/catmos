@@ -146,3 +146,69 @@ jobs:
           cargo test $CARGO_LOCKED --all-targets -- --nocapture 2>&1 | tee backend-tests.log
           grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' backend-tests.log
           ! grep -q '^skipped' backend-tests.log
+
+  macos-signing:
+    name: macOS Hardened Runtime and entitlements verification
+    if: github.event_name != 'schedule'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '10'
+      GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+      GIT_HTTP_LOW_SPEED_TIME: '60'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: catmos
+          persist-credentials: false
+
+      - name: Validate macOS entitlements and Tauri signing config
+        working-directory: catmos
+        run: bash scripts/verify-macos-signing.sh
+
+      - uses: ./catmos/.github/actions/checkout-siblings
+        with:
+          mode: pinned
+          github-token: ${{ github.token }}
+
+      - name: Install Rust toolchain
+        working-directory: catmos
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            catmos/src-tauri/target
+          key: desktop-macos-signing-${{ runner.os }}-aarch64-apple-darwin-${{ hashFiles('catmos/src-tauri/Cargo.lock', 'catmos/rust-toolchain.toml') }}-${{ env.PETREL_REF }}
+          restore-keys: |
+            desktop-macos-signing-${{ runner.os }}-aarch64-apple-darwin-
+
+      - name: Build macOS desktop binary
+        working-directory: catmos/src-tauri
+        run: |
+          mkdir -p ../build
+          cargo build --locked --bin catmos
+
+      - name: Sign binary with Hardened Runtime via sign-and-run.sh
+        working-directory: catmos/src-tauri
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          CATMOS_SIGN_ONLY: '1'
+        run: ./sign-and-run.sh target/debug/catmos
+
+      - name: Inspect signed binary with codesign
+        working-directory: catmos
+        run: bash scripts/verify-macos-signing.sh --binary src-tauri/target/debug/catmos
