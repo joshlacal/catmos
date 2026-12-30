@@ -39,31 +39,10 @@ import {
 } from '../src/lib/wasm.ts';
 import type { Message } from '../src/lib/tauri.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
+import { installMemoryStorage, type MemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
 
 function makeSahPoolHeaderBytes(associatedPath: string): Uint8Array {
 	const buf = new Uint8Array(4096);
@@ -138,21 +117,9 @@ function createFakeOpfsPool(initialSlots: Record<string, string>) {
 
 describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachments, leave error surfacing, live OTC/backfill & readState', () => {
 	let fakeLocalStorage: MemoryStorage;
-	let fakeSessionStorage: MemoryStorage;
 
 	beforeEach(() => {
-		fakeLocalStorage = new MemoryStorage();
-		fakeSessionStorage = new MemoryStorage();
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: fakeLocalStorage,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: fakeSessionStorage,
-			configurable: true,
-			writable: true
-		});
+		({ localStorage: fakeLocalStorage } = installMemoryStorage());
 		resetKeyStoreMemoryFallbackForTests();
 		__setWorkerFactoryForTests(null);
 	});
@@ -529,13 +496,13 @@ describe('Wave 2 Stage 2 — D-3 fail-closed deleteAccountData, Space attachment
 		);
 		assert.ok(composerMarkup.includes('<VoiceRecorder'), 'Composer must mount VoiceRecorder');
 
-		const memberListMarkup = fs.readFileSync(
-			path.join(CATMOS_ROOT, 'src/lib/components/MemberList.svelte'),
+		const inspectorMarkup = fs.readFileSync(
+			path.join(CATMOS_ROOT, 'src/lib/components/ConversationInspector.svelte'),
 			'utf8'
 		);
 		assert.ok(
-			memberListMarkup.includes('member-action-error') && memberListMarkup.includes('role="alert"'),
-			'MemberList must surface leave/member action errors via role="alert"'
+			inspectorMarkup.includes('member-action-error') && inspectorMarkup.includes('role="alert"'),
+			'ConversationInspector must surface leave/member action errors via role="alert"'
 		);
 	});
 

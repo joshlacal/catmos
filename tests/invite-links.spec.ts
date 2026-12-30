@@ -18,12 +18,12 @@ import {
 	readPendingInviteLink,
 	resolveOAuthCallbackDestination,
 	savePendingInviteLink,
-	syncExpiryPresetFromLink,
-	type StorageLike
+	syncExpiryPresetFromLink
 } from '#lib/invite-links.ts';
 import { classifySmartSplitCandidate } from '#lib/smart-split.ts';
 import { generateQrMatrix } from '#lib/qr.ts';
 import { inviteLinksUi } from '#lib/stores/invite-links.ts';
+import { MemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../src');
@@ -42,19 +42,6 @@ const fragment = Buffer.from(
 ).toString('base64url');
 const inviteUrl = CANONICAL_INVITE_URL_PREFIX + fragment;
 
-function memoryStorage(): StorageLike {
-	const values = new Map<string, string>();
-	return {
-		getItem: (key) => values.get(key) ?? null,
-		setItem: (key, value) => {
-			values.set(key, value);
-		},
-		removeItem: (key) => {
-			values.delete(key);
-		}
-	};
-}
-
 describe('group invite continuity', () => {
 	it('canonicalizes the web and app forms to the same fragment-only invite', () => {
 		for (const input of [fragment, '#' + fragment, inviteUrl, 'blue.catbird://join#' + fragment]) {
@@ -66,7 +53,7 @@ describe('group invite continuity', () => {
 	});
 
 	it('restores the invite after OAuth and consumes the auto-join intent once', () => {
-		const storage = memoryStorage();
+		const storage = new MemoryStorage();
 		savePendingInviteLink(fragment, storage);
 		markOAuthReturnToJoin(storage);
 		assert.equal(resolveOAuthCallbackDestination(storage), '/join');
@@ -79,14 +66,14 @@ describe('group invite continuity', () => {
 	});
 
 	it('returns to backup settings after its permission upgrade', () => {
-		const storage = memoryStorage();
+		const storage = new MemoryStorage();
 		savePendingInviteLink(inviteUrl, storage);
 		storage.setItem(OAUTH_RETURN_TO_KEY, '/settings/backup');
 		assert.equal(resolveOAuthCallbackDestination(storage), '/settings/backup');
 	});
 
 	it('clears an unconsumed OAuth return when the invite is dismissed', () => {
-		const storage = memoryStorage();
+		const storage = new MemoryStorage();
 		savePendingInviteLink(inviteUrl, storage);
 		markOAuthReturnToJoin(storage);
 		clearPendingInviteLink(storage);

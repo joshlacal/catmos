@@ -750,6 +750,17 @@
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 		}
+
+		.palette-item.is-active {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.palette-item.is-active,
+		.palette-item.is-active * {
+			color: HighlightText;
+		}
 	}
 
 	.palette-input::placeholder {
@@ -837,6 +848,7 @@
 	}
 
 	.palette-item {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
@@ -844,15 +856,41 @@
 		min-block-size: max(2.75rem, var(--touch-min));
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-sm);
 		text-align: start;
 		color: var(--text-primary);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
-	.palette-item:hover,
+	.palette-item:hover {
+		background: var(--bg-hover);
+	}
+
 	.palette-item.is-active {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
+	}
+
+	.palette-item.is-active .item-title,
+	.palette-item.is-active .msg-snippet {
+		color: var(--text-on-selected);
+	}
+
+	.palette-item.is-active .item-time,
+	.palette-item.is-active .item-sub,
+	.palette-item.is-active .meta-dot,
+	.palette-item.is-active .msg-sender {
+		color: var(--text-on-selected-muted);
+	}
+
+	.palette-item.is-active .msg-convo {
+		color: var(--text-link-on-selected);
 	}
 
 	.palette-item--message {

@@ -80,10 +80,14 @@ import type {
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
 	InviteLinksUpdatedEvent,
-	JoinRequestsUpdatedEvent
+	JoinRequestsUpdatedEvent,
+	ImageAttachment,
+	AudioAttachment,
+	SendImageIpcMeta,
+	SendVoiceIpcMeta
 } from './tauri.ts';
 
-import { wrap, proxy, type Remote } from 'comlink';
+import { wrap, proxy, transfer, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
 import {
@@ -92,6 +96,7 @@ import {
 	stripDidFragment,
 	tryNormalizeAccountDid
 } from './did.ts';
+import { mediaCache } from './media-cache.ts';
 import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
@@ -101,10 +106,12 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	decodeBase64Bytes,
+	encodeBase64Bytes,
 	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import {
@@ -218,10 +225,34 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 // Backend loaders (lazy, cached)
 // ---------------------------------------------------------------------------
 
+type TauriInvokeArgs = Record<string, unknown> | ArrayBuffer | Uint8Array;
+interface TauriInvokeOptions {
+	headers: HeadersInit;
+}
+
 /** Lazily import Tauri invoke — only pulled in when running in Tauri. */
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function tauriInvoke<T>(
+	cmd: string,
+	args?: TauriInvokeArgs,
+	options?: TauriInvokeOptions
+): Promise<T> {
 	const { invoke } = await import('@tauri-apps/api/core');
-	return invoke<T>(cmd, args);
+	return invoke<T>(cmd, args, options);
+}
+
+function encodeIpcMetaHeader(meta: object): string {
+	return encodeBase64Bytes(new TextEncoder().encode(JSON.stringify(meta)));
+}
+
+function toTransferableBytes(bytes: Uint8Array): Uint8Array {
+	if (
+		bytes.byteOffset === 0 &&
+		bytes.byteLength === bytes.buffer.byteLength &&
+		bytes.buffer instanceof ArrayBuffer
+	) {
+		return bytes;
+	}
+	return bytes.slice();
 }
 
 // ---------------------------------------------------------------------------
@@ -2024,19 +2055,31 @@ export async function sendImage(
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
-		return tauriInvoke('send_image', {
+		const meta: SendImageIpcMeta = {
 			conversationId,
 			content,
-			data: Array.from(data),
 			contentType,
 			width,
 			height,
 			altText,
 			reply
+		};
+		return tauriInvoke<Message>('send_image', data, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(data);
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
+		w.sendImage(
+			conversationId,
+			content,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			width,
+			height,
+			altText,
+			reply
+		)
 	) as Promise<Message>;
 }
 
@@ -2118,7 +2161,7 @@ export async function withAttachmentFetchSlot<T>(
 }
 
 export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment,
+	image: ImageAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
 	if (!isSafeAttachmentBlobId(image.blobId)) {
@@ -2130,34 +2173,92 @@ export async function getImageAttachment(
 			`Image attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	return withAttachmentFetchSlot(async () => {
-		if (!isTauri && image.blobId.startsWith('demo:')) {
-			return callWorker((w) =>
-				w.getImageAttachment(
+	return mediaCache.getOrLoad(
+		{ blobId: image.blobId, sha256: image.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				if (!isTauri && image.blobId.startsWith('demo:')) {
+					const url = (await callWorker((w) =>
+						w.getImageAttachment(
+							image.blobId,
+							image.keyB64,
+							image.ivB64,
+							image.sha256,
+							sanitizeRasterImageMime(image.contentType)
+						)
+					)) as string;
+					return { url, byteLength: declaredSize > 0 ? declaredSize : url.length };
+				}
+				const keyBytes = decodeBase64Bytes(image.keyB64);
+				const ivBytes = decodeBase64Bytes(image.ivB64);
+				const bytes = await fetchAndDecryptBlob(
 					image.blobId,
-					image.keyB64,
-					image.ivB64,
+					keyBytes,
+					ivBytes,
 					image.sha256,
-					sanitizeRasterImageMime(image.contentType)
-				)
-			) as Promise<string>;
-		}
-		const keyBytes = decodeBase64Bytes(image.keyB64);
-		const ivBytes = decodeBase64Bytes(image.ivB64);
-		const bytes = await fetchAndDecryptBlob(
-			image.blobId,
-			keyBytes,
-			ivBytes,
-			image.sha256,
-			declaredSize > 0 ? declaredSize : undefined
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeRasterImageMime(image.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
+}
+
+function resolveAttachmentKeyBytes(
+	raw: Uint8Array | number[] | undefined,
+	b64?: string
+): Uint8Array {
+	if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
+	if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
+	return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
+}
+
+export async function getAudioAttachment(
+	audio: AudioAttachment,
+	signal?: AbortSignal
+): Promise<string> {
+	if (!isSafeAttachmentBlobId(audio.blobId)) {
+		throw new Error('Invalid audio attachment locator');
+	}
+	const declaredSize = Number(audio.size ?? 0);
+	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Voice attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
-		if (signal?.aborted) {
-			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
-		}
-		const safeMime = sanitizeRasterImageMime(image.contentType);
-		const blob = new Blob([bytes as BlobPart], { type: safeMime });
-		return URL.createObjectURL(blob);
-	}, signal);
+	}
+	return mediaCache.getOrLoad(
+		{ blobId: audio.blobId, sha256: audio.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				const keyBytes = resolveAttachmentKeyBytes(audio.key, audio.keyB64);
+				const ivBytes = resolveAttachmentKeyBytes(audio.iv, audio.ivB64);
+				const bytes = await fetchAndDecryptBlob(
+					audio.blobId,
+					keyBytes,
+					ivBytes,
+					audio.sha256,
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeAudioMime(audio.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
 }
 
 export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
@@ -2263,11 +2364,7 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
-export async function searchMessages(query: string): Promise<SearchHit[]> {
-	if (isTauri) {
-		return tauriInvoke('search_messages', { query });
-	}
-	// Web fallback: client-side search through loaded messages
+async function searchLoadedMessages(query: string): Promise<SearchHit[]> {
 	const { get } = await import('svelte/store');
 	const { messages } = await import('#lib/stores/messages.ts');
 	const { conversations } = await import('#lib/stores/conversations.ts');
@@ -2294,6 +2391,23 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	}
 
 	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
+export async function searchMessages(query: string): Promise<SearchHit[]> {
+	if (isTauri) {
+		return tauriInvoke('search_messages', { query });
+	}
+	if (!query.trim()) {
+		return [];
+	}
+	const workerHits = await callWorker((w) =>
+		typeof w.searchMessages === 'function' ? w.searchMessages(query) : null
+	);
+	if (workerHits !== null && workerHits !== undefined) {
+		return workerHits;
+	}
+	// Fallback for older WASM bundles where WasmMlsClient.searchMessages is unavailable.
+	return searchLoadedMessages(query);
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
@@ -2645,17 +2759,27 @@ export async function sendVoice(
 	_lastWarmSendAuthMs = 0;
 	const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 	if (isTauri) {
-		return tauriInvoke('send_voice', {
+		const meta: SendVoiceIpcMeta = {
 			conversationId,
-			audioData: Array.from(audioData),
-			contentType,
 			durationMs,
 			waveform: boundedWaveform,
+			contentType,
 			transcript
+		};
+		return tauriInvoke<Message>('send_voice', audioData, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(audioData);
 	return callWorker((w) =>
-		w.sendVoice(conversationId, audioData, contentType, durationMs, boundedWaveform, transcript)
+		w.sendVoice(
+			conversationId,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			durationMs,
+			boundedWaveform,
+			transcript
+		)
 	) as Promise<Message>;
 }
 
@@ -2678,24 +2802,26 @@ export async function fetchAndDecryptBlob(
 			`Attachment exceeds maximum allowed size (${normalizedDeclared} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	const keyArr = key instanceof Uint8Array ? Array.from(key) : key;
-	const ivArr = iv instanceof Uint8Array ? Array.from(iv) : iv;
+	const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+	const ivBytes = iv instanceof Uint8Array ? iv : new Uint8Array(iv);
 	let out: Uint8Array;
 	if (isTauri) {
-		const bytes = await tauriInvoke<number[]>('fetch_and_decrypt_blob', {
+		const raw = await tauriInvoke<ArrayBuffer | Uint8Array>('fetch_and_decrypt_blob', {
 			blobId,
-			key: keyArr,
-			iv: ivArr,
+			keyB64: encodeBase64Bytes(keyBytes),
+			ivB64: encodeBase64Bytes(ivBytes),
 			sha256,
 			declaredSize: normalizedDeclared > 0 ? normalizedDeclared : undefined
 		});
-		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		out = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 	} else {
+		const keyTransfer = keyBytes.slice();
+		const ivTransfer = ivBytes.slice();
 		out = (await callWorker((w) =>
 			w.fetchAndDecryptBlob(
 				blobId,
-				key instanceof Uint8Array ? key : new Uint8Array(key),
-				iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+				transfer(keyTransfer, [keyTransfer.buffer]),
+				transfer(ivTransfer, [ivTransfer.buffer]),
 				sha256,
 				normalizedDeclared
 			)

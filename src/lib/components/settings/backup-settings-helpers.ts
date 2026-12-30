@@ -149,3 +149,17 @@ export function validateLiveOtcResponseInput(
 	}
 	return { valid: true, errors: {}, firstInvalidField: null, announcement: null };
 }
+
+export function formatPendingSessionPrefix(sessionIdHex: string): string {
+	return sessionIdHex.slice(0, 16);
+}
+
+export function getPendingSessionButtonLabel(sessionIdHex: string, selected: boolean): string {
+	const prefix = formatPendingSessionPrefix(sessionIdHex);
+	return selected ? `Selected pairing request ${prefix}` : `Select pairing request ${prefix}`;
+}
+
+export function getPendingSessionSelectedMessage(sessionIdHex: string): string {
+	const prefix = formatPendingSessionPrefix(sessionIdHex);
+	return `Selected pairing request ${prefix}. Enter the 6-digit approval code below.`;
+}

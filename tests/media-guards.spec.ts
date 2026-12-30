@@ -156,6 +156,7 @@ describe('Cross-repo media URI, MIME, and size guards', () => {
 	it('MessageImage.svelte and VoicePlayer.svelte derive directUrl only from localUrl and guard blobId/audio downloads', () => {
 		const messageImage = readSrc('lib/components/MessageImage.svelte');
 		const voicePlayer = readSrc('lib/components/VoicePlayer.svelte');
+		const wasmTs = readSrc('lib/wasm.ts');
 		const composer = readSrc('lib/components/Composer.svelte');
 
 		// MessageImage must never treat blobId data:/blob: prefixes as directUrl
@@ -176,10 +177,13 @@ describe('Cross-repo media URI, MIME, and size guards', () => {
 			'VoicePlayer.svelte must not treat data:/blob: prefixes on audio.blobId as directUrl'
 		);
 		assert.match(voicePlayer, /audio\.localUrl/);
-		assert.match(voicePlayer, /withAttachmentFetchSlot/);
-		assert.match(voicePlayer, /fetchAndDecryptBlob\(/);
-		assert.match(voicePlayer, /MAX_IMAGE_ATTACHMENT_BYTES/);
-		assert.match(voicePlayer, /sanitizeAudioMime\(audio\.contentType\)/);
+		assert.match(voicePlayer, /isSafeAttachmentBlobId\(audio\.blobId\)/);
+		assert.match(voicePlayer, /getAudioAttachment\(/);
+		assert.match(wasmTs, /isSafeAttachmentBlobId\(audio\.blobId\)/);
+		assert.match(wasmTs, /withAttachmentFetchSlot/);
+		assert.match(wasmTs, /fetchAndDecryptBlob\(/);
+		assert.match(wasmTs, /MAX_IMAGE_ATTACHMENT_BYTES/);
+		assert.match(wasmTs, /sanitizeAudioMime\(audio\.contentType\)/);
 
 		// Composer must stage local voice previews via localUrl rather than blobId
 		assert.match(composer, /localUrl:\s*previewUrl/);
