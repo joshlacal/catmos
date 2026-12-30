@@ -1,4 +1,5 @@
 import type { Message } from './tauri.ts';
+import { MAX_SAFE_TARGET_SEQ } from './chat-payload.ts';
 import { applyReactionToMap, foldReactionsByAccount, isSameAccountDid } from './did.ts';
 import { parseReplyReference } from './message-embed.ts';
 
@@ -164,14 +165,22 @@ export function isHiddenRow(row: Message): boolean {
 	);
 }
 
+function isValidSafeSeq(seq: number | undefined): seq is number {
+	return (
+		typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1 && seq <= MAX_SAFE_TARGET_SEQ
+	);
+}
+
 function matchesMutationTarget(mutationRow: Message, target: Message, targetSeq?: number): boolean {
 	if (!isSameAccountDid(mutationRow.senderDid, target.senderDid)) return false;
 	if (
-		targetSeq !== undefined &&
-		target.sequenceNumber !== undefined &&
-		target.sequenceNumber > 0 &&
-		target.sequenceNumber !== targetSeq
+		!isValidSafeSeq(targetSeq) ||
+		!isValidSafeSeq(target.sequenceNumber) ||
+		!isValidSafeSeq(mutationRow.sequenceNumber)
 	) {
+		return false;
+	}
+	if (targetSeq !== target.sequenceNumber || target.sequenceNumber >= mutationRow.sequenceNumber) {
 		return false;
 	}
 	return true;
@@ -180,6 +189,8 @@ function matchesMutationTarget(mutationRow: Message, target: Message, targetSeq?
 /**
  * Apply tombstone, edit, and reaction rows to the messages they target and drop every hidden row.
  *
+ * - Incoming edits and tombstones must match both the target identifier and its positive safe
+ *   `sequenceNumber` (`1..=9007199254740991`), and the target must strictly predate the mutation.
  * - Tombstones permanently dominate both earlier and later edits and reactions (author bare-DID only).
  * - Edits are author-only (bare DID), greatest conversation `sequenceNumber` wins, and never alter
  *   binary attachments.

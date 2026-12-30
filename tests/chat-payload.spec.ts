@@ -662,6 +662,193 @@ test('tombstones permanently dominate earlier and later edits and reactions rega
 	assert.equal(afterTombstone[0].reactions, undefined);
 });
 
+test('browser reducer rejects incoming edits and tombstones with missing/zero/mismatched targetSeq, wrong identifier, or non-causal ordering', () => {
+	const msg42Id = '032abf74-1111-4222-8333-444455556666';
+	const otherId = '99999999-1111-4222-8333-444455556666';
+	const author = 'did:plc:alice#device-1';
+	const original = msg(msg42Id, 42, {
+		senderDid: author,
+		content: 'message 42'
+	});
+
+	const rawMissingSeqEdit = JSON.stringify({
+		version: 1,
+		messageType: 'edit',
+		edit: {
+			$type: 'blue.catbird.chat.defs#editFrameBody',
+			target: { targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' } },
+			replacementText: 'missing seq edit'
+		}
+	});
+	const rawMissingSeqTombstone = JSON.stringify({
+		version: 1,
+		messageType: 'tombstone',
+		tombstone: {
+			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+			target: { targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' } }
+		}
+	});
+	const rawZeroSeqEdit = JSON.stringify({
+		version: 1,
+		messageType: 'edit',
+		edit: {
+			$type: 'blue.catbird.chat.defs#editFrameBody',
+			target: {
+				targetSeq: 0,
+				targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+			},
+			replacementText: 'zero seq edit'
+		}
+	});
+	const rawZeroSeqTombstone = JSON.stringify({
+		version: 1,
+		messageType: 'tombstone',
+		tombstone: {
+			$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+			target: {
+				targetSeq: 0,
+				targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+			}
+		}
+	});
+
+	const negativeRows: Message[] = [
+		// Missing targetSeq (parsed from incoming JSON)
+		msg('e-missing-seq', 43, {
+			senderDid: author,
+			...extractMessageDetails(rawMissingSeqEdit)
+		} as Partial<Message>),
+		msg('t-missing-seq', 44, {
+			senderDid: author,
+			...extractMessageDetails(rawMissingSeqTombstone)
+		} as Partial<Message>),
+		// Zero targetSeq (parsed from incoming JSON and direct row shape)
+		msg('e-zero-seq', 45, {
+			senderDid: author,
+			...extractMessageDetails(rawZeroSeqEdit)
+		} as Partial<Message>),
+		msg('t-zero-seq', 46, {
+			senderDid: author,
+			...extractMessageDetails(rawZeroSeqTombstone)
+		} as Partial<Message>),
+		msg('t-direct-zero-seq', 46, {
+			senderDid: author,
+			messageType: 'tombstone',
+			content: '',
+			tombstone: { messageId: msg42Id, targetSeq: 0 }
+		}),
+		// Oversized targetSeq (> MAX_SAFE_INTEGER)
+		msg('e-oversized-seq', 46, {
+			senderDid: author,
+			messageType: 'edit',
+			content: '',
+			edit: {
+				messageId: msg42Id,
+				targetSeq: Number.MAX_SAFE_INTEGER + 1,
+				replacementText: 'oversized seq edit'
+			}
+		}),
+		// Mismatched targetSeq (41 != 42)
+		msg('e-wrong-seq', 47, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(msg42Id, 'wrong seq edit', 41))
+		} as Partial<Message>),
+		msg('t-wrong-seq', 48, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 41))
+		} as Partial<Message>),
+		// Mismatched identifier with matching targetSeq (42)
+		msg('e-wrong-id', 49, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(otherId, 'wrong id edit', 42))
+		} as Partial<Message>),
+		msg('t-wrong-id', 50, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(otherId, 42))
+		} as Partial<Message>),
+		// Mutation precedes target (seq 41 < 42)
+		msg('e-precedes', 41, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(msg42Id, 'early edit', 42))
+		} as Partial<Message>),
+		msg('t-precedes', 41, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 42))
+		} as Partial<Message>),
+		// Mutation has same sequence as target (seq 42 == 42)
+		msg('e-same-seq', 42, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(msg42Id, 'same seq edit', 42))
+		} as Partial<Message>),
+		msg('t-same-seq', 42, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 42))
+		} as Partial<Message>),
+		// Mutation row itself has seq 0
+		msg('e-mutation-zero', 0, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(msg42Id, 'mutation seq 0', 42))
+		} as Partial<Message>),
+		msg('t-mutation-zero', 0, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 42))
+		} as Partial<Message>)
+	];
+
+	const afterNegatives = foldMessageMutations([original, ...negativeRows]);
+	assert.equal(afterNegatives.length, 1);
+	assert.equal(afterNegatives[0].content, 'message 42');
+	assert.equal(afterNegatives[0].edited, undefined);
+	assert.equal(afterNegatives[0].deleted, undefined);
+
+	// Original message with seq 0 cannot be mutated even by positive-seq mutations.
+	const unsequencedOriginal = msg(msg42Id, 0, {
+		senderDid: author,
+		content: 'unsequenced'
+	});
+	const afterZeroTarget = foldMessageMutations([
+		unsequencedOriginal,
+		msg('e-valid-shape', 43, {
+			senderDid: author,
+			...extractMessageDetails(buildEditPayloadJson(msg42Id, 'nope', 42))
+		} as Partial<Message>),
+		msg('t-valid-shape', 44, {
+			senderDid: author,
+			...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 42))
+		} as Partial<Message>)
+	]);
+	assert.equal(afterZeroTarget.length, 1);
+	assert.equal(afterZeroTarget[0].content, 'unsequenced');
+	assert.equal(afterZeroTarget[0].edited, undefined);
+	assert.equal(afterZeroTarget[0].deleted, undefined);
+
+	// Valid later edit and tombstone targeting message 42 (seq 42) are accepted.
+	const validEdit = msg('e-valid', 51, {
+		senderDid: 'did:plc:alice#device-2',
+		...extractMessageDetails(buildEditPayloadJson(msg42Id, 'updated 42', 42))
+	} as Partial<Message>);
+	const afterValidEdit = reconcileMessages([], [original, ...negativeRows, validEdit]);
+	assert.equal(afterValidEdit.length, 1);
+	assert.equal(afterValidEdit[0].content, 'updated 42');
+	assert.equal(afterValidEdit[0].edited, true);
+	assert.equal(afterValidEdit[0].deleted, undefined);
+
+	const validTombstone = msg('t-valid', 52, {
+		senderDid: 'did:plc:alice#device-2',
+		...extractMessageDetails(buildTombstonePayloadJson(msg42Id, 42))
+	} as Partial<Message>);
+	const afterValidTombstone = reconcileMessages(afterValidEdit, [
+		original,
+		...negativeRows,
+		validEdit,
+		validTombstone
+	]);
+	assert.equal(afterValidTombstone.length, 1);
+	assert.equal(afterValidTombstone[0].deleted, true);
+	assert.equal(afterValidTombstone[0].edited, false);
+	assert.equal(afterValidTombstone[0].content, '');
+});
+
 test('worker deleteMessageLocally rejects when WasmMlsClient.deleteLocalMessage is absent, awaits rejection, and persists successful deletion across reload', async (t) => {
 	const { get } = await import('svelte/store');
 	const { messages } = await import('../src/lib/stores/messages.ts');

@@ -1468,6 +1468,9 @@ export function createDemoWorkerFactory(
 			targetSeq?: number
 		) => {
 			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const resolvedTargetSeq =
+				targetSeq ??
+				list.find((row) => row.id.toLowerCase() === targetMessageId.toLowerCase())?.sequenceNumber;
 			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
 			const nowIso = new Date().toISOString();
 			list.push({
@@ -1484,7 +1487,7 @@ export function createDemoWorkerFactory(
 				edit: {
 					messageId: targetMessageId,
 					replacementText,
-					...(targetSeq !== undefined ? { targetSeq } : {})
+					...(resolvedTargetSeq !== undefined ? { targetSeq: resolvedTargetSeq } : {})
 				}
 			});
 			dataset.messagesByConvo.set(conversationId, list);
@@ -1496,6 +1499,9 @@ export function createDemoWorkerFactory(
 			targetSeq?: number
 		) => {
 			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const resolvedTargetSeq =
+				targetSeq ??
+				list.find((row) => row.id.toLowerCase() === targetMessageId.toLowerCase())?.sequenceNumber;
 			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
 			const nowIso = new Date().toISOString();
 			list.push({
@@ -1511,7 +1517,7 @@ export function createDemoWorkerFactory(
 				messageType: 'tombstone',
 				tombstone: {
 					messageId: targetMessageId,
-					...(targetSeq !== undefined ? { targetSeq } : {})
+					...(resolvedTargetSeq !== undefined ? { targetSeq: resolvedTargetSeq } : {})
 				}
 			});
 			dataset.messagesByConvo.set(conversationId, list);

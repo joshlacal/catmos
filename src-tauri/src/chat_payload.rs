@@ -121,10 +121,14 @@ fn parse_reaction(payload: &Map<String, Value>) -> Option<ReactionRef> {
     })
 }
 
+fn is_valid_safe_seq(seq: u64) -> bool {
+    (1..=MAX_SAFE_TARGET_SEQ).contains(&seq)
+}
+
 fn parse_positive_seq(value: Option<&Value>) -> Option<u64> {
     value
         .and_then(Value::as_u64)
-        .filter(|s| *s >= 1 && *s <= MAX_SAFE_TARGET_SEQ)
+        .filter(|&s| is_valid_safe_seq(s))
 }
 
 pub fn parse_target_message_uuid(target_message_id: &str) -> Result<Uuid, String> {
@@ -544,7 +548,31 @@ pub struct ResolvedMessage {
     pub reactions: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn matches_mutation_target(
+    mutation_seq: u64,
+    mutation_sender_did: &str,
+    target: &ResolvedMessage,
+    target_seq: Option<u64>,
+) -> bool {
+    let Some(expected_seq) = target_seq else {
+        return false;
+    };
+    if !is_valid_safe_seq(expected_seq)
+        || !is_valid_safe_seq(target.seq)
+        || !is_valid_safe_seq(mutation_seq)
+    {
+        return false;
+    }
+    if expected_seq != target.seq || target.seq >= mutation_seq {
+        return false;
+    }
+    bare_account_did(mutation_sender_did) == bare_account_did(&target.sender_did)
+}
+
 /// Fold raw `(id, seq, sender_did, plaintext_json)` rows into resolved message states, enforcing:
+/// - target identifier and original positive safe `targetSeq` matching (`1..=9007199254740991`),
+/// - causal ordering where the target strictly predates the mutation (`target.seq < mutation.seq`),
 /// - author-only DID verification for edits and tombstones,
 /// - greatest-seq-wins ordering for edits,
 /// - permanent tombstone dominance over earlier/later edits and reactions regardless of arrival order.
@@ -553,13 +581,13 @@ pub fn resolve_payload_rows(rows: &[(String, u64, String, String)]) -> Vec<Resol
     let mut originals: BTreeMap<String, ResolvedMessage> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut edits: Vec<(String, u64, String, EditRef)> = Vec::new();
-    let mut tombstones: Vec<(String, TombstoneRef)> = Vec::new();
+    let mut tombstones: Vec<(u64, String, TombstoneRef)> = Vec::new();
     let mut reactions: Vec<(String, u64, String, ReactionRef)> = Vec::new();
 
     for (id, seq, sender_did, plaintext) in rows {
         if let Some(control) = classify_control_payload(plaintext) {
             if let Some(t) = control.tombstone {
-                tombstones.push((sender_did.clone(), t));
+                tombstones.push((*seq, sender_did.clone(), t));
             } else if let Some(e) = control.edit {
                 edits.push((id.clone(), *seq, sender_did.clone(), e));
             } else if let Some(r) = control.reaction {
@@ -594,13 +622,10 @@ pub fn resolve_payload_rows(rows: &[(String, u64, String, String)]) -> Vec<Resol
         );
     }
 
-    // Pass 1: tombstones dominate permanently (author-only).
-    for (sender_did, tombstone) in tombstones {
+    // Pass 1: tombstones dominate permanently (author-only, matching targetSeq, predating target).
+    for (seq, sender_did, tombstone) in tombstones {
         if let Some(target) = originals.get_mut(&tombstone.message_id) {
-            let seq_ok = tombstone
-                .target_seq
-                .is_none_or(|s| target.seq == 0 || s == target.seq);
-            if seq_ok && bare_account_did(&sender_did) == bare_account_did(&target.sender_did) {
+            if matches_mutation_target(seq, &sender_did, target, tombstone.target_seq) {
                 target.deleted = true;
                 target.edited = false;
                 target.content.clear();
@@ -609,7 +634,7 @@ pub fn resolve_payload_rows(rows: &[(String, u64, String, String)]) -> Vec<Resol
         }
     }
 
-    // Pass 2: greatest-seq-wins edits for non-tombstoned targets (author-only).
+    // Pass 2: greatest-seq-wins edits for non-tombstoned targets (author-only, matching targetSeq, predating target).
     let mut winning: BTreeMap<String, (u64, String, String)> = BTreeMap::new();
     for (id, seq, sender_did, edit) in edits {
         let Some(target) = originals.get(&edit.message_id) else {
@@ -618,10 +643,7 @@ pub fn resolve_payload_rows(rows: &[(String, u64, String, String)]) -> Vec<Resol
         if target.deleted {
             continue;
         }
-        let seq_ok = edit
-            .target_seq
-            .is_none_or(|s| target.seq == 0 || s == target.seq);
-        if !seq_ok || bare_account_did(&sender_did) != bare_account_did(&target.sender_did) {
+        if !matches_mutation_target(seq, &sender_did, target, edit.target_seq) {
             continue;
         }
         let replace = match winning.get(&edit.message_id) {
@@ -956,6 +978,215 @@ mod tests {
         assert!(!tombstoned[0].edited);
         assert!(tombstoned[0].content.is_empty());
         assert!(tombstoned[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn resolve_payload_rows_rejects_incoming_mutations_with_invalid_target_seq_or_order() {
+        let msg_42_id = "032abf74-1111-4222-8333-444455556666";
+        let other_id = "99999999-1111-4222-8333-444455556666";
+        let author = "did:plc:alice#dev1";
+        let original = (
+            msg_42_id.to_string(),
+            42,
+            author.to_string(),
+            r#"{"version":1,"messageType":"text","text":"message 42"}"#.to_string(),
+        );
+
+        let negative_mutations = vec![
+            // Missing targetSeq (edit & tombstone)
+            (
+                "e-missing-seq".to_string(),
+                43,
+                author.to_string(),
+                json!({
+                    "version": 1,
+                    "messageType": "edit",
+                    "edit": {
+                        "$type": "blue.catbird.chat.defs#editFrameBody",
+                        "target": { "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" } },
+                        "replacementText": "missing seq edit"
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "t-missing-seq".to_string(),
+                44,
+                author.to_string(),
+                json!({
+                    "version": 1,
+                    "messageType": "tombstone",
+                    "tombstone": {
+                        "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
+                        "target": { "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" } }
+                    }
+                })
+                .to_string(),
+            ),
+            // Zero targetSeq (edit & tombstone)
+            (
+                "e-zero-seq".to_string(),
+                45,
+                author.to_string(),
+                json!({
+                    "version": 1,
+                    "messageType": "edit",
+                    "edit": {
+                        "$type": "blue.catbird.chat.defs#editFrameBody",
+                        "target": {
+                            "targetSeq": 0,
+                            "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" }
+                        },
+                        "replacementText": "zero seq edit"
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "t-zero-seq".to_string(),
+                46,
+                author.to_string(),
+                json!({
+                    "version": 1,
+                    "messageType": "tombstone",
+                    "tombstone": {
+                        "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
+                        "target": {
+                            "targetSeq": 0,
+                            "targetMessageId": { "$bytes": "Ayq/dBERQiKDM0REVVVmZg==" }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            // Mismatched targetSeq (edit & tombstone)
+            (
+                "e-wrong-seq".to_string(),
+                47,
+                author.to_string(),
+                canonical_edit_payload_json(msg_42_id, Some(41), "wrong seq edit").unwrap(),
+            ),
+            (
+                "t-wrong-seq".to_string(),
+                48,
+                author.to_string(),
+                canonical_tombstone_payload_json(msg_42_id, Some(41)).unwrap(),
+            ),
+            // Mismatched identifier with matching targetSeq (edit & tombstone)
+            (
+                "e-wrong-id".to_string(),
+                49,
+                author.to_string(),
+                canonical_edit_payload_json(other_id, Some(42), "wrong id edit").unwrap(),
+            ),
+            (
+                "t-wrong-id".to_string(),
+                50,
+                author.to_string(),
+                canonical_tombstone_payload_json(other_id, Some(42)).unwrap(),
+            ),
+            // Mutation precedes target (seq 41 < 42)
+            (
+                "e-precedes".to_string(),
+                41,
+                author.to_string(),
+                canonical_edit_payload_json(msg_42_id, Some(42), "early edit").unwrap(),
+            ),
+            (
+                "t-precedes".to_string(),
+                41,
+                author.to_string(),
+                canonical_tombstone_payload_json(msg_42_id, Some(42)).unwrap(),
+            ),
+            // Mutation has same sequence as target (seq 42 == 42)
+            (
+                "e-same-seq".to_string(),
+                42,
+                author.to_string(),
+                canonical_edit_payload_json(msg_42_id, Some(42), "same seq edit").unwrap(),
+            ),
+            (
+                "t-same-seq".to_string(),
+                42,
+                author.to_string(),
+                canonical_tombstone_payload_json(msg_42_id, Some(42)).unwrap(),
+            ),
+            // Mutation row itself has seq 0
+            (
+                "e-mutation-zero".to_string(),
+                0,
+                author.to_string(),
+                canonical_edit_payload_json(msg_42_id, Some(42), "mutation seq 0").unwrap(),
+            ),
+            (
+                "t-mutation-zero".to_string(),
+                0,
+                author.to_string(),
+                canonical_tombstone_payload_json(msg_42_id, Some(42)).unwrap(),
+            ),
+        ];
+
+        let mut rows = vec![original.clone()];
+        rows.extend(negative_mutations);
+        let resolved = resolve_payload_rows(&rows);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].content, "message 42");
+        assert!(!resolved[0].edited);
+        assert!(!resolved[0].deleted);
+
+        // Original message with seq 0 cannot be mutated even by a positive-seq mutation.
+        let zero_original = (
+            msg_42_id.to_string(),
+            0,
+            author.to_string(),
+            r#"{"version":1,"messageType":"text","text":"unsequenced"}"#.to_string(),
+        );
+        let resolved_zero = resolve_payload_rows(&[
+            zero_original,
+            (
+                "e-valid-shape".to_string(),
+                43,
+                author.to_string(),
+                canonical_edit_payload_json(msg_42_id, Some(42), "nope").unwrap(),
+            ),
+            (
+                "t-valid-shape".to_string(),
+                44,
+                author.to_string(),
+                canonical_tombstone_payload_json(msg_42_id, Some(42)).unwrap(),
+            ),
+        ]);
+        assert_eq!(resolved_zero.len(), 1);
+        assert_eq!(resolved_zero[0].content, "unsequenced");
+        assert!(!resolved_zero[0].edited);
+        assert!(!resolved_zero[0].deleted);
+
+        // Valid later edit and tombstone targeting message 42 (seq 42) are accepted.
+        let mut with_valid_edit = rows.clone();
+        with_valid_edit.push((
+            "e-valid".to_string(),
+            51,
+            "did:plc:alice#dev2".to_string(),
+            canonical_edit_payload_json(msg_42_id, Some(42), "updated 42").unwrap(),
+        ));
+        let edited = resolve_payload_rows(&with_valid_edit);
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].content, "updated 42");
+        assert!(edited[0].edited);
+        assert!(!edited[0].deleted);
+
+        let mut with_valid_tombstone = with_valid_edit;
+        with_valid_tombstone.push((
+            "t-valid".to_string(),
+            52,
+            "did:plc:alice#dev2".to_string(),
+            canonical_tombstone_payload_json(msg_42_id, Some(42)).unwrap(),
+        ));
+        let deleted = resolve_payload_rows(&with_valid_tombstone);
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].deleted);
+        assert!(!deleted[0].edited);
+        assert!(deleted[0].content.is_empty());
     }
 
     #[test]
