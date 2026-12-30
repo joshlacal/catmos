@@ -18,8 +18,13 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
+	import {
+		createRequestConsentGate,
+		shouldRefreshConversationMessages
+	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
@@ -64,6 +69,7 @@
 		TypingEvent
 	} from '#lib/tauri.ts';
 	import { announce, showToast } from '#lib/utils/announcer.ts';
+	import { focusAfterTick } from '#lib/utils/focus.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import {
 		closeWithReset,
@@ -93,11 +99,13 @@
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
 	const lastOnMessageAtByConvo = new Map<string, number>();
+	const requestConsentGate = createRequestConsentGate();
+	const platformWatermarks = new ConversationSeqWatermarkTracker();
 	let activeSwitchToken = 0;
 	let blockReconcileRan = false;
 	let lastInitializedDid: string | null = null;
 	let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
-	const bootstrappedGroupIds = new Set<string>();
+	let prevSidebarCollapsed: boolean | undefined;
 
 	const currentConversation = $derived($selectedConversation);
 	const signedInDid = $derived($auth.user?.did);
@@ -233,10 +241,51 @@
 		return null;
 	}
 
-	function refreshRequestConsent() {
+	function refreshRequestConsent(options?: { conversationId?: string | null; throttle?: boolean }) {
+		if (options?.throttle) {
+			const knownIds = new Set(get(conversations).items.map((c) => c.id));
+			if (!requestConsentGate.shouldRefresh(options.conversationId, knownIds)) {
+				return;
+			}
+		}
 		void conversations.refreshDirectRequests().catch((err) => {
 			console.warn('[catmos] Could not refresh message requests', err);
 		});
+	}
+
+	async function handlePlatformMessagesUpdated(convoId: string) {
+		await messages.refreshLocal(convoId);
+		if (!mounted) return;
+		const currentUserDid = get(auth).user?.did;
+		if (!currentUserDid) return;
+
+		const rows = get(messages).byConversation.get(convoId) ?? [];
+		const freshMessages = platformWatermarks.observeMessages(convoId, rows);
+		const convoKnown = get(conversations).items.some((c) => c.id === convoId);
+		if (!convoKnown) {
+			void conversations.load(false).then(() => {
+				if (mounted && get(auth).user?.did === currentUserDid) {
+					platformWatermarks.seedFromConversations(get(conversations).items);
+				}
+			});
+		}
+
+		for (const msg of freshMessages) {
+			saveCursor(convoId, msg.id);
+			conversations.applyMessageActivity(convoId, {
+				text: msg.content,
+				timestamp: msg.timestamp,
+				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
+				isSelected: get(conversations).selectedId === convoId
+			});
+			if (isSilentIncoming(msg)) continue;
+			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
+			notifyIncomingMessage(senderLabel, msg.content, convoId, {
+				senderDid: msg.senderDid,
+				currentUserDid,
+				onSelectConversation: handleSelectConvo
+			});
+		}
 	}
 
 	async function subscribeGlobalEvents(options: { throwOnError?: boolean } = {}) {
@@ -264,8 +313,13 @@
 					const incoming = msg as Message;
 					const convoId = incoming.conversationId;
 					if (!convoId) return;
-					lastOnMessageAtByConvo.set(convoId, Date.now());
-					void messages.refreshLocal(convoId);
+					const selectedId = get(conversations).selectedId;
+					const isSelected = selectedId === convoId;
+					const isCached = get(messages).byConversation.has(convoId);
+					if (isSelected || isCached) {
+						lastOnMessageAtByConvo.set(convoId, Date.now());
+						void messages.refreshLocal(convoId);
+					}
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
 					conversations.applyMessageActivity(convoId, {
@@ -306,14 +360,25 @@
 					} else if (e?.type === 'joinRequestsUpdated') {
 						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 					} else if (e?.type === 'messagesChanged') {
-						refreshRequestConsent();
 						const changedId =
 							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
+						refreshRequestConsent({ conversationId: changedId, throttle: true });
 						if (changedId) {
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
-							if (!justRefreshed) {
-								void messages.refreshLocal(changedId);
+							if (
+								!justRefreshed &&
+								shouldRefreshConversationMessages(
+									changedId,
+									selectedId,
+									get(messages).byConversation
+								)
+							) {
+								if (changedId === selectedId) {
+									void messages.refreshLocal(changedId);
+								} else {
+									messages.markRoomDirty(changedId);
+								}
 							}
 						} else if (selectedId) {
 							void messages.refreshCached(selectedId);
@@ -408,42 +473,11 @@
 		conversations.markConversationRead(convoId);
 	}
 
-	async function bootstrapMetadataIfNeeded(convoId: string, switchToken: number) {
-		if (isDemoActive() || !api.getRuntimeCapabilities().metadataBootstrap) return;
-		const convo = get(conversations).items.find((c) => c.id === convoId);
-		if (!convo || !convo.isGroup || !convo.groupId) return;
-		if (bootstrappedGroupIds.has(convo.groupId)) return;
-		if (convo.avatarDataUrl && convo.description) {
-			bootstrappedGroupIds.add(convo.groupId);
-			return;
-		}
-
-		bootstrappedGroupIds.add(convo.groupId);
-		try {
-			const meta = await api.bootstrapGroupMetadata(convo.groupId);
-			if (switchToken !== activeSwitchToken || !meta) return;
-			const latest = get(conversations).items.find((c) => c.id === convoId);
-			if (!latest) return;
-			const avatarDataUrl =
-				meta.avatarBytesBase64 && meta.avatarContentType
-					? `data:${meta.avatarContentType};base64,${meta.avatarBytesBase64}`
-					: latest.avatarDataUrl;
-			conversations.updateConversation({
-				...latest,
-				displayName: meta.title || latest.displayName,
-				description: meta.description || latest.description,
-				avatarDataUrl
-			});
-		} catch {
-			bootstrappedGroupIds.delete(convo.groupId);
-		}
-	}
-
 	async function checkWelcome() {
 		if (checkingWelcome) return;
 		checkingWelcome = true;
 		try {
-			await conversations.load();
+			await conversations.load({ forceSync: true });
 		} finally {
 			checkingWelcome = false;
 		}
@@ -451,7 +485,7 @@
 
 	async function handleQuarantineReset(convoId: string) {
 		await quarantine.refresh(convoId);
-		await conversations.load();
+		await conversations.load({ forceSync: true });
 		await messages.fetchFromServer(convoId);
 	}
 
@@ -488,6 +522,8 @@
 			subscription = Symbol();
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			if (subscribedConvoId) {
 				const prev = subscribedConvoId;
 				subscribedConvoId = null;
@@ -499,7 +535,6 @@
 			replyingTo = null;
 			blockReconcileRan = false;
 			lastInitializedDid = null;
-			bootstrappedGroupIds.clear();
 			await auth.logout();
 			resetUi();
 			announce('Signed out of Catbird Chat');
@@ -539,6 +574,7 @@
 		}
 
 		listenForEvent<Message>('mls-incoming-message', (payload) => {
+			platformWatermarks.recordMessage(payload.conversationId, payload.sequenceNumber);
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
@@ -574,14 +610,22 @@
 			| ({ MessagesUpdated?: { conversation_id: string } } & PlatformSecurityEventPayload)
 		>('mls://platform-change', (event) => {
 			if (event === 'ConversationsUpdated') {
-				refreshRequestConsent();
+				const activeDid = get(auth).user?.did;
 				const current = get(selectedConversation);
-				if (current?.awaitingLeaf) void checkWelcome();
-				else void messages.refreshCached(current?.id);
+				if (current?.awaitingLeaf) {
+					void checkWelcome();
+				} else {
+					void conversations.load(false).then(() => {
+						if (mounted && activeDid && get(auth).user?.did === activeDid) {
+							platformWatermarks.seedFromConversations(get(conversations).items);
+						}
+					});
+					void messages.refreshCached(current?.id);
+				}
 			} else if (typeof event === 'object' && event !== null) {
 				if (event.MessagesUpdated) {
 					refreshRequestConsent();
-					void messages.refreshLocal(event.MessagesUpdated.conversation_id);
+					void handlePlatformMessagesUpdated(event.MessagesUpdated.conversation_id);
 				}
 				if (
 					event.UnrecognizedOwnDeviceDetected ||
@@ -622,7 +666,7 @@
 
 		listenForEvent<GroupResetEvent>('mls:group-reset', (payload) => {
 			console.log('[catmos] Group reset event:', payload);
-			conversations.load();
+			conversations.load({ forceSync: true });
 			if (get(conversations).selectedId === payload.convoId) {
 				messages.fetchFromServer(payload.convoId);
 			}
@@ -680,6 +724,8 @@
 		if (!activeDid) {
 			globalSubscription = Symbol();
 			lastOnMessageAtByConvo.clear();
+			requestConsentGate.reset();
+			platformWatermarks.reset();
 			lastInitializedDid = null;
 			blockReconcileRan = false;
 			return;
@@ -690,12 +736,16 @@
 		}
 		if (lastInitializedDid === activeDid) return;
 		lastInitializedDid = activeDid;
+		platformWatermarks.reset();
 
 		void subscribeGlobalEvents();
 
 		void securityAlerts.refreshDevicesAndWitness(activeDid);
 
 		conversations.load().then(() => {
+			if (mounted && get(auth).user?.did === activeDid) {
+				platformWatermarks.seedFromConversations(get(conversations).items);
+			}
 			if (!blockReconcileRan) {
 				blockReconcileRan = true;
 				reconcileBlockedConversations().catch((err) => {
@@ -756,7 +806,9 @@
 			if (!demo) {
 				void api.warmSendServiceAuth(selectedId);
 			}
-			const serverCatchup = !demo ? messages.fetchFromServer(selectedId) : Promise.resolve();
+			const wsConnected = get(connection).state === 'connected';
+			const shouldFetch = !demo && messages.shouldFetchFromServer(selectedId, wsConnected);
+			const serverCatchup = shouldFetch ? messages.fetchFromServer(selectedId) : Promise.resolve();
 			await subscribeToConversation(selectedId, { switchToken });
 			if (!active || switchToken !== activeSwitchToken) return;
 			await serverCatchup;
@@ -764,8 +816,6 @@
 
 			if (!demo) {
 				await quarantine.refresh(selectedId);
-				if (!active || switchToken !== activeSwitchToken) return;
-				await bootstrapMetadataIfNeeded(selectedId, switchToken);
 			}
 		})();
 
@@ -802,6 +852,33 @@
 		}
 	});
 
+	// Keep keyboard focus out of the hidden sidebar pane on collapse and return it on expand
+	$effect(() => {
+		const collapsed = $ui.sidebarCollapsed;
+		if (prevSidebarCollapsed === undefined) {
+			prevSidebarCollapsed = collapsed;
+			return;
+		}
+		if (collapsed === prevSidebarCollapsed) return;
+		prevSidebarCollapsed = collapsed;
+
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement;
+		if (collapsed) {
+			if (!active || active === document.body || active.closest('.sidebar-pane')) {
+				void focusAfterTick(() =>
+					document.querySelector<HTMLElement>('.desktop-expand-btn, .expand-sidebar-btn')
+				);
+			}
+		} else if (
+			!active ||
+			active === document.body ||
+			active.closest('.desktop-expand-btn, .expand-sidebar-btn')
+		) {
+			void focusAfterTick('.sidebar-collapse-btn');
+		}
+	});
+
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
@@ -818,6 +895,7 @@
 		unlistenRecovery?.();
 		globalSubscription = Symbol();
 		lastOnMessageAtByConvo.clear();
+		platformWatermarks.reset();
 		if (subscribedConvoId) {
 			if (isTauri) {
 				api.unsubscribeConversation(subscribedConvoId).catch(() => {});
@@ -941,17 +1019,19 @@
 						{/if}
 					</div>
 
-					<ConversationInspector
-						conversation={currentConversation}
-						open={$ui.showInspector}
-						focusSection={$ui.inspectorFocusSection}
-						onInviteAdminChange={(id) => {
-							inviteAdminConversationId = id;
-						}}
-						onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
-						onClose={() => setShowInspector(false)}
-						onLeftConversation={handleLeftConversation}
-					/>
+					{#if $ui.showInspector}
+						<ConversationInspector
+							conversation={currentConversation}
+							open={$ui.showInspector}
+							focusSection={$ui.inspectorFocusSection}
+							onInviteAdminChange={(id) => {
+								inviteAdminConversationId = id;
+							}}
+							onStartGroupWith={(peer) => openNewConversation({ mode: 'group', members: [peer] })}
+							onClose={() => setShowInspector(false)}
+							onLeftConversation={handleLeftConversation}
+						/>
+					{/if}
 				</div>
 			{:else}
 				<div class="empty-column">
@@ -961,11 +1041,11 @@
 								type="button"
 								class="catmos-btn-ghost expand-sidebar-btn"
 								onclick={toggleSidebar}
-								aria-label="Show sidebar"
 								title={`Show sidebar (${formatShortcut('B')})`}
 							>
 								<Icon name="sidebar" size={18} />
 								<span>Conversations</span>
+								<span class="visually-hidden"> sidebar</span>
 							</button>
 						</div>
 					{/if}
@@ -1077,7 +1157,7 @@
 	.app-shell {
 		display: flex;
 		block-size: 100dvh;
-		inline-size: 100vw;
+		inline-size: 100%;
 		overflow: hidden;
 		background: var(--bg-app);
 	}

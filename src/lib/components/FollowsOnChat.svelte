@@ -118,7 +118,7 @@
 			{/if}
 		</h2>
 	{:else}
-		<h3 class="picker-title">People you follow on Catbird Chat</h3>
+		<h2 class="picker-title">People you follow on Catbird Chat</h2>
 	{/if}
 
 	<p class="sr-only" role="status" aria-live="polite">

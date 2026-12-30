@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractMessageDetails } from '../src/lib/message-embed.ts';
+import {
+	extractMessageDetails,
+	isSafeAttachmentBlobId,
+	sanitizeAttachmentBlobId,
+	sanitizeAudioMime
+} from '../src/lib/message-embed.ts';
 import { foldReactionRows, isHiddenRow } from '../src/lib/message-window.ts';
 import type { Message } from '../src/lib/tauri.ts';
 
@@ -124,6 +129,57 @@ test('plain text and malformed JSON are unchanged', () => {
 		content: 'hello'
 	});
 	assert.deepEqual(extractMessageDetails('not json'), { messageType: 'text', content: 'not json' });
+});
+
+test('image and audio embeds reject crafted URI schemes in blobId and normalize disallowed MIME types', () => {
+	const craftedImg = extractMessageDetails(
+		JSON.stringify({
+			version: 1,
+			messageType: 'text',
+			embed: {
+				type: 'image',
+				data: {
+					blob_id: 'data:image/svg+xml,<svg onload=alert(1)>',
+					key: 'AQID',
+					iv: 'BAUG',
+					sha256: 'aa'.repeat(32),
+					content_type: 'image/svg+xml',
+					size: 64,
+					width: 100,
+					height: 100
+				}
+			}
+		})
+	);
+	assert.equal(craftedImg.image?.blobId, '');
+	assert.equal(craftedImg.image?.contentType, 'image/jpeg');
+
+	const craftedAudio = extractMessageDetails(
+		JSON.stringify({
+			version: 1,
+			messageType: 'text',
+			embed: {
+				type: 'audio',
+				data: {
+					blob_id: 'blob:https://catmos.catbird.blue/fake',
+					key: 'AQID',
+					iv: 'BAUG',
+					sha256: 'bb'.repeat(32),
+					content_type: 'text/html',
+					size: 64,
+					duration_ms: 1500,
+					waveform: [0.5]
+				}
+			}
+		})
+	);
+	assert.equal(craftedAudio.audio?.blobId, '');
+	assert.equal(craftedAudio.audio?.contentType, 'audio/webm;codecs=opus');
+
+	assert.equal(isSafeAttachmentBlobId('demo:voice-blob-1'), true);
+	assert.equal(sanitizeAttachmentBlobId('javascript:alert(1)'), '');
+	assert.equal(sanitizeAudioMime('audio/ogg; codecs=opus'), 'audio/ogg;codecs=opus');
+	assert.equal(sanitizeAudioMime('image/svg+xml'), 'audio/webm;codecs=opus');
 });
 
 test('historical double-wrapped reaction payloads classify as reaction and fold cleanly', () => {

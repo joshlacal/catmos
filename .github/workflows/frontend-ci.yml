@@ -149,6 +149,21 @@ jobs:
           cargo install --locked --version 0.14.0 wasm-pack
           ./build.sh
 
+      - name: Install checksum-pinned pkl
+        env:
+          PKL_VERSION: '0.33.2'
+          PKL_SHA256: 'bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/pkl" \
+            "https://github.com/apple/pkl/releases/download/${PKL_VERSION}/pkl-linux-amd64"
+          echo "${PKL_SHA256}  $RUNNER_TEMP/pkl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/pkl"
+          mkdir -p "$RUNNER_TEMP/pkl-bin"
+          mv "$RUNNER_TEMP/pkl" "$RUNNER_TEMP/pkl-bin/pkl"
+          echo "$RUNNER_TEMP/pkl-bin" >> "$GITHUB_PATH"
+
       - name: Install npm dependencies
         working-directory: catmos
         run: npm ci
