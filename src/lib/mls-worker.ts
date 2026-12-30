@@ -2261,6 +2261,17 @@ const api = {
 		if (!unifiedClient) throw new Error('WasmMlsClient is not open');
 		return plain(unifiedClient.labyrinthStatus());
 	},
+	labyrinthRecoveryPresence: async () => {
+		await wasmReady;
+		if (!unifiedClient) throw new Error('WasmMlsClient is not open');
+		const clientWithPresence = unifiedClient as unknown as {
+			labyrinthRecoveryPresence?: () => Promise<unknown>;
+		};
+		if (typeof clientWithPresence.labyrinthRecoveryPresence !== 'function') {
+			return null;
+		}
+		return plain(await clientWithPresence.labyrinthRecoveryPresence());
+	},
 	enableLabyrinthLive: async () => {
 		await wasmReady;
 		const client = requireUnified();

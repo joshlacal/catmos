@@ -2,7 +2,7 @@
 // refreshChatEnrollment); read by the UI. Type-only import of wasm.ts avoids a
 // runtime cycle (wasm.ts imports this store).
 import { derived, writable, type Readable } from 'svelte/store';
-import type { LabyrinthBackupStatusView } from '../wasm.ts';
+import type { LabyrinthBackupStatusView, LabyrinthRecoveryPresenceView } from '../wasm.ts';
 
 export type ChatEnrollmentState =
 	| 'idle'
@@ -29,6 +29,10 @@ export interface ChatEnrollment {
 	approverAvailable?: boolean;
 	/** True when a recovery code or passkey protects the backup. */
 	protected?: boolean;
+	/** Remote recovery presence discovered during enrollment classification. */
+	recoveryPresence?: LabyrinthRecoveryPresenceView;
+	/** True when this browser cleared older local chat storage for a format upgrade. */
+	localStateWasReset?: boolean;
 	status?: LabyrinthBackupStatusView;
 }
 
