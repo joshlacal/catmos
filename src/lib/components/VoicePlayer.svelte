@@ -1,8 +1,12 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob } from '#lib/wasm.ts';
-	import { decodeBase64Bytes } from '#lib/message-embed.ts';
+	import { getAudioAttachment } from '#lib/wasm.ts';
+	import {
+		isSafeAttachmentBlobId,
+		MAX_WAVEFORM_READ_SAMPLES,
+		normalizeWaveform
+	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
 
@@ -22,9 +26,7 @@
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
-	let createdObjectUrl: string | null = null;
-
-	import { MAX_WAVEFORM_READ_SAMPLES, normalizeWaveform } from '#lib/message-embed.ts';
+	let fetchAbortController: AbortController | null = null;
 
 	const DEFAULT_WAVEFORM = [
 		0.24, 0.42, 0.65, 0.52, 0.85, 0.72, 0.4, 0.58, 0.9, 0.62, 0.48, 0.76, 0.54, 0.36, 0.68, 0.82,
@@ -38,19 +40,19 @@
 	let totalDurationMs = $derived(measuredDurationMs ?? audio.durationMs);
 
 	let directUrl = $derived.by(() => {
-		const record = audio as unknown as Record<string, unknown>;
-		if (typeof record.localUrl === 'string' && record.localUrl.length > 0) {
-			return record.localUrl;
-		}
-		if (audio.blobId && (audio.blobId.startsWith('data:') || audio.blobId.startsWith('blob:'))) {
-			return audio.blobId;
+		if (typeof audio.localUrl === 'string' && audio.localUrl.length > 0) {
+			return audio.localUrl;
 		}
 		return null;
 	});
 
-	let canPlay = $derived(Boolean(directUrl || audio.blobId));
+	let canPlay = $derived(Boolean(directUrl || isSafeAttachmentBlobId(audio.blobId)));
 
 	function teardownAudio() {
+		if (fetchAbortController) {
+			fetchAbortController.abort();
+			fetchAbortController = null;
+		}
 		if (audioElement) {
 			audioElement.pause();
 			audioElement.ontimeupdate = null;
@@ -59,10 +61,6 @@
 			audioElement.onerror = null;
 			audioElement.src = '';
 			audioElement = null;
-		}
-		if (createdObjectUrl) {
-			URL.revokeObjectURL(createdObjectUrl);
-			createdObjectUrl = null;
 		}
 		isPlaying = false;
 		isLoading = false;
@@ -82,24 +80,28 @@
 		};
 	});
 
-	function resolveBytes(raw: Uint8Array | number[] | undefined, b64?: string): Uint8Array {
-		if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
-		if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
-		return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
-	}
-
 	async function ensureAudioElement(): Promise<HTMLAudioElement> {
 		if (audioElement) return audioElement;
 
 		let srcUrl = directUrl;
 		if (!srcUrl) {
-			const keyBytes = resolveBytes(audio.key, audio.keyB64);
-			const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-			const decrypted = await fetchAndDecryptBlob(audio.blobId, keyBytes, ivBytes, audio.sha256);
-			const mime = audio.contentType?.trim() || 'audio/webm;codecs=opus';
-			const blob = new Blob([decrypted as BlobPart], { type: mime });
-			createdObjectUrl = URL.createObjectURL(blob);
-			srcUrl = createdObjectUrl;
+			if (!isSafeAttachmentBlobId(audio.blobId)) {
+				throw new Error('Invalid audio attachment locator');
+			}
+			const controller = new AbortController();
+			fetchAbortController = controller;
+			try {
+				srcUrl = await getAudioAttachment(audio, controller.signal);
+				if (controller.signal.aborted) {
+					throw (
+						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
+					);
+				}
+			} finally {
+				if (fetchAbortController === controller) {
+					fetchAbortController = null;
+				}
+			}
 		}
 
 		const el = new Audio(srcUrl);

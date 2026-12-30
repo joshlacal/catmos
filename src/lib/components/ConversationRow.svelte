@@ -179,8 +179,12 @@
 		display: flex;
 		align-items: center;
 		gap: 2px;
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-md);
-		transition: background-color var(--dur-fast) var(--ease-out);
+		transition:
+			background-color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.convo-row:hover {
@@ -189,6 +193,8 @@
 
 	.convo-row.selected {
 		background: var(--bg-selected);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
 	}
 
 	.convo-main-btn {
@@ -258,8 +264,16 @@
 		line-height: 1.3;
 	}
 
+	.convo-row.selected .convo-name {
+		color: var(--text-on-selected);
+	}
+
 	.convo-row.selected .convo-time {
-		color: var(--text-secondary);
+		color: var(--text-on-selected-muted);
+	}
+
+	.convo-row.selected .status-icon {
+		color: var(--text-on-selected-muted);
 	}
 
 	.convo-bottom-row {
@@ -299,6 +313,33 @@
 
 	.convo-preview.preview-empty {
 		color: var(--text-muted);
+	}
+
+	.convo-row.selected .convo-preview,
+	.convo-row.selected .convo-preview.preview-empty {
+		color: var(--text-on-selected-muted);
+	}
+
+	.convo-row.selected .convo-preview.unread-preview {
+		color: var(--text-on-selected);
+	}
+
+	.convo-row.selected .convo-preview.preview-typing,
+	.convo-row.selected .preview-draft-prefix {
+		color: var(--text-link-on-selected);
+	}
+
+	@media (forced-colors: active) {
+		.convo-row.selected {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.convo-row.selected,
+		.convo-row.selected * {
+			color: HighlightText;
+		}
 	}
 
 	.unread-badge {
