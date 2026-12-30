@@ -1,14 +1,11 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { AudioAttachment } from '#lib/wasm.ts';
-	import { fetchAndDecryptBlob, withAttachmentFetchSlot } from '#lib/wasm.ts';
+	import { getAudioAttachment } from '#lib/wasm.ts';
 	import {
-		decodeBase64Bytes,
 		isSafeAttachmentBlobId,
-		MAX_IMAGE_ATTACHMENT_BYTES,
 		MAX_WAVEFORM_READ_SAMPLES,
-		normalizeWaveform,
-		sanitizeAudioMime
+		normalizeWaveform
 	} from '#lib/message-embed.ts';
 	import { formatDuration } from '#lib/utils/time.ts';
 	import Icon from './Icon.svelte';
@@ -29,7 +26,6 @@
 	let playbackError = $state<string | null>(null);
 
 	let audioElement: HTMLAudioElement | null = null;
-	let createdObjectUrl: string | null = null;
 	let fetchAbortController: AbortController | null = null;
 
 	const DEFAULT_WAVEFORM = [
@@ -66,10 +62,6 @@
 			audioElement.src = '';
 			audioElement = null;
 		}
-		if (createdObjectUrl) {
-			URL.revokeObjectURL(createdObjectUrl);
-			createdObjectUrl = null;
-		}
 		isPlaying = false;
 		isLoading = false;
 	}
@@ -88,12 +80,6 @@
 		};
 	});
 
-	function resolveBytes(raw: Uint8Array | number[] | undefined, b64?: string): Uint8Array {
-		if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
-		if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
-		return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
-	}
-
 	async function ensureAudioElement(): Promise<HTMLAudioElement> {
 		if (audioElement) return audioElement;
 
@@ -102,42 +88,15 @@
 			if (!isSafeAttachmentBlobId(audio.blobId)) {
 				throw new Error('Invalid audio attachment locator');
 			}
-			const declaredSize = Number(audio.size ?? 0);
-			if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
-				throw new Error(
-					`Audio attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
-				);
-			}
 			const controller = new AbortController();
 			fetchAbortController = controller;
 			try {
-				const decrypted = await withAttachmentFetchSlot(async () => {
-					const keyBytes = resolveBytes(audio.key, audio.keyB64);
-					const ivBytes = resolveBytes(audio.iv, audio.ivB64);
-					return fetchAndDecryptBlob(
-						audio.blobId,
-						keyBytes,
-						ivBytes,
-						audio.sha256,
-						Number.isFinite(declaredSize) && declaredSize > 0 ? declaredSize : undefined
-					);
-				}, controller.signal);
+				srcUrl = await getAudioAttachment(audio, controller.signal);
 				if (controller.signal.aborted) {
 					throw (
 						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
 					);
 				}
-				const safeMime = sanitizeAudioMime(audio.contentType);
-				const blob = new Blob([decrypted as BlobPart], { type: safeMime });
-				const objectUrl = URL.createObjectURL(blob);
-				if (controller.signal.aborted) {
-					URL.revokeObjectURL(objectUrl);
-					throw (
-						controller.signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError')
-					);
-				}
-				createdObjectUrl = objectUrl;
-				srcUrl = objectUrl;
 			} finally {
 				if (fetchAbortController === controller) {
 					fetchAbortController = null;
