@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel } from 'node:worker_threads';
-import { expose, wrap, type Endpoint } from 'comlink';
+import { expose, wrap, type Endpoint, type Remote } from 'comlink';
 import { get } from 'svelte/store';
 
 import { plainBackupMessage } from '../src/lib/backup-actions.ts';
@@ -21,6 +22,8 @@ import {
 	presentError,
 	presentOnboardingError
 } from '../src/lib/error-presenter.ts';
+import { REQUIRED_LABYRINTH_OAUTH_SCOPES } from '../src/lib/labyrinth-ui.ts';
+import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { recoveryNotice } from '../src/lib/recovery.ts';
 import {
 	containsScopeString,
@@ -28,6 +31,7 @@ import {
 	SCOPE_REFUSAL_MESSAGE
 } from '../src/lib/scope-refusal.ts';
 import { connection } from '../src/lib/stores/connection.ts';
+import { resetChatEnrollment } from '../src/lib/stores/enrollment.ts';
 import {
 	extractWasmErrorPayload,
 	isWasmErrorPayload,
@@ -36,7 +40,19 @@ import {
 	type WasmErrorPayload
 } from '../src/lib/wasm-error.ts';
 import { isWasmTrap, WASM_TRAP_MESSAGE } from '../src/lib/wasm-recovery.ts';
-import { enrollmentFailure } from '../src/lib/wasm.ts';
+import {
+	__setRecoveryPresenceTimeoutMsForTests,
+	__setWorkerFactoryForTests,
+	enrollmentFailure,
+	ensureChatEnrolled,
+	getLabyrinthRecoveryPresence,
+	logout,
+	persistBrowserAuth
+} from '../src/lib/wasm.ts';
+import {
+	accountDidHashHex,
+	resetKeyStoreMemoryFallbackForTests
+} from '../src/lib/webcrypto-keystore.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../src');
@@ -618,5 +634,297 @@ describe('Typed recoveryAction, chat-errors, enrollment, and UI surfaces', () =>
 			console.error = origErr;
 			console.warn = origWarn;
 		}
+	});
+});
+
+class MemoryStorage implements Storage {
+	#map = new Map<string, string>();
+	get length(): number {
+		return this.#map.size;
+	}
+	clear(): void {
+		this.#map.clear();
+	}
+	getItem(key: string): string | null {
+		return this.#map.get(key) ?? null;
+	}
+	key(index: number): string | null {
+		return Array.from(this.#map.keys())[index] ?? null;
+	}
+	removeItem(key: string): void {
+		this.#map.delete(key);
+	}
+	setItem(key: string, value: string): void {
+		this.#map.set(key, String(value));
+	}
+}
+
+describe('Recovery presence worker and browser API fallback with structured errors', () => {
+	const DID = 'did:plc:recoverypresenceerr01';
+	const OWN_DEVICE = '22222222-2222-4222-8222-222222222222';
+	const FULL = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
+	const BASE_STATUS = {
+		backup_enabled: true,
+		archive_established: false,
+		mailbox_space_uri: `at:space://${DID}/blue.catbird.partridge.mailbox/self`,
+		epoch_seq: 0,
+		has_recovery_code: false,
+		has_passkey_prf: false,
+		current_device_id: OWN_DEVICE,
+		active_device_ids: [OWN_DEVICE]
+	};
+
+	async function mountRealWorkerOverComlink(
+		mode: 'missing' | 'failing',
+		failingPayload?: WasmErrorPayload
+	): Promise<{
+		remote: Remote<WorkerApi>;
+		cleanup: () => void;
+	}> {
+		registerWasmErrorTransferHandler();
+		let workerApi!: WorkerApi;
+		const didHash = await accountDidHashHex(DID);
+
+		class MissingPresenceWasmMlsClient {
+			accountDid() {
+				return DID;
+			}
+			accountDidHash() {
+				return didHash;
+			}
+			setAuthToken() {}
+			currentDeviceId() {
+				return OWN_DEVICE;
+			}
+			localStateWasReset() {
+				return false;
+			}
+			async enrollDevice() {
+				return BASE_STATUS;
+			}
+			labyrinthStatus() {
+				return BASE_STATUS;
+			}
+			isDeviceRecordPending() {
+				return false;
+			}
+			isDevicePendingApproval() {
+				return false;
+			}
+			async listDevices() {
+				return [
+					{
+						device_id: OWN_DEVICE,
+						status: 'active',
+						pending_approval: false,
+						is_current_device: true
+					}
+				];
+			}
+			async sync() {
+				return { synced: 0 };
+			}
+			async replenishKeyPackages() {
+				return 0;
+			}
+			async retireCurrentDevice() {}
+			listConversations() {
+				return [];
+			}
+			listDirectRequests() {
+				return [];
+			}
+			close() {}
+			static async openAsync() {
+				return new MissingPresenceWasmMlsClient();
+			}
+		}
+
+		class FailingPresenceWasmMlsClient extends MissingPresenceWasmMlsClient {
+			async labyrinthRecoveryPresence(): Promise<unknown> {
+				throw failingPayload;
+			}
+			static override async openAsync() {
+				return new FailingPresenceWasmMlsClient();
+			}
+		}
+
+		const bindingsKey = `__catmosRecoveryPresenceErr_${mode}_${Date.now()}`;
+		Object.assign(globalThis, {
+			[bindingsKey]: {
+				capture: (api: WorkerApi) => {
+					workerApi = api;
+				},
+				WasmMlsClient:
+					mode === 'missing' ? MissingPresenceWasmMlsClient : FailingPresenceWasmMlsClient
+			}
+		});
+
+		const modules: Record<string, string> = {
+			comlink: `export const expose = globalThis[${JSON.stringify(bindingsKey)}].capture;`,
+			'catbird-mls-web': `
+				export default async function init() {}
+				export function catbird_mls_chat_data_generation() { return '2026-12-pq0010'; }
+				export class WasmAuthClient {
+					async logout() {}
+				}
+				export const WasmMlsClient = globalThis[${JSON.stringify(bindingsKey)}].WasmMlsClient;
+			`
+		};
+
+		const hooks = registerHooks({
+			resolve(specifier, context, nextResolve) {
+				const source = modules[specifier];
+				return source
+					? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+					: nextResolve(specifier, context);
+			}
+		});
+
+		try {
+			await import(`../src/lib/mls-worker.ts?recoveryPresenceErr=${mode}&t=${Date.now()}`);
+		} finally {
+			hooks.deregister();
+			Reflect.deleteProperty(globalThis, bindingsKey);
+		}
+
+		const exposedApi: WorkerApi = {
+			...workerApi,
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			})
+		};
+
+		const channel = new MessageChannel();
+		expose(exposedApi, nodePortToComlinkEndpoint(channel.port1));
+		const remote = wrap<WorkerApi>(nodePortToComlinkEndpoint(channel.port2));
+		return {
+			remote,
+			cleanup: () => {
+				channel.port1.close();
+				channel.port2.close();
+			}
+		};
+	}
+
+	async function withBrowserEnv(run: () => Promise<void>): Promise<void> {
+		const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+		const origSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+		const origWarn = console.warn;
+		const origError = console.error;
+		Object.defineProperty(globalThis, 'localStorage', {
+			value: new MemoryStorage(),
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: new MemoryStorage(),
+			configurable: true,
+			writable: true
+		});
+		console.warn = () => {};
+		console.error = () => {};
+		resetKeyStoreMemoryFallbackForTests();
+		resetChatEnrollment();
+		__setRecoveryPresenceTimeoutMsForTests(null);
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.test',
+			pds: 'https://pds.test',
+			grantedScopes: FULL
+		});
+		try {
+			await run();
+		} finally {
+			console.warn = origWarn;
+			console.error = origError;
+			__setRecoveryPresenceTimeoutMsForTests(null);
+			await logout().catch(() => {});
+			__setWorkerFactoryForTests(null);
+			resetChatEnrollment();
+			if (origLocalStorage) {
+				Object.defineProperty(globalThis, 'localStorage', origLocalStorage);
+			} else {
+				Reflect.deleteProperty(globalThis, 'localStorage');
+			}
+			if (origSessionStorage) {
+				Object.defineProperty(globalThis, 'sessionStorage', origSessionStorage);
+			} else {
+				Reflect.deleteProperty(globalThis, 'sessionStorage');
+			}
+		}
+	}
+
+	it('returns null and fails open when the optional labyrinthRecoveryPresence export is missing', async () => {
+		await withBrowserEnv(async () => {
+			const { remote, cleanup } = await mountRealWorkerOverComlink('missing');
+			try {
+				__setWorkerFactoryForTests(() => ({
+					worker: remote,
+					rawWorker: { terminate() {} }
+				}));
+
+				const enrollment = await ensureChatEnrolled(DID, FULL);
+				assert.equal(enrollment.state, 'active');
+				assert.equal(enrollment.firstDevice, true);
+				assert.equal(enrollment.recoveryPresence, undefined);
+
+				const presence = await getLabyrinthRecoveryPresence(DID);
+				assert.equal(presence, null);
+			} finally {
+				await logout().catch(() => {});
+				__setWorkerFactoryForTests(null);
+				cleanup();
+			}
+		});
+	});
+
+	it('preserves structured WasmErrorPayload across Comlink and fails open when exported labyrinthRecoveryPresence throws', async () => {
+		const presencePayload: WasmErrorPayload = {
+			code: 'RelationshipPolicyUnavailable',
+			category: 'network',
+			recoveryAction: 'retry',
+			retryable: true,
+			httpStatus: 503,
+			diagnostic:
+				'Internal error: GET /xrpc/blue.catbird.mlsChat.getRecoveryPresence returned HTTP 503: {"error":"RelationshipPolicyUnavailable"}'
+		};
+
+		await withBrowserEnv(async () => {
+			const { remote, cleanup } = await mountRealWorkerOverComlink('failing', presencePayload);
+			try {
+				__setWorkerFactoryForTests(() => ({
+					worker: remote,
+					rawWorker: { terminate() {} }
+				}));
+
+				// Enrollment catches the failing recovery presence probe and fails open to device-list classification.
+				const enrollment = await ensureChatEnrolled(DID, FULL);
+				assert.equal(enrollment.state, 'active');
+				assert.equal(enrollment.firstDevice, true);
+				assert.equal(enrollment.recoveryPresence, undefined);
+
+				// Direct browser API call preserves the structured WasmErrorPayload across Comlink without leaking raw diagnostics in presentation.
+				await assert.rejects(
+					() => getLabyrinthRecoveryPresence(DID),
+					(err: unknown) => {
+						assert.ok(err instanceof WasmStructuredError);
+						assert.deepEqual(extractWasmErrorPayload(err), presencePayload);
+						assert.equal(err.code, 'RelationshipPolicyUnavailable');
+						assert.equal(err.httpStatus, 503);
+						const presented = presentOnboardingError(err);
+						assertNoTechnicalLeak(presented.message);
+						assert.doesNotMatch(presented.message, /\/xrpc\/|HTTP 503/);
+						return true;
+					}
+				);
+			} finally {
+				await logout().catch(() => {});
+				__setWorkerFactoryForTests(null);
+				cleanup();
+			}
+		});
 	});
 });
