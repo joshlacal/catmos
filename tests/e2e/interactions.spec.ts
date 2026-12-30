@@ -375,7 +375,7 @@ test.describe('/welcome onboarding flows', () => {
 		const expectations: Array<{ scenario: string; heading: RegExp }> = [
 			{
 				scenario: 'welcome-restore',
-				heading: /Hi, Alice Mercer|Approve this device|Unlock your chats/i
+				heading: /Welcome back, Alice Mercer|Approve this device|Unlock your chats/i
 			},
 			{
 				scenario: 'welcome-blocked',
@@ -393,5 +393,245 @@ test.describe('/welcome onboarding flows', () => {
 			expect(pageErrors, `pageerror in ${scenario}`).toEqual([]);
 			expect(consoleErrors, `console.error in ${scenario}`).toEqual([]);
 		}
+	});
+
+	test('StepRestore passkey-only backup without PRF support explains how to retry elsewhere and keeps reset secondary', async ({
+		page
+	}) => {
+		await page.addInitScript(() => {
+			Object.defineProperty(window, 'PublicKeyCredential', {
+				value: {
+					getClientCapabilities: async () => ({
+						passkeyPlatformAuthenticator: false,
+						conditionalGet: false
+					})
+				},
+				configurable: true
+			});
+		});
+
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=welcome-restore');
+		await expect(page).toHaveURL(/\/welcome/);
+
+		await page.evaluate(async () => {
+			const load = (p: string) => import(/* @vite-ignore */ `/src/lib/${p}`);
+			const mod = (await load(
+				'stores/enrollment.ts'
+			)) as typeof import('../../src/lib/stores/enrollment.ts');
+			mod.setChatEnrollment({
+				did: 'did:plc:alice0001',
+				state: 'needs_restore',
+				firstDevice: false,
+				approverAvailable: false,
+				protected: true,
+				recoveryPresence: {
+					local_state: false,
+					mailbox_epoch: true,
+					pds_head: true,
+					ds_head: true,
+					archive_exists: true,
+					requires_recovery: true,
+					has_recovery_code: false,
+					has_passkey_prf: true,
+					recovery_methods: ['passkey']
+				}
+			});
+		});
+
+		await page
+			.getByRole('button', { name: /Continue|Restore|Next/i })
+			.first()
+			.click();
+
+		await expect(page.locator('[data-step-heading]')).toHaveText('Unlock your chats');
+		const lede = page.locator('.wl-lede');
+		await expect(lede).toContainText(/cannot unlock\s+passkey backups/i);
+		await expect(lede).toContainText(/compatible browser/i);
+		await expect(lede).not.toContainText(/Unlock your chats using your passkey\./i);
+
+		const unsupportedNote = page.getByTestId('passkey-unsupported-note');
+		await expect(unsupportedNote).toBeVisible();
+		await expect(unsupportedNote).toContainText(/compatible\s+browser or origin/i);
+		await expect(unsupportedNote).not.toContainText(/recovery code|QR pairing|another device/i);
+
+		await expect(page.getByRole('button', { name: /Use your passkey/i })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /Enter recovery code/i })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /Approve from another device/i })).toHaveCount(0);
+		await expect(page.getByTestId('passkey-rpid-mismatch-note')).toHaveCount(0);
+
+		const signOutBtn = page.getByTestId('restore-sign-out-btn');
+		const destructiveFallback = page.getByTestId('restore-destructive-fallback');
+		const startFreshBtn = page.getByTestId('restore-start-fresh-btn');
+		await expect(signOutBtn).toBeVisible();
+		await expect(destructiveFallback).toBeVisible();
+		await expect(startFreshBtn).toBeVisible();
+		await expect(startFreshBtn).not.toHaveClass(/\bwl-choice\b/);
+
+		const signOutBox = await signOutBtn.boundingBox();
+		const resetBox = await startFreshBtn.boundingBox();
+		expect(signOutBox && resetBox && signOutBox.y < resetBox.y).toBe(true);
+
+		// Clicking the secondary destructive fallback still requires explicit confirmation.
+		await startFreshBtn.click();
+		await expect(page.getByTestId('restore-reset-confirm')).toBeVisible();
+		await page.getByTestId('restore-reset-cancel-btn').click();
+		await expect(page.getByTestId('passkey-unsupported-note')).toBeVisible();
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('StepRestore passkey-only backup with RP mismatch avoids false alternatives and explains origin retry', async ({
+		page
+	}) => {
+		await page.addInitScript(() => {
+			Object.defineProperty(window, 'PublicKeyCredential', {
+				value: {
+					getClientCapabilities: async () => ({
+						passkeyPlatformAuthenticator: true,
+						conditionalGet: true
+					})
+				},
+				configurable: true
+			});
+		});
+
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=welcome-restore');
+		await expect(page).toHaveURL(/\/welcome/);
+
+		await page.evaluate(async () => {
+			const load = (p: string) => import(/* @vite-ignore */ `/src/lib/${p}`);
+			const mod = (await load(
+				'stores/enrollment.ts'
+			)) as typeof import('../../src/lib/stores/enrollment.ts');
+			mod.setChatEnrollment({
+				did: 'did:plc:alice0001',
+				state: 'needs_restore',
+				firstDevice: false,
+				approverAvailable: false,
+				protected: true,
+				recoveryPresence: {
+					local_state: false,
+					mailbox_epoch: true,
+					pds_head: true,
+					ds_head: true,
+					archive_exists: true,
+					requires_recovery: true,
+					has_recovery_code: false,
+					has_passkey_prf: true,
+					recovery_methods: ['passkey']
+				}
+			});
+		});
+
+		await page
+			.getByRole('button', { name: /Continue|Restore|Next/i })
+			.first()
+			.click();
+
+		await expect(page.locator('[data-step-heading]')).toHaveText('Unlock your chats');
+		const mismatchNote = page.getByTestId('passkey-rpid-mismatch-note');
+		await expect(mismatchNote).toBeVisible();
+		await expect(mismatchNote).toContainText(/compatible browser or web address/i);
+		await expect(mismatchNote).not.toContainText(/recovery code|QR pairing|another device/i);
+
+		const lede = page.locator('.wl-lede');
+		await expect(lede).toContainText(/different app or web\s+address/i);
+		await expect(lede).not.toContainText(/Unlock your chats using your passkey\./i);
+
+		await expect(page.getByRole('button', { name: /Use your passkey/i })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /Enter recovery code/i })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /Approve from another device/i })).toHaveCount(0);
+		await expect(page.getByTestId('passkey-unsupported-note')).toHaveCount(0);
+
+		const signOutBtn = page.getByTestId('restore-sign-out-btn');
+		const startFreshBtn = page.getByTestId('restore-start-fresh-btn');
+		await expect(signOutBtn).toBeVisible();
+		await expect(startFreshBtn).toBeVisible();
+		await expect(startFreshBtn).not.toHaveClass(/\bwl-choice\b/);
+
+		const signOutBox = await signOutBtn.boundingBox();
+		const resetBox = await startFreshBtn.boundingBox();
+		expect(signOutBox && resetBox && signOutBox.y < resetBox.y).toBe(true);
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('StepRestore code-only backup offers recovery code entry without passkey notices and keeps reset secondary', async ({
+		page
+	}) => {
+		await page.addInitScript(() => {
+			Object.defineProperty(window, 'PublicKeyCredential', {
+				value: {
+					getClientCapabilities: async () => ({
+						passkeyPlatformAuthenticator: true,
+						conditionalGet: true
+					})
+				},
+				configurable: true
+			});
+		});
+
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=welcome-restore');
+		await expect(page).toHaveURL(/\/welcome/);
+
+		await page.evaluate(async () => {
+			const load = (p: string) => import(/* @vite-ignore */ `/src/lib/${p}`);
+			const mod = (await load(
+				'stores/enrollment.ts'
+			)) as typeof import('../../src/lib/stores/enrollment.ts');
+			mod.setChatEnrollment({
+				did: 'did:plc:alice0001',
+				state: 'needs_restore',
+				firstDevice: false,
+				approverAvailable: false,
+				protected: true,
+				recoveryPresence: {
+					local_state: false,
+					mailbox_epoch: true,
+					pds_head: true,
+					ds_head: true,
+					archive_exists: true,
+					requires_recovery: true,
+					has_recovery_code: true,
+					has_passkey_prf: false,
+					recovery_methods: ['code']
+				}
+			});
+		});
+
+		await page
+			.getByRole('button', { name: /Continue|Restore|Next/i })
+			.first()
+			.click();
+
+		await expect(page.locator('[data-step-heading]')).toHaveText('Unlock your chats');
+		await expect(page.locator('.wl-lede')).toContainText(/40-character\s+recovery code/i);
+
+		const codeBtn = page.getByRole('button', { name: /Enter recovery code/i });
+		await expect(codeBtn).toBeVisible();
+		await expect(page.getByRole('button', { name: /Use your passkey/i })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /Approve from another device/i })).toHaveCount(0);
+		await expect(page.getByTestId('passkey-rpid-mismatch-note')).toHaveCount(0);
+		await expect(page.getByTestId('passkey-unsupported-note')).toHaveCount(0);
+
+		const signOutBtn = page.getByTestId('restore-sign-out-btn');
+		const startFreshBtn = page.getByTestId('restore-start-fresh-btn');
+		await expect(signOutBtn).toBeVisible();
+		await expect(startFreshBtn).toBeVisible();
+		await expect(startFreshBtn).not.toHaveClass(/\bwl-choice\b/);
+
+		const codeBox = await codeBtn.boundingBox();
+		const resetBox = await startFreshBtn.boundingBox();
+		expect(codeBox && resetBox && codeBox.y < resetBox.y).toBe(true);
+
+		await codeBtn.click();
+		await expect(page.locator('#welcome-recovery-code')).toBeVisible();
+		await page.getByRole('button', { name: 'Back' }).click();
+		await expect(codeBtn).toBeVisible();
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
 	});
 });

@@ -24,7 +24,7 @@
 		detectPasskeyPrfCapability,
 		REQUIRED_LABYRINTH_OAUTH_SCOPES
 	} from '#lib/labyrinth-ui.ts';
-	import { setWelcomeDone } from '#lib/onboarding.ts';
+	import { setLocalStateResetNotice, setWelcomeDone } from '#lib/onboarding.ts';
 	import { auth, authRestoreSettled, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { chatEnrollment, chatUsable, type ChatEnrollment } from '#lib/stores/enrollment.ts';
@@ -194,6 +194,7 @@
 		}
 		clearPendingInviteLink();
 		setWelcomeDone(did, true);
+		setLocalStateResetNotice(did, false);
 		if (awaitingLeaf || !get(conversations).items.some((item) => item.id === conversationId)) {
 			conversations.upsertAwaitingConversation(
 				conversationId,
@@ -658,6 +659,7 @@
 				did={user.did}
 				{passkeyOffered}
 				approverAvailable={enrollment.approverAvailable ?? true}
+				recoveryPresence={enrollment.recoveryPresence}
 				onNext={handleRestoreCompleted}
 				onSignOut={handleSignOut}
 				onResetAccount={handleResetAccount}
