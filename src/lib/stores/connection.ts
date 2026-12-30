@@ -144,7 +144,7 @@ function createConnectionStore() {
 			clearTimer();
 			set({ state: 'error', retryCount: 0, lastError, category });
 		},
-		setDisconnected(reason?: string) {
+		setDisconnected(reason?: unknown) {
 			const notice = recoveryNotice(reason ?? 'Connection lost');
 			if (notice.category !== 'retry') {
 				clearTimer();

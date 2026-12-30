@@ -692,10 +692,13 @@ describe('Non-blocking startup, parallel chunking, and local caches', () => {
 			const authRs = fs.readFileSync(path.join(CATMOS_ROOT, 'src-tauri/src/auth.rs'), 'utf8');
 			assert.doesNotMatch(authRs, /cached_get_devices_token|get_devices_tokens|CachedServiceToken/);
 
-			const commandsRs = fs.readFileSync(
-				path.join(CATMOS_ROOT, 'src-tauri/src/commands.rs'),
-				'utf8'
-			);
+			const commandsDir = path.join(CATMOS_ROOT, 'src-tauri/src/commands');
+			const commandsRs = fs
+				.readdirSync(commandsDir)
+				.filter((name) => name.endsWith('.rs'))
+				.sort()
+				.map((name) => fs.readFileSync(path.join(commandsDir, name), 'utf8'))
+				.join('\n');
 			assert.doesNotMatch(commandsRs, /cached_get_devices_token|evict_get_devices_token/);
 			assert.match(
 				commandsRs,
