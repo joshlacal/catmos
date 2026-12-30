@@ -178,28 +178,8 @@
 								<p class="health-callout-detail">{issue.detail}</p>
 							</div>
 						</div>
-						<div class="button-row health-callout-actions">
-							{#if issue.kind === 'directory_stalled'}
-								<button
-									type="button"
-									class="catmos-btn-primary btn-compact"
-									disabled={busy}
-									onclick={onSyncNow}
-								>
-									<Icon name="refresh" size={14} />
-									<span>Retry sync</span>
-								</button>
-							{:else if issue.kind === 'directory_pending'}
-								<button
-									type="button"
-									class="catmos-btn-secondary btn-compact"
-									disabled={busy}
-									onclick={onSyncNow}
-								>
-									<Icon name="refresh" size={14} />
-									<span>Sync now</span>
-								</button>
-							{:else if issue.kind === 'recovery_attention'}
+						{#if issue.kind === 'recovery_attention' && (onAcknowledgeRecoveryAttention || (!protectionBlocked && onCreateRecoveryCode))}
+							<div class="button-row health-callout-actions">
 								{#if onAcknowledgeRecoveryAttention}
 									<button
 										type="button"
@@ -220,8 +200,10 @@
 										Create a new recovery code
 									</button>
 								{/if}
-							{:else if issue.kind === 'recovery_stale' || issue.kind === 'rotation_exclusions'}
-								{#if !protectionBlocked && onCreateRecoveryCode}
+							</div>
+						{:else if (issue.kind === 'recovery_stale' || issue.kind === 'rotation_exclusions') && !protectionBlocked && (onCreateRecoveryCode || (canRegisterPasskeyPrf && onAddPasskey))}
+							<div class="button-row health-callout-actions">
+								{#if onCreateRecoveryCode}
 									<button
 										type="button"
 										class="catmos-btn-primary btn-compact"
@@ -231,7 +213,7 @@
 										Create a new recovery code
 									</button>
 								{/if}
-								{#if !protectionBlocked && canRegisterPasskeyPrf && onAddPasskey}
+								{#if canRegisterPasskeyPrf && onAddPasskey}
 									<button
 										type="button"
 										class="catmos-btn-secondary btn-compact"
@@ -241,8 +223,8 @@
 										Add a passkey
 									</button>
 								{/if}
-							{/if}
-						</div>
+							</div>
+						{/if}
 					</div>
 				{/each}
 			</div>

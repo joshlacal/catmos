@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Remote } from 'comlink';
+import { createServer } from 'vite';
 
 import { executeRecoveryAttentionAcknowledgement } from '../src/lib/components/settings/backup-settings-helpers.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
@@ -999,5 +1000,151 @@ describe('recovery attention acknowledgement capability and failure handling', (
 				__setWorkerFactoryForTests(null);
 			}
 		});
+	});
+});
+
+describe('BackupStatusSection rendered sync actions', () => {
+	function makeStatus(
+		overrides: Partial<LabyrinthBackupStatusView> = {}
+	): LabyrinthBackupStatusView {
+		return {
+			backup_enabled: true,
+			mailbox_space_uri: 'at://did:plc:alice0001/blue.catbird.partridge.mailbox/self',
+			epoch_seq: 4,
+			current_device_id: 'device-1',
+			active_device_ids: ['device-1'],
+			pending_device_ids: [],
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			archive_established: true,
+			recovery_needs_attention: false,
+			recovery_method_stale: false,
+			rotation_exclusions: [],
+			pending_directory_epoch: null,
+			directory_publication_stalled: false,
+			directory_publication_retry_count: 0,
+			directory_publication_error: null,
+			...overrides
+		};
+	}
+
+	function extractButtons(html: string, label: string): string[] {
+		const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+		return buttons.filter((button) => {
+			const text = button
+				.replace(/<[^>]+>/g, ' ')
+				.replace(/\s+/g, ' ')
+				.trim();
+			return text === label;
+		});
+	}
+
+	it('renders a single sync action per state while preserving retry details and busy state', async () => {
+		const server = await createServer({
+			root: CATMOS_ROOT,
+			server: { middlewareMode: true },
+			appType: 'custom',
+			logLevel: 'silent'
+		});
+		try {
+			const { render } = (await server.ssrLoadModule('svelte/server')) as {
+				render: (
+					component: unknown,
+					options: { props: Record<string, unknown> }
+				) => { body: string };
+			};
+			const { default: BackupStatusSection } = await server.ssrLoadModule(
+				'/src/lib/components/settings/BackupStatusSection.svelte'
+			);
+
+			const renderCard = (status: LabyrinthBackupStatusView, busy: boolean): string =>
+				render(BackupStatusSection, {
+					props: {
+						probingPds: false,
+						needsAttention: false,
+						spacesGate: { eligible: true, missingScopes: [], message: '' },
+						enrollState: 'active',
+						optedIn: true,
+						status,
+						isProtected: true,
+						protectedBy: 'Recovery code',
+						storagePersistence: 'persisted',
+						healthSummary: deriveBackupHealthSummary(status),
+						busy,
+						onSyncNow: () => {},
+						onUpgradeScopes: () => {},
+						onRetryEnroll: () => {}
+					}
+				}).body;
+
+			// Stalled directory publication: single primary "Retry sync" button + retry details + busy state
+			const stalledStatus = makeStatus({
+				directory_publication_stalled: true,
+				pending_directory_epoch: 5,
+				directory_publication_retry_count: 3,
+				directory_publication_error: 'PDS returned 503'
+			});
+			const stalledHtml = renderCard(stalledStatus, false);
+			const stalledRetryButtons = extractButtons(stalledHtml, 'Retry sync');
+			assert.equal(
+				stalledRetryButtons.length,
+				1,
+				'stalled directory publication must render exactly one Retry sync button'
+			);
+			assert.equal(
+				extractButtons(stalledHtml, 'Sync now').length,
+				0,
+				'stalled directory publication must not also render a Sync now button'
+			);
+			assert.match(stalledRetryButtons[0], /catmos-btn-primary/);
+			assert.doesNotMatch(stalledRetryButtons[0], /\bdisabled\b/);
+			assert.match(stalledHtml, /Directory sync is stalled/);
+			assert.match(stalledHtml, /3 retries/);
+			assert.match(stalledHtml, /PDS returned 503/);
+			assert.match(stalledHtml, /Directory sync stalled \(3 retries\)/);
+
+			const stalledBusyHtml = renderCard(stalledStatus, true);
+			const stalledBusyButtons = extractButtons(stalledBusyHtml, 'Retry sync');
+			assert.equal(stalledBusyButtons.length, 1);
+			assert.match(stalledBusyButtons[0], /\bdisabled\b/);
+
+			// Pending directory publication: single secondary "Sync now" button + pending details + busy state
+			const pendingStatus = makeStatus({
+				directory_publication_stalled: false,
+				pending_directory_epoch: 5
+			});
+			const pendingHtml = renderCard(pendingStatus, false);
+			const pendingSyncButtons = extractButtons(pendingHtml, 'Sync now');
+			assert.equal(
+				pendingSyncButtons.length,
+				1,
+				'pending directory publication must render exactly one Sync now button'
+			);
+			assert.equal(
+				extractButtons(pendingHtml, 'Retry sync').length,
+				0,
+				'pending directory publication must not render a Retry sync button'
+			);
+			assert.match(pendingSyncButtons[0], /catmos-btn-secondary/);
+			assert.doesNotMatch(pendingSyncButtons[0], /\bdisabled\b/);
+			assert.match(pendingHtml, /Directory update pending/);
+			assert.match(pendingHtml, /Backup version 5 is waiting to finish publishing/);
+
+			const pendingBusyHtml = renderCard(pendingStatus, true);
+			const pendingBusyButtons = extractButtons(pendingBusyHtml, 'Sync now');
+			assert.equal(pendingBusyButtons.length, 1);
+			assert.match(pendingBusyButtons[0], /\bdisabled\b/);
+
+			// Healthy state: single "Sync now" button
+			const healthyHtml = renderCard(makeStatus(), false);
+			assert.equal(
+				extractButtons(healthyHtml, 'Sync now').length,
+				1,
+				'healthy backup status must render exactly one Sync now button'
+			);
+			assert.equal(extractButtons(healthyHtml, 'Retry sync').length, 0);
+		} finally {
+			await server.close();
+		}
 	});
 });
