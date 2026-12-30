@@ -164,13 +164,15 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerRecoveryAttentionAcknowledgementSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
+		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
 }
 
@@ -180,7 +182,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.imageReplies === b.imageReplies
+		a.imageReplies === b.imageReplies &&
+		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
 }
 
@@ -188,7 +191,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasImageRepliesSupport: _workerImageRepliesSupported
+	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -313,6 +317,7 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -2975,6 +2980,12 @@ export interface QrRendezvousConfirmView {
 	handoffSent: boolean;
 }
 
+export interface LabyrinthRotationExclusionView {
+	device_key_hex?: string | null;
+	reason: string;
+	recovery_method?: string | null;
+}
+
 export interface LabyrinthBackupStatusView {
 	backup_enabled: boolean;
 	mailbox_space_uri: string;
@@ -2985,15 +2996,9 @@ export interface LabyrinthBackupStatusView {
 	pending_device_ids?: string[];
 	current_device_id?: string;
 	devices?: LabyrinthDeviceMetadataView[];
-	backfill?: {
-		state?: string;
-		synced_batches?: number;
-		total_batches?: number | null;
-		last_synced_at?: string | null;
-	};
 	/**
-	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) already serializes and
-	 * that the UI now reads. Optional because older builds omit them.
+	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) serializes and that
+	 * the UI reads. Optional so older cached snapshots and Tauri responses parse safely.
 	 * `archive_established`: this device has opened or created the archive (false right after a
 	 * fresh enroll). `recovery_needs_attention`: a rotation minted a replacement recovery code
 	 * that still has to be saved.
@@ -3002,8 +3007,11 @@ export interface LabyrinthBackupStatusView {
 	recovery_needs_attention?: boolean;
 	recovery_generation?: number;
 	recovery_method_stale?: boolean;
-	rotation_exclusions?: unknown[];
+	rotation_exclusions?: LabyrinthRotationExclusionView[];
 	pending_directory_epoch?: number | null;
+	directory_publication_stalled?: boolean;
+	directory_publication_retry_count?: number;
+	directory_publication_error?: string | null;
 }
 
 export interface LabyrinthRevocationOutcomeView {
@@ -3082,6 +3090,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerRecoveryAttentionAcknowledgementSupported = Boolean(
+					(openResult as { supportsRecoveryAttentionAcknowledgement?: boolean } | null | undefined)
+						?.supportsRecoveryAttentionAcknowledgement
 				);
 				syncRuntimeCapabilities();
 			}
@@ -3782,6 +3794,35 @@ export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 		return tauriInvoke('labyrinth_setup_recovery_code', { did });
 	}
 	return callWorker((w) => w.setupRecoveryCode(), { did });
+}
+
+export const RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE =
+	'Confirming a saved recovery code is not supported on this build yet.';
+
+export async function acknowledgeRecoveryAttention(
+	did: string
+): Promise<LabyrinthBackupStatusView> {
+	if (isTauri) {
+		throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+	}
+	const nextStatus = (await callWorker(
+		(w) => {
+			if (!getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+				throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+			}
+			return requireWorkerMethod(
+				w,
+				'acknowledgeRecoveryAttention'
+			)() as Promise<LabyrinthBackupStatusView>;
+		},
+		{ did }
+	)) as LabyrinthBackupStatusView | null | undefined;
+	if (!nextStatus || nextStatus.recovery_needs_attention) {
+		throw new Error(
+			'Your backup status still needs recovery code confirmation. Save your code and try again.'
+		);
+	}
+	return nextStatus;
 }
 
 export async function restoreWithLabyrinthRecoveryCode(
