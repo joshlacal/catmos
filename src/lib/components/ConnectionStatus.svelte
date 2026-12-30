@@ -5,7 +5,7 @@
 	import { conversations } from '#lib/stores/conversations.ts';
 	import { openSettings } from '#lib/stores/ui.ts';
 	import { recoveryLabel, type RecoveryCategory } from '#lib/recovery.ts';
-	import { humanizeWasmError } from '#lib/wasm-recovery.ts';
+	import { presentConnectionError } from '#lib/error-presenter.ts';
 
 	const visible = $derived($connection.state !== 'connected' && $connection.state !== 'connecting');
 
@@ -36,13 +36,13 @@
 
 	const detail = $derived.by(() => {
 		if ($connection.category === 'reauthenticate' && $auth.error?.trim()) {
-			return humanizeWasmError($auth.error.trim());
+			return presentConnectionError($auth.error.trim(), { allowSafePlainMessage: true }).message;
 		}
 		const raw = $connection.lastError?.trim();
 		if (!raw) return null;
 		if (raw === label) return null;
 		if ($connection.category === 'retry' && isReconnecting) return null;
-		return humanizeWasmError(raw);
+		return presentConnectionError(raw, { allowSafePlainMessage: true }).message;
 	});
 
 	function actionLabelFor(category: RecoveryCategory | null): string | null {

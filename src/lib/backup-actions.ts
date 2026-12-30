@@ -36,6 +36,8 @@ import {
 	backupCreationBlockedMessage,
 	cleanRecoveryCode
 } from '#lib/components/welcome/welcome-flow.ts';
+import { presentBackupError } from '#lib/error-presenter.ts';
+import { extractWasmErrorPayload } from '#lib/wasm-error.ts';
 
 export interface DevicePairingOffer {
 	/** Six digits, no separators. */
@@ -92,56 +94,18 @@ export interface DevicePairingResult {
 
 const GENERIC_FAILURE = 'Something went wrong. Check your connection and try again.';
 
-/** Turn any thrown value into plain English: no protocol names, never empty. */
+/** Turn any thrown value into plain English via the centralized error presenter. */
 export function plainBackupMessage(err: unknown, fallback = GENERIC_FAILURE): string {
-	const raw =
-		typeof err === 'string'
-			? err
-			: err instanceof Error
-				? err.message
-				: typeof err === 'object' && err !== null && 'message' in err
-					? String((err as { message?: unknown }).message ?? '')
-					: '';
-	const text = raw.trim();
-	if (!text) return fallback;
-	if (
-		err instanceof TypeError ||
-		err instanceof ReferenceError ||
-		err instanceof SyntaxError ||
-		/\bis not a function\b/i.test(text) ||
-		/\bcannot read propert(?:y|ies) of (?:undefined|null)\b/i.test(text) ||
-		/\b(?:undefined|null) is not an object\b/i.test(text) ||
-		/\b(?:TypeError|ReferenceError|SyntaxError)\b/.test(text) ||
-		/\bworker method\b.*\bnot available\b/i.test(text)
-	) {
-		return fallback;
-	}
-	const lower = text.toLowerCase();
-	if (
-		lower.includes('checksum') ||
-		lower.includes('invalid recovery code') ||
-		lower.includes('bad recovery')
-	) {
-		return 'That recovery code does not look right. Check it for typos and try again.';
-	}
-	if (lower.includes('no backup') || lower.includes('no archive')) {
-		return 'We could not find a backup that matches. Check that the code is from this Bluesky account.';
-	}
-	if (lower.includes('expired') || lower.includes('session not found')) {
-		return 'That code has expired. Start again to get a new one.';
-	}
-	if (lower.includes('insufficient_permissions') || lower.includes('insufficient permissions')) {
-		return 'Catbird Chat needs one more permission from Bluesky. Sign in again to grant it.';
-	}
-	return text
-		.replace(/\bATProto\s+Spaces\b/gi, 'encrypted storage')
-		.replace(/\bLabyrinth\b/gi, 'encrypted backup')
-		.replace(/\bPartridge\b/gi, 'encrypted backup')
-		.replace(/\bPRF\b/g, 'passkey');
+	return presentBackupError(err, fallback).message;
 }
 
 function passkeyMessage(err: unknown): string {
-	return plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
+	if (extractWasmErrorPayload(err)) {
+		return presentBackupError(err).message;
+	}
+	const mapped = mapWebAuthnErrorToMessage(err);
+	if (mapped) return mapped;
+	return presentBackupError(err).message;
 }
 
 function fail(err: unknown, fallback?: string): never {

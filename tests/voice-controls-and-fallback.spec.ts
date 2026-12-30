@@ -175,7 +175,7 @@ describe('Voice MIME priority selection and empty-MIME defaults', () => {
 		assert.match(worker, /const mime = sanitizeAudioMime\(contentType\);/);
 		assert.doesNotMatch(worker, /contentType \|\| 'audio\/webm;codecs=opus'/);
 
-		const commands = readRepoFile('src-tauri/src/commands.rs');
+		const commands = readRepoFile('src-tauri/src/commands/messaging.rs');
 		assert.match(commands, /\.unwrap_or_else\(\|\| "audio\/mp4"\.to_string\(\)\);/);
 
 		const store = readRepoFile('src/lib/stores/messages.ts');
