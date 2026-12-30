@@ -561,8 +561,62 @@ describe('Typed recoveryAction, chat-errors, enrollment, and UI surfaces', () =>
 		}
 		assert.ok(blockedCard.includes('presentOnboardingError'));
 		assert.ok(connectionStatus.includes('presentConnectionError'));
+		assert.equal(
+			connectionStatus.includes('humanizeWasmError'),
+			false,
+			'ConnectionStatus.svelte must not reference removed humanizeWasmError'
+		);
+		assert.match(
+			connectionStatus,
+			/\$connection\.category === 'reauthenticate' && \$auth\.error\?\.trim\(\)[\s\S]*?presentConnectionError\(\$auth\.error\.trim\(\)/,
+			'ConnectionStatus.svelte must format $auth.error with presentConnectionError'
+		);
+		assert.match(
+			connectionStatus,
+			/presentConnectionError\(raw,\s*\{\s*allowSafePlainMessage:\s*true\s*\}\)/,
+			'ConnectionStatus.svelte must format $connection.lastError with presentConnectionError'
+		);
 		assert.ok(!recoverySrc.includes('catmos-recovery:'));
 		assert.equal(containsRawTechnicalDetails('SQLite error (5): database is locked'), true);
 		assert.equal(containsRawTechnicalDetails('Close duplicate tabs and try again.'), false);
+	});
+
+	it('preserves safe auth-error messages while sanitizing traps and raw errors in ConnectionStatus detail presentation', () => {
+		const accountMismatch =
+			'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+		assert.equal(
+			presentConnectionError(accountMismatch, { allowSafePlainMessage: true }).message,
+			accountMismatch
+		);
+		assert.equal(
+			presentConnectionError('OAuth authentication failed', { allowSafePlainMessage: true })
+				.message,
+			'OAuth authentication failed'
+		);
+		assert.equal(
+			presentConnectionError('RuntimeError: unreachable', { allowSafePlainMessage: true }).message,
+			WASM_TRAP_MESSAGE
+		);
+
+		const origErr = console.error;
+		const origWarn = console.warn;
+		console.error = () => {};
+		console.warn = () => {};
+		try {
+			const rawTech = presentConnectionError(
+				'POST /xrpc/com.atproto.server.refreshSession returned HTTP 500 {"error":"InternalError"}',
+				{ allowSafePlainMessage: true }
+			);
+			assertNoTechnicalLeak(rawTech.message);
+			assert.doesNotMatch(rawTech.message, /\/xrpc\/|HTTP 500|InternalError/);
+
+			const rawSqlite = presentConnectionError('SQLite error (5): database is locked', {
+				allowSafePlainMessage: true
+			});
+			assertNoTechnicalLeak(rawSqlite.message);
+		} finally {
+			console.error = origErr;
+			console.warn = origWarn;
+		}
 	});
 });

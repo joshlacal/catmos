@@ -795,9 +795,13 @@ export function presentBackupError(err: unknown, fallback?: string): PresentedEr
 }
 
 /** Present a connection status error for `connection.ts` and `ConnectionStatus.svelte`. */
-export function presentConnectionError(err: unknown): PresentedError {
+export function presentConnectionError(
+	err: unknown,
+	options: Pick<PresentErrorOptions, 'allowSafePlainMessage' | 'fallback'> = {}
+): PresentedError {
 	return presentError(err, {
 		context: 'connection',
-		fallback: CONTEXT_FALLBACKS.connection
+		fallback: options.fallback ?? CONTEXT_FALLBACKS.connection,
+		allowSafePlainMessage: options.allowSafePlainMessage
 	});
 }
