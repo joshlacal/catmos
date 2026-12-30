@@ -651,13 +651,25 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 			path.join(CATMOS_ROOT, '.github/workflows/desktop-auth.yml'),
 			'utf8'
 		);
-		assert.ok(
-			desktopAuth.includes(
-				`github.event_name == 'schedule' && '["heads"]' || github.event_name == 'workflow_dispatch' && '["pinned", "heads"]' || '["pinned"]'`
-			)
-		);
-		assert.ok(desktopAuth.includes("if: matrix.siblings == 'pinned'"));
-		assert.ok(desktopAuth.includes('cargo-audit audit --file Cargo.lock'));
+		const desktopAuthLines = desktopAuth.split(/\r?\n/);
+		const extractDesktopAuthJob = (jobId: string): string => {
+			const startIdx = desktopAuthLines.findIndex((line) => line === `  ${jobId}:`);
+			assert.notEqual(startIdx, -1, `Expected job '${jobId}' in desktop-auth.yml`);
+			let endIdx = desktopAuthLines.length;
+			for (let i = startIdx + 1; i < desktopAuthLines.length; i++) {
+				if (/^ {2}[a-zA-Z0-9_-]+:\s*$/.test(desktopAuthLines[i])) {
+					endIdx = i;
+					break;
+				}
+			}
+			return desktopAuthLines.slice(startIdx + 1, endIdx).join('\n');
+		};
+		const auditJob = extractDesktopAuthJob('audit');
+		const rustJob = extractDesktopAuthJob('rust');
+		const rustHeadsJob = extractDesktopAuthJob('rust-heads');
+		assert.match(auditJob, /cargo-audit"? audit --file Cargo\.lock/);
+		assert.match(rustJob, /cargo-audit"? audit --file Cargo\.lock/);
+		assert.doesNotMatch(rustHeadsJob, /cargo-audit"? audit --file Cargo\.lock/);
 
 		const webCd = fs.readFileSync(path.join(CATMOS_ROOT, '.github/workflows/web-cd.yml'), 'utf8');
 		assert.ok(

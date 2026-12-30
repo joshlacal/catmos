@@ -7,6 +7,7 @@
 	 * or a 6-digit pairing URI (`catbird-pair://v1?s=...&c=...`).
 	 */
 	import { onDestroy } from 'svelte';
+	import { announce } from '#lib/utils/announcer.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -39,7 +40,8 @@
 		return hasDetector && Boolean(navigator.mediaDevices?.getUserMedia);
 	});
 
-	function stopCamera() {
+	function stopCamera(announceStop = false) {
+		const wasActive = cameraActive;
 		if (scanTimer !== null) {
 			clearInterval(scanTimer);
 			scanTimer = null;
@@ -54,6 +56,9 @@
 			videoEl.srcObject = null;
 		}
 		cameraActive = false;
+		if (announceStop && wasActive) {
+			announce('Camera stopped.');
+		}
 	}
 
 	async function startCamera() {
@@ -70,6 +75,7 @@
 				video: { facingMode: 'environment' }
 			});
 			cameraActive = true;
+			announce('Camera started. Point your camera at a QR code.');
 			await new Promise((r) => setTimeout(r, 0));
 			if (videoEl) {
 				videoEl.srcObject = mediaStream;
@@ -81,7 +87,8 @@
 					const codes = await detector.detect(videoEl);
 					const raw = codes.find((c) => c.rawValue?.trim())?.rawValue?.trim();
 					if (raw) {
-						stopCamera();
+						stopCamera(false);
+						announce('QR code detected.');
 						await onPayload(raw);
 					}
 				} catch {
@@ -89,7 +96,7 @@
 				}
 			}, 350);
 		} catch (err) {
-			stopCamera();
+			stopCamera(false);
 			cameraError =
 				err instanceof Error
 					? `Could not open camera: ${err.message}`
@@ -106,15 +113,23 @@
 	}
 
 	onDestroy(() => {
-		stopCamera();
+		stopCamera(false);
 	});
 </script>
 
 <div class="qr-scanner" data-testid="qr-scanner-panel">
 	{#if cameraActive}
 		<div class="camera-box">
-			<video bind:this={videoEl} class="camera-video" playsinline muted></video>
-			<button type="button" class="catmos-btn-secondary" onclick={stopCamera}> Stop camera </button>
+			<video
+				bind:this={videoEl}
+				class="camera-video"
+				aria-label="Live camera preview for scanning QR codes"
+				playsinline
+				muted
+			></video>
+			<button type="button" class="catmos-btn-secondary" onclick={() => stopCamera(true)}>
+				Stop camera
+			</button>
 		</div>
 	{:else if cameraSupported}
 		<button type="button" class="catmos-btn-secondary scan-btn" {disabled} onclick={startCamera}>
@@ -186,7 +201,7 @@
 		flex: 1 1 14rem;
 		min-block-size: 2.35rem;
 		padding: var(--space-2) var(--space-3);
-		border: 1px solid var(--border);
+		border: 1px solid var(--border-input);
 		border-radius: var(--radius-md);
 		background: var(--bg-input);
 		color: var(--text-primary);

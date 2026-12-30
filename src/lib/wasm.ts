@@ -80,13 +80,23 @@ import type {
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
 	InviteLinksUpdatedEvent,
-	JoinRequestsUpdatedEvent
+	JoinRequestsUpdatedEvent,
+	ImageAttachment,
+	AudioAttachment,
+	SendImageIpcMeta,
+	SendVoiceIpcMeta
 } from './tauri.ts';
 
-import { wrap, proxy, type Remote } from 'comlink';
+import { wrap, proxy, transfer, type Remote } from 'comlink';
 import { writable, type Readable } from 'svelte/store';
 import type { BrowserOAuthConfig, WorkerApi } from './mls-worker.ts';
-import { normalizeAccountDid, stripDidFragment } from './did.ts';
+import {
+	isSameAccountDid,
+	normalizeAccountDid,
+	stripDidFragment,
+	tryNormalizeAccountDid
+} from './did.ts';
+import { mediaCache } from './media-cache.ts';
 import {
 	accountDidHashHex,
 	deleteAccountKeyStoreEntries,
@@ -96,9 +106,12 @@ import {
 } from './webcrypto-keystore.ts';
 import {
 	decodeBase64Bytes,
+	encodeBase64Bytes,
+	isSafeAttachmentBlobId,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_WAVEFORM_SEND_SAMPLES,
 	normalizeWaveform,
+	sanitizeAudioMime,
 	sanitizeRasterImageMime
 } from './message-embed.ts';
 import {
@@ -121,7 +134,11 @@ import {
 	setChatEnrollment,
 	type ChatEnrollment
 } from './stores/enrollment.ts';
-import { setWelcomeDone } from './onboarding.ts';
+import {
+	hasLocalStateResetNotice,
+	setLocalStateResetNotice,
+	setWelcomeDone
+} from './onboarding.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
 import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
 import { requestStoragePersistence } from './storage-persistence.ts';
@@ -150,16 +167,16 @@ declare global {
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 let _workerRoleManagementSupported = false;
-let _workerMetadataBootstrapSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerRecoveryAttentionAcknowledgementSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
+		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
 }
 
@@ -169,8 +186,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.metadataBootstrap === b.metadataBootstrap &&
-		a.imageReplies === b.imageReplies
+		a.imageReplies === b.imageReplies &&
+		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
 }
 
@@ -178,8 +195,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasMetadataBootstrapExport: _workerMetadataBootstrapSupported,
-	hasImageRepliesSupport: _workerImageRepliesSupported
+	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -216,10 +233,34 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
 // Backend loaders (lazy, cached)
 // ---------------------------------------------------------------------------
 
+type TauriInvokeArgs = Record<string, unknown> | ArrayBuffer | Uint8Array;
+interface TauriInvokeOptions {
+	headers: HeadersInit;
+}
+
 /** Lazily import Tauri invoke — only pulled in when running in Tauri. */
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function tauriInvoke<T>(
+	cmd: string,
+	args?: TauriInvokeArgs,
+	options?: TauriInvokeOptions
+): Promise<T> {
 	const { invoke } = await import('@tauri-apps/api/core');
-	return invoke<T>(cmd, args);
+	return invoke<T>(cmd, args, options);
+}
+
+function encodeIpcMetaHeader(meta: object): string {
+	return encodeBase64Bytes(new TextEncoder().encode(JSON.stringify(meta)));
+}
+
+function toTransferableBytes(bytes: Uint8Array): Uint8Array {
+	if (
+		bytes.byteOffset === 0 &&
+		bytes.byteLength === bytes.buffer.byteLength &&
+		bytes.buffer instanceof ArrayBuffer
+	) {
+		return bytes;
+	}
+	return bytes.slice();
 }
 
 // ---------------------------------------------------------------------------
@@ -279,8 +320,8 @@ function terminateWorkerInstance(): void {
 	_workerDid = null;
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
-	_workerMetadataBootstrapSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -1307,21 +1348,40 @@ export function parseDesktopSignIn(payload: unknown): AuthState {
 	};
 }
 
+export const IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR =
+	'Signed in with a different Bluesky account. Sign in with the same account to resume, or sign out in Settings to switch accounts.';
+
+export interface CompleteOAuthRedirectOptions {
+	expectedDid?: string | null;
+}
+
 /**
  * Complete direct Petrel CAB OAuth browser callback (`/auth/callback?code=...&state=...&iss=...`).
  * Respects `ctl #2`: zero MLS DB opens, PDS/DS calls, or KeyPackage uploads on fresh sign-in
  * until explicit opt-in.
  */
-export async function completeOAuthRedirect(callbackUrl: string): Promise<AuthState> {
+export async function completeOAuthRedirect(
+	callbackUrl: string,
+	options?: CompleteOAuthRedirectOptions
+): Promise<AuthState> {
 	if (isTauri) {
 		throw new Error('The desktop app completes sign-in in its backend.');
 	}
+	const expectedDid = options?.expectedDid
+		? tryNormalizeAccountDid(options.expectedDid) || null
+		: null;
 	const signedIn = await callWorker(
-		(w) => w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
+		(w) =>
+			expectedDid
+				? w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig(), expectedDid)
+				: w.oauthCompleteLogin(callbackUrl, getBrowserOAuthConfig()),
 		{ mode: 'raw' }
 	);
-	_restoreAuthOnNextOpen = false;
 	const did = normalizeAccountDid(signedIn.did);
+	if (expectedDid && !isSameAccountDid(did, expectedDid)) {
+		throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+	}
+	_restoreAuthOnNextOpen = false;
 	const handle = signedIn.handle?.trim() || did;
 	const pds = signedIn.pds?.trim() || '';
 	const grantedScopes = parseGrantedScopes(signedIn.grantedScopes);
@@ -1764,9 +1824,9 @@ interface DirectRequestRow {
 	payload_json: string;
 }
 
-export async function listDirectRequests(): Promise<DirectRequestRow[]> {
+export async function listDirectRequests(sync = false): Promise<DirectRequestRow[]> {
 	return isTauri
-		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests')
+		? await tauriInvoke<DirectRequestRow[]>('list_direct_requests', { sync })
 		: ((await callWorker((w) => w.listDirectRequests())) as DirectRequestRow[]);
 }
 
@@ -1843,9 +1903,9 @@ export async function resolveDirectRequest(requestId: string, accept: boolean): 
 export async function getConversations(sync = true): Promise<Conversation[]> {
 	const [items, requests] = await Promise.all([
 		isTauri
-			? tauriInvoke<Conversation[]>('get_conversations')
+			? tauriInvoke<Conversation[]>('get_conversations', { sync })
 			: (callWorker((w) => w.listConversations(sync)) as Promise<Conversation[]>),
-		listDirectRequests()
+		listDirectRequests(false)
 	]);
 	return projectDirectRequests(items, requests);
 }
@@ -2004,31 +2064,48 @@ export async function sendImage(
 ): Promise<Message> {
 	_lastWarmSendAuthMs = 0;
 	if (isTauri) {
-		return tauriInvoke('send_image', {
+		const meta: SendImageIpcMeta = {
 			conversationId,
 			content,
-			data: Array.from(data),
 			contentType,
 			width,
 			height,
 			altText,
 			reply
+		};
+		return tauriInvoke<Message>('send_image', data, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(data);
 	return callWorker((w) =>
-		w.sendImage(conversationId, content, data, contentType, width, height, altText, reply)
+		w.sendImage(
+			conversationId,
+			content,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			width,
+			height,
+			altText,
+			reply
+		)
 	) as Promise<Message>;
 }
 
 export async function getMessages(
 	conversationId: string,
 	before?: string,
-	markRead = true
+	markRead = true,
+	limit?: number
 ): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('get_messages', { conversationId, before, markRead });
 	}
-	return callWorker((w) => w.getMessages(conversationId, before, markRead)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.getMessages(conversationId, before, markRead)
+			: w.getMessages(conversationId, before, markRead, limit)
+	) as Promise<Message[]>;
 }
 
 export const MAX_CONCURRENT_ATTACHMENT_FETCHES = 4;
@@ -2093,50 +2170,115 @@ export async function withAttachmentFetchSlot<T>(
 }
 
 export async function getImageAttachment(
-	image: import('./tauri').ImageAttachment,
+	image: ImageAttachment,
 	signal?: AbortSignal
 ): Promise<string> {
+	if (!isSafeAttachmentBlobId(image.blobId)) {
+		throw new Error('Invalid image attachment locator');
+	}
 	const declaredSize = Number(image.size ?? 0);
 	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
 		throw new Error(
 			`Image attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	return withAttachmentFetchSlot(async () => {
-		if (!isTauri && image.blobId.startsWith('demo:')) {
-			return callWorker((w) =>
-				w.getImageAttachment(
+	return mediaCache.getOrLoad(
+		{ blobId: image.blobId, sha256: image.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				if (!isTauri && image.blobId.startsWith('demo:')) {
+					const url = (await callWorker((w) =>
+						w.getImageAttachment(
+							image.blobId,
+							image.keyB64,
+							image.ivB64,
+							image.sha256,
+							sanitizeRasterImageMime(image.contentType)
+						)
+					)) as string;
+					return { url, byteLength: declaredSize > 0 ? declaredSize : url.length };
+				}
+				const keyBytes = decodeBase64Bytes(image.keyB64);
+				const ivBytes = decodeBase64Bytes(image.ivB64);
+				const bytes = await fetchAndDecryptBlob(
 					image.blobId,
-					image.keyB64,
-					image.ivB64,
+					keyBytes,
+					ivBytes,
 					image.sha256,
-					sanitizeRasterImageMime(image.contentType)
-				)
-			) as Promise<string>;
-		}
-		const keyBytes = decodeBase64Bytes(image.keyB64);
-		const ivBytes = decodeBase64Bytes(image.ivB64);
-		const bytes = await fetchAndDecryptBlob(
-			image.blobId,
-			keyBytes,
-			ivBytes,
-			image.sha256,
-			declaredSize > 0 ? declaredSize : undefined
-		);
-		if (signal?.aborted) {
-			throw signal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
-		}
-		const safeMime = sanitizeRasterImageMime(image.contentType);
-		const blob = new Blob([bytes as BlobPart], { type: safeMime });
-		return URL.createObjectURL(blob);
-	}, signal);
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeRasterImageMime(image.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
 }
 
-export async function fetchNewMessages(conversationId: string): Promise<Message[]> {
+function resolveAttachmentKeyBytes(
+	raw: Uint8Array | number[] | undefined,
+	b64?: string
+): Uint8Array {
+	if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
+	if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
+	return b64 ? decodeBase64Bytes(b64) : new Uint8Array();
+}
+
+export async function getAudioAttachment(
+	audio: AudioAttachment,
+	signal?: AbortSignal
+): Promise<string> {
+	if (!isSafeAttachmentBlobId(audio.blobId)) {
+		throw new Error('Invalid audio attachment locator');
+	}
+	const declaredSize = Number(audio.size ?? 0);
+	if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_ATTACHMENT_BYTES + 64) {
+		throw new Error(
+			`Voice attachment exceeds maximum allowed size (${declaredSize} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
+		);
+	}
+	return mediaCache.getOrLoad(
+		{ blobId: audio.blobId, sha256: audio.sha256 ?? '' },
+		(loadSignal) =>
+			withAttachmentFetchSlot(async () => {
+				const keyBytes = resolveAttachmentKeyBytes(audio.key, audio.keyB64);
+				const ivBytes = resolveAttachmentKeyBytes(audio.iv, audio.ivB64);
+				const bytes = await fetchAndDecryptBlob(
+					audio.blobId,
+					keyBytes,
+					ivBytes,
+					audio.sha256,
+					declaredSize > 0 ? declaredSize : undefined
+				);
+				if (loadSignal.aborted) {
+					throw loadSignal.reason ?? new DOMException('Attachment fetch aborted', 'AbortError');
+				}
+				const safeMime = sanitizeAudioMime(audio.contentType);
+				const blob = new Blob([bytes as BlobPart], { type: safeMime });
+				return {
+					url: URL.createObjectURL(blob),
+					byteLength: bytes.byteLength
+				};
+			}, loadSignal),
+		signal
+	);
+}
+
+export async function fetchNewMessages(conversationId: string, limit?: number): Promise<Message[]> {
 	if (isTauri) {
 		return tauriInvoke('fetch_new_messages', { conversationId });
 	}
-	return callWorker((w) => w.fetchNewMessages(conversationId)) as Promise<Message[]>;
+	return callWorker((w) =>
+		limit === undefined
+			? w.fetchNewMessages(conversationId)
+			: w.fetchNewMessages(conversationId, limit)
+	) as Promise<Message[]>;
 }
 
 export async function sendReaction(
@@ -2221,7 +2363,7 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 	if (isTauri) {
 		return tauriInvoke('get_profiles', { dids });
 	}
-	return callWorker((w) => w.getProfiles(dids)) as Promise<ProfileView[]>;
+	return callWorker((w) => w.getProfiles(dids), { mode: 'raw' }) as Promise<ProfileView[]>;
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
@@ -2231,11 +2373,7 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
-export async function searchMessages(query: string): Promise<SearchHit[]> {
-	if (isTauri) {
-		return tauriInvoke('search_messages', { query });
-	}
-	// Web fallback: client-side search through loaded messages
+async function searchLoadedMessages(query: string): Promise<SearchHit[]> {
 	const { get } = await import('svelte/store');
 	const { messages } = await import('#lib/stores/messages.ts');
 	const { conversations } = await import('#lib/stores/conversations.ts');
@@ -2262,6 +2400,23 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	}
 
 	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
+export async function searchMessages(query: string): Promise<SearchHit[]> {
+	if (isTauri) {
+		return tauriInvoke('search_messages', { query });
+	}
+	if (!query.trim()) {
+		return [];
+	}
+	const workerHits = await callWorker((w) =>
+		typeof w.searchMessages === 'function' ? w.searchMessages(query) : null
+	);
+	if (workerHits !== null && workerHits !== undefined) {
+		return workerHits;
+	}
+	// Fallback for older WASM bundles where WasmMlsClient.searchMessages is unavailable.
+	return searchLoadedMessages(query);
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {
@@ -2300,57 +2455,6 @@ export async function getGroupMetadata(conversationId: string): Promise<GroupMet
 		} as GroupMetadataView;
 	}
 	return parsed;
-}
-
-/**
- * Bootstrap group metadata after a Welcome / external join / merged commit.
- * Browser-only — Tauri desktop has its own metadata bootstrap path inside
- * the Rust backend.
- *
- * Hosts SHOULD call this after every operation that could change metadata
- * (Welcome processed, incoming commit merged, post-rejoin merge). Returns
- * `null` if there's no metadata yet for the group.
- */
-export async function bootstrapGroupMetadata(groupIdHex: string): Promise<{
-	title: string;
-	description: string;
-	avatarBytesBase64: string | null;
-	avatarContentType: string | null;
-	metadataVersion: number;
-	epoch: number;
-} | null> {
-	if (isTauri || !getRuntimeCapabilities().metadataBootstrap) {
-		// Desktop bootstraps inline via Rust; browser skips when legacy export is absent.
-		return null;
-	}
-	const result = await callWorker((w) => {
-		const bootstrapFn = getWorkerMethod(w, 'bootstrapGroupMetadata');
-		if (!bootstrapFn) {
-			return null;
-		}
-		return bootstrapFn(groupIdHex);
-	});
-	return result as never;
-}
-
-/**
- * Re-publish encrypted metadata after a server-initiated group reset.
- * Browser-only.
- */
-export async function republishMetadataAfterReset(
-	newGroupIdHex: string,
-	resetGeneration?: number
-): Promise<unknown> {
-	if (isTauri) {
-		return null;
-	}
-	return callWorker((w) =>
-		(
-			w as unknown as {
-				republishMetadataAfterReset: (g: string, r?: number) => Promise<unknown>;
-			}
-		).republishMetadataAfterReset(newGroupIdHex, resetGeneration)
-	);
 }
 
 export async function leaveConversation(conversationId: string): Promise<void> {
@@ -2462,19 +2566,46 @@ export async function reportSpam(
 // ---------------------------------------------------------------------------
 
 import { deleteBlockViaPdsExchange, extractBlockRecordKey } from './blocks.ts';
+import {
+	addBlockedDidToCache,
+	getBlockCacheActiveDid,
+	getBlockCacheSessionGeneration,
+	readCachedBlocks,
+	removeBlockedDidFromCache,
+	writeCachedBlocks
+} from './block-cache.ts';
 
 export { extractBlockRecordKey };
+
+function resolveActiveBlockAccountDid(): string | null {
+	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+}
+
+function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
+	if (!expectedDid) return false;
+	return (
+		getBlockCacheSessionGeneration() === expectedGen &&
+		resolveActiveBlockAccountDid() === expectedDid
+	);
+}
 
 /**
  * Publish an `app.bsky.graph.block` record for `targetDid`.
  */
 export async function createBlock(targetDid: string): Promise<void> {
 	if (isTauri) {
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
 		await tauriInvoke<string>('create_block', { subjectDid: targetDid });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			addBlockedDidToCache(activeDid, targetDid);
+		}
 		return;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
 		repo: saved.did,
 		collection: 'app.bsky.graph.block',
@@ -2501,22 +2632,42 @@ export async function createBlock(targetDid: string): Promise<void> {
 		const text = new TextDecoder().decode(resp.body);
 		throw new Error(`createBlock failed: ${resp.status} ${text}`);
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		addBlockedDidToCache(savedBareDid, targetDid);
+	}
 }
 
 /**
  * List every DID currently blocked by the authenticated user by paginating
  * `com.atproto.repo.listRecords` over the `app.bsky.graph.block` collection.
- * Returns a unique Set of subject DIDs.
+ * Returns a unique Set of subject DIDs, serving fresh per-account in-memory
+ * cached results within the block-cache TTL unless `forceRefresh` is requested.
  */
-export async function listOwnBlocks(): Promise<Set<string>> {
+export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<Set<string>> {
+	const activeDid = resolveActiveBlockAccountDid();
+	const sessionGen = getBlockCacheSessionGeneration();
+	if (!opts?.forceRefresh && activeDid) {
+		const cached = readCachedBlocks(activeDid);
+		if (cached.status === 'fresh') {
+			return cached.blocks;
+		}
+	}
+
 	const blocked = new Set<string>();
 	if (isTauri) {
 		const dids = await tauriInvoke<string[]>('list_own_blocks');
 		for (const d of dids) blocked.add(d);
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			writeCachedBlocks(activeDid, blocked);
+		}
 		return blocked;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
+	const savedBareDid = stripDidFragment(saved.did) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
@@ -2555,6 +2706,12 @@ export async function listOwnBlocks(): Promise<Set<string>> {
 		if (!data.cursor || (data.records?.length ?? 0) === 0) break;
 		cursor = data.cursor;
 	}
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		writeCachedBlocks(savedBareDid, blocked);
+	}
 	return blocked;
 }
 
@@ -2566,16 +2723,34 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	const cleanTarget = stripDidFragment(targetDid) || targetDid.trim();
 	if (!cleanTarget) throw new Error('Invalid target DID');
 	if (isTauri) {
-		return tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		const activeDid = resolveActiveBlockAccountDid();
+		const sessionGen = getBlockCacheSessionGeneration();
+		const deleted = await tauriInvoke<number>('delete_block', { subjectDid: cleanTarget });
+		if (isSameBlockCacheSession(activeDid, sessionGen)) {
+			removeBlockedDidFromCache(activeDid, cleanTarget);
+		}
+		return deleted;
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(saved.did) || null;
+	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
-	return deleteBlockViaPdsExchange(saved.did, cleanTarget, (method, path, body, contentType) =>
-		callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
-			mode: 'auth'
-		})
+	const deleted = await deleteBlockViaPdsExchange(
+		saved.did,
+		cleanTarget,
+		(method, path, body, contentType) =>
+			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+				mode: 'auth'
+			})
 	);
+	if (
+		isSameBlockCacheSession(savedBareDid, sessionGen) &&
+		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+	) {
+		removeBlockedDidFromCache(savedBareDid, cleanTarget);
+	}
+	return deleted;
 }
 
 // ---------------------------------------------------------------------------
@@ -2593,17 +2768,27 @@ export async function sendVoice(
 	_lastWarmSendAuthMs = 0;
 	const boundedWaveform = normalizeWaveform(waveform, MAX_WAVEFORM_SEND_SAMPLES);
 	if (isTauri) {
-		return tauriInvoke('send_voice', {
+		const meta: SendVoiceIpcMeta = {
 			conversationId,
-			audioData: Array.from(audioData),
-			contentType,
 			durationMs,
 			waveform: boundedWaveform,
+			contentType,
 			transcript
+		};
+		return tauriInvoke<Message>('send_voice', audioData, {
+			headers: { 'x-catmos-meta': encodeIpcMetaHeader(meta) }
 		});
 	}
+	const transferable = toTransferableBytes(audioData);
 	return callWorker((w) =>
-		w.sendVoice(conversationId, audioData, contentType, durationMs, boundedWaveform, transcript)
+		w.sendVoice(
+			conversationId,
+			transfer(transferable, [transferable.buffer]),
+			contentType,
+			durationMs,
+			boundedWaveform,
+			transcript
+		)
 	) as Promise<Message>;
 }
 
@@ -2614,6 +2799,9 @@ export async function fetchAndDecryptBlob(
 	sha256: string,
 	declaredSize?: number
 ): Promise<Uint8Array> {
+	if (!isSafeAttachmentBlobId(blobId)) {
+		throw new Error('Invalid attachment locator');
+	}
 	const normalizedDeclared =
 		typeof declaredSize === 'number' && Number.isFinite(declaredSize) && declaredSize > 0
 			? Math.trunc(declaredSize)
@@ -2623,24 +2811,26 @@ export async function fetchAndDecryptBlob(
 			`Attachment exceeds maximum allowed size (${normalizedDeclared} > ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`
 		);
 	}
-	const keyArr = key instanceof Uint8Array ? Array.from(key) : key;
-	const ivArr = iv instanceof Uint8Array ? Array.from(iv) : iv;
+	const keyBytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+	const ivBytes = iv instanceof Uint8Array ? iv : new Uint8Array(iv);
 	let out: Uint8Array;
 	if (isTauri) {
-		const bytes = await tauriInvoke<number[]>('fetch_and_decrypt_blob', {
+		const raw = await tauriInvoke<ArrayBuffer | Uint8Array>('fetch_and_decrypt_blob', {
 			blobId,
-			key: keyArr,
-			iv: ivArr,
+			keyB64: encodeBase64Bytes(keyBytes),
+			ivB64: encodeBase64Bytes(ivBytes),
 			sha256,
 			declaredSize: normalizedDeclared > 0 ? normalizedDeclared : undefined
 		});
-		out = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		out = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 	} else {
+		const keyTransfer = keyBytes.slice();
+		const ivTransfer = ivBytes.slice();
 		out = (await callWorker((w) =>
 			w.fetchAndDecryptBlob(
 				blobId,
-				key instanceof Uint8Array ? key : new Uint8Array(key),
-				iv instanceof Uint8Array ? iv : new Uint8Array(iv),
+				transfer(keyTransfer, [keyTransfer.buffer]),
+				transfer(ivTransfer, [ivTransfer.buffer]),
 				sha256,
 				normalizedDeclared
 			)
@@ -2794,6 +2984,12 @@ export interface QrRendezvousConfirmView {
 	handoffSent: boolean;
 }
 
+export interface LabyrinthRotationExclusionView {
+	device_key_hex?: string | null;
+	reason: string;
+	recovery_method?: string | null;
+}
+
 export interface LabyrinthBackupStatusView {
 	backup_enabled: boolean;
 	mailbox_space_uri: string;
@@ -2804,15 +3000,9 @@ export interface LabyrinthBackupStatusView {
 	pending_device_ids?: string[];
 	current_device_id?: string;
 	devices?: LabyrinthDeviceMetadataView[];
-	backfill?: {
-		state?: string;
-		synced_batches?: number;
-		total_batches?: number | null;
-		last_synced_at?: string | null;
-	};
 	/**
-	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) already serializes and
-	 * that the UI now reads. Optional because older builds omit them.
+	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) serializes and that
+	 * the UI reads. Optional so older cached snapshots and Tauri responses parse safely.
 	 * `archive_established`: this device has opened or created the archive (false right after a
 	 * fresh enroll). `recovery_needs_attention`: a rotation minted a replacement recovery code
 	 * that still has to be saved.
@@ -2821,8 +3011,23 @@ export interface LabyrinthBackupStatusView {
 	recovery_needs_attention?: boolean;
 	recovery_generation?: number;
 	recovery_method_stale?: boolean;
-	rotation_exclusions?: unknown[];
+	rotation_exclusions?: LabyrinthRotationExclusionView[];
 	pending_directory_epoch?: number | null;
+	directory_publication_stalled?: boolean;
+	directory_publication_retry_count?: number;
+	directory_publication_error?: string | null;
+}
+
+export interface LabyrinthRecoveryPresenceView {
+	local_state: boolean;
+	mailbox_epoch: boolean;
+	pds_head: boolean;
+	ds_head: boolean;
+	archive_exists: boolean;
+	requires_recovery: boolean;
+	has_recovery_code: boolean;
+	has_passkey_prf: boolean;
+	recovery_methods: string[];
 }
 
 export interface LabyrinthRevocationOutcomeView {
@@ -2901,6 +3106,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerRecoveryAttentionAcknowledgementSupported = Boolean(
+					(openResult as { supportsRecoveryAttentionAcknowledgement?: boolean } | null | undefined)
+						?.supportsRecoveryAttentionAcknowledgement
 				);
 				syncRuntimeCapabilities();
 			}
@@ -3178,6 +3387,7 @@ function forgetChatEnrollment(did: string): void {
 		if (_pendingGenerationResetDid === normalized) _pendingGenerationResetDid = null;
 		setMlsOptedInForDid(did, false);
 		setWelcomeDone(did, false);
+		setLocalStateResetNotice(did, false);
 	}
 	resetChatEnrollment();
 }
@@ -3220,14 +3430,13 @@ const NEEDS_UNLOCK_MESSAGE =
 	'This account used Catbird Chat on a device that is now signed out. Unlock your backup with your recovery code or passkey. If you never set one up, sign out and sign back in to start fresh.';
 
 /**
- * Reads the backup status plus the device list and turns them into a store state.
+ * Reads the backup status, device list, and (when `archive_established === false` and
+ * `activeCount <= 1`) remote recovery presence, then turns them into a store state.
  *
- * `needs_restore`: this device is pending approval, or other active devices exist while this one
- * explicitly has not opened the archive (`archive_established === false`) and has no local
- * conversations. `firstDevice`: no pending approval and
- * no other active device. Known gap: an existing backup with no live sibling device looks like a
- * first device here (catbird-mls does not expose `LabyrinthRecoveryPresence` to catmos yet), so
- * `firstDevice` can over-report for a returning account on a fresh install.
+ * `needs_restore`: this device is pending approval, or other active devices exist (or a remote
+ * archive already exists) while this device explicitly has not opened the archive
+ * (`archive_established === false`) and holds no local conversations. `firstDevice`: no pending
+ * approval, no other active device, and no remote archive requiring recovery.
  */
 async function classifyEnrollment(
 	accountDid: string,
@@ -3277,8 +3486,33 @@ async function classifyEnrollment(
 	} catch (err) {
 		console.warn('[catmos] device list failed; using backup status:', err);
 	}
+	let recoveryPresence: LabyrinthRecoveryPresenceView | undefined;
+	if (status.archive_established === false && activeCount <= 1) {
+		try {
+			const probed = await getLabyrinthRecoveryPresence(accountDid);
+			if (probed) recoveryPresence = probed;
+		} catch (err) {
+			console.warn(
+				'[catmos] remote recovery presence check failed; falling back to device list:',
+				err
+			);
+		}
+	}
+	const remoteArchiveRequiresRecovery = Boolean(
+		recoveryPresence &&
+		!recoveryPresence.local_state &&
+		(recoveryPresence.requires_recovery ||
+			recoveryPresence.archive_exists ||
+			recoveryPresence.mailbox_epoch ||
+			recoveryPresence.pds_head ||
+			recoveryPresence.ds_head)
+	);
 	let hasLocalConversations = false;
-	if (activeCount > 1 && status.archive_established === false && !pending) {
+	if (
+		status.archive_established === false &&
+		!pending &&
+		(activeCount > 1 || remoteArchiveRequiresRecovery)
+	) {
 		try {
 			hasLocalConversations = ((await getConversations(false)) ?? []).length > 0;
 		} catch {
@@ -3288,13 +3522,22 @@ async function classifyEnrollment(
 	const base = {
 		did: accountDid,
 		status,
-		protected: Boolean(status.has_recovery_code || status.has_passkey_prf)
+		protected: Boolean(
+			status.has_recovery_code ||
+			status.has_passkey_prf ||
+			recoveryPresence?.has_recovery_code ||
+			recoveryPresence?.has_passkey_prf
+		),
+		localStateWasReset: hasLocalStateResetNotice(accountDid),
+		...(recoveryPresence ? { recoveryPresence } : {})
 	};
 	// Blocks chat only when this device awaits approval, or the backup status says outright (false,
 	// not merely absent) that this device never opened the archive and it holds no conversations.
 	if (
 		pending ||
-		(activeCount > 1 && status.archive_established === false && !hasLocalConversations)
+		((activeCount > 1 || remoteArchiveRequiresRecovery) &&
+			status.archive_established === false &&
+			!hasLocalConversations)
 	) {
 		const approverAvailable = otherApprovers > 0;
 		return {
@@ -3397,6 +3640,7 @@ async function resetStaleWebChatGeneration(accountDid: string, check: () => void
 	wipeBrowserDeviceId(didHash);
 	setMlsOptedInForDid(accountDid, false);
 	setWelcomeDone(accountDid, false);
+	setLocalStateResetNotice(accountDid, true);
 	setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 }
 
@@ -3596,11 +3840,71 @@ export async function getLabyrinthStatus(did: string): Promise<LabyrinthBackupSt
 	return (await callWorker((w) => w.labyrinthStatus(), { did })) as LabyrinthBackupStatusView;
 }
 
+const DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS = 8_000;
+let _recoveryPresenceTimeoutMs = DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS;
+
+/** Test-only hook replacing the remote recovery presence timeout (`null` restores the default). */
+export function __setRecoveryPresenceTimeoutMsForTests(timeoutMs: number | null): void {
+	_recoveryPresenceTimeoutMs = timeoutMs ?? DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS;
+}
+
+export async function getLabyrinthRecoveryPresence(
+	did: string
+): Promise<LabyrinthRecoveryPresenceView | null> {
+	if (isTauri) return null;
+	if (!isMlsOptedInForDid(did)) return null;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error('Remote recovery presence probe timed out')),
+				_recoveryPresenceTimeoutMs
+			);
+		});
+		const result = await Promise.race([
+			callWorker((w) => w.labyrinthRecoveryPresence(), { did }),
+			timeout
+		]);
+		return (result as LabyrinthRecoveryPresenceView | null) ?? null;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_setup_recovery_code', { did });
 	}
 	return callWorker((w) => w.setupRecoveryCode(), { did });
+}
+
+export const RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE =
+	'Confirming a saved recovery code is not supported on this build yet.';
+
+export async function acknowledgeRecoveryAttention(
+	did: string
+): Promise<LabyrinthBackupStatusView> {
+	if (isTauri) {
+		throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+	}
+	const nextStatus = (await callWorker(
+		(w) => {
+			if (!getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+				throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+			}
+			return requireWorkerMethod(
+				w,
+				'acknowledgeRecoveryAttention'
+			)() as Promise<LabyrinthBackupStatusView>;
+		},
+		{ did }
+	)) as LabyrinthBackupStatusView | null | undefined;
+	if (!nextStatus || nextStatus.recovery_needs_attention) {
+		throw new Error(
+			'Your backup status still needs recovery code confirmation. Save your code and try again.'
+		);
+	}
+	return nextStatus;
 }
 
 export async function restoreWithLabyrinthRecoveryCode(

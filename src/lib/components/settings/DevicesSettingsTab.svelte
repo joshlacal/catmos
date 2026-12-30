@@ -1,5 +1,8 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import StatusBannerRegion, {
+		type StatusBannerItem
+	} from '#lib/components/StatusBannerRegion.svelte';
 	import { auth } from '#lib/stores/auth.ts';
 	import { connection } from '#lib/stores/connection.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
@@ -9,6 +12,7 @@
 	import { plainBackupMessage } from '#lib/backup-actions.ts';
 	import { DEVICE_AWAITING_APPROVAL_COPY } from '#lib/backup-copy.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		approveLabyrinthSiblingDevice,
 		ensureChatEnrolled,
 		getCurrentLabyrinthDeviceId,
@@ -18,6 +22,7 @@
 		listPendingOtcSessions,
 		listRegisteredLabyrinthDevices,
 		revokeRegisteredLabyrinthDeviceLive,
+		runtimeCapabilities,
 		type LabyrinthBackupStatusView,
 		type PendingOtcSessionView
 	} from '#lib/wasm.ts';
@@ -30,6 +35,7 @@
 	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
+	import { executeRecoveryAttentionAcknowledgement } from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -58,6 +64,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const backupUnlocked = $derived(
 		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
 	);
@@ -68,6 +77,27 @@
 			devicePendingApproval ||
 			currentDeviceEntry?.status === 'pending_approval'
 	);
+	const bannerItems = $derived.by<StatusBannerItem[]>(() => {
+		const items: StatusBannerItem[] = [];
+		if (busy && busyLabel) {
+			items.push({ id: 'busy', tone: 'info', message: busyLabel });
+		}
+		if (devicePendingApproval || currentDeviceEntry?.status === 'pending_approval') {
+			items.push({ id: 'pending-approval', tone: 'warn', message: DEVICE_AWAITING_APPROVAL_COPY });
+		}
+		if (statusBanner) {
+			items.push({
+				id: 'status',
+				tone: 'ok',
+				message: statusBanner,
+				testId: 'devices-status-banner'
+			});
+		}
+		if (errorBanner) {
+			items.push({ id: 'error', tone: 'err', message: errorBanner });
+		}
+		return items;
+	});
 
 	function requireAuthenticatedDid(): string {
 		if (!activeDid) {
@@ -76,44 +106,51 @@
 		return normalizeAccountDid(activeDid);
 	}
 
-	async function refreshDeviceState(did: string) {
+	async function refreshDeviceState(
+		did: string,
+		prefetchedStatus?: LabyrinthBackupStatusView | null
+	) {
 		const session = accountSession;
-		const nextDeviceId = await getCurrentLabyrinthDeviceId(did);
-		const nextStatus = await getLabyrinthStatus(did);
-		let pendingApproval = false;
-		try {
-			pendingApproval = await isLabyrinthDevicePendingApproval(did);
-		} catch {
-			pendingApproval = false;
-		}
-		if (nextStatus) {
-			try {
-				const liveDevices = await listRegisteredLabyrinthDevices(did);
-				if (Array.isArray(liveDevices) && liveDevices.length > 0) {
-					nextStatus.devices = liveDevices;
-				}
-			} catch {
-				// Keep local status snapshot when offline
-			}
-		}
-		const pendingSessions = await listPendingOtcSessions(did).catch(() => []);
+		const [nextDeviceId, nextStatus, pendingApproval, liveDevices, pendingSessions] =
+			await Promise.all([
+				getCurrentLabyrinthDeviceId(did),
+				prefetchedStatus !== undefined
+					? Promise.resolve(prefetchedStatus)
+					: getLabyrinthStatus(did),
+				isLabyrinthDevicePendingApproval(did).catch(() => false),
+				listRegisteredLabyrinthDevices(did).catch(() => null),
+				listPendingOtcSessions(did).catch(() => [])
+			]);
+		const resolvedStatus =
+			nextStatus && Array.isArray(liveDevices) && liveDevices.length > 0
+				? { ...nextStatus, devices: liveDevices }
+				: nextStatus;
 		if (activeDid !== did || session !== accountSession) return;
 		currentDeviceId = nextDeviceId;
 		devicePendingApproval = pendingApproval;
 		pendingOtcSessions = pendingSessions;
-		status = nextStatus;
+		status = resolvedStatus;
 		if (pendingApproval || $chatEnrollment.state === 'needs_restore') {
 			linkingRole = 'link';
 		}
-		void securityAlerts.refreshDevicesAndWitness(did);
+		const snapshotDevices =
+			Array.isArray(liveDevices) && liveDevices.length > 0
+				? liveDevices
+				: (resolvedStatus?.devices ?? liveDevices ?? undefined);
+		void securityAlerts.refreshDevicesAndWitness(did, {
+			currentDeviceId: nextDeviceId,
+			devices: snapshotDevices
+		});
 	}
 
 	async function loadDevicesForDid(did: string) {
 		const session = accountSession;
+		let prefetchedStatus: LabyrinthBackupStatusView | null | undefined = undefined;
 		if (isTauri) {
 			try {
 				const existingStatus = await getLabyrinthStatus(did);
 				if (activeDid !== did || session !== accountSession) return;
+				prefetchedStatus = existingStatus;
 				optedIn = existingStatus !== null;
 				setMlsOptedInForDid(did, optedIn);
 			} catch {
@@ -124,7 +161,7 @@
 		}
 		if (optedIn) {
 			try {
-				await refreshDeviceState(did);
+				await refreshDeviceState(did, prefetchedStatus);
 			} catch (err) {
 				if (activeDid === did && session === accountSession) {
 					errorBanner = plainBackupMessage(err);
@@ -210,7 +247,7 @@
 			const nextStatus = await approveLabyrinthSiblingDevice(did, deviceId);
 			if (activeDid !== did || session !== accountSession) return;
 			status = nextStatus;
-			await refreshDeviceState(did);
+			await refreshDeviceState(did, nextStatus);
 			statusBanner = 'Device approved.';
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -249,25 +286,7 @@
 </script>
 
 <div class="panel-stack">
-	{#if (busy && busyLabel) || devicePendingApproval || currentDeviceEntry?.status === 'pending_approval' || statusBanner || errorBanner}
-		<div class="banner-stack">
-			{#if busy && busyLabel}
-				<p class="banner info" role="status">{busyLabel}</p>
-			{/if}
-			{#if devicePendingApproval || currentDeviceEntry?.status === 'pending_approval'}
-				<p class="banner warn" role="status">{DEVICE_AWAITING_APPROVAL_COPY}</p>
-			{/if}
-			{#if statusBanner}
-				<p class="banner ok" role="status" data-testid="devices-status-banner">
-					<Icon name="check" size={16} />
-					<span>{statusBanner}</span>
-				</p>
-			{/if}
-			{#if errorBanner}
-				<p class="banner err" role="alert">{errorBanner}</p>
-			{/if}
-		</div>
-	{/if}
+	<StatusBannerRegion items={bannerItems} />
 
 	<section
 		class="settings-card reconnect-card"
@@ -334,8 +353,34 @@
 		{userHandle}
 		onApproveDevice={handleApproveSiblingDevice}
 		onConfirmRevokeDevice={handleConfirmRevokeDevice}
-		onDismissRecoveryCode={() => {
-			rekeyedCode = null;
+		onDismissRecoveryCode={async () => {
+			if (!canAcknowledgeRecoveryAttention || !activeDid) {
+				rekeyedCode = null;
+				return;
+			}
+			if (busy) return;
+			const session = accountSession;
+			const did = normalizeAccountDid(activeDid);
+			busy = true;
+			errorBanner = null;
+			statusBanner = null;
+			try {
+				const outcome = await executeRecoveryAttentionAcknowledgement({
+					did,
+					canAcknowledge: canAcknowledgeRecoveryAttention,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				if (activeDid !== did || session !== accountSession) return;
+				if (!outcome.ok) {
+					errorBanner = outcome.errorBanner;
+					return;
+				}
+				status = outcome.nextStatus;
+				rekeyedCode = null;
+				statusBanner = outcome.statusBanner;
+			} finally {
+				busy = false;
+			}
 		}}
 	/>
 </div>
@@ -345,48 +390,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
-	}
-
-	.banner-stack {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
-	}
-
-	.banner {
-		padding: var(--space-3) var(--space-4);
-		border-radius: var(--radius-md);
-		font-size: var(--text-sm);
-		line-height: 1.45;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-	}
-
-	.banner.info {
-		background: var(--bg-selected);
-		border: 1px solid color-mix(in oklab, var(--accent-fill) 32%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.ok {
-		display: flex;
-		align-items: center;
-		gap: var(--space-2);
-		background: color-mix(in oklab, var(--shield) 12%, var(--bg-surface));
-		border: 1px solid color-mix(in oklab, var(--shield) 35%, transparent);
-		color: var(--shield);
-	}
-
-	.banner.warn {
-		background: var(--warning-bg);
-		border: 1px solid color-mix(in oklab, var(--warning-border) 40%, transparent);
-		color: var(--text-primary);
-	}
-
-	.banner.err {
-		background: var(--danger-bg);
-		border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
-		color: var(--danger-text);
 	}
 
 	.settings-card {

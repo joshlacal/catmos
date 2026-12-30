@@ -27,31 +27,10 @@ import {
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
 import { until } from './helpers/async.ts';
+import { installMemoryStorage, type MemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
-
-class MemoryStorage implements Storage {
-	private map = new Map<string, string>();
-	get length(): number {
-		return this.map.size;
-	}
-	clear(): void {
-		this.map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.map.has(key) ? (this.map.get(key) ?? null) : null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.map.set(key, String(value));
-	}
-}
 
 class FakeNavigatorLocks {
 	public requestedOptions: Array<{ name: string; options: Record<string, unknown> }> = [];
@@ -114,19 +93,8 @@ describe('Gate 9 Web Worker tab-lock and non-extractable WebCrypto keystore', ()
 	let fakeLocks: FakeNavigatorLocks;
 
 	beforeEach(() => {
-		sessionStore = new MemoryStorage();
-		localStore = new MemoryStorage();
+		({ localStorage: localStore, sessionStorage: sessionStore } = installMemoryStorage());
 		fakeLocks = new FakeNavigatorLocks();
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: sessionStore,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: localStore,
-			configurable: true,
-			writable: true
-		});
 		Object.defineProperty(globalThis, 'navigator', {
 			value: { locks: fakeLocks },
 			configurable: true,

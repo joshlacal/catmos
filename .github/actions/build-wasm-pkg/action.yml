@@ -1,0 +1,127 @@
+name: Build catbird-mls-web WASM package
+description: Resolve pinned sibling commits, restore or build the catbird-mls-web WASM package using SHA-256 verified prebuilt wasm-pack and binaryen binaries.
+
+inputs:
+  github-token:
+    description: GitHub token used for best-effort compare API calls in sibling-refs.sh
+    required: false
+    default: ${{ github.token }}
+  skip-sibling-checkout:
+    description: Skip checking out sibling repositories when the caller has already checked them out
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.skip-sibling-checkout != 'true'
+      name: Load pinned sibling commits
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+    - id: wasm-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: catbird-mls-web/pkg
+        key: catmos-wasm-pkg-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/catbird-mls-web
+        ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+        path: catbird-mls-web
+        persist-credentials: false
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/catbird-mls
+        ref: ${{ env.CATBIRD_MLS_REF }}
+        path: catbird-mls
+        persist-credentials: false
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/catbird-atproto
+        ref: ${{ env.CATBIRD_ATPROTO_REF }}
+        path: catbird-atproto
+        persist-credentials: false
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/labyrinth
+        ref: ${{ env.LABYRINTH_REF }}
+        path: labyrinth
+        persist-credentials: false
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/Petrel
+        ref: ${{ env.PETREL_REF }}
+        path: Petrel
+        persist-credentials: false
+
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: joshlacal/PetrelCatbird
+        ref: ${{ env.PETREL_CATBIRD_REF }}
+        path: PetrelCatbird
+        persist-credentials: false
+
+    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+      name: Install Rust toolchain for WASM package
+      shell: bash
+      working-directory: catbird-mls-web
+      run: |
+        set -euo pipefail
+        rustup toolchain install
+        rustup component add llvm-tools
+
+    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: catbird-mls-web
+        shared-key: catmos-frontend-wasm
+
+    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+      name: Install wasm-pack and wasm-opt
+      shell: bash
+      env:
+        WASM_PACK_VERSION: '0.14.0'
+        WASM_PACK_SHA256: '278a8d668085821f4d1a637bd864f1713f872b0ae3a118c77562a308c0abfe8d'
+        BINARYEN_VERSION: 'version_133'
+        BINARYEN_SHA256: '2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489'
+      run: |
+        set -euo pipefail
+        wasm_pack_name="wasm-pack-v$WASM_PACK_VERSION-x86_64-unknown-linux-musl"
+        curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/wasm-pack.tar.gz" \
+          "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$WASM_PACK_VERSION/$wasm_pack_name.tar.gz"
+        echo "$WASM_PACK_SHA256  $RUNNER_TEMP/wasm-pack.tar.gz" | sha256sum --check
+        tar -xzf "$RUNNER_TEMP/wasm-pack.tar.gz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/$wasm_pack_name" >> "$GITHUB_PATH"
+
+        binaryen_name="binaryen-$BINARYEN_VERSION-x86_64-linux"
+        curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/binaryen.tar.gz" \
+          "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/$binaryen_name.tar.gz"
+        echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum --check
+        tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
+
+    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+      name: Build catbird-mls-web WASM package
+      shell: bash
+      working-directory: catbird-mls-web
+      run: |
+        set -euo pipefail
+        command -v wasm-pack
+        command -v wasm-opt
+        wasm-pack --version
+        wasm-opt --version
+        ./build.sh

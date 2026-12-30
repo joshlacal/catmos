@@ -27,6 +27,7 @@ import type {
 	QuarantineState,
 	RedeemInviteLinkResult,
 	ResolveJoinRequestResult,
+	SearchHit,
 	SearchResult
 } from '#lib/wasm.ts';
 import { applyReactionToMap, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
@@ -987,16 +988,26 @@ export function createDemoWorkerFactory(
 		}
 	};
 
+	let demoRecoveryNeedsAttention = false;
+
 	const buildLabyrinthStatus = (): LabyrinthBackupStatusView => ({
 		backup_enabled: true,
 		archive_established: true,
 		mailbox_space_uri: `at:space://${dataset.user.did}/blue.catbird.partridge.mailbox/self`,
 		has_recovery_code: true,
 		has_passkey_prf: false,
+		recovery_needs_attention: demoRecoveryNeedsAttention,
+		recovery_generation: 1,
 		epoch_seq: 42,
 		active_device_ids: [DEMO_DEVICE_ID, DEMO_SIBLING_DEVICE_ID],
 		pending_device_ids: [],
 		current_device_id: DEMO_DEVICE_ID,
+		recovery_method_stale: false,
+		rotation_exclusions: [],
+		pending_directory_epoch: null,
+		directory_publication_stalled: false,
+		directory_publication_retry_count: 0,
+		directory_publication_error: null,
 		devices: [
 			{
 				device_id: DEMO_DEVICE_ID,
@@ -1012,13 +1023,7 @@ export function createDemoWorkerFactory(
 				is_current: false,
 				last_active_at: new Date(Date.now() - 12 * 60 * 1000).toISOString()
 			}
-		],
-		backfill: {
-			state: 'complete',
-			synced_batches: 12,
-			total_batches: 12,
-			last_synced_at: new Date().toISOString()
-		}
+		]
 	});
 
 	const inviteLinksByConvo = new Map<string, InviteLinkInfo[]>();
@@ -1100,7 +1105,8 @@ export function createDemoWorkerFactory(
 		openUnifiedClient: async (params: { accountDid: string }) => ({
 			accountDid: params.accountDid,
 			accountDidHash: 'demo-did-hash',
-			roleManagementSupported: true
+			roleManagementSupported: true,
+			supportsRecoveryAttentionAcknowledgement: true
 		}),
 		closeUnifiedClient: async () => {},
 		currentDeviceId: async () => DEMO_DEVICE_ID,
@@ -1109,10 +1115,28 @@ export function createDemoWorkerFactory(
 		evaluateSpacesEligibility: async () => ({ eligible: true, missing_scopes: [] }),
 		enrollUnifiedDevice: async () => buildLabyrinthStatus(),
 		labyrinthStatus: async () => buildLabyrinthStatus(),
+		labyrinthRecoveryPresence: async () => ({
+			local_state: true,
+			mailbox_epoch: true,
+			pds_head: true,
+			ds_head: true,
+			archive_exists: true,
+			requires_recovery: false,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			recovery_methods: ['code']
+		}),
 		enableLabyrinthLive: async () => buildLabyrinthStatus(),
 		isDevicePendingApproval: async () => false,
 		isDeviceRecordPending: async () => false,
-		setupRecoveryCode: async () => 'DEMO-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-1234',
+		setupRecoveryCode: async () => {
+			demoRecoveryNeedsAttention = true;
+			return 'DEMO-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-1234';
+		},
+		acknowledgeRecoveryAttention: async () => {
+			demoRecoveryNeedsAttention = false;
+			return buildLabyrinthStatus();
+		},
 		restoreWithRecoveryCode: async () => buildLabyrinthStatus(),
 		registerPasskeyPrf: async () => buildLabyrinthStatus(),
 		listPasskeyBundlesForRpId: async () => [],
@@ -1588,6 +1612,30 @@ export function createDemoWorkerFactory(
 				.map((p) => ({ ...p }));
 		},
 
+		searchMessages: async (query: string): Promise<SearchHit[]> => {
+			if (!query.trim()) return [];
+			const lowerQuery = query.toLowerCase();
+			const hits: SearchHit[] = [];
+			for (const [conversationId, msgs] of dataset.messagesByConvo) {
+				const convo = dataset.conversations.find((c) => c.id === conversationId);
+				const conversationName = convo?.displayName?.trim() || conversationId;
+				for (const msg of msgs) {
+					if (msg.content.toLowerCase().includes(lowerQuery)) {
+						hits.push({
+							messageId: msg.id,
+							conversationId,
+							conversationName,
+							senderDid: msg.senderDid,
+							content: msg.content,
+							timestamp: msg.timestamp
+						});
+					}
+				}
+			}
+			hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+			return hits.slice(0, 100);
+		},
+
 		checkOptInStatus: async (dids: string[]): Promise<OptInStatus[]> =>
 			dids.map((did) => {
 				const bare = stripDidFragment(did);
@@ -1626,9 +1674,6 @@ export function createDemoWorkerFactory(
 			}
 			return { title: updated.name ?? '', description: updated.description ?? '' };
 		},
-
-		bootstrapGroupMetadata: async () => null,
-		republishMetadataAfterReset: async () => null,
 
 		// Group invite links & join requests
 		parseInviteLinkUrl: async (rawUrlOrFragment: string): Promise<ParsedInviteLink> => {
