@@ -2364,11 +2364,7 @@ export async function searchUsers(query: string): Promise<SearchResult[]> {
 	return callWorker((w) => w.searchUsers(query)) as Promise<SearchResult[]>;
 }
 
-export async function searchMessages(query: string): Promise<SearchHit[]> {
-	if (isTauri) {
-		return tauriInvoke('search_messages', { query });
-	}
-	// Web fallback: client-side search through loaded messages
+async function searchLoadedMessages(query: string): Promise<SearchHit[]> {
 	const { get } = await import('svelte/store');
 	const { messages } = await import('#lib/stores/messages.ts');
 	const { conversations } = await import('#lib/stores/conversations.ts');
@@ -2395,6 +2391,23 @@ export async function searchMessages(query: string): Promise<SearchHit[]> {
 	}
 
 	return hits.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
+export async function searchMessages(query: string): Promise<SearchHit[]> {
+	if (isTauri) {
+		return tauriInvoke('search_messages', { query });
+	}
+	if (!query.trim()) {
+		return [];
+	}
+	const workerHits = await callWorker((w) =>
+		typeof w.searchMessages === 'function' ? w.searchMessages(query) : null
+	);
+	if (workerHits !== null && workerHits !== undefined) {
+		return workerHits;
+	}
+	// Fallback for older WASM bundles where WasmMlsClient.searchMessages is unavailable.
+	return searchLoadedMessages(query);
 }
 
 export async function checkOptInStatus(dids: string[]): Promise<OptInStatus[]> {

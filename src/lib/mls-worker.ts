@@ -13,6 +13,7 @@ import {
 } from './message-embed.ts';
 import { bytesToHex, normalizeWasmValue } from './wasm-normalize.ts';
 import { createInventoryPoll } from './inventory-poll.ts';
+import type { SearchHit } from './tauri.ts';
 import { createSerialQueue } from './wasm-recovery.ts';
 import { isSameAccountDid } from './did.ts';
 
@@ -574,6 +575,29 @@ function bestEffortAdvanceReadState(convoId: string, maxSeq: number) {
 				inFlightReadSeq.delete(convoId);
 			}
 		});
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapSearchHitToUi(item: any): SearchHit {
+	const conversationId = String(item?.conversationId ?? item?.conversation_id ?? '');
+	const rawName = item?.conversationName ?? item?.conversation_name;
+	const conversationName = typeof rawName === 'string' && rawName.trim() ? rawName : conversationId;
+	const rawTimestamp = item?.timestamp;
+	const createdAtMs = Number(item?.createdAtMs ?? item?.created_at_ms);
+	const timestamp =
+		typeof rawTimestamp === 'string' && rawTimestamp
+			? rawTimestamp
+			: Number.isFinite(createdAtMs)
+				? new Date(createdAtMs).toISOString()
+				: new Date(0).toISOString();
+	return {
+		messageId: String(item?.messageId ?? item?.message_id ?? ''),
+		conversationId,
+		conversationName,
+		senderDid: String(item?.senderDid ?? item?.sender_did ?? ''),
+		content: String(item?.content ?? ''),
+		timestamp
+	};
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1786,6 +1810,18 @@ const api = {
 	searchUsers: async (query: string) => {
 		await wasmReady;
 		return plain(await wasm.catbird_mls_search_users(query));
+	},
+	searchMessages: async (query: string): Promise<SearchHit[] | null> => {
+		await wasmReady;
+		if (!query.trim() || !unifiedClient) return [];
+		const dynamicClient = unifiedClient as unknown as {
+			searchMessages?: (query: string) => unknown[];
+		};
+		if (typeof dynamicClient.searchMessages !== 'function') {
+			return null;
+		}
+		const hits = (plain(dynamicClient.searchMessages(query)) as unknown[]) ?? [];
+		return hits.map(mapSearchHitToUi);
 	},
 	checkOptInStatus: async (
 		dids: string[],
