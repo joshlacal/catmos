@@ -72,9 +72,20 @@ test('open and background rooms, search, late reads and sends follow the committ
 			?.map((m) => m.id),
 		['12']
 	);
+	// Requirement 7: inactive cached room 'b' is marked dirty and refreshes lazily on next selection.
+	assert.equal(messages.isRoomDirty('b'), true);
+	assert.deepEqual(
+		get(messages)
+			.byConversation.get('b')
+			?.map((m) => m.id),
+		['10']
+	);
+	assert.deepEqual(marks, [true, true, false, false]);
+	await messages.load('b');
+	assert.equal(messages.isRoomDirty('b'), false);
 	assert.deepEqual(get(messages).byConversation.get('b'), []);
 	assert.deepEqual(await searchMessages('receipt-10'), []);
-	assert.deepEqual(marks, [true, true, false, false, false]);
+	assert.deepEqual(marks, [true, true, false, false, true]);
 	const pending = messages.send('a', 'local draft');
 	await messages.refreshCached('a');
 	assert.equal(
@@ -89,7 +100,7 @@ test('open and background rooms, search, late reads and sends follow the committ
 	assert.equal(get(messages).byConversation.size, 0);
 });
 
-test('a newer local read replaces the optimistic row after the send refresh is superseded', async () => {
+test('a newer local read replaces the optimistic row after a fallback send refresh is superseded', async () => {
 	const committed = row(1, 'overlap');
 	const sendRead = Promise.withResolvers<Message[]>();
 	const pushRead = Promise.withResolvers<Message[]>();
@@ -98,7 +109,8 @@ test('a newer local read replaces the optimistic row after the send refresh is s
 	let reads = 0;
 	__setWorkerFactoryForTests(() => ({
 		worker: {
-			sendMessage: async () => committed,
+			// Incomplete committed payload (empty id) triggers the fallback local refresh path.
+			sendMessage: async () => ({ ...committed, id: '' }),
 			getMessages: () => {
 				if (++reads === 1) {
 					sendReadStarted.resolve();

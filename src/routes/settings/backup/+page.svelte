@@ -1,11 +1,21 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { signedInPageGate } from '#lib/auth-gate.ts';
 	import { auth, authRestoreSettled } from '#lib/stores/auth.ts';
 	import { openSettings } from '#lib/stores/ui.ts';
 	import { tryNormalizeAccountDid } from '#lib/did.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
+	const gate = $derived(
+		signedInPageGate({
+			hasUser: Boolean(activeDid),
+			loading: $auth.loading,
+			waitingForOAuth: $auth.waitingForOAuth,
+			error: $auth.error,
+			restoreSettled: $authRestoreSettled
+		})
+	);
 	let redirected = $state(false);
 
 	onMount(async () => {
@@ -15,19 +25,21 @@
 	});
 
 	$effect(() => {
-		if (redirected) return;
-		if (activeDid) {
+		if (redirected || gate === 'restoring') return;
+		if (gate === 'signed_in') {
 			redirected = true;
 			openSettings('backup');
 			void goto('/', { replaceState: true });
 			return;
 		}
-		if ($authRestoreSettled && !$auth.loading && !$auth.waitingForOAuth) {
-			redirected = true;
-			void goto('/', { replaceState: true });
-		}
+		redirected = true;
+		void goto('/', { replaceState: true });
 	});
 </script>
+
+<svelte:head>
+	<title>Encrypted backup · Catbird Chat</title>
+</svelte:head>
 
 <div class="redirect-shell" role="status" aria-live="polite">
 	<progress class="catmos-progress" aria-label="Opening backup settings"></progress>

@@ -141,7 +141,7 @@
 		class="chat-header-actions"
 		role="toolbar"
 		aria-label="Conversation actions"
-		use:useRovingMenu={{ orientation: 'horizontal' }}
+		use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
 	>
 		<button
 			type="button"

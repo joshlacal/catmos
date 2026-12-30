@@ -22,6 +22,7 @@ import {
 	logout,
 	persistBrowserAuth,
 	setWitnessEndpoint,
+	wipeBrowserDeviceId,
 	type WitnessCrossCheckReportView
 } from '../src/lib/wasm.ts';
 import {
@@ -826,5 +827,483 @@ describe('Browser WASM platform-change event bus and witness cross-check', () =>
 		assert.equal(received.length, 1);
 
 		unlisten();
+	});
+
+	it('reuses full and partial snapshots in securityAlerts.refreshDevicesAndWitness without redundant worker calls', async () => {
+		let currentDeviceCalls = 0;
+		let listDevicesCalls = 0;
+		let witnessCalls = 0;
+
+		const anomalyReport: WitnessCrossCheckReportView = {
+			witness_available: true,
+			anomalies_detected: true,
+			missing_from_pds_devices: ['missing-dev-1'],
+			divergent_device_keys: [],
+			recorded_anomalies: ['ChatDeviceSplitViewEquivocation']
+		};
+
+		__setWorkerFactoryForTests(() => {
+			const api: Partial<WorkerApi> = {
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setWitnessEndpoint: async () => true,
+				currentDeviceId: async () => {
+					currentDeviceCalls += 1;
+					return 'dev-current';
+				},
+				listRegisteredDevices: async () => {
+					listDevicesCalls += 1;
+					return [
+						{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+						{ device_id: 'dev-ghost', device_name: 'Unknown', status: 'pds_only' }
+					];
+				},
+				crossCheckWitness: async () => {
+					witnessCalls += 1;
+					return anomalyReport;
+				}
+			};
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			};
+		});
+
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		wipeBrowserDeviceId(await accountDidHashHex(DID));
+
+		// 1. Full snapshot makes zero worker RPCs while updating alertDevices and witnessReport.
+		await securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [
+				{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+				{ device_id: 'dev-pending', device_name: 'New Phone', status: 'pending_approval' }
+			],
+			witnessReport: anomalyReport
+		});
+
+		assert.equal(currentDeviceCalls, 0);
+		assert.equal(listDevicesCalls, 0);
+		assert.equal(witnessCalls, 0);
+		const fullSnap = get(securityAlerts);
+		assert.equal(fullSnap.accountDid, DID);
+		assert.deepEqual(
+			fullSnap.alertDevices.map((d) => d.deviceId),
+			['dev-pending']
+		);
+		assert.deepEqual(fullSnap.witnessReport, anomalyReport);
+
+		// 2. Partial snapshot from DevicesSettingsTab ({ currentDeviceId, devices }) skips device RPCs
+		//    but still triggers crossCheckWitness.
+		await securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [
+				{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+				{ device_id: 'dev-unrecognized', device_name: 'Mystery', status: 'pds_only' }
+			]
+		});
+
+		assert.equal(currentDeviceCalls, 0);
+		assert.equal(listDevicesCalls, 0);
+		assert.equal(witnessCalls, 1);
+		const partialSnap = get(securityAlerts);
+		assert.deepEqual(
+			partialSnap.alertDevices.map((d) => d.deviceId),
+			['dev-unrecognized']
+		);
+		assert.deepEqual(partialSnap.witnessReport, anomalyReport);
+
+		// 3. Witness-only snapshot ({ witnessReport }) skips crossCheckWitness and fetches device RPCs.
+		await securityAlerts.refreshDevicesAndWitness(DID, {
+			witnessReport: {
+				witness_available: true,
+				anomalies_detected: false,
+				missing_from_pds_devices: [],
+				divergent_device_keys: [],
+				recorded_anomalies: []
+			}
+		});
+
+		assert.equal(currentDeviceCalls, 1);
+		assert.equal(listDevicesCalls, 1);
+		assert.equal(witnessCalls, 1);
+		const witnessOnlySnap = get(securityAlerts);
+		assert.deepEqual(
+			witnessOnlySnap.alertDevices.map((d) => d.deviceId),
+			['dev-ghost']
+		);
+		assert.equal(witnessOnlySnap.witnessReport, null);
+	});
+
+	it('coalesces concurrent securityAlerts.refreshDevicesAndWitness calls per DID and isolates RPC rejections', async () => {
+		const OTHER_DID = 'did:plc:wasmsecurity0002';
+
+		const callCounts = {
+			currentDeviceId: 0,
+			listRegisteredDevices: 0,
+			crossCheckWitness: 0
+		};
+		let failListDevices = false;
+		let failWitness = false;
+		let releaseDeviceGate!: () => void;
+		let deviceGateEntered!: () => void;
+		const deviceGateEnteredPromise = new Promise<void>((resolve) => {
+			deviceGateEntered = resolve;
+		});
+		const deviceGate = new Promise<void>((resolve) => {
+			releaseDeviceGate = resolve;
+		});
+		let blockFirstListCall = true;
+
+		__setWorkerFactoryForTests(() => {
+			const api: Partial<WorkerApi> = {
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setWitnessEndpoint: async () => true,
+				currentDeviceId: async () => {
+					callCounts.currentDeviceId += 1;
+					return 'dev-current';
+				},
+				listRegisteredDevices: async () => {
+					callCounts.listRegisteredDevices += 1;
+					if (blockFirstListCall) {
+						blockFirstListCall = false;
+						deviceGateEntered();
+						await deviceGate;
+					}
+					if (failListDevices) throw new Error('devices offline');
+					return [
+						{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+						{ device_id: 'dev-alert', device_name: 'Ghost', status: 'pds_only' }
+					];
+				},
+				crossCheckWitness: async () => {
+					callCounts.crossCheckWitness += 1;
+					if (failWitness) throw new Error('witness offline');
+					return {
+						witness_available: true,
+						anomalies_detected: true,
+						missing_from_pds_devices: ['missing-1'],
+						divergent_device_keys: [],
+						recorded_anomalies: ['SplitView']
+					};
+				}
+			};
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			};
+		});
+
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		wipeBrowserDeviceId(await accountDidHashHex(DID));
+
+		// Concurrent calls for the same DID share a single in-flight promise.
+		const p1 = securityAlerts.refreshDevicesAndWitness(DID);
+		const p2 = securityAlerts.refreshDevicesAndWitness(`  ${DID}  `);
+		assert.equal(
+			p1,
+			p2,
+			'concurrent calls for the same DID must return the same in-flight promise'
+		);
+
+		// A concurrent call for a distinct DID does not share the in-flight promise.
+		const pOther = securityAlerts.refreshDevicesAndWitness(OTHER_DID, {
+			currentDeviceId: 'other-dev',
+			devices: [],
+			witnessReport: null
+		});
+		assert.notEqual(p1, pOther, 'distinct DIDs must not share an in-flight refresh promise');
+
+		await deviceGateEnteredPromise;
+		releaseDeviceGate();
+		await Promise.all([p1, p2, pOther]);
+		assert.equal(callCounts.currentDeviceId, 1);
+		assert.equal(callCounts.listRegisteredDevices, 1);
+		assert.equal(callCounts.crossCheckWitness, 1);
+
+		// After completion, a new refresh starts fresh; individual RPC rejections fall back safely.
+		failListDevices = true;
+		await securityAlerts.refreshDevicesAndWitness(DID);
+
+		assert.equal(callCounts.currentDeviceId, 2);
+		assert.equal(callCounts.listRegisteredDevices, 2);
+		const afterDeviceFail = get(securityAlerts);
+		assert.deepEqual(afterDeviceFail.alertDevices, []);
+		assert.equal(afterDeviceFail.witnessReport?.anomalies_detected, true);
+
+		failListDevices = false;
+		failWitness = true;
+		await securityAlerts.refreshDevicesAndWitness(DID);
+
+		const afterWitnessFail = get(securityAlerts);
+		assert.deepEqual(
+			afterWitnessFail.alertDevices.map((d) => d.deviceId),
+			['dev-alert']
+		);
+		assert.equal(afterWitnessFail.witnessReport, null);
+	});
+
+	it('preserves newer overlapping snapshots, coalesces partial reads without duplicates, guards late completions, and respects reset()', async () => {
+		const OTHER_DID = 'did:plc:wasmsecurity0003';
+		const anomalyReport: WitnessCrossCheckReportView = {
+			witness_available: true,
+			anomalies_detected: true,
+			missing_from_pds_devices: ['missing-overlap-1'],
+			divergent_device_keys: [],
+			recorded_anomalies: ['ChatDeviceSplitViewEquivocation']
+		};
+		const cleanReport: WitnessCrossCheckReportView = {
+			witness_available: true,
+			anomalies_detected: false,
+			missing_from_pds_devices: [],
+			divergent_device_keys: [],
+			recorded_anomalies: []
+		};
+
+		function createDeferred<T>() {
+			let resolve!: (value: T) => void;
+			const promise = new Promise<T>((res) => {
+				resolve = res;
+			});
+			return { promise, resolve };
+		}
+
+		const callCounts = {
+			currentDeviceId: 0,
+			listRegisteredDevices: 0,
+			crossCheckWitness: 0
+		};
+
+		let nextDevicesGate: ReturnType<
+			typeof createDeferred<Array<{ device_id: string; device_name: string; status: string }>>
+		> | null = null;
+		let nextWitnessGate: ReturnType<typeof createDeferred<WitnessCrossCheckReportView>> | null =
+			null;
+		let onCurrentDeviceEntered: (() => void) | null = null;
+		let onDevicesEntered: (() => void) | null = null;
+		let onWitnessEntered: (() => void) | null = null;
+
+		__setWorkerFactoryForTests(() => {
+			const api: Partial<WorkerApi> = {
+				openUnifiedClient: async (params) => ({
+					accountDid: params.accountDid,
+					accountDidHash: await accountDidHashHex(params.accountDid)
+				}),
+				setWitnessEndpoint: async () => true,
+				currentDeviceId: async () => {
+					callCounts.currentDeviceId += 1;
+					onCurrentDeviceEntered?.();
+					onCurrentDeviceEntered = null;
+					return 'dev-current';
+				},
+				listRegisteredDevices: async () => {
+					callCounts.listRegisteredDevices += 1;
+					if (nextDevicesGate) {
+						const gate = nextDevicesGate;
+						nextDevicesGate = null;
+						onDevicesEntered?.();
+						onDevicesEntered = null;
+						return gate.promise;
+					}
+					return [{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' }];
+				},
+				crossCheckWitness: async () => {
+					callCounts.crossCheckWitness += 1;
+					if (nextWitnessGate) {
+						const gate = nextWitnessGate;
+						nextWitnessGate = null;
+						onWitnessEntered?.();
+						onWitnessEntered = null;
+						return gate.promise;
+					}
+					return cleanReport;
+				}
+			};
+			return {
+				worker: api as unknown as Remote<WorkerApi>,
+				rawWorker: { terminate() {} }
+			};
+		});
+
+		await setWitnessEndpoint(DID, 'https://witness.example.test/');
+		wipeBrowserDeviceId(await accountDidHashHex(DID));
+
+		// 1. Overlapping full snapshots for the same DID: the newer snapshot must win
+		//    and zero worker RPCs should be invoked.
+		const pEmpty = securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [],
+			witnessReport: null
+		});
+		const pNewer = securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [
+				{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+				{ device_id: 'dev-pds-only', device_name: 'Unknown PDS', status: 'pds_only' }
+			],
+			witnessReport: anomalyReport
+		});
+		assert.notEqual(
+			pEmpty,
+			pNewer,
+			'a newer snapshot must not be dropped by reusing an earlier snapshot promise'
+		);
+
+		await Promise.all([pEmpty, pNewer]);
+		assert.equal(callCounts.currentDeviceId, 0);
+		assert.equal(callCounts.listRegisteredDevices, 0);
+		assert.equal(callCounts.crossCheckWitness, 0);
+		const afterFullOverlap = get(securityAlerts);
+		assert.equal(afterFullOverlap.accountDid, DID);
+		assert.deepEqual(
+			afterFullOverlap.alertDevices.map((d) => d.deviceId),
+			['dev-pds-only']
+		);
+		assert.deepEqual(afterFullOverlap.witnessReport, anomalyReport);
+
+		// 2. In-flight read overlapped by a duplicate read-only call and a partial snapshot:
+		//    - duplicate read-only call shares the in-flight promise
+		//    - partial snapshot ({ currentDeviceId, devices }) preserves newer devices and
+		//      coalesces onto the in-flight witness RPC without firing duplicate requests
+		//    - late completion of the older device read must not overwrite the newer devices
+		const devicesGate =
+			createDeferred<Array<{ device_id: string; device_name: string; status: string }>>();
+		const witnessGate = createDeferred<WitnessCrossCheckReportView>();
+		const currentDeviceEntered = createDeferred<void>();
+		const devicesEntered = createDeferred<void>();
+		const witnessEntered = createDeferred<void>();
+		nextDevicesGate = devicesGate;
+		nextWitnessGate = witnessGate;
+		onCurrentDeviceEntered = () => currentDeviceEntered.resolve();
+		onDevicesEntered = () => devicesEntered.resolve();
+		onWitnessEntered = () => witnessEntered.resolve();
+
+		const pRead1 = securityAlerts.refreshDevicesAndWitness(DID);
+		const pRead2 = securityAlerts.refreshDevicesAndWitness(` ${DID} `);
+		assert.equal(pRead1, pRead2, 'duplicate read-only calls must coalesce to one promise');
+
+		await Promise.all([
+			currentDeviceEntered.promise,
+			devicesEntered.promise,
+			witnessEntered.promise
+		]);
+
+		const pPartialDevices = securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [
+				{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+				{ device_id: 'dev-partial-pds', device_name: 'Partial PDS', status: 'pds_only' }
+			]
+		});
+		assert.notEqual(pPartialDevices, pRead1);
+
+		// Distinct account refresh stays isolated while DID is in-flight.
+		const pOtherDid = securityAlerts.refreshDevicesAndWitness(OTHER_DID, {
+			currentDeviceId: 'other-current',
+			devices: [],
+			witnessReport: null
+		});
+		assert.notEqual(pOtherDid, pPartialDevices);
+		await pOtherDid;
+
+		// Release witness first so the partial snapshot settles before the stale device read.
+		witnessGate.resolve(anomalyReport);
+		await pPartialDevices;
+
+		assert.equal(callCounts.currentDeviceId, 1);
+		assert.equal(callCounts.listRegisteredDevices, 1);
+		assert.equal(callCounts.crossCheckWitness, 1);
+		const afterPartial = get(securityAlerts);
+		assert.equal(afterPartial.accountDid, DID);
+		assert.deepEqual(
+			afterPartial.alertDevices.map((d) => d.deviceId),
+			['dev-partial-pds']
+		);
+		assert.deepEqual(afterPartial.witnessReport, anomalyReport);
+
+		// Now resolve the older stale device read with an empty list; it must not clobber the store.
+		devicesGate.resolve([]);
+		await Promise.all([pRead1, pRead2]);
+		const afterLateDevices = get(securityAlerts);
+		assert.deepEqual(
+			afterLateDevices.alertDevices.map((d) => d.deviceId),
+			['dev-partial-pds']
+		);
+		assert.deepEqual(afterLateDevices.witnessReport, anomalyReport);
+
+		// 3. Complementary partial snapshots overlapping:
+		//    { currentDeviceId, devices } followed by { witnessReport } preserves both fields
+		//    without extra RPCs and ignores the late witness RPC completion.
+		const staleWitnessGate = createDeferred<WitnessCrossCheckReportView>();
+		const staleWitnessEntered = createDeferred<void>();
+		nextWitnessGate = staleWitnessGate;
+		onWitnessEntered = () => staleWitnessEntered.resolve();
+
+		const pPartial1 = securityAlerts.refreshDevicesAndWitness(DID, {
+			currentDeviceId: 'dev-current',
+			devices: [
+				{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+				{ device_id: 'dev-complementary', device_name: 'Complementary', status: 'pds_only' }
+			]
+		});
+		await staleWitnessEntered.promise;
+
+		const pPartial2 = securityAlerts.refreshDevicesAndWitness(DID, {
+			witnessReport: anomalyReport
+		});
+		await pPartial2;
+
+		assert.equal(callCounts.currentDeviceId, 1);
+		assert.equal(callCounts.listRegisteredDevices, 1);
+		assert.equal(callCounts.crossCheckWitness, 2);
+		const afterComplementary = get(securityAlerts);
+		assert.deepEqual(
+			afterComplementary.alertDevices.map((d) => d.deviceId),
+			['dev-complementary']
+		);
+		assert.deepEqual(afterComplementary.witnessReport, anomalyReport);
+
+		staleWitnessGate.resolve(cleanReport);
+		await pPartial1;
+		const afterLateWitness = get(securityAlerts);
+		assert.deepEqual(
+			afterLateWitness.alertDevices.map((d) => d.deviceId),
+			['dev-complementary']
+		);
+		assert.deepEqual(afterLateWitness.witnessReport, anomalyReport);
+
+		// 4. reset() during an in-flight read drops the late completion cleanly and
+		//    does not leak pre-reset state into subsequent reads.
+		const resetDevicesGate =
+			createDeferred<Array<{ device_id: string; device_name: string; status: string }>>();
+		const resetDevicesEntered = createDeferred<void>();
+		nextDevicesGate = resetDevicesGate;
+		onDevicesEntered = () => resetDevicesEntered.resolve();
+
+		const pBeforeReset = securityAlerts.refreshDevicesAndWitness(DID);
+		await resetDevicesEntered.promise;
+
+		securityAlerts.reset();
+		const immediatelyAfterReset = get(securityAlerts);
+		assert.equal(immediatelyAfterReset.accountDid, null);
+		assert.deepEqual(immediatelyAfterReset.alertDevices, []);
+		assert.equal(immediatelyAfterReset.witnessReport, null);
+
+		resetDevicesGate.resolve([
+			{ device_id: 'dev-current', device_name: 'This Mac', status: 'active' },
+			{ device_id: 'dev-stale-after-reset', device_name: 'Stale', status: 'pds_only' }
+		]);
+		await pBeforeReset;
+
+		const afterLateResetCompletion = get(securityAlerts);
+		assert.equal(afterLateResetCompletion.accountDid, null);
+		assert.deepEqual(afterLateResetCompletion.alertDevices, []);
+		assert.equal(afterLateResetCompletion.witnessReport, null);
+		assert.equal(afterLateResetCompletion.lastCheckedAt, null);
 	});
 });
