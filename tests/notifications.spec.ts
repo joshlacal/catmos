@@ -10,6 +10,7 @@ import {
 	DEFAULT_WINDOW_TITLE,
 	NOTIFICATION_CLICK_MESSAGE_TYPE,
 	clearAppBadge,
+	createWindowFocusTracker,
 	formatWindowTitle,
 	getNotificationPermission,
 	notifyIncomingMessage,
@@ -19,9 +20,10 @@ import {
 	updateAppBadge,
 	type TauriNotificationActionEvent,
 	type TauriNotificationOptions,
-	type TauriNotificationRuntime
+	type TauriNotificationRuntime,
+	type TauriWindowFocusSource
 } from '../src/lib/notifications.ts';
-import { auth } from '../src/lib/stores/auth.ts';
+import { auth, createAuthStore } from '../src/lib/stores/auth.ts';
 import {
 	computeUnmutedUnreadCount,
 	conversations,
@@ -34,6 +36,7 @@ import {
 	setNotificationsEnabled,
 	toggleMute
 } from '../src/lib/stores/preferences.ts';
+import { securityAlerts } from '../src/lib/stores/security-alerts.ts';
 import {
 	handleNotificationClick,
 	type NotificationClickWindowClient
@@ -64,18 +67,15 @@ function createMockTauriRuntime(initial?: {
 	granted?: boolean;
 	requestResult?: NotificationPermission;
 	focused?: boolean;
-	badgeShouldReject?: boolean;
 }) {
 	let granted = initial?.granted ?? true;
 	let requestResult: NotificationPermission = initial?.requestResult ?? 'granted';
 	let focused = initial?.focused ?? false;
-	let badgeShouldReject = initial?.badgeShouldReject ?? false;
 	let actionCallback: ((event: TauriNotificationActionEvent) => void) | null = null;
 	let focusCalls = 0;
 	let requestCalls = 0;
 	let unregisterCalls = 0;
 	const sent: TauriNotificationOptions[] = [];
-	const badgeCalls: Array<number | undefined> = [];
 
 	const runtime: TauriNotificationRuntime = {
 		async isPermissionGranted() {
@@ -107,19 +107,12 @@ function createMockTauriRuntime(initial?: {
 		},
 		async focusWindow() {
 			focusCalls += 1;
-		},
-		async setBadgeCount(count?: number) {
-			badgeCalls.push(count);
-			if (badgeShouldReject) {
-				throw new Error('Badge unsupported on this platform');
-			}
 		}
 	};
 
 	return {
 		runtime,
 		sent,
-		badgeCalls,
 		setGranted(value: boolean) {
 			granted = value;
 		},
@@ -128,9 +121,6 @@ function createMockTauriRuntime(initial?: {
 		},
 		setFocused(value: boolean) {
 			focused = value;
-		},
-		setBadgeShouldReject(value: boolean) {
-			badgeShouldReject = value;
 		},
 		triggerAction(event: TauriNotificationActionEvent) {
 			actionCallback?.(event);
@@ -573,6 +563,7 @@ describe('Unread window title, unmuted totals, app badges, and logout reset', ()
 	afterEach(() => {
 		setNotificationRuntimeForTest(null);
 		conversations.reset();
+		securityAlerts.reset();
 		Object.defineProperty(globalThis, 'document', {
 			value: originalDocument,
 			configurable: true,
@@ -715,23 +706,265 @@ describe('Unread window title, unmuted totals, app badges, and logout reset', ()
 		await assert.doesNotReject(() => clearAppBadge());
 	});
 
-	it('updates and clears Tauri desktop badges via setBadgeCount and fails silently when unsupported', async () => {
+	it('is a no-op for updateAppBadge and clearAppBadge on Tauri desktop (native badge capability separated)', async () => {
 		const mock = createMockTauriRuntime({ granted: true, focused: false });
+		let navBadgeCalls = 0;
+		Object.defineProperty(globalThis, 'navigator', {
+			value: {
+				async setAppBadge() {
+					navBadgeCalls += 1;
+				},
+				async clearAppBadge() {
+					navBadgeCalls += 1;
+				}
+			},
+			configurable: true,
+			writable: true
+		});
 		setNotificationRuntimeForTest({
 			isTauri: () => true,
 			tauri: mock.runtime
 		});
 
-		await updateAppBadge(7);
-		await updateAppBadge(0);
-		assert.deepEqual(mock.badgeCalls, [7, undefined]);
-
-		mock.setBadgeShouldReject(true);
-		await assert.doesNotReject(() => updateAppBadge(3));
+		await assert.doesNotReject(() => updateAppBadge(7));
 		await assert.doesNotReject(() => clearAppBadge());
+		assert.equal(navBadgeCalls, 0);
+		assert.equal('setBadgeCount' in mock.runtime, false);
 	});
 
-	it('clears app badge and resets window title on logout', async () => {
+	it('tracks desktop focus changes via Tauri onFocusChanged/isFocused, accumulates unreads while unfocused, and marks read on focus return', async () => {
+		const originalWindow = globalThis.window;
+		let focusListener: ((event: { payload: boolean }) => void) | null = null;
+		let unlistenCalls = 0;
+		const initialFocused = false;
+		let focusGainedCalls = 0;
+
+		const mockWindow: TauriWindowFocusSource = {
+			async isFocused() {
+				return initialFocused;
+			},
+			async onFocusChanged(cb) {
+				focusListener = cb;
+				return () => {
+					unlistenCalls += 1;
+					if (focusListener === cb) {
+						focusListener = null;
+					}
+				};
+			}
+		};
+
+		const mockDoc = createMockDocument(false, true);
+		Object.defineProperty(globalThis, 'document', {
+			value: mockDoc,
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'window', {
+			value: {
+				addEventListener() {},
+				removeEventListener() {}
+			},
+			configurable: true,
+			writable: true
+		});
+
+		try {
+			conversations.setItems(
+				[
+					{
+						id: 'convo-1',
+						displayName: 'Bob',
+						members: ['did:plc:alice', 'did:plc:bob'],
+						lastMessage: 'Hi',
+						lastMessageAt: '2026-12-30T10:00:00Z',
+						unreadCount: 0,
+						isGroup: false
+					}
+				],
+				'convo-1'
+			);
+
+			const tracker = createWindowFocusTracker({
+				isTauri: true,
+				getTauriWindow: async () => mockWindow,
+				onFocusGained: () => {
+					focusGainedCalls += 1;
+					const selectedId = get(conversations).selectedId;
+					if (selectedId) {
+						conversations.markConversationRead(selectedId);
+					}
+				}
+			});
+
+			// Wait for async Tauri window listener + initial isFocused() check.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			assert.equal(tracker.isActiveForRead(), false);
+			assert.equal(focusGainedCalls, 0);
+
+			// Incoming message in the selected room while desktop window is unfocused increments unread.
+			conversations.applyMessageActivity('convo-1', {
+				text: 'Ping while desktop unfocused',
+				timestamp: '2026-12-30T10:01:00Z',
+				isOwn: false,
+				isSelected: get(conversations).selectedId === 'convo-1' && tracker.isActiveForRead()
+			});
+			assert.equal(get(totalUnreadCount), 1);
+
+			// Focusing the desktop window triggers onFocusGained and clears unread count.
+			const emitFocus = focusListener as ((event: { payload: boolean }) => void) | null;
+			assert.ok(emitFocus);
+			emitFocus({ payload: true });
+			assert.equal(tracker.isActiveForRead(), true);
+			assert.equal(focusGainedCalls, 1);
+			assert.equal(get(totalUnreadCount), 0);
+
+			// Incoming message while desktop window is focused stays read (0 unread).
+			conversations.applyMessageActivity('convo-1', {
+				text: 'Ping while desktop focused',
+				timestamp: '2026-12-30T10:02:00Z',
+				isOwn: false,
+				isSelected: get(conversations).selectedId === 'convo-1' && tracker.isActiveForRead()
+			});
+			assert.equal(get(totalUnreadCount), 0);
+
+			// Blurring the desktop window resumes unread counting for the selected room.
+			emitFocus({ payload: false });
+			assert.equal(tracker.isActiveForRead(), false);
+			conversations.applyMessageActivity('convo-1', {
+				text: 'Ping after desktop blur',
+				timestamp: '2026-12-30T10:03:00Z',
+				isOwn: false,
+				isSelected: get(conversations).selectedId === 'convo-1' && tracker.isActiveForRead()
+			});
+			assert.equal(get(totalUnreadCount), 1);
+
+			tracker.destroy();
+			assert.equal(unlistenCalls, 1);
+
+			// Destroying mid-initialization must still clean up the Tauri listener once resolved.
+			let resolveOnFocus!: (unlisten: () => void) => void;
+			let lateUnlistenCalls = 0;
+			const lateTracker = createWindowFocusTracker({
+				isTauri: true,
+				getTauriWindow: async () => ({
+					async isFocused() {
+						return true;
+					},
+					onFocusChanged() {
+						return new Promise<() => void>((resolve) => {
+							resolveOnFocus = resolve;
+						});
+					}
+				})
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			lateTracker.destroy();
+			resolveOnFocus(() => {
+				lateUnlistenCalls += 1;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			assert.equal(lateUnlistenCalls, 1);
+		} finally {
+			Object.defineProperty(globalThis, 'window', {
+				value: originalWindow,
+				configurable: true,
+				writable: true
+			});
+		}
+	});
+
+	it('tracks browser focus/blur and visibilitychange transitions for background notifications and read state', () => {
+		const originalWindow = globalThis.window;
+		const winListeners = new Map<string, Set<() => void>>();
+		const docListeners = new Map<string, Set<() => void>>();
+		let hidden = false;
+		let focused = true;
+		let focusGainedCalls = 0;
+
+		Object.defineProperty(globalThis, 'window', {
+			value: {
+				addEventListener(type: string, fn: () => void) {
+					const set = winListeners.get(type) ?? new Set();
+					set.add(fn);
+					winListeners.set(type, set);
+				},
+				removeEventListener(type: string, fn: () => void) {
+					winListeners.get(type)?.delete(fn);
+				}
+			},
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'document', {
+			value: {
+				get hidden() {
+					return hidden;
+				},
+				hasFocus() {
+					return focused;
+				},
+				addEventListener(type: string, fn: () => void) {
+					const set = docListeners.get(type) ?? new Set();
+					set.add(fn);
+					docListeners.set(type, set);
+				},
+				removeEventListener(type: string, fn: () => void) {
+					docListeners.get(type)?.delete(fn);
+				}
+			},
+			configurable: true,
+			writable: true
+		});
+
+		try {
+			const tracker = createWindowFocusTracker({
+				isTauri: false,
+				onFocusGained: () => {
+					focusGainedCalls += 1;
+				}
+			});
+
+			assert.equal(tracker.isActiveForRead(), true);
+
+			// Browser tab loses focus while still visible.
+			focused = false;
+			for (const fn of winListeners.get('blur') ?? []) fn();
+			assert.equal(tracker.isActiveForRead(), false);
+
+			// Browser tab goes to background (hidden).
+			hidden = true;
+			for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+			assert.equal(tracker.isActiveForRead(), false);
+
+			// Tab becomes visible again, still unfocused -> must stay inactive.
+			hidden = false;
+			for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+			assert.equal(tracker.isActiveForRead(), false);
+			assert.equal(focusGainedCalls, 0);
+
+			// Tab regains focus -> active and triggers onFocusGained.
+			focused = true;
+			for (const fn of winListeners.get('focus') ?? []) fn();
+			assert.equal(tracker.isActiveForRead(), true);
+			assert.equal(focusGainedCalls, 1);
+
+			tracker.destroy();
+			assert.equal(winListeners.get('focus')?.size ?? 0, 0);
+			assert.equal(winListeners.get('blur')?.size ?? 0, 0);
+			assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0);
+		} finally {
+			Object.defineProperty(globalThis, 'window', {
+				value: originalWindow,
+				configurable: true,
+				writable: true
+			});
+		}
+	});
+
+	it('clears app badge, window title, unreads, and security alerts on logout and cross-account switches while preserving same-account reauth', async () => {
+		const ALICE_DID = 'did:plc:alice';
+		const BOB_DID = 'did:plc:bob';
 		const mockDoc = createMockDocument(false, true);
 		mockDoc.title = '(3) Bob · Catbird Chat';
 		Object.defineProperty(globalThis, 'document', {
@@ -752,9 +985,84 @@ describe('Unread window title, unmuted totals, app badges, and logout reset', ()
 		});
 		setNotificationRuntimeForTest({ isTauri: () => false });
 
-		await auth.logout().catch(() => {});
+		const store = createAuthStore({
+			isTauri: false,
+			logout: async () => {},
+			unsubscribeAllEvents: async () => {}
+		});
+
+		// Sign in as Alice and populate unread state, muted preference, and PR #149 security alert snapshot.
+		store.setUser({ did: ALICE_DID, handle: 'alice.bsky.social' });
+		conversations.setItems(
+			[
+				{
+					id: 'convo-1',
+					displayName: 'Bob',
+					members: [ALICE_DID, BOB_DID],
+					lastMessage: 'Unread for Alice',
+					lastMessageAt: '2026-12-30T10:00:00Z',
+					unreadCount: 3,
+					isGroup: false
+				}
+			],
+			'convo-1'
+		);
+		await securityAlerts.refreshDevicesAndWitness(ALICE_DID, {
+			currentDeviceId: 'dev-alice',
+			devices: [
+				{ device_id: 'dev-alice', device_name: 'Mac', status: 'active' },
+				{ device_id: 'dev-ghost', device_name: 'Ghost', status: 'pds_only' }
+			],
+			witnessReport: null
+		});
+		assert.equal(get(totalUnreadCount), 3);
+		assert.equal(get(securityAlerts).accountDid, ALICE_DID);
+		assert.equal(get(securityAlerts).alertDevices.length, 1);
+
+		// Same-account reauth (with fragment) must NOT wipe unreads, title, badge, or security alerts.
+		store.setUser({ did: `${ALICE_DID}#device-1`, handle: 'alice.bsky.social' });
+		assert.equal(get(totalUnreadCount), 3);
+		assert.equal(mockDoc.title, '(3) Bob · Catbird Chat');
+		assert.equal(cleared, 0);
+		assert.equal(get(securityAlerts).accountDid, ALICE_DID);
+
+		// Direct switch to Bob must clear Alice's unreads, security alerts, badge, and window title.
+		store.setUser({ did: BOB_DID, handle: 'bob.bsky.social' });
+		assert.equal(get(totalUnreadCount), 0);
 		assert.equal(mockDoc.title, DEFAULT_WINDOW_TITLE);
 		assert.equal(cleared, 1);
+		assert.equal(get(securityAlerts).accountDid, null);
+		assert.deepEqual(get(securityAlerts).alertDevices, []);
+
+		// Bob's mute state is isolated from Alice's preferences.
+		conversations.setItems(
+			[
+				{
+					id: 'convo-shared-id',
+					displayName: 'Room',
+					members: [BOB_DID, 'did:plc:carol'],
+					lastMessage: 'Hi Bob',
+					lastMessageAt: '2026-12-30T10:05:00Z',
+					unreadCount: 2,
+					isGroup: false
+				}
+			],
+			null
+		);
+		assert.equal(get(totalUnreadCount), 2);
+		mockDoc.title = '(2) Catbird Chat';
+
+		// Logout clears Bob's state as well.
+		await store.logout();
+		assert.equal(get(totalUnreadCount), 0);
+		assert.equal(mockDoc.title, DEFAULT_WINDOW_TITLE);
+		assert.equal(cleared, 2);
+
+		// Also verify default singleton auth.logout() clears badge and title.
+		mockDoc.title = '(1) Catbird Chat';
+		await auth.logout().catch(() => {});
+		assert.equal(mockDoc.title, DEFAULT_WINDOW_TITLE);
+		assert.equal(cleared, 3);
 	});
 });
 
@@ -857,7 +1165,10 @@ describe('Tauri plugin wiring and SettingsDialog notification controls', () => {
 			fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/capabilities/default.json'), 'utf8')
 		) as { permissions: string[] };
 		assert.ok(caps.permissions.includes('notification:default'));
-		assert.ok(caps.permissions.includes('core:window:allow-set-badge-count'));
+		assert.ok(
+			!caps.permissions.includes('core:window:allow-set-badge-count'),
+			'core:window:allow-set-badge-count is separated for independent review'
+		);
 		assert.ok(caps.permissions.includes('core:window:allow-set-focus'));
 		assert.ok(caps.permissions.includes('core:window:allow-show'));
 		assert.ok(caps.permissions.includes('core:window:allow-unminimize'));

@@ -49,7 +49,22 @@ export interface TauriNotificationRuntime {
 	): Promise<{ unregister(): Promise<void> }>;
 	isWindowFocused(): Promise<boolean>;
 	focusWindow(): Promise<void>;
-	setBadgeCount?(count?: number): Promise<void>;
+}
+
+export interface TauriWindowFocusSource {
+	isFocused(): Promise<boolean>;
+	onFocusChanged(cb: (event: { payload: boolean }) => void): Promise<() => void>;
+}
+
+export interface WindowFocusTrackerOptions {
+	isTauri: boolean;
+	onFocusGained?: () => void;
+	getTauriWindow?: () => Promise<TauriWindowFocusSource>;
+}
+
+export interface WindowFocusTracker {
+	isActiveForRead(): boolean;
+	destroy(): void;
 }
 
 interface NotificationRuntimeOverrides {
@@ -92,8 +107,119 @@ async function getTauriRuntime(): Promise<TauriNotificationRuntime> {
 			await win.unminimize().catch(() => {});
 			await win.show().catch(() => {});
 			await win.setFocus().catch(() => {});
-		},
-		setBadgeCount: (count) => windowApi.getCurrentWindow().setBadgeCount(count)
+		}
+	};
+}
+
+/**
+ * Track window visibility and focus across browser/PWA and Tauri desktop runtimes.
+ * Calls `onFocusGained` when the window transitions to an active, focused state.
+ */
+export function createWindowFocusTracker(options: WindowFocusTrackerOptions): WindowFocusTracker {
+	const { isTauri, onFocusGained, getTauriWindow } = options;
+	let active = true;
+	let windowFocused =
+		typeof document !== 'undefined'
+			? !document.hidden && (typeof document.hasFocus === 'function' ? document.hasFocus() : true)
+			: true;
+	let unlistenTauriFocus: (() => void) | null = null;
+	let receivedTauriFocusEvent = false;
+
+	function isActiveForRead(): boolean {
+		if (typeof document === 'undefined') {
+			return isTauri ? windowFocused : true;
+		}
+		if (document.hidden) return false;
+		if (isTauri) {
+			return windowFocused;
+		}
+		return typeof document.hasFocus === 'function' ? document.hasFocus() : windowFocused;
+	}
+
+	function applyFocusChange(focused: boolean): void {
+		windowFocused = focused;
+		if (focused && isActiveForRead()) {
+			onFocusGained?.();
+		}
+	}
+
+	function handleWindowFocus(): void {
+		applyFocusChange(true);
+	}
+
+	function handleWindowBlur(): void {
+		windowFocused = false;
+	}
+
+	function handleVisibilityChange(): void {
+		if (typeof document === 'undefined') return;
+		if (document.hidden) {
+			windowFocused = false;
+			return;
+		}
+		const hasFocus = isTauri
+			? windowFocused
+			: typeof document.hasFocus === 'function'
+				? document.hasFocus()
+				: true;
+		if (hasFocus) {
+			applyFocusChange(true);
+		}
+	}
+
+	if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+		window.addEventListener('focus', handleWindowFocus);
+		window.addEventListener('blur', handleWindowBlur);
+	}
+	if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+		document.addEventListener('visibilitychange', handleVisibilityChange);
+	}
+
+	if (isTauri) {
+		const loadWindow =
+			getTauriWindow ??
+			(async () => {
+				const { getCurrentWindow } = await import('@tauri-apps/api/window');
+				return getCurrentWindow();
+			});
+
+		void loadWindow()
+			.then(async (win) => {
+				if (!active) return;
+				const unlisten = await win.onFocusChanged(({ payload }) => {
+					receivedTauriFocusEvent = true;
+					if (!active) return;
+					applyFocusChange(payload);
+				});
+				if (!active) {
+					unlisten();
+					return;
+				}
+				unlistenTauriFocus = unlisten;
+				const focused = await win.isFocused().catch(() => windowFocused);
+				if (active && !receivedTauriFocusEvent) {
+					applyFocusChange(focused);
+				}
+			})
+			.catch(() => {});
+	}
+
+	return {
+		isActiveForRead,
+		destroy() {
+			active = false;
+			if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+				window.removeEventListener('focus', handleWindowFocus);
+				window.removeEventListener('blur', handleWindowBlur);
+			}
+			if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+				document.removeEventListener('visibilitychange', handleVisibilityChange);
+			}
+			if (unlistenTauriFocus) {
+				unlistenTauriFocus();
+				unlistenTauriFocus = null;
+			}
+		}
 	};
 }
 
@@ -108,21 +234,14 @@ export function formatWindowTitle(unreadCount: number, conversationName?: string
 }
 
 /**
- * Update the platform app icon badge (Tauri dock/taskbar or browser/PWA Badging API).
- * Fails silently on platforms or browsers where badging is unsupported.
+ * Update the browser/PWA app icon badge via the Web Badging API.
+ * No-op on Tauri desktop (native badge capability is reviewed separately) and fails
+ * silently in browsers where badging is unsupported or disallowed.
  */
 export async function updateAppBadge(count: number): Promise<void> {
 	const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
 
 	if (isTauriRuntime()) {
-		try {
-			const runtime = await getTauriRuntime();
-			if (typeof runtime.setBadgeCount === 'function') {
-				await runtime.setBadgeCount(safeCount > 0 ? safeCount : undefined);
-			}
-		} catch {
-			// Badging is unsupported on some desktop platforms (e.g. Windows); fail silently.
-		}
 		return;
 	}
 

@@ -20,10 +20,12 @@
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
 	import {
+		createWindowFocusTracker,
 		formatWindowTitle,
 		notifyIncomingMessage,
 		setNotificationSelectHandler,
-		updateAppBadge
+		updateAppBadge,
+		type WindowFocusTracker
 	} from '#lib/notifications.ts';
 	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
@@ -95,13 +97,9 @@
 	let unlistenQuarantined: (() => void) | null = null;
 	let unlistenQuarantineCleared: (() => void) | null = null;
 	let unlistenRecovery: (() => void) | null = null;
-	let unlistenWindowFocus: (() => void) | null = null;
+	let windowFocusTracker: WindowFocusTracker | null = null;
 
 	let mounted = true;
-	let windowFocused =
-		typeof document !== 'undefined'
-			? !document.hidden && (typeof document.hasFocus === 'function' ? document.hasFocus() : true)
-			: true;
 	let subscribedConvoId: string | null = null;
 	let subscription = Symbol();
 	let globalSubscription = Symbol();
@@ -248,12 +246,12 @@
 	}
 
 	function isWindowActiveForRead(): boolean {
+		if (windowFocusTracker) {
+			return windowFocusTracker.isActiveForRead();
+		}
 		if (typeof document === 'undefined') return true;
 		if (document.hidden) return false;
-		if (isTauri) {
-			return windowFocused;
-		}
-		return typeof document.hasFocus === 'function' ? document.hasFocus() : windowFocused;
+		return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
 	}
 
 	function markSelectedConversationReadIfActive(): void {
@@ -568,62 +566,13 @@
 		}
 	}
 
-	function handleWindowFocus() {
-		windowFocused = true;
-		markSelectedConversationReadIfActive();
-	}
-
-	function handleWindowBlur() {
-		windowFocused = false;
-	}
-
-	function handleVisibilityChange() {
-		if (typeof document === 'undefined') return;
-		if (document.hidden) {
-			windowFocused = false;
-			return;
-		}
-		if (typeof document.hasFocus === 'function' ? document.hasFocus() : true) {
-			windowFocused = true;
-			markSelectedConversationReadIfActive();
-		}
-	}
-
 	onMount(() => {
 		mounted = true;
 		setNotificationSelectHandler(handleSelectConvo);
-		if (typeof window !== 'undefined') {
-			window.addEventListener('focus', handleWindowFocus);
-			window.addEventListener('blur', handleWindowBlur);
-		}
-		if (typeof document !== 'undefined') {
-			document.addEventListener('visibilitychange', handleVisibilityChange);
-		}
-		if (isTauri) {
-			void import('@tauri-apps/api/window')
-				.then(async ({ getCurrentWindow }) => {
-					const win = getCurrentWindow();
-					const focused = await win.isFocused().catch(() => windowFocused);
-					if (mounted) {
-						windowFocused = focused;
-						if (focused) {
-							markSelectedConversationReadIfActive();
-						}
-					}
-					const unlisten = await win.onFocusChanged(({ payload }) => {
-						windowFocused = payload;
-						if (payload) {
-							markSelectedConversationReadIfActive();
-						}
-					});
-					if (!mounted) {
-						unlisten();
-						return;
-					}
-					unlistenWindowFocus = unlisten;
-				})
-				.catch(() => {});
-		}
+		windowFocusTracker = createWindowFocusTracker({
+			isTauri,
+			onFocusGained: markSelectedConversationReadIfActive
+		});
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
@@ -853,7 +802,7 @@
 		);
 	});
 
-	// Sync platform app icon badge (Tauri dock/taskbar or browser/PWA Badging API)
+	// Sync browser/PWA app icon badge (Web Badging API; no-op on Tauri desktop)
 	$effect(() => {
 		const unread = $auth.user ? $totalUnreadCount : 0;
 		void updateAppBadge(unread);
@@ -967,14 +916,8 @@
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
-		if (typeof window !== 'undefined') {
-			window.removeEventListener('focus', handleWindowFocus);
-			window.removeEventListener('blur', handleWindowBlur);
-		}
-		if (typeof document !== 'undefined') {
-			document.removeEventListener('visibilitychange', handleVisibilityChange);
-		}
-		unlistenWindowFocus?.();
+		windowFocusTracker?.destroy();
+		windowFocusTracker = null;
 		if (highlightClearTimer !== null) {
 			clearTimeout(highlightClearTimer);
 		}

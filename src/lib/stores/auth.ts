@@ -264,7 +264,16 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	}
 
 	function syncScope(user: AuthState | null) {
+		const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
 		const accountDid = stripDidFragment(user?.did) || null;
+		if (prevDid && (!accountDid || !isSameAccountDid(prevDid, accountDid))) {
+			conversations.reset();
+			securityAlerts.reset();
+			void clearAppBadge();
+			if (typeof document !== 'undefined') {
+				document.title = DEFAULT_WINDOW_TITLE;
+			}
+		}
 		runtimeDrafts.setActiveDid(accountDid);
 		setPreferencesActiveDid(accountDid);
 		setBlockCacheActiveDid(accountDid);
