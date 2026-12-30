@@ -2005,3 +2005,119 @@ test('pasted edit and tombstone JSON examples survive as literal text through wo
 		'pasted tombstone JSON must survive reload and pagination as literal text'
 	);
 });
+
+test('client pagination keeps hasMore true and loads all 69 visible rows when row 54 of 70 is locally hidden', async (t) => {
+	const { get } = await import('svelte/store');
+	const { messages } = await import('../src/lib/stores/messages.ts');
+	const { __setWorkerFactoryForTests, clearBrowserAuth, persistBrowserAuth } =
+		await import('../src/lib/wasm.ts');
+
+	const origSessionStorage = globalThis.sessionStorage;
+	const storageMap = new Map<string, string>();
+	Object.defineProperty(globalThis, 'sessionStorage', {
+		value: {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => void storageMap.set(k, v),
+			removeItem: (k: string) => void storageMap.delete(k),
+			clear: () => storageMap.clear(),
+			key: () => null,
+			length: 0
+		} as unknown as Storage,
+		configurable: true
+	});
+
+	t.after(() => {
+		messages.reset();
+		clearBrowserAuth();
+		__setWorkerFactoryForTests(null);
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			value: origSessionStorage,
+			configurable: true
+		});
+	});
+
+	persistBrowserAuth('did:plc:alice', 'session-token', {
+		handle: 'alice.bsky.social',
+		pds: 'https://bsky.social'
+	});
+
+	const convoId = 'c1111111-1111-4111-8111-111111111111';
+	const hiddenRow54Id = '00000000-0000-4000-8000-000000000054';
+	const all70: Message[] = [];
+	for (let seq = 1; seq <= 70; seq += 1) {
+		all70.push(
+			msg(`00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`, seq, {
+				conversationId: convoId,
+				senderDid: 'did:plc:alice',
+				isOwn: true,
+				content: `message #${seq}`
+			})
+		);
+	}
+	const locallyDeleted = new Set<string>([hiddenRow54Id]);
+	const requestedCursors: Array<string | undefined> = [];
+
+	const worker = {
+		openUnifiedClient: async () => ({
+			did: 'did:plc:alice',
+			deviceId: 'device-1',
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
+			localDeleteSupported: true
+		}),
+		getMessages: async (_cid: string, before?: string, _markRead?: boolean, limit = 50) => {
+			requestedCursors.push(before);
+			const beforeSeq = before && /^\d+$/.test(before) ? Number(before) : undefined;
+			// Mirrors native TauriMlsManager::list_messages refill past locally deleted rows.
+			const visible = all70
+				.filter(
+					(row) =>
+						!locallyDeleted.has(row.id) &&
+						(beforeSeq == null || (row.sequenceNumber ?? 0) < beforeSeq)
+				)
+				.sort((a, b) => (b.sequenceNumber ?? 0) - (a.sequenceNumber ?? 0))
+				.slice(0, limit)
+				.reverse();
+			return visible;
+		},
+		syncMessages: async () => 0,
+		markRead: async () => {}
+	};
+
+	__setWorkerFactoryForTests(() => ({
+		worker: worker as unknown as import('comlink').Remote<WorkerApi>,
+		terminate: () => {}
+	}));
+
+	messages.reset();
+	messages.setAccount('did:plc:alice');
+
+	await messages.load(convoId);
+	const page1 = get(messages).byConversation.get(convoId) ?? [];
+	assert.equal(page1.length, 50, 'page 1 must refill to 50 visible rows');
+	assert.equal(
+		page1.some((m) => m.id === hiddenRow54Id),
+		false,
+		'hidden row 54 must not appear in page 1'
+	);
+	assert.equal(page1[0]?.sequenceNumber, 20);
+	assert.equal(page1[page1.length - 1]?.sequenceNumber, 70);
+	assert.equal(
+		get(messages).hasMoreByConversation.get(convoId),
+		true,
+		'hasMore must stay true when 19 older rows remain after refilling past row 54'
+	);
+
+	const loadedOlderCount = await messages.loadOlder(convoId);
+	assert.equal(loadedOlderCount, 19);
+	assert.equal(requestedCursors[1], '20');
+	const allVisible = get(messages).byConversation.get(convoId) ?? [];
+	assert.equal(allVisible.length, 69);
+	assert.equal(allVisible[0]?.sequenceNumber, 1);
+	assert.equal(allVisible[allVisible.length - 1]?.sequenceNumber, 70);
+	assert.equal(
+		allVisible.some((m) => m.id === hiddenRow54Id),
+		false
+	);
+	assert.equal(get(messages).hasMoreByConversation.get(convoId), false);
+});

@@ -5948,12 +5948,12 @@ mod session_did_binding_tests {
             })
             .expect("seed 70 messages");
 
-        // Locally delete message #55 (inside the latest 50 rows: 21..=70).
-        let deleted_mid = &msg_ids[54];
+        // Locally delete message #54 (inside the latest 50 rows: 21..=70).
+        let deleted_mid = &msg_ids[53];
         mgr.delete_local_message(alice, convo_id, deleted_mid)
-            .expect("delete message #55 locally");
+            .expect("delete message #54 locally");
 
-        // Page 1 must refill to a full 50 visible rows (70..=56, 54..=20) so `hasMore` stays true.
+        // Page 1 must refill to a full 50 visible rows (70..=55, 53..=20) so `hasMore` stays true.
         let page1 = mgr
             .list_messages(alice, convo_id, None, 50)
             .expect("page 1 after local delete");
