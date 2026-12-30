@@ -23,7 +23,14 @@
 		shouldRefreshConversationMessages
 	} from '#lib/background-refresh-gate.ts';
 	import { isWelcomeDone } from '#lib/onboarding.ts';
-	import { notifyIncomingMessage, setNotificationSelectHandler } from '#lib/notifications.ts';
+	import {
+		createWindowFocusTracker,
+		formatWindowTitle,
+		notifyIncomingMessage,
+		setNotificationSelectHandler,
+		updateAppBadge,
+		type WindowFocusTracker
+	} from '#lib/notifications.ts';
 	import { ConversationSeqWatermarkTracker } from '#lib/platform-change-watermarks.ts';
 	import { isSilentIncoming } from '#lib/chat-payload.ts';
 	import { auth } from '#lib/stores/auth.ts';
@@ -33,7 +40,8 @@
 		conversations,
 		reconcileBlockedConversations,
 		selectedConversation,
-		selectedConversationId
+		selectedConversationId,
+		totalUnreadCount
 	} from '#lib/stores/conversations.ts';
 	import { saveCursor } from '#lib/stores/cursors.ts';
 	import { messages } from '#lib/stores/messages.ts';
@@ -93,6 +101,7 @@
 	let unlistenQuarantined: (() => void) | null = null;
 	let unlistenQuarantineCleared: (() => void) | null = null;
 	let unlistenRecovery: (() => void) | null = null;
+	let windowFocusTracker: WindowFocusTracker | null = null;
 
 	let mounted = true;
 	let subscribedConvoId: string | null = null;
@@ -241,6 +250,30 @@
 		return null;
 	}
 
+	function isWindowActiveForRead(): boolean {
+		if (windowFocusTracker) {
+			return windowFocusTracker.isActiveForRead();
+		}
+		if (typeof document === 'undefined') return true;
+		if (document.hidden) return false;
+		return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+	}
+
+	function markSelectedConversationReadIfActive(): void {
+		if (!isWindowActiveForRead()) return;
+		const selectedId = get(conversations).selectedId;
+		if (!selectedId) return;
+		const room = get(conversations).items.find((c) => c.id === selectedId);
+		if (!room?.unreadCount) return;
+		conversations.markConversationRead(selectedId);
+		const latestConfirmed = findLatestConfirmedMessage(selectedId);
+		if (latestConfirmed) {
+			saveCursor(selectedId, latestConfirmed.id);
+			const cursorVal = latestConfirmed.seq > 0 ? String(latestConfirmed.seq) : latestConfirmed.id;
+			api.updateCursor(selectedId, cursorVal).catch(() => {});
+		}
+	}
+
 	function refreshRequestConsent(options?: { conversationId?: string | null; throttle?: boolean }) {
 		if (options?.throttle) {
 			const knownIds = new Set(get(conversations).items.map((c) => c.id));
@@ -272,13 +305,15 @@
 
 		for (const msg of freshMessages) {
 			saveCursor(convoId, msg.id);
+			const silent = isSilentIncoming(msg);
 			conversations.applyMessageActivity(convoId, {
 				text: msg.content,
 				timestamp: msg.timestamp,
 				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
-				isSelected: get(conversations).selectedId === convoId
+				isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
+				isSilent: silent
 			});
-			if (isSilentIncoming(msg)) continue;
+			if (silent) continue;
 			const senderLabel = resolveProfileName(get(profiles).cache, msg.senderDid, msg.senderHandle);
 			notifyIncomingMessage(senderLabel, msg.content, convoId, {
 				senderDid: msg.senderDid,
@@ -322,11 +357,13 @@
 					}
 					saveCursor(convoId, incoming.id);
 					const currentUserDid = get(auth).user?.did;
+					const silent = isSilentIncoming(incoming);
 					conversations.applyMessageActivity(convoId, {
 						text: incoming.content,
 						timestamp: incoming.timestamp,
 						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
-						isSelected: get(conversations).selectedId === convoId
+						isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
+						isSilent: silent
 					});
 					const senderLabel = resolveProfileName(
 						get(profiles).cache,
@@ -334,7 +371,7 @@
 						incoming.senderHandle
 					);
 					// Removed reactions, edits, receipts and unknown payloads have no words to show.
-					if (!isSilentIncoming(incoming)) {
+					if (!silent) {
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
@@ -551,6 +588,10 @@
 	onMount(() => {
 		mounted = true;
 		setNotificationSelectHandler(handleSelectConvo);
+		windowFocusTracker = createWindowFocusTracker({
+			isTauri,
+			onFocusGained: markSelectedConversationReadIfActive
+		});
 
 		if (!isDemoActive()) {
 			connection.onReconnect(async () => {
@@ -578,11 +619,14 @@
 			void messages.refreshLocal(payload.conversationId);
 			saveCursor(payload.conversationId, payload.id);
 			const currentUserDid = get(auth).user?.did;
+			const silent = isSilentIncoming(payload);
 			conversations.applyMessageActivity(payload.conversationId, {
 				text: payload.content,
 				timestamp: payload.timestamp,
 				isOwn: isSameAccountDid(payload.senderDid, currentUserDid),
-				isSelected: get(conversations).selectedId === payload.conversationId
+				isSelected:
+					get(conversations).selectedId === payload.conversationId && isWindowActiveForRead(),
+				isSilent: silent
 			});
 			const senderLabel = resolveProfileName(
 				get(profiles).cache,
@@ -591,7 +635,7 @@
 			);
 			// Same rule as web: removed reactions and control payloads are never announced;
 			// an added reaction is announced as "Reacted X to a message".
-			if (isSilentIncoming(payload)) return;
+			if (silent) return;
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
@@ -768,10 +812,20 @@
 		}
 	});
 
-	// Window title (zero em-dashes)
+	// Window title with unread prefix (zero em-dashes)
 	$effect(() => {
 		if (typeof document === 'undefined') return;
-		document.title = currentConversation ? `${currentDisplayName} · Catbird Chat` : 'Catbird Chat';
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		document.title = formatWindowTitle(
+			unread,
+			$auth.user && currentConversation ? currentDisplayName : null
+		);
+	});
+
+	// Sync browser/PWA app icon badge (Web Badging API; no-op on Tauri desktop)
+	$effect(() => {
+		const unread = $auth.user ? $totalUnreadCount : 0;
+		void updateAppBadge(unread);
 	});
 
 	// Drop stale reply context if the target message leaves the visible window
@@ -882,6 +936,8 @@
 	onDestroy(() => {
 		mounted = false;
 		setNotificationSelectHandler(null);
+		windowFocusTracker?.destroy();
+		windowFocusTracker = null;
 		if (highlightClearTimer !== null) {
 			clearTimeout(highlightClearTimer);
 		}
