@@ -8,6 +8,8 @@
  * object carrying `message`. Every shape means the same thing: sign in again to approve backups.
  */
 
+import { extractWasmErrorPayload } from './wasm-error.ts';
+
 /** Plain-language copy for a scope refusal. Never contains a scope string. */
 export const SCOPE_REFUSAL_MESSAGE =
 	'Catbird Chat needs permission to store your encrypted backup on your Bluesky account. Approve it to continue.';
@@ -39,6 +41,10 @@ export function containsScopeString(text: string): boolean {
 
 /** True when `err` is the core refusing the session's OAuth scopes (sign in again to fix). */
 export function isScopeRefusal(err: unknown): boolean {
+	const payload = extractWasmErrorPayload(err);
+	if (payload) {
+		return payload.code === 'InsufficientPermissions' || payload.code === 'MissingOAuthScopes';
+	}
 	return REFUSAL_PATTERN.test(errorText(err));
 }
 

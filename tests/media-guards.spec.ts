@@ -74,8 +74,8 @@ describe('Cross-repo media URI, MIME, and size guards', () => {
 		]) {
 			assert.equal(
 				sanitizeAudioMime(bad),
-				'audio/webm;codecs=opus',
-				`expected ${JSON.stringify(bad)} to normalize to audio/webm;codecs=opus`
+				'audio/mp4',
+				`expected ${JSON.stringify(bad)} to normalize to audio/mp4`
 			);
 		}
 	});
@@ -138,7 +138,7 @@ describe('Cross-repo media URI, MIME, and size guards', () => {
 				})
 			);
 			assert.equal(audioDetails.audio?.blobId, '', `audio blobId ${badUri} must be cleared`);
-			assert.equal(audioDetails.audio?.contentType, 'audio/webm;codecs=opus');
+			assert.equal(audioDetails.audio?.contentType, 'audio/mp4');
 		}
 
 		// Valid Space locators, demo: identifiers, and opaque IDs are preserved
@@ -296,7 +296,7 @@ describe('Cross-repo media URI, MIME, and size guards', () => {
 		const blobs = await Promise.all(voiceDownloads);
 		assert.equal(peakActive, MAX_CONCURRENT_ATTACHMENT_FETCHES);
 		assert.deepEqual(seenDeclaredSizes, [4096, 4097, 4098, 4099, 4100, 4101]);
-		assert.equal(blobs[0].type, 'audio/webm;codecs=opus');
+		assert.equal(blobs[0].type, 'audio/mp4');
 		assert.equal(blobs[1].type, 'audio/ogg;codecs=opus');
 	});
 });

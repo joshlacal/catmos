@@ -43,6 +43,22 @@
           {
             "context": "Production frontend bundle",
             "integration_id": 15368
+          },
+          {
+            "context": "Playwright E2E (demo harness, a11y, and production preview)",
+            "integration_id": 15368
+          },
+          {
+            "context": "macOS compile check",
+            "integration_id": 15368
+          },
+          {
+            "context": "Windows compile check",
+            "integration_id": 15368
+          },
+          {
+            "context": "Android compile check (aarch64-linux-android)",
+            "integration_id": 15368
           }
         ]
       }

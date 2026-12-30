@@ -134,10 +134,18 @@ import {
 	setChatEnrollment,
 	type ChatEnrollment
 } from './stores/enrollment.ts';
-import { setWelcomeDone } from './onboarding.ts';
+import {
+	hasLocalStateResetNotice,
+	setLocalStateResetNotice,
+	setWelcomeDone
+} from './onboarding.ts';
+import { presentOnboardingError } from './error-presenter.ts';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
-import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE } from './scope-refusal.ts';
 import { requestStoragePersistence } from './storage-persistence.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	hasWorkerMethod,
 	resolveRuntimeCapabilities,
@@ -164,13 +172,15 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerRecoveryAttentionAcknowledgementSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
 	return resolveRuntimeCapabilities({
 		isTauri,
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
-		hasImageRepliesSupport: _workerImageRepliesSupported
+		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
 }
 
@@ -180,7 +190,8 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.encryptionReset === b.encryptionReset &&
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
-		a.imageReplies === b.imageReplies
+		a.imageReplies === b.imageReplies &&
+		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
 }
 
@@ -188,7 +199,8 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	isTauri,
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
-	hasImageRepliesSupport: _workerImageRepliesSupported
+	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
 
@@ -313,6 +325,7 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
 }
@@ -2510,9 +2523,6 @@ export async function resetGroup(
 	conversationId: string,
 	reason?: string
 ): Promise<Record<string, unknown>> {
-	if (isTauri) {
-		return tauriInvoke('reset_group', { conversationId, reason });
-	}
 	void conversationId;
 	void reason;
 	throw new Error("Group reset isn't needed. Use Verify and re-index in Backup settings instead");
@@ -2856,9 +2866,7 @@ import type { QuarantineState } from './tauri';
  * WASM client doesn't run the orchestrator (catmos web uses a thinner facade).
  */
 export async function getQuarantineState(conversationId: string): Promise<QuarantineState | null> {
-	if (isTauri) {
-		return tauriInvoke('get_quarantine_state', { conversationId });
-	}
+	void conversationId;
 	return null;
 }
 
@@ -2869,10 +2877,8 @@ export async function getQuarantineState(conversationId: string): Promise<Quaran
  * `mls:group-reset` listener in `+page.svelte`.
  */
 export async function confirmManualReset(conversationId: string): Promise<void> {
-	if (isTauri) {
-		return tauriInvoke('confirm_manual_reset', { conversationId });
-	}
-	throw new Error('confirmManualReset is not yet implemented in browser builds');
+	void conversationId;
+	throw new Error('confirmManualReset is not yet implemented in this build');
 }
 
 // ---------------------------------------------------------------------------
@@ -2975,6 +2981,12 @@ export interface QrRendezvousConfirmView {
 	handoffSent: boolean;
 }
 
+export interface LabyrinthRotationExclusionView {
+	device_key_hex?: string | null;
+	reason: string;
+	recovery_method?: string | null;
+}
+
 export interface LabyrinthBackupStatusView {
 	backup_enabled: boolean;
 	mailbox_space_uri: string;
@@ -2985,15 +2997,9 @@ export interface LabyrinthBackupStatusView {
 	pending_device_ids?: string[];
 	current_device_id?: string;
 	devices?: LabyrinthDeviceMetadataView[];
-	backfill?: {
-		state?: string;
-		synced_batches?: number;
-		total_batches?: number | null;
-		last_synced_at?: string | null;
-	};
 	/**
-	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) already serializes and
-	 * that the UI now reads. Optional because older builds omit them.
+	 * Fields the Rust `LabyrinthBackupStatus` (catbird-mls `client/mod.rs`) serializes and that
+	 * the UI reads. Optional so older cached snapshots and Tauri responses parse safely.
 	 * `archive_established`: this device has opened or created the archive (false right after a
 	 * fresh enroll). `recovery_needs_attention`: a rotation minted a replacement recovery code
 	 * that still has to be saved.
@@ -3002,8 +3008,23 @@ export interface LabyrinthBackupStatusView {
 	recovery_needs_attention?: boolean;
 	recovery_generation?: number;
 	recovery_method_stale?: boolean;
-	rotation_exclusions?: unknown[];
+	rotation_exclusions?: LabyrinthRotationExclusionView[];
 	pending_directory_epoch?: number | null;
+	directory_publication_stalled?: boolean;
+	directory_publication_retry_count?: number;
+	directory_publication_error?: string | null;
+}
+
+export interface LabyrinthRecoveryPresenceView {
+	local_state: boolean;
+	mailbox_epoch: boolean;
+	pds_head: boolean;
+	ds_head: boolean;
+	archive_exists: boolean;
+	requires_recovery: boolean;
+	has_recovery_code: boolean;
+	has_passkey_prf: boolean;
+	recovery_methods: string[];
 }
 
 export interface LabyrinthRevocationOutcomeView {
@@ -3082,6 +3103,10 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerRecoveryAttentionAcknowledgementSupported = Boolean(
+					(openResult as { supportsRecoveryAttentionAcknowledgement?: boolean } | null | undefined)
+						?.supportsRecoveryAttentionAcknowledgement
 				);
 				syncRuntimeCapabilities();
 			}
@@ -3359,6 +3384,7 @@ function forgetChatEnrollment(did: string): void {
 		if (_pendingGenerationResetDid === normalized) _pendingGenerationResetDid = null;
 		setMlsOptedInForDid(did, false);
 		setWelcomeDone(did, false);
+		setLocalStateResetNotice(did, false);
 	}
 	resetChatEnrollment();
 }
@@ -3385,9 +3411,7 @@ export function scopeRefusalAsSignInAgain(next: ChatEnrollment): ChatEnrollment 
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return isWasmTrap(err)
-		? humanizeWasmError(err)
-		: userFacingError(err, 'We could not finish setting up Catbird Chat. Try again.');
+	return presentOnboardingError(err).message;
 }
 
 /** Another device can approve this one. */
@@ -3401,14 +3425,13 @@ const NEEDS_UNLOCK_MESSAGE =
 	'This account used Catbird Chat on a device that is now signed out. Unlock your backup with your recovery code or passkey. If you never set one up, sign out and sign back in to start fresh.';
 
 /**
- * Reads the backup status plus the device list and turns them into a store state.
+ * Reads the backup status, device list, and (when `archive_established === false` and
+ * `activeCount <= 1`) remote recovery presence, then turns them into a store state.
  *
- * `needs_restore`: this device is pending approval, or other active devices exist while this one
- * explicitly has not opened the archive (`archive_established === false`) and has no local
- * conversations. `firstDevice`: no pending approval and
- * no other active device. Known gap: an existing backup with no live sibling device looks like a
- * first device here (catbird-mls does not expose `LabyrinthRecoveryPresence` to catmos yet), so
- * `firstDevice` can over-report for a returning account on a fresh install.
+ * `needs_restore`: this device is pending approval, or other active devices exist (or a remote
+ * archive already exists) while this device explicitly has not opened the archive
+ * (`archive_established === false`) and holds no local conversations. `firstDevice`: no pending
+ * approval, no other active device, and no remote archive requiring recovery.
  */
 async function classifyEnrollment(
 	accountDid: string,
@@ -3458,8 +3481,33 @@ async function classifyEnrollment(
 	} catch (err) {
 		console.warn('[catmos] device list failed; using backup status:', err);
 	}
+	let recoveryPresence: LabyrinthRecoveryPresenceView | undefined;
+	if (status.archive_established === false && activeCount <= 1) {
+		try {
+			const probed = await getLabyrinthRecoveryPresence(accountDid);
+			if (probed) recoveryPresence = probed;
+		} catch (err) {
+			console.warn(
+				'[catmos] remote recovery presence check failed; falling back to device list:',
+				err
+			);
+		}
+	}
+	const remoteArchiveRequiresRecovery = Boolean(
+		recoveryPresence &&
+		!recoveryPresence.local_state &&
+		(recoveryPresence.requires_recovery ||
+			recoveryPresence.archive_exists ||
+			recoveryPresence.mailbox_epoch ||
+			recoveryPresence.pds_head ||
+			recoveryPresence.ds_head)
+	);
 	let hasLocalConversations = false;
-	if (activeCount > 1 && status.archive_established === false && !pending) {
+	if (
+		status.archive_established === false &&
+		!pending &&
+		(activeCount > 1 || remoteArchiveRequiresRecovery)
+	) {
 		try {
 			hasLocalConversations = ((await getConversations(false)) ?? []).length > 0;
 		} catch {
@@ -3469,13 +3517,22 @@ async function classifyEnrollment(
 	const base = {
 		did: accountDid,
 		status,
-		protected: Boolean(status.has_recovery_code || status.has_passkey_prf)
+		protected: Boolean(
+			status.has_recovery_code ||
+			status.has_passkey_prf ||
+			recoveryPresence?.has_recovery_code ||
+			recoveryPresence?.has_passkey_prf
+		),
+		localStateWasReset: hasLocalStateResetNotice(accountDid),
+		...(recoveryPresence ? { recoveryPresence } : {})
 	};
 	// Blocks chat only when this device awaits approval, or the backup status says outright (false,
 	// not merely absent) that this device never opened the archive and it holds no conversations.
 	if (
 		pending ||
-		(activeCount > 1 && status.archive_established === false && !hasLocalConversations)
+		((activeCount > 1 || remoteArchiveRequiresRecovery) &&
+			status.archive_established === false &&
+			!hasLocalConversations)
 	) {
 		const approverAvailable = otherApprovers > 0;
 		return {
@@ -3578,6 +3635,7 @@ async function resetStaleWebChatGeneration(accountDid: string, check: () => void
 	wipeBrowserDeviceId(didHash);
 	setMlsOptedInForDid(accountDid, false);
 	setWelcomeDone(accountDid, false);
+	setLocalStateResetNotice(accountDid, true);
 	setChatDataGenerationForDid(accountDid, CHAT_DATA_GENERATION);
 }
 
@@ -3777,11 +3835,71 @@ export async function getLabyrinthStatus(did: string): Promise<LabyrinthBackupSt
 	return (await callWorker((w) => w.labyrinthStatus(), { did })) as LabyrinthBackupStatusView;
 }
 
+const DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS = 8_000;
+let _recoveryPresenceTimeoutMs = DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS;
+
+/** Test-only hook replacing the remote recovery presence timeout (`null` restores the default). */
+export function __setRecoveryPresenceTimeoutMsForTests(timeoutMs: number | null): void {
+	_recoveryPresenceTimeoutMs = timeoutMs ?? DEFAULT_RECOVERY_PRESENCE_TIMEOUT_MS;
+}
+
+export async function getLabyrinthRecoveryPresence(
+	did: string
+): Promise<LabyrinthRecoveryPresenceView | null> {
+	if (isTauri) return null;
+	if (!isMlsOptedInForDid(did)) return null;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error('Remote recovery presence probe timed out')),
+				_recoveryPresenceTimeoutMs
+			);
+		});
+		const result = await Promise.race([
+			callWorker((w) => w.labyrinthRecoveryPresence(), { did }),
+			timeout
+		]);
+		return (result as LabyrinthRecoveryPresenceView | null) ?? null;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function setupLabyrinthRecoveryCode(did: string): Promise<string> {
 	if (isTauri) {
 		return tauriInvoke('labyrinth_setup_recovery_code', { did });
 	}
 	return callWorker((w) => w.setupRecoveryCode(), { did });
+}
+
+export const RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE =
+	'Confirming a saved recovery code is not supported on this build yet.';
+
+export async function acknowledgeRecoveryAttention(
+	did: string
+): Promise<LabyrinthBackupStatusView> {
+	if (isTauri) {
+		throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+	}
+	const nextStatus = (await callWorker(
+		(w) => {
+			if (!getRuntimeCapabilities().recoveryAttentionAcknowledgement) {
+				throw new Error(RECOVERY_ATTENTION_ACK_UNSUPPORTED_MESSAGE);
+			}
+			return requireWorkerMethod(
+				w,
+				'acknowledgeRecoveryAttention'
+			)() as Promise<LabyrinthBackupStatusView>;
+		},
+		{ did }
+	)) as LabyrinthBackupStatusView | null | undefined;
+	if (!nextStatus || nextStatus.recovery_needs_attention) {
+		throw new Error(
+			'Your backup status still needs recovery code confirmation. Save your code and try again.'
+		);
+	}
+	return nextStatus;
 }
 
 export async function restoreWithLabyrinthRecoveryCode(
