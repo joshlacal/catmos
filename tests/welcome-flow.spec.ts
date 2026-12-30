@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Remote } from 'comlink';
@@ -449,5 +450,190 @@ describe('remote recovery presence classification and reset notice lifecycle', (
 			assert.doesNotMatch(markup, /labyrinth/i, `${name} markup must not mention Labyrinth`);
 			assert.doesNotMatch(markup, /\bopfs\b/i, `${name} markup must not mention OPFS`);
 		}
+	});
+
+	it('verifies pinned catbird-mls-web declaration and exercises real mls-worker.ts for pinned (missing) and upgraded (present) labyrinthRecoveryPresence', async () => {
+		const root = path.resolve(import.meta.dirname, '..');
+		const qualifiedInputs = JSON.parse(
+			fs.readFileSync(path.join(root, 'scripts/qualified-inputs.json'), 'utf8')
+		) as { sources?: Record<string, string> };
+		const pinnedSha = qualifiedInputs.sources?.['catbird-mls-web'] ?? '';
+		assert.match(pinnedSha, /^[0-9a-f]{40}$/, 'qualified-inputs.json must pin catbird-mls-web SHA');
+
+		const pinnedDts = fs.readFileSync(
+			path.join(root, 'src/lib/types/catbird-mls-web.d.ts'),
+			'utf8'
+		);
+		const classStart = pinnedDts.indexOf('export class WasmMlsClient {');
+		assert.notEqual(classStart, -1, 'pinned .d.ts must declare WasmMlsClient');
+		const classEnd = pinnedDts.indexOf('\n}', classStart);
+		const wasmMlsClientDts = pinnedDts.slice(classStart, classEnd);
+		const pinnedDeclaresPresence = wasmMlsClientDts.includes('labyrinthRecoveryPresence');
+		assert.equal(
+			pinnedDeclaresPresence,
+			false,
+			`pinned catbird-mls-web (${pinnedSha}) does not yet declare labyrinthRecoveryPresence; update this assertion once qualified-inputs.json bumps past catbird-mls-web PR #93`
+		);
+
+		const remotePresence = {
+			local_state: false,
+			mailbox_epoch: true,
+			pds_head: true,
+			ds_head: true,
+			archive_exists: true,
+			requires_recovery: true,
+			has_recovery_code: false,
+			has_passkey_prf: true,
+			recovery_methods: ['passkey']
+		};
+
+		async function loadRealWorker(mode: 'pinned' | 'upgraded'): Promise<WorkerApi> {
+			let workerApi!: WorkerApi;
+			const didHash = await accountDidHashHex(DID);
+
+			class PinnedWasmMlsClient {
+				accountDid() {
+					return DID;
+				}
+				accountDidHash() {
+					return didHash;
+				}
+				setAuthToken() {}
+				currentDeviceId() {
+					return OWN_DEVICE;
+				}
+				localStateWasReset() {
+					return false;
+				}
+				async enrollDevice() {
+					return BASE_STATUS;
+				}
+				labyrinthStatus() {
+					return BASE_STATUS;
+				}
+				isDeviceRecordPending() {
+					return false;
+				}
+				isDevicePendingApproval() {
+					return false;
+				}
+				async listDevices() {
+					return [
+						{
+							device_id: OWN_DEVICE,
+							status: 'active',
+							pending_approval: false,
+							is_current_device: true
+						}
+					];
+				}
+				async sync() {
+					return { synced: 0 };
+				}
+				async replenishKeyPackages() {
+					return 0;
+				}
+				async retireCurrentDevice() {}
+				listConversations() {
+					return [];
+				}
+				listDirectRequests() {
+					return [];
+				}
+				close() {}
+				static async openAsync() {
+					return new PinnedWasmMlsClient();
+				}
+			}
+
+			class UpgradedWasmMlsClient extends PinnedWasmMlsClient {
+				async labyrinthRecoveryPresence() {
+					return new Map(Object.entries(remotePresence));
+				}
+				static override async openAsync() {
+					return new UpgradedWasmMlsClient();
+				}
+			}
+
+			const bindingsKey = `__catmosPresenceWorker_${mode}_${Date.now()}`;
+			Object.assign(globalThis, {
+				[bindingsKey]: {
+					capture: (api: WorkerApi) => {
+						workerApi = api;
+					},
+					WasmMlsClient: mode === 'pinned' ? PinnedWasmMlsClient : UpgradedWasmMlsClient
+				}
+			});
+
+			const modules: Record<string, string> = {
+				comlink: `export const expose = globalThis[${JSON.stringify(bindingsKey)}].capture;`,
+				'catbird-mls-web': `
+					export default async function init() {}
+					export function catbird_mls_chat_data_generation() { return '2026-12-pq0010'; }
+					export class WasmAuthClient {
+						async logout() {}
+					}
+					export const WasmMlsClient = globalThis[${JSON.stringify(bindingsKey)}].WasmMlsClient;
+				`
+			};
+
+			const hooks = registerHooks({
+				resolve(specifier, context, nextResolve) {
+					const source = modules[specifier];
+					return source
+						? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+						: nextResolve(specifier, context);
+				}
+			});
+
+			try {
+				await import(`../src/lib/mls-worker.ts?presenceMode=${mode}&t=${Date.now()}`);
+			} finally {
+				hooks.deregister();
+				Reflect.deleteProperty(globalThis, bindingsKey);
+			}
+			return {
+				...workerApi,
+				oauthPdsExchange: async () => ({
+					status: 400,
+					contentType: 'application/json',
+					headers: [['content-type', 'application/json']],
+					body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+				})
+			};
+		}
+
+		// 1. Pinned surface (without labyrinthRecoveryPresence): real worker returns null and enrollment fails open.
+		const pinnedWorker = await loadRealWorker('pinned');
+		__setWorkerFactoryForTests(() => ({
+			worker: pinnedWorker as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+		const pinnedEnrollment = await ensureChatEnrolled(DID, FULL);
+		assert.equal(await pinnedWorker.labyrinthRecoveryPresence(), null);
+		assert.equal(pinnedEnrollment.state, 'active');
+		assert.equal(pinnedEnrollment.firstDevice, true);
+		assert.equal(pinnedEnrollment.recoveryPresence, undefined);
+
+		await logout().catch(() => {});
+		resetChatEnrollment();
+		persistBrowserAuth(DID, 'petrel-oauth', {
+			handle: 'alice.test',
+			pds: 'https://pds.test',
+			grantedScopes: FULL
+		});
+
+		// 2. Upgraded surface (with labyrinthRecoveryPresence): real worker normalizes Map -> plain object and classifies needs_restore.
+		const upgradedWorker = await loadRealWorker('upgraded');
+		__setWorkerFactoryForTests(() => ({
+			worker: upgradedWorker as unknown as Remote<WorkerApi>,
+			rawWorker: { terminate() {} }
+		}));
+		const upgradedEnrollment = await ensureChatEnrolled(DID, FULL);
+		assert.deepEqual(await upgradedWorker.labyrinthRecoveryPresence(), remotePresence);
+		assert.equal(upgradedEnrollment.state, 'needs_restore');
+		assert.equal(upgradedEnrollment.firstDevice, false);
+		assert.equal(upgradedEnrollment.approverAvailable, false);
+		assert.deepEqual(upgradedEnrollment.recoveryPresence, remotePresence);
 	});
 });

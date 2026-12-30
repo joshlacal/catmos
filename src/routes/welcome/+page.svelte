@@ -240,6 +240,7 @@
 				<StepRestore
 					did={user.did}
 					{passkeyOffered}
+					{capabilityChecked}
 					approverAvailable={enrollment.approverAvailable ?? true}
 					recoveryPresence={enrollment.recoveryPresence}
 					onNext={advance}
