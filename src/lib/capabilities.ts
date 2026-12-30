@@ -78,8 +78,8 @@ export function resolveRuntimeCapabilities(ctx: RuntimeCapabilityContext): Runti
 	if (ctx.isTauri) {
 		return {
 			roleManagement: true,
-			encryptionReset: true,
-			manualQuarantineReset: true,
+			encryptionReset: false,
+			manualQuarantineReset: false,
 			inviteLinks: true,
 			imageReplies: true,
 			// Desktop Tauri builds do not expose a recovery-attention acknowledgement command yet.

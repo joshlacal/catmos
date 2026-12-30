@@ -190,8 +190,7 @@ export interface GroupMetadataView {
 
 // ── Layer 3 quarantine ───────────────────────────────────────────────────────
 // Wire format mirrors the Rust serde camelCase output from
-// `quarantine_observer::QuarantineEnteredPayload` /
-// `commands::QuarantineStateView`.
+// `quarantine_observer::QuarantineEnteredPayload`.
 
 export type QuarantineReasonTag =
 	'peer_bad_commit' | 'multi_peer_bad_commits' | 'repeated_framing_failures';

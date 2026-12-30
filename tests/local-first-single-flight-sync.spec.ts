@@ -138,7 +138,13 @@ describe('Event-driven single-flight sync with local-first reads', () => {
 	});
 
 	describe('Tauri backend and frontend sync architecture invariants', () => {
-		const commandsRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/commands.rs'), 'utf8');
+		const commandsDir = path.join(REPO_ROOT, 'src-tauri/src/commands');
+		const commandsRs = fs
+			.readdirSync(commandsDir)
+			.filter((name) => name.endsWith('.rs'))
+			.sort()
+			.map((name) => fs.readFileSync(path.join(commandsDir, name), 'utf8'))
+			.join('\n');
 		const mlsRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/mls.rs'), 'utf8');
 		const wasmTs = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/wasm.ts'), 'utf8');
 		const pageSvelte = fs.readFileSync(path.join(REPO_ROOT, 'src/routes/+page.svelte'), 'utf8');

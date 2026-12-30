@@ -2523,9 +2523,6 @@ export async function resetGroup(
 	conversationId: string,
 	reason?: string
 ): Promise<Record<string, unknown>> {
-	if (isTauri) {
-		return tauriInvoke('reset_group', { conversationId, reason });
-	}
 	void conversationId;
 	void reason;
 	throw new Error("Group reset isn't needed. Use Verify and re-index in Backup settings instead");
@@ -2869,9 +2866,7 @@ import type { QuarantineState } from './tauri';
  * WASM client doesn't run the orchestrator (catmos web uses a thinner facade).
  */
 export async function getQuarantineState(conversationId: string): Promise<QuarantineState | null> {
-	if (isTauri) {
-		return tauriInvoke('get_quarantine_state', { conversationId });
-	}
+	void conversationId;
 	return null;
 }
 
@@ -2882,10 +2877,8 @@ export async function getQuarantineState(conversationId: string): Promise<Quaran
  * `mls:group-reset` listener in `+page.svelte`.
  */
 export async function confirmManualReset(conversationId: string): Promise<void> {
-	if (isTauri) {
-		return tauriInvoke('confirm_manual_reset', { conversationId });
-	}
-	throw new Error('confirmManualReset is not yet implemented in browser builds');
+	void conversationId;
+	throw new Error('confirmManualReset is not yet implemented in this build');
 }
 
 // ---------------------------------------------------------------------------
