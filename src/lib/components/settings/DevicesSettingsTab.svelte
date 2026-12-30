@@ -12,6 +12,7 @@
 	import { plainBackupMessage } from '#lib/backup-actions.ts';
 	import { DEVICE_AWAITING_APPROVAL_COPY } from '#lib/backup-copy.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		approveLabyrinthSiblingDevice,
 		ensureChatEnrolled,
 		getCurrentLabyrinthDeviceId,
@@ -21,6 +22,7 @@
 		listPendingOtcSessions,
 		listRegisteredLabyrinthDevices,
 		revokeRegisteredLabyrinthDeviceLive,
+		runtimeCapabilities,
 		type LabyrinthBackupStatusView,
 		type PendingOtcSessionView
 	} from '#lib/wasm.ts';
@@ -33,6 +35,7 @@
 	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
 	import DeviceLinkingPanel, { type LinkingRole } from './DeviceLinkingPanel.svelte';
 	import DeviceListSection from './DeviceListSection.svelte';
+	import { executeRecoveryAttentionAcknowledgement } from './backup-settings-helpers.ts';
 
 	const activeDid = $derived($auth.user?.did ? tryNormalizeAccountDid($auth.user.did) : null);
 	const grantedScopes = $derived($auth.user?.grantedScopes ?? []);
@@ -61,6 +64,9 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const backupUnlocked = $derived(
 		status ? isBackupUnlockedForHandoff(status, devicePendingApproval) : null
 	);
@@ -100,44 +106,51 @@
 		return normalizeAccountDid(activeDid);
 	}
 
-	async function refreshDeviceState(did: string) {
+	async function refreshDeviceState(
+		did: string,
+		prefetchedStatus?: LabyrinthBackupStatusView | null
+	) {
 		const session = accountSession;
-		const nextDeviceId = await getCurrentLabyrinthDeviceId(did);
-		const nextStatus = await getLabyrinthStatus(did);
-		let pendingApproval = false;
-		try {
-			pendingApproval = await isLabyrinthDevicePendingApproval(did);
-		} catch {
-			pendingApproval = false;
-		}
-		if (nextStatus) {
-			try {
-				const liveDevices = await listRegisteredLabyrinthDevices(did);
-				if (Array.isArray(liveDevices) && liveDevices.length > 0) {
-					nextStatus.devices = liveDevices;
-				}
-			} catch {
-				// Keep local status snapshot when offline
-			}
-		}
-		const pendingSessions = await listPendingOtcSessions(did).catch(() => []);
+		const [nextDeviceId, nextStatus, pendingApproval, liveDevices, pendingSessions] =
+			await Promise.all([
+				getCurrentLabyrinthDeviceId(did),
+				prefetchedStatus !== undefined
+					? Promise.resolve(prefetchedStatus)
+					: getLabyrinthStatus(did),
+				isLabyrinthDevicePendingApproval(did).catch(() => false),
+				listRegisteredLabyrinthDevices(did).catch(() => null),
+				listPendingOtcSessions(did).catch(() => [])
+			]);
+		const resolvedStatus =
+			nextStatus && Array.isArray(liveDevices) && liveDevices.length > 0
+				? { ...nextStatus, devices: liveDevices }
+				: nextStatus;
 		if (activeDid !== did || session !== accountSession) return;
 		currentDeviceId = nextDeviceId;
 		devicePendingApproval = pendingApproval;
 		pendingOtcSessions = pendingSessions;
-		status = nextStatus;
+		status = resolvedStatus;
 		if (pendingApproval || $chatEnrollment.state === 'needs_restore') {
 			linkingRole = 'link';
 		}
-		void securityAlerts.refreshDevicesAndWitness(did);
+		const snapshotDevices =
+			Array.isArray(liveDevices) && liveDevices.length > 0
+				? liveDevices
+				: (resolvedStatus?.devices ?? liveDevices ?? undefined);
+		void securityAlerts.refreshDevicesAndWitness(did, {
+			currentDeviceId: nextDeviceId,
+			devices: snapshotDevices
+		});
 	}
 
 	async function loadDevicesForDid(did: string) {
 		const session = accountSession;
+		let prefetchedStatus: LabyrinthBackupStatusView | null | undefined = undefined;
 		if (isTauri) {
 			try {
 				const existingStatus = await getLabyrinthStatus(did);
 				if (activeDid !== did || session !== accountSession) return;
+				prefetchedStatus = existingStatus;
 				optedIn = existingStatus !== null;
 				setMlsOptedInForDid(did, optedIn);
 			} catch {
@@ -148,7 +161,7 @@
 		}
 		if (optedIn) {
 			try {
-				await refreshDeviceState(did);
+				await refreshDeviceState(did, prefetchedStatus);
 			} catch (err) {
 				if (activeDid === did && session === accountSession) {
 					errorBanner = plainBackupMessage(err);
@@ -234,7 +247,7 @@
 			const nextStatus = await approveLabyrinthSiblingDevice(did, deviceId);
 			if (activeDid !== did || session !== accountSession) return;
 			status = nextStatus;
-			await refreshDeviceState(did);
+			await refreshDeviceState(did, nextStatus);
 			statusBanner = 'Device approved.';
 		} catch (err) {
 			if (session !== accountSession) return;
@@ -340,8 +353,34 @@
 		{userHandle}
 		onApproveDevice={handleApproveSiblingDevice}
 		onConfirmRevokeDevice={handleConfirmRevokeDevice}
-		onDismissRecoveryCode={() => {
-			rekeyedCode = null;
+		onDismissRecoveryCode={async () => {
+			if (!canAcknowledgeRecoveryAttention || !activeDid) {
+				rekeyedCode = null;
+				return;
+			}
+			if (busy) return;
+			const session = accountSession;
+			const did = normalizeAccountDid(activeDid);
+			busy = true;
+			errorBanner = null;
+			statusBanner = null;
+			try {
+				const outcome = await executeRecoveryAttentionAcknowledgement({
+					did,
+					canAcknowledge: canAcknowledgeRecoveryAttention,
+					acknowledge: acknowledgeRecoveryAttention
+				});
+				if (activeDid !== did || session !== accountSession) return;
+				if (!outcome.ok) {
+					errorBanner = outcome.errorBanner;
+					return;
+				}
+				status = outcome.nextStatus;
+				rekeyedCode = null;
+				statusBanner = outcome.statusBanner;
+			} finally {
+				busy = false;
+			}
 		}}
 	/>
 </div>

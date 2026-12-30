@@ -34,31 +34,10 @@ import {
 	tryRestoreSession
 } from '../src/lib/wasm.ts';
 import { until } from './helpers/async.ts';
+import { installMemoryStorage, type MemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
 
 function createFakeIndexedDb() {
 	const dbs = new Map<string, Map<string, Map<string, unknown>>>();
@@ -157,18 +136,7 @@ describe('Defense Factory hardening regressions (catmos 11/11 + cross-repo calle
 	let fakeSession: MemoryStorage;
 
 	beforeEach(() => {
-		fakeLocal = new MemoryStorage();
-		fakeSession = new MemoryStorage();
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: fakeLocal,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: fakeSession,
-			configurable: true,
-			writable: true
-		});
+		({ localStorage: fakeLocal, sessionStorage: fakeSession } = installMemoryStorage());
 		Object.defineProperty(globalThis, 'window', {
 			value: {
 				localStorage: fakeLocal,

@@ -912,6 +912,7 @@
 	}
 
 	.settings-tab {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -919,6 +920,8 @@
 		min-block-size: max(2.375rem, var(--touch-min));
 		padding-inline: var(--space-3);
 		padding-block: var(--space-2);
+		border: 1px solid transparent;
+		border-inline-start-width: 3px;
 		border-radius: var(--radius-sm);
 		font-size: var(--text-sm);
 		font-weight: 500;
@@ -926,7 +929,8 @@
 		text-align: start;
 		transition:
 			background-color var(--dur-fast) var(--ease-out),
-			color var(--dur-fast) var(--ease-out);
+			color var(--dur-fast) var(--ease-out),
+			border-color var(--dur-fast) var(--ease-out);
 	}
 
 	.settings-tab :global(svg) {
@@ -940,8 +944,23 @@
 
 	.settings-tab[aria-selected='true'] {
 		background: var(--bg-selected);
-		color: var(--text-primary);
+		border-color: var(--border-selected);
+		border-inline-start: 3px solid var(--border-selected);
+		color: var(--text-on-selected);
 		font-weight: 600;
+	}
+
+	@media (forced-colors: active) {
+		.settings-tab[aria-selected='true'] {
+			background: Highlight;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
+
+		.settings-tab[aria-selected='true'],
+		.settings-tab[aria-selected='true'] * {
+			color: HighlightText;
+		}
 	}
 
 	.settings-panel {
@@ -1228,7 +1247,7 @@
 	.blocked-error {
 		margin: 0;
 		font-size: var(--text-sm);
-		color: var(--danger);
+		color: var(--danger-text);
 	}
 
 	.blocked-list {

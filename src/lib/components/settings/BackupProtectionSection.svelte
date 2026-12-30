@@ -264,7 +264,7 @@
 			<button
 				type="button"
 				class="catmos-btn-primary"
-				onclick={() => closeWithReset(replaceConfirmDialogEl, 'confirm')}
+				onclick={() => replaceConfirmDialogEl?.close('confirm')}
 			>
 				Create new code
 			</button>

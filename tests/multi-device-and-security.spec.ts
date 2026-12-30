@@ -55,31 +55,10 @@ import {
 } from '../src/lib/wasm.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import type { Remote } from 'comlink';
+import { installMemoryStorage, type MemoryStorage } from './helpers/storage.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATMOS_ROOT = path.resolve(__dirname, '..');
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
 
 function makeSahPoolHeaderBytes(associatedPath: string): Uint8Array {
 	const buf = new Uint8Array(4096);
@@ -182,21 +161,9 @@ function createFakeOpfsHierarchy(initial: {
 
 describe('Multi-device DID fragment normalization, reaction folding, logout/delete cleanup, OAuth & CSP', () => {
 	let fakeLocalStorage: MemoryStorage;
-	let fakeSessionStorage: MemoryStorage;
 
 	beforeEach(() => {
-		fakeLocalStorage = new MemoryStorage();
-		fakeSessionStorage = new MemoryStorage();
-		Object.defineProperty(globalThis, 'localStorage', {
-			value: fakeLocalStorage,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(globalThis, 'sessionStorage', {
-			value: fakeSessionStorage,
-			configurable: true,
-			writable: true
-		});
+		({ localStorage: fakeLocalStorage } = installMemoryStorage());
 		resetKeyStoreMemoryFallbackForTests();
 		__setWorkerFactoryForTests(null);
 	});

@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import BrandMark from '#lib/components/BrandMark.svelte';
+	import CopyablePayloadBar from '#lib/components/CopyablePayloadBar.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import QrCodeSvg from '#lib/components/QrCodeSvg.svelte';
 	import { auth, validateLoginIdentifier } from '#lib/stores/auth.ts';
 	import { preferences, setScheme, type ThemeScheme } from '#lib/stores/preferences.ts';
+	import { announce } from '#lib/utils/announcer.ts';
 	import { focusAfterTick, useAutoFocus } from '#lib/utils/focus.ts';
 	import {
 		qrRendezvousCancelLogin,
@@ -25,7 +27,6 @@
 	let qrStart = $state<QrRendezvousStartView | null>(null);
 	let qrCheckCode = $state<string | null>(null);
 	let qrStatusNote = $state<string | null>(null);
-	let qrCopied = $state(false);
 	let qrPollTimer: ReturnType<typeof setInterval> | null = null;
 
 	function stopQrPolling() {
@@ -43,10 +44,13 @@
 		qrStart = null;
 		qrCheckCode = null;
 		qrStatusNote = null;
-		qrCopied = false;
+		announce('Preparing secure QR sign-in.');
 		try {
 			const started = await qrRendezvousStartLogin();
 			qrStart = started;
+			announce(
+				'QR sign-in code is ready. Scan it on an existing device or copy the QR payload below.'
+			);
 			qrPollTimer = setInterval(() => {
 				void pollQrOnce();
 			}, 1500);
@@ -62,8 +66,15 @@
 		try {
 			const res = await qrRendezvousPollLogin();
 			if (res.stage === 'check_code' && res.checkCode) {
+				const isNewCode = qrCheckCode !== res.checkCode;
 				qrCheckCode = res.checkCode;
 				qrStatusNote = 'Confirm this 2-digit security code on your existing device to continue.';
+				if (isNewCode) {
+					announce(
+						`Security check code ${res.checkCode}. Confirm this 2-digit code on your existing device.`,
+						'assertive'
+					);
+				}
 			} else if (res.stage === 'oauth_required' || res.stage === 'completed') {
 				const requestedJkt = qrStart?.jkt ?? null;
 				stopQrPolling();
@@ -93,18 +104,9 @@
 		qrCheckCode = null;
 		qrError = null;
 		qrStatusNote = null;
+		announce('Cancelled QR sign-in.');
 		void focusAfterTick(() => qrTriggerBtn ?? inputEl);
 		await qrRendezvousCancelLogin().catch(() => {});
-	}
-
-	async function copyQrPayload() {
-		if (!qrStart?.qrJson) return;
-		try {
-			await navigator.clipboard.writeText(qrStart.qrJson);
-			qrCopied = true;
-		} catch {
-			qrCopied = false;
-		}
 	}
 
 	onDestroy(() => {
@@ -210,32 +212,44 @@
 						aria-label="Sign in with QR code"
 						data-testid="auth-qr-login-panel"
 					>
-						{#if qrLoading}
-							<progress class="catmos-progress waiting-progress" aria-label="Preparing QR code"
-							></progress>
-							<p class="waiting-text">Preparing secure QR sign-in…</p>
-						{:else if qrCheckCode}
+						{#if !qrLoading && qrCheckCode}
 							<p class="qr-check-label">Security check code</p>
 							<p class="qr-check-code" data-testid="auth-qr-check-code" aria-live="assertive">
 								{qrCheckCode}
 							</p>
-							<p class="waiting-text">
-								{qrStatusNote ??
-									'Enter this 2-digit code on your existing Catbird device to confirm sign-in.'}
-							</p>
-						{:else if qrStart}
+						{:else if !qrLoading && qrStart}
 							<QrCodeSvg
 								value={qrStart.qrJson}
 								size={204}
 								label="Scan to sign in to Catbird Chat"
 							/>
-							<p class="waiting-text">
-								Open Catbird on a device you already use → Settings → Devices → Approve another
-								device, and scan this QR code.
-							</p>
-							<button type="button" class="catmos-btn-secondary full-width" onclick={copyQrPayload}>
-								{qrCopied ? 'QR payload copied' : 'Copy QR payload (no camera)'}
-							</button>
+						{/if}
+
+						<div class="qr-status-region" role="status" aria-live="polite" aria-atomic="true">
+							{#if qrLoading}
+								<progress class="catmos-progress waiting-progress" aria-label="Preparing QR code"
+								></progress>
+								<p class="waiting-text">Preparing secure QR sign-in…</p>
+							{:else if qrCheckCode}
+								<p class="waiting-text">
+									{qrStatusNote ??
+										'Enter this 2-digit code on your existing Catbird device to confirm sign-in.'}
+								</p>
+							{:else if qrStart}
+								<p class="waiting-text">
+									Open Catbird on a device you already use → Settings → Devices → Approve another
+									device, and scan this QR code.
+								</p>
+							{/if}
+						</div>
+
+						{#if !qrLoading && !qrCheckCode && qrStart}
+							<CopyablePayloadBar
+								value={qrStart.qrJson}
+								label="QR sign-in payload (no camera)"
+								subjectLabel="QR payload"
+								testId="auth-qr-payload"
+							/>
 						{/if}
 
 						{#if qrError}
@@ -616,6 +630,13 @@
 		align-items: center;
 		gap: var(--space-3);
 		text-align: center;
+	}
+
+	.qr-status-region {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space-2);
 	}
 
 	.qr-check-label {

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import type { Remote } from 'comlink';
 
 import {
 	CHAT_DATA_GENERATION,
@@ -26,28 +25,8 @@ import {
 	accountDidHashHex,
 	resetKeyStoreMemoryFallbackForTests
 } from '../src/lib/webcrypto-keystore.ts';
-
-class MemoryStorage implements Storage {
-	#map = new Map<string, string>();
-	get length(): number {
-		return this.#map.size;
-	}
-	clear(): void {
-		this.#map.clear();
-	}
-	getItem(key: string): string | null {
-		return this.#map.get(key) ?? null;
-	}
-	key(index: number): string | null {
-		return Array.from(this.#map.keys())[index] ?? null;
-	}
-	removeItem(key: string): void {
-		this.#map.delete(key);
-	}
-	setItem(key: string, value: string): void {
-		this.#map.set(key, String(value));
-	}
-}
+import { installMockWorker } from './helpers/mock-worker.ts';
+import { installMemoryStorage } from './helpers/storage.ts';
 
 const DID = 'did:plc:pq0010cutovertest01';
 const FULL = [...REQUIRED_LABYRINTH_OAUTH_SCOPES];
@@ -61,13 +40,7 @@ const STATUS = {
 
 describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 	beforeEach(() => {
-		for (const name of ['localStorage', 'sessionStorage']) {
-			Object.defineProperty(globalThis, name, {
-				value: new MemoryStorage(),
-				configurable: true,
-				writable: true
-			});
-		}
+		installMemoryStorage();
 		resetKeyStoreMemoryFallbackForTests();
 		resetChatEnrollment();
 		persistBrowserAuth(DID, 'petrel-oauth', {
@@ -113,9 +86,9 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 		let restoredOAuthWorkerId = 0;
 		const replacementEvents: string[] = [];
 
-		__setWorkerFactoryForTests(() => {
+		installMockWorker(() => {
 			const instanceId = ++workerInstanceCount;
-			const api: Partial<WorkerApi> = {
+			return {
 				oauthRestoreSession: async () => {
 					restoredOAuthWorkerId = instanceId;
 					replacementEvents.push(`restore:${instanceId}`);
@@ -159,11 +132,6 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 				stopBackgroundTasks: async () => {},
 				labyrinthStatus: async () => STATUS
 			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
 		});
 
 		const result = await ensureChatEnrolled(DID, FULL);
@@ -193,38 +161,31 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 		let resetCalls = 0;
 		let enrollCalls = 0;
 
-		__setWorkerFactoryForTests(() => {
-			const api: Partial<WorkerApi> = {
-				oauthPdsExchange: async () => ({
-					status: 400,
-					contentType: 'application/json',
-					headers: [['content-type', 'application/json']],
-					body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
-				}),
-				openUnifiedClient: async (params) => ({
-					accountDid: params.accountDid,
-					accountDidHash: didHash,
-					localStateWasReset: false
-				}),
-				resetLocalDatabase: async () => {
-					resetCalls += 1;
-				},
-				setup: (async () => {}) as unknown as WorkerApi['setup'],
-				enrollUnifiedDevice: (async () => {
-					enrollCalls += 1;
-					return STATUS;
-				}) as unknown as WorkerApi['enrollUnifiedDevice'],
-				isDeviceRecordPending: async () => false,
-				startBackgroundTasks: async () => {},
-				stopBackgroundTasks: async () => {},
-				labyrinthStatus: async () => STATUS
-			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
-		});
+		installMockWorker(() => ({
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			}),
+			openUnifiedClient: async (params) => ({
+				accountDid: params.accountDid,
+				accountDidHash: didHash,
+				localStateWasReset: false
+			}),
+			resetLocalDatabase: async () => {
+				resetCalls += 1;
+			},
+			setup: (async () => {}) as unknown as WorkerApi['setup'],
+			enrollUnifiedDevice: (async () => {
+				enrollCalls += 1;
+				return STATUS;
+			}) as unknown as WorkerApi['enrollUnifiedDevice'],
+			isDeviceRecordPending: async () => false,
+			startBackgroundTasks: async () => {},
+			stopBackgroundTasks: async () => {},
+			labyrinthStatus: async () => STATUS
+		}));
 
 		const result = await ensureChatEnrolled(DID, FULL);
 		assert.equal(result.state, 'active');
@@ -243,55 +204,48 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 		let openedAfterReset = false;
 		let enrollCalls = 0;
 
-		__setWorkerFactoryForTests(() => {
-			const api: Partial<WorkerApi> = {
-				oauthRestoreSession: async () => ({
-					did: DID,
-					handle: 'alice.test',
-					pds: 'https://pds.test',
-					grantedScopes: FULL
-				}),
-				oauthPdsExchange: async () => ({
-					status: 400,
-					contentType: 'application/json',
-					headers: [['content-type', 'application/json']],
-					body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
-				}),
-				openUnifiedClient: async (params) => {
-					if (!openedAfterReset) {
-						throw new Error(
-							'Unsupported local chat data generation: expected 2026-12-pq0010, found 0x004d'
-						);
-					}
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: didHash,
-						localStateWasReset: false
-					};
-				},
-				resetLocalDatabase: async () => {
-					resetAttempts += 1;
-					if (resetAttempts === 1) {
-						throw new Error('OPFS busy');
-					}
-					openedAfterReset = true;
-				},
-				setup: (async () => {}) as unknown as WorkerApi['setup'],
-				enrollUnifiedDevice: (async () => {
-					enrollCalls += 1;
-					return STATUS;
-				}) as unknown as WorkerApi['enrollUnifiedDevice'],
-				isDeviceRecordPending: async () => false,
-				startBackgroundTasks: async () => {},
-				stopBackgroundTasks: async () => {},
-				labyrinthStatus: async () => STATUS
-			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
-		});
+		installMockWorker(() => ({
+			oauthRestoreSession: async () => ({
+				did: DID,
+				handle: 'alice.test',
+				pds: 'https://pds.test',
+				grantedScopes: FULL
+			}),
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			}),
+			openUnifiedClient: async (params) => {
+				if (!openedAfterReset) {
+					throw new Error(
+						'Unsupported local chat data generation: expected 2026-12-pq0010, found 0x004d'
+					);
+				}
+				return {
+					accountDid: params.accountDid,
+					accountDidHash: didHash,
+					localStateWasReset: false
+				};
+			},
+			resetLocalDatabase: async () => {
+				resetAttempts += 1;
+				if (resetAttempts === 1) {
+					throw new Error('OPFS busy');
+				}
+				openedAfterReset = true;
+			},
+			setup: (async () => {}) as unknown as WorkerApi['setup'],
+			enrollUnifiedDevice: (async () => {
+				enrollCalls += 1;
+				return STATUS;
+			}) as unknown as WorkerApi['enrollUnifiedDevice'],
+			isDeviceRecordPending: async () => false,
+			startBackgroundTasks: async () => {},
+			stopBackgroundTasks: async () => {},
+			labyrinthStatus: async () => STATUS
+		}));
 
 		const first = await ensureChatEnrolled(DID, FULL);
 		assert.equal(first.state, 'error');
@@ -320,44 +274,37 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 		let openedAfterReset = false;
 		let enrolledDeviceId = '';
 
-		__setWorkerFactoryForTests(() => {
-			const api: Partial<WorkerApi> = {
-				oauthPdsExchange: async () => ({
-					status: 400,
-					contentType: 'application/json',
-					headers: [['content-type', 'application/json']],
-					body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
-				}),
-				openUnifiedClient: async (params) => {
-					if (!openedAfterReset) {
-						throw new Error(
-							'Unsupported local chat data generation: expected 2026-12-pq0010, found pre-cutover'
-						);
-					}
-					enrolledDeviceId = params.deviceId;
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: didHash,
-						localStateWasReset: false
-					};
-				},
-				resetLocalDatabase: async () => {
-					resetCalls += 1;
-					openedAfterReset = true;
-				},
-				setup: (async () => {}) as unknown as WorkerApi['setup'],
-				enrollUnifiedDevice: (async () => STATUS) as unknown as WorkerApi['enrollUnifiedDevice'],
-				isDeviceRecordPending: async () => false,
-				startBackgroundTasks: async () => {},
-				stopBackgroundTasks: async () => {},
-				labyrinthStatus: async () => STATUS
-			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
-		});
+		installMockWorker(() => ({
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			}),
+			openUnifiedClient: async (params) => {
+				if (!openedAfterReset) {
+					throw new Error(
+						'Unsupported local chat data generation: expected 2026-12-pq0010, found pre-cutover'
+					);
+				}
+				enrolledDeviceId = params.deviceId;
+				return {
+					accountDid: params.accountDid,
+					accountDidHash: didHash,
+					localStateWasReset: false
+				};
+			},
+			resetLocalDatabase: async () => {
+				resetCalls += 1;
+				openedAfterReset = true;
+			},
+			setup: (async () => {}) as unknown as WorkerApi['setup'],
+			enrollUnifiedDevice: (async () => STATUS) as unknown as WorkerApi['enrollUnifiedDevice'],
+			isDeviceRecordPending: async () => false,
+			startBackgroundTasks: async () => {},
+			stopBackgroundTasks: async () => {},
+			labyrinthStatus: async () => STATUS
+		}));
 
 		const result = await ensureChatEnrolled(DID, FULL);
 		assert.equal(result.state, 'active');
@@ -378,42 +325,35 @@ describe('OpenMLS 0.10 / PQ 0x0010 browser data-generation cutover', () => {
 		let enrollCalls = 0;
 		let enrolledDeviceId = '';
 
-		__setWorkerFactoryForTests(() => {
-			const api: Partial<WorkerApi> = {
-				oauthPdsExchange: async () => ({
-					status: 400,
-					contentType: 'application/json',
-					headers: [['content-type', 'application/json']],
-					body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
-				}),
-				openUnifiedClient: async (params) => {
-					openCalls += 1;
-					enrolledDeviceId = params.deviceId;
-					return {
-						accountDid: params.accountDid,
-						accountDidHash: didHash,
-						localStateWasReset: openCalls === 1
-					};
-				},
-				resetLocalDatabase: async () => {
-					resetCalls += 1;
-				},
-				setup: (async () => {}) as unknown as WorkerApi['setup'],
-				enrollUnifiedDevice: (async () => {
-					enrollCalls += 1;
-					return STATUS;
-				}) as unknown as WorkerApi['enrollUnifiedDevice'],
-				isDeviceRecordPending: async () => false,
-				startBackgroundTasks: async () => {},
-				stopBackgroundTasks: async () => {},
-				labyrinthStatus: async () => STATUS
-			};
-			const worker = new Proxy(api, {
-				get: (target, name) =>
-					name === 'then' ? undefined : (target[name as keyof WorkerApi] ?? (async () => null))
-			});
-			return { worker: worker as unknown as Remote<WorkerApi> };
-		});
+		installMockWorker(() => ({
+			oauthPdsExchange: async () => ({
+				status: 400,
+				contentType: 'application/json',
+				headers: [['content-type', 'application/json']],
+				body: new TextEncoder().encode(JSON.stringify({ error: 'InvalidRequest' }))
+			}),
+			openUnifiedClient: async (params) => {
+				openCalls += 1;
+				enrolledDeviceId = params.deviceId;
+				return {
+					accountDid: params.accountDid,
+					accountDidHash: didHash,
+					localStateWasReset: openCalls === 1
+				};
+			},
+			resetLocalDatabase: async () => {
+				resetCalls += 1;
+			},
+			setup: (async () => {}) as unknown as WorkerApi['setup'],
+			enrollUnifiedDevice: (async () => {
+				enrollCalls += 1;
+				return STATUS;
+			}) as unknown as WorkerApi['enrollUnifiedDevice'],
+			isDeviceRecordPending: async () => false,
+			startBackgroundTasks: async () => {},
+			stopBackgroundTasks: async () => {},
+			labyrinthStatus: async () => STATUS
+		}));
 
 		const result = await ensureChatEnrolled(DID, FULL);
 		assert.equal(result.state, 'active');

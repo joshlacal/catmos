@@ -11,6 +11,7 @@ export interface RovingMenuOptions {
 	orientation?: 'vertical' | 'horizontal';
 	loop?: boolean;
 	horizontalGroupSelector?: string;
+	deferUntilOpen?: boolean;
 }
 
 export function supportsAnchorPositioning(): boolean {
@@ -151,6 +152,7 @@ export function useRovingMenu(
 	let orientation: 'vertical' | 'horizontal' = options.orientation ?? 'vertical';
 	let loop = options.loop ?? true;
 	let horizontalGroupSelector = options.horizontalGroupSelector;
+	let deferUntilOpen = options.deferUntilOpen ?? false;
 	let hostRoleManaged = false;
 
 	function syncHostRole(): void {
@@ -350,6 +352,12 @@ export function useRovingMenu(
 		}
 	}
 
+	const isPopover = node.hasAttribute('popover');
+
+	function shouldDeferSync(): boolean {
+		return deferUntilOpen && isPopover && !isPopoverOpen(node);
+	}
+
 	function onToggle(event: Event) {
 		const toggleEvent = event as ToggleEvent;
 		if (toggleEvent.newState === 'open') {
@@ -378,9 +386,10 @@ export function useRovingMenu(
 		}
 	}
 
-	const isPopover = node.hasAttribute('popover');
 	syncHostRole();
-	syncTabIndex();
+	if (!shouldDeferSync()) {
+		syncTabIndex();
+	}
 	syncTriggerAria();
 	node.addEventListener('keydown', onKeyDown);
 	node.addEventListener('focusin', onFocusIn);
@@ -394,8 +403,11 @@ export function useRovingMenu(
 			orientation = next.orientation ?? 'vertical';
 			loop = next.loop ?? true;
 			horizontalGroupSelector = next.horizontalGroupSelector;
+			deferUntilOpen = next.deferUntilOpen ?? false;
 			syncHostRole();
-			syncTabIndex();
+			if (!shouldDeferSync()) {
+				syncTabIndex();
+			}
 			syncTriggerAria();
 		},
 		destroy() {
