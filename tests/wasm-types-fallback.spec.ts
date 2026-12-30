@@ -27,8 +27,17 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		assert.ok(dts.includes('export class WasmMlsClient'));
 		assert.ok(dts.includes('export class WasmAuthClient'));
 		assert.ok(dts.includes('export function initSync('));
-		assert.ok(dts.includes('export function verifyGoldenManifest('));
-		assert.ok(dts.includes('export function verifyGoldenTranscriptJson('));
+		assert.ok(dts.includes('sendTyping('), 'production fallback types must declare sendTyping');
+		assert.ok(
+			dts.includes('setPlatformChangeObserver('),
+			'production fallback types must declare setPlatformChangeObserver'
+		);
+		assert.ok(
+			dts.includes('labyrinthRecoveryPresence('),
+			'production fallback types must declare labyrinthRecoveryPresence'
+		);
+		assert.equal(dts.includes('verifyGoldenManifest'), false);
+		assert.equal(dts.includes('verifyGoldenTranscriptJson'), false);
 		assert.ok(dts.includes('export default function __wbg_init'));
 
 		const pkg = JSON.parse(fs.readFileSync(path.join(CATMOS_ROOT, 'package.json'), 'utf8')) as {
@@ -84,6 +93,7 @@ describe('WASM TypeScript declaration fallback and split CI', () => {
 		assert.equal(checkJobSection.includes('wasm-pack'), false);
 		assert.equal(checkJobSection.includes('rustup'), false);
 		assert.equal(checkJobSection.includes('joshlacal/catbird-mls-web'), false);
-		assert.equal(checkJobSection.includes('needs:'), false);
+		assert.equal(checkJobSection.includes('needs: build'), false);
+		assert.ok(checkJobSection.includes('needs: changes'));
 	});
 });

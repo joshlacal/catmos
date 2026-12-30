@@ -353,6 +353,18 @@ describe('Tauri IPC contract', () => {
 				.map((u) => `  - ${u.file}:${u.line} ${u.callee}('${u.command}')`)
 				.join('\n')}`
 		);
+
+		const calledCommands = new Set(invocations.map((inv) => inv.command));
+		const uncalledRegistered = [...registeredCommands]
+			.filter((cmd) => !calledCommands.has(cmd))
+			.sort();
+		assert.deepEqual(
+			uncalledRegistered,
+			[],
+			`Found Rust Tauri commands registered in src-tauri/src/lib.rs with no callers in src/:\n${uncalledRegistered
+				.map((cmd) => `  - ${cmd}`)
+				.join('\n')}`
+		);
 	});
 
 	it('keeps src/lib/tauri.ts as a types-only module', () => {

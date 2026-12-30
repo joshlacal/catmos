@@ -1,6 +1,9 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
 import * as Comlink from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	decodeBase64Bytes,
 	extractMessageDetails,
@@ -739,10 +742,22 @@ type RoleTransitionClient = wasm.WasmMlsClient & {
 	demoteMember?: (conversationId: string, targetDid: string) => Promise<void>;
 };
 
+type TypingClient = wasm.WasmMlsClient & {
+	sendTyping?: (conversationId: string, isTyping: boolean) => Promise<void>;
+};
+
 function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
 	const target = (client ?? wasm.WasmMlsClient?.prototype) as
 		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
 	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
+}
+
+function hasWasmRecoveryAttentionAcknowledgementSupport(
+	client: wasm.WasmMlsClient | null
+): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ acknowledgeRecoveryAttention?: unknown } | undefined;
+	return typeof target?.acknowledgeRecoveryAttention === 'function';
 }
 
 function requireUnified(): wasm.WasmMlsClient {
@@ -1510,12 +1525,17 @@ const api = {
 						const evCid =
 							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
 						if (evType.endsWith('typingEvent') && evCid && (convoId === '*' || evCid === convoId)) {
+							const expiresAt =
+								typeof outcome.expiresAt === 'string' && outcome.expiresAt.trim()
+									? outcome.expiresAt
+									: undefined;
 							onEvent({
 								type: 'typing',
 								data: {
 									conversationId: evCid,
 									senderDid: String(outcome.typingSenderDid ?? ''),
-									isTyping: Boolean(outcome.isTyping)
+									isTyping: Boolean(outcome.isTyping),
+									...(expiresAt ? { expiresAt } : {})
 								}
 							});
 							continue;
@@ -1836,11 +1856,13 @@ const api = {
 	},
 	sendTyping: async (convoId: string, isTyping: boolean) => {
 		await wasmReady;
-		const client = requireUnified() as unknown as {
-			sendTyping?: (convoId: string, isTyping: boolean) => Promise<void>;
-		};
-		if (typeof client.sendTyping !== 'function') return;
-		await client.sendTyping(convoId, isTyping);
+		const client = unifiedClient as TypingClient | null;
+		if (!client || typeof client.sendTyping !== 'function') return;
+		try {
+			await client.sendTyping(convoId, isTyping);
+		} catch (err) {
+			console.debug('[mls-worker] Best-effort sendTyping failed:', err);
+		}
 	},
 	promoteMember: async (convoId: string, did: string) => {
 		await wasmReady;
@@ -2118,6 +2140,7 @@ const api = {
 		localStateWasReset?: boolean;
 		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
+		supportsRecoveryAttentionAcknowledgement?: boolean;
 	}> =>
 		clientLifecycle(async () => {
 			await wasmReady;
@@ -2143,7 +2166,9 @@ const api = {
 					accountDidHash: unifiedClient.accountDidHash(),
 					localStateWasReset: false,
 					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+					supportsRecoveryAttentionAcknowledgement:
+						hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 				};
 			}
 			if (unifiedClient) {
@@ -2185,7 +2210,9 @@ const api = {
 				accountDidHash: unifiedClient.accountDidHash(),
 				localStateWasReset,
 				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
-				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient)
+				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+				supportsRecoveryAttentionAcknowledgement:
+					hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 			};
 		}),
 	resetLocalDatabase: async (accountDid: string) =>
@@ -2245,6 +2272,17 @@ const api = {
 		if (!unifiedClient) throw new Error('WasmMlsClient is not open');
 		return plain(unifiedClient.labyrinthStatus());
 	},
+	labyrinthRecoveryPresence: async () => {
+		await wasmReady;
+		if (!unifiedClient) throw new Error('WasmMlsClient is not open');
+		const clientWithPresence = unifiedClient as unknown as {
+			labyrinthRecoveryPresence?: () => Promise<unknown>;
+		};
+		if (typeof clientWithPresence.labyrinthRecoveryPresence !== 'function') {
+			return null;
+		}
+		return plain(await clientWithPresence.labyrinthRecoveryPresence());
+	},
 	enableLabyrinthLive: async () => {
 		await wasmReady;
 		const client = requireUnified();
@@ -2262,6 +2300,14 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		return client.createRecoveryCodeLive();
+	},
+	acknowledgeRecoveryAttention: async () => {
+		await wasmReady;
+		const client = requireUnified();
+		if (typeof client.acknowledgeRecoveryAttention !== 'function') {
+			throw new Error('Confirming a saved recovery code is not supported on this build yet.');
+		}
+		return plain(client.acknowledgeRecoveryAttention());
 	},
 	restoreWithRecoveryCode: async (recoveryCodeInput: string) => {
 		await wasmReady;

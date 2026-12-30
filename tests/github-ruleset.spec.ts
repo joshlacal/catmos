@@ -1,5 +1,5 @@
 /**
- * Verifies that `.github/rulesets/main.json` enforces both required GitHub Actions
+ * Verifies that `.github/rulesets/main.json` enforces all required GitHub Actions
  * checks on `refs/heads/main`, stays aligned with `.github/workflows/*.yml`, and that
  * `scripts/github-ruleset.sh` detects drift and idempotently applies rulesets while
  * removing superseded classic branch protection.
@@ -165,6 +165,22 @@ describe('GitHub repository ruleset for main', () => {
 			{
 				context: 'Production frontend bundle',
 				integration_id: 15368
+			},
+			{
+				context: 'Playwright E2E (demo harness, a11y, and production preview)',
+				integration_id: 15368
+			},
+			{
+				context: 'macOS compile check',
+				integration_id: 15368
+			},
+			{
+				context: 'Windows compile check',
+				integration_id: 15368
+			},
+			{
+				context: 'Android compile check (aarch64-linux-android)',
+				integration_id: 15368
 			}
 		]);
 	});
@@ -177,6 +193,10 @@ describe('GitHub repository ruleset for main', () => {
 		);
 		assert.match(out, /SvelteKit check and Node tests/);
 		assert.match(out, /Production frontend bundle/);
+		assert.match(out, /Playwright E2E \(demo harness, a11y, and production preview\)/);
+		assert.match(out, /macOS compile check/);
+		assert.match(out, /Windows compile check/);
+		assert.match(out, /Android compile check \(aarch64-linux-android\)/);
 
 		const temp = mkdtempSync(join(tmpdir(), 'catmos-ruleset-local-'));
 		try {

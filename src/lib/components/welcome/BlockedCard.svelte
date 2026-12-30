@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import { containsRawTechnicalDetails, presentOnboardingError } from '#lib/error-presenter.ts';
 
 	let {
 		kind,
@@ -22,6 +23,18 @@
 	} = $props();
 
 	const hostNote = $derived(host ? ` (${host})` : '');
+	const safeMessage = $derived.by(() => {
+		const trimmed = message?.trim();
+		if (!trimmed) {
+			return 'We could not finish setting up Catbird Chat. Check your connection and try again.';
+		}
+		return containsRawTechnicalDetails(trimmed) ? presentOnboardingError(trimmed).message : trimmed;
+	});
+	const safeError = $derived.by(() => {
+		const trimmed = error?.trim();
+		if (!trimmed) return '';
+		return containsRawTechnicalDetails(trimmed) ? presentOnboardingError(trimmed).message : trimmed;
+	});
 </script>
 
 <div class="wl-step wl-rise">
@@ -62,8 +75,7 @@
 		<div class="wl-head">
 			<h1 class="wl-title" tabindex="-1" data-step-heading>Setup hit a snag</h1>
 			<p class="wl-lede">
-				{message?.trim() ||
-					'We could not finish setting up Catbird Chat. Check your connection and try again.'}
+				{safeMessage}
 			</p>
 		</div>
 		<div class="wl-actions">
@@ -75,6 +87,6 @@
 		</div>
 	{/if}
 	<div role="status" aria-live="polite">
-		{#if error}<p class="wl-error"><span>{error}</span></p>{/if}
+		{#if safeError}<p class="wl-error"><span>{safeError}</span></p>{/if}
 	</div>
 </div>

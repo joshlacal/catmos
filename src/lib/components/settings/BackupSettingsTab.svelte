@@ -22,6 +22,7 @@
 	} from '#lib/backup-copy.ts';
 	import { readStoragePersistence, type StoragePersistence } from '#lib/storage-persistence.ts';
 	import {
+		acknowledgeRecoveryAttention,
 		crossCheckWitness,
 		DEVICE_RECORD_PENDING_MESSAGE,
 		ensureChatEnrolled,
@@ -40,6 +41,7 @@
 		restoreLabyrinthConversationHistory,
 		restoreWithLabyrinthPasskeyPrf,
 		restoreWithLabyrinthRecoveryCode,
+		runtimeCapabilities,
 		setWitnessEndpoint,
 		setupLabyrinthRecoveryCode,
 		supportsLabyrinthArchiveRestore,
@@ -50,8 +52,8 @@
 	} from '#lib/wasm.ts';
 	import {
 		createLabyrinthPasskeyUserId,
+		deriveBackupHealthSummary,
 		deriveLabyrinthPrfSalt,
-		deriveSiblingBackfillSummary,
 		detectPasskeyPrfCapability,
 		evaluateSpacesGateForUi,
 		isMlsOptedInForDid,
@@ -69,6 +71,7 @@
 	import {
 		deriveBackupEnrollmentFlags,
 		deriveWebBackfillSyncBanners,
+		executeRecoveryAttentionAcknowledgement,
 		validateRecoveryCodeInput,
 		validateReindexConversationId
 	} from './backup-settings-helpers.ts';
@@ -116,7 +119,10 @@
 	const effectiveCurrentDeviceId = $derived(status?.current_device_id ?? currentDeviceId);
 	const devices = $derived(normalizeLabyrinthDeviceList(status, effectiveCurrentDeviceId));
 	const currentDeviceEntry = $derived(devices.find((d) => d.isCurrent) ?? null);
-	const backfillSummary = $derived(deriveSiblingBackfillSummary(status));
+	const healthSummary = $derived(deriveBackupHealthSummary(status));
+	const canAcknowledgeRecoveryAttention = $derived(
+		$runtimeCapabilities.recoveryAttentionAcknowledgement
+	);
 	const preferPasskey = $derived(
 		canRegisterPasskeyPrf && (!isTauri || (status?.active_device_ids.length ?? 0) > 1)
 	);
@@ -244,7 +250,7 @@
 				await refreshDeviceIdentityAndStatus(did, prefetchedStatus);
 				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
 					if (activeDid === did && session === accountSession) {
-						errorBanner = plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE);
+						errorBanner = DEVICE_RECORD_PENDING_MESSAGE;
 					}
 				}
 			} catch (err) {
@@ -261,7 +267,7 @@
 	onMount(() =>
 		onDeviceRecordSaved((did) => {
 			if (!activeDid || normalizeAccountDid(activeDid) !== did) return;
-			if (errorBanner === plainBackupMessage(DEVICE_RECORD_PENDING_MESSAGE)) errorBanner = null;
+			if (errorBanner === DEVICE_RECORD_PENDING_MESSAGE) errorBanner = null;
 			statusBanner = 'Encrypted backup is on for this device.';
 			void refreshDeviceIdentityAndStatus(activeDid).catch(() => {});
 			void conversations.load();
@@ -410,6 +416,44 @@
 		} finally {
 			busy = false;
 		}
+	}
+
+	async function handleAcknowledgeRecoveryAttention() {
+		if (busy) return;
+		const session = accountSession;
+		busy = true;
+		errorBanner = null;
+		statusBanner = null;
+		try {
+			const did = requireAuthenticatedDid();
+			const outcome = await executeRecoveryAttentionAcknowledgement({
+				did,
+				canAcknowledge: canAcknowledgeRecoveryAttention,
+				acknowledge: acknowledgeRecoveryAttention
+			});
+			if (activeDid !== did || session !== accountSession) return;
+			if (!outcome.ok) {
+				errorBanner = outcome.errorBanner;
+				return;
+			}
+			const applied = await applyAccountStatus(did, session, outcome.nextStatus);
+			if (!applied) return;
+			displayedCode = null;
+			statusBanner = outcome.statusBanner;
+		} catch (err) {
+			if (session !== accountSession) return;
+			errorBanner = plainBackupMessage(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function handleDismissRecoveryCode() {
+		if (canAcknowledgeRecoveryAttention) {
+			void handleAcknowledgeRecoveryAttention();
+			return;
+		}
+		displayedCode = null;
 	}
 
 	async function handleRestoreRecoveryCode(event: SubmitEvent) {
@@ -561,6 +605,9 @@
 			await refreshChatEnrollment(canonicalDid);
 			await conversations.load();
 			statusBanner = 'Backup restored with your passkey. Your history is syncing.';
+			if (devicePendingApproval) {
+				errorBanner = RESTORED_BUT_AWAITING_APPROVAL_COPY;
+			}
 		} catch (err) {
 			if (session !== accountSession) return;
 			errorBanner = plainBackupMessage(new Error(mapWebAuthnErrorToMessage(err)));
@@ -666,12 +713,19 @@
 		{status}
 		isProtected={flags.isProtected}
 		protectedBy={flags.protectedBy}
+		protectionBlocked={flags.protectionBlocked}
+		{canRegisterPasskeyPrf}
 		{storagePersistence}
-		{backfillSummary}
+		{healthSummary}
 		{busy}
 		onSyncNow={handleSyncBackfillNow}
 		onUpgradeScopes={handleUpgradeScopes}
 		onRetryEnroll={handleRetryEnroll}
+		onCreateRecoveryCode={handleGenerateRecoveryCode}
+		onAddPasskey={handleRegisterPasskeyPrf}
+		onAcknowledgeRecoveryAttention={canAcknowledgeRecoveryAttention
+			? handleAcknowledgeRecoveryAttention
+			: undefined}
 	/>
 
 	<BackupProtectionSection
@@ -694,9 +748,7 @@
 		}}
 		onRegisterPasskey={handleRegisterPasskeyPrf}
 		onGenerateRecoveryCode={handleGenerateRecoveryCode}
-		onDismissRecoveryCode={() => {
-			displayedCode = null;
-		}}
+		onDismissRecoveryCode={handleDismissRecoveryCode}
 		onRestorePasskey={handleRestorePasskeyPrf}
 		onRestoreRecoveryCode={handleRestoreRecoveryCode}
 	/>

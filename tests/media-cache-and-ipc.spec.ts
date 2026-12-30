@@ -482,7 +482,13 @@ describe('Bounded in-memory media cache and binary IPC', () => {
 	it('enforces Comlink.transfer, Tauri v2 raw binary IPC, and retirement of Base64 get_image_attachment', () => {
 		const wasmTs = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/wasm.ts'), 'utf8');
 		const workerTs = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/mls-worker.ts'), 'utf8');
-		const commandsRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/commands.rs'), 'utf8');
+		const commandsDir = path.join(REPO_ROOT, 'src-tauri/src/commands');
+		const commandsRs = fs
+			.readdirSync(commandsDir)
+			.filter((name) => name.endsWith('.rs'))
+			.sort()
+			.map((name) => fs.readFileSync(path.join(commandsDir, name), 'utf8'))
+			.join('\n');
 		const libRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/lib.rs'), 'utf8');
 		const messageImage = fs.readFileSync(
 			path.join(REPO_ROOT, 'src/lib/components/MessageImage.svelte'),
