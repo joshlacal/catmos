@@ -603,7 +603,7 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 	});
 
 	it('regression: checks the browser package actual public interface and keeps worker gating aligned', async (t) => {
-		// 1. Always verify against the committed pinned catbird-mls-web declaration (7550e4f7).
+		// 1. Always verify against the committed pinned catbird-mls-web declaration.
 		const dtsPath = path.join(CATMOS_ROOT, 'src/lib/types/catbird-mls-web.d.ts');
 		const dts = fs.readFileSync(dtsPath, 'utf8');
 		const sendMediaMatch = dts.match(/sendMediaAttachmentMessage\(([^)]*)\)/);
@@ -614,14 +614,15 @@ describe('Typed WASM interactions, image replies, and signed typing transport', 
 			.filter(Boolean);
 		assert.equal(
 			declaredParams.length,
-			10,
-			'pinned catbird-mls-web sendMediaAttachmentMessage ends at argument 10 (transcript)'
+			11,
+			'pinned catbird-mls-web sendMediaAttachmentMessage accepts 11 arguments through reply_js'
 		);
 		assert.match(declaredParams[9], /^transcript\b/);
+		assert.match(declaredParams[10], /^reply_js\b/);
 		assert.equal(
 			/\bsendReaction\s*\(/.test(dts),
-			false,
-			'pinned catbird-mls-web declaration omits sendReaction'
+			true,
+			'pinned catbird-mls-web declaration exposes sendReaction'
 		);
 
 		// Verify mls-worker.ts no longer hides the 10-arg vs 11-arg mismatch behind a cast.
