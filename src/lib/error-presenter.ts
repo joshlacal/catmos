@@ -10,7 +10,8 @@
  * - Legacy Tauri desktop IPC string/Error values pass through a safe adapter into the same
  *   catalog so desktop flows continue working without exposing raw internals.
  * - Raw `diagnostic` strings, SQLite codes, VFS names, OAuth scope strings, and HTTP JSON bodies
- *   are logged to the developer console and NEVER returned for UI rendering.
+ *   are NEVER returned for UI rendering and are kept out of default production console logging
+ *   (logged only in development builds or when `logDiagnostics: true` is explicitly passed).
  */
 
 import {
@@ -642,10 +643,31 @@ function adaptLegacyError(err: unknown): {
 	};
 }
 
+function lookupOwnString(
+	record: Readonly<Record<string, string>> | undefined,
+	key: string
+): string | null {
+	if (!record || !Object.hasOwn(record, key)) return null;
+	const value = record[key];
+	return typeof value === 'string' ? value : null;
+}
+
 function lookupCatalogMessage(code: string, context: ErrorContext): string | null {
-	const contextOverride = CONTEXT_CODE_OVERRIDES[context]?.[code];
-	if (contextOverride) return contextOverride;
-	return CODE_CATALOG[code] ?? null;
+	const contextOverrides = Object.hasOwn(CONTEXT_CODE_OVERRIDES, context)
+		? CONTEXT_CODE_OVERRIDES[context]
+		: undefined;
+	const contextOverride = lookupOwnString(contextOverrides, code);
+	if (contextOverride !== null) return contextOverride;
+	return lookupOwnString(CODE_CATALOG, code);
+}
+
+function isDevelopmentDiagnosticsDefault(): boolean {
+	return import.meta.env?.DEV === true;
+}
+
+function shouldLogDiagnostics(explicit?: boolean): boolean {
+	if (typeof explicit === 'boolean') return explicit;
+	return isDevelopmentDiagnosticsDefault();
 }
 
 function logDiagnostic(
@@ -706,7 +728,8 @@ function presentFromPayload(
 	}
 
 	// Never leak `payload.diagnostic` to the UI; fall back to category or context copy.
-	const categoryMessage = context === 'general' ? CATEGORY_FALLBACKS[payload.category] : fallback;
+	const categoryMessage =
+		context === 'general' ? lookupOwnString(CATEGORY_FALLBACKS, payload.category) : fallback;
 	return {
 		code: payload.code,
 		category: payload.category,
@@ -722,9 +745,10 @@ function presentFromPayload(
  */
 export function presentError(err: unknown, options: PresentErrorOptions = {}): PresentedError {
 	const context = options.context ?? 'general';
-	const fallback = options.fallback ?? CONTEXT_FALLBACKS[context];
+	const fallback =
+		options.fallback ?? lookupOwnString(CONTEXT_FALLBACKS, context) ?? CONTEXT_FALLBACKS.general;
 	const logTag = options.logTag ?? context;
-	const logDiagnostics = options.logDiagnostics ?? true;
+	const logDiagnostics = shouldLogDiagnostics(options.logDiagnostics);
 
 	// 1. WASM traps always bypass Rust Result serialization as WebAssembly.RuntimeError.
 	if (isWasmTrap(err)) {
@@ -802,30 +826,40 @@ export function presentError(err: unknown, options: PresentErrorOptions = {}): P
 }
 
 /** Present an onboarding / enrollment error for `BlockedCard.svelte` and `describeEnrollmentError`. */
-export function presentOnboardingError(err: unknown): PresentedError {
+export function presentOnboardingError(
+	err: unknown,
+	options: Pick<PresentErrorOptions, 'logDiagnostics'> = {}
+): PresentedError {
 	return presentError(err, {
 		context: 'onboarding',
 		fallback: CONTEXT_FALLBACKS.onboarding,
-		allowSafePlainMessage: true
+		allowSafePlainMessage: true,
+		logDiagnostics: options.logDiagnostics
 	});
 }
 
 /** Present a backup / passkey / recovery / device-linking error. */
-export function presentBackupError(err: unknown, fallback?: string): PresentedError {
+export function presentBackupError(
+	err: unknown,
+	fallback?: string,
+	options: Pick<PresentErrorOptions, 'logDiagnostics'> = {}
+): PresentedError {
 	return presentError(err, {
 		context: 'backup',
-		fallback: fallback ?? CONTEXT_FALLBACKS.backup
+		fallback: fallback ?? CONTEXT_FALLBACKS.backup,
+		logDiagnostics: options.logDiagnostics
 	});
 }
 
 /** Present a connection status error for `connection.ts` and `ConnectionStatus.svelte`. */
 export function presentConnectionError(
 	err: unknown,
-	options: Pick<PresentErrorOptions, 'allowSafePlainMessage' | 'fallback'> = {}
+	options: Pick<PresentErrorOptions, 'allowSafePlainMessage' | 'fallback' | 'logDiagnostics'> = {}
 ): PresentedError {
 	return presentError(err, {
 		context: 'connection',
 		fallback: options.fallback ?? CONTEXT_FALLBACKS.connection,
-		allowSafePlainMessage: options.allowSafePlainMessage
+		allowSafePlainMessage: options.allowSafePlainMessage,
+		logDiagnostics: options.logDiagnostics
 	});
 }

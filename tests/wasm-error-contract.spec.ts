@@ -396,6 +396,175 @@ describe('Centralized error presenter safety and fallbacks', () => {
 		assert.equal(presented.retryable, true);
 		assert.equal(presented.message, WASM_TRAP_MESSAGE);
 	});
+
+	it('returns plain fallback strings for prototype-key codes in both structured and legacy errors across all four presenters', () => {
+		const prototypeCodes = ['constructor', 'toString', 'valueOf', 'hasOwnProperty'];
+		const presenters: Array<{
+			name: string;
+			expectedFallback: string;
+			present: (err: unknown) => ReturnType<typeof presentError>;
+		}> = [
+			{
+				name: 'presentError (general)',
+				expectedFallback: 'Something went wrong. Try again.',
+				present: (err) => presentError(err, { context: 'general' })
+			},
+			{
+				name: 'presentError (invite-link override table)',
+				expectedFallback: 'Could not complete this invite link action.',
+				present: (err) => presentError(err, { context: 'invite-link' })
+			},
+			{
+				name: 'presentOnboardingError',
+				expectedFallback:
+					'We could not finish setting up Catbird Chat. Check your connection and try again.',
+				present: (err) => presentOnboardingError(err)
+			},
+			{
+				name: 'presentBackupError',
+				expectedFallback:
+					'Something went wrong with your encrypted backup. Check your connection and try again.',
+				present: (err) => presentBackupError(err)
+			},
+			{
+				name: 'presentConnectionError',
+				expectedFallback: 'Connection interrupted. Try reconnecting.',
+				present: (err) => presentConnectionError(err)
+			}
+		];
+
+		for (const code of prototypeCodes) {
+			const structured = new WasmStructuredError({
+				code,
+				category: 'internal',
+				recoveryAction: 'none',
+				retryable: false,
+				httpStatus: null,
+				diagnostic: `SYNTHETIC_DIAGNOSTIC_${code}_SECRET_BODY`
+			});
+			const legacyHttp = new Error(
+				`POST /xrpc/blue.catbird.chat.sendMessage returned HTTP 400: {"error":"${code}","message":"SECRET_HTTP_BODY_${code}"}`
+			);
+
+			for (const presenter of presenters) {
+				for (const err of [structured, legacyHttp]) {
+					const presented = presenter.present(err);
+					assert.equal(
+						typeof presented.message,
+						'string',
+						`${presenter.name} must return a string message for code ${code}`
+					);
+					assert.equal(
+						presented.message,
+						presenter.expectedFallback,
+						`${presenter.name} must return the plain fallback for unknown code ${code}`
+					);
+					assertNoTechnicalLeak(presented.message);
+					assert.doesNotMatch(presented.message, /SYNTHETIC_DIAGNOSTIC|SECRET_HTTP_BODY/);
+				}
+			}
+		}
+	});
+
+	it('keeps raw diagnostics, HTTP bodies, and raw error objects out of default production console logging while preserving explicit development diagnostics', () => {
+		const syntheticDiagnostic =
+			'SYNTHETIC_WASM_DIAGNOSTIC_TOKEN_9f8e7d POST /xrpc/blue.catbird.chat.sendMessage returned HTTP 500: {"secret":"http-body-leak"}';
+		const syntheticHttpBody =
+			'POST /xrpc/blue.catbird.chat.createConversation returned HTTP 400: {"error":"UnmappedBrandNewCode","body":"SYNTHETIC_HTTP_BODY_LEAK"}';
+		const rawOpaqueError = new Error(
+			'SYNTHETIC_RAW_ERROR_OBJECT_LEAK_12345 unexpected panic 0xdeadbeef'
+		);
+		const mappedLegacyStorageError = new Error(
+			'SQLite error (5): SYNTHETIC_LEGACY_DIAGNOSTIC opfs-sahpool busy'
+		);
+
+		const samples: unknown[] = [
+			new WasmStructuredError({
+				code: 'OpfsLockContention',
+				category: 'storage',
+				recoveryAction: 'close-duplicate-tabs',
+				retryable: true,
+				httpStatus: null,
+				diagnostic: syntheticDiagnostic
+			}),
+			new WasmStructuredError({
+				code: 'UnmappedFutureCode',
+				category: 'internal',
+				recoveryAction: 'none',
+				retryable: false,
+				httpStatus: null,
+				diagnostic: syntheticDiagnostic
+			}),
+			new WasmStructuredError({
+				code: 'constructor',
+				category: 'internal',
+				recoveryAction: 'none',
+				retryable: false,
+				httpStatus: null,
+				diagnostic: syntheticDiagnostic
+			}),
+			new Error(syntheticHttpBody),
+			rawOpaqueError,
+			mappedLegacyStorageError
+		];
+
+		const origWarn = console.warn;
+		const origError = console.error;
+		const warnCalls: unknown[][] = [];
+		const errorCalls: unknown[][] = [];
+		console.warn = (...args: unknown[]) => {
+			warnCalls.push(args);
+		};
+		console.error = (...args: unknown[]) => {
+			errorCalls.push(args);
+		};
+
+		try {
+			// 6 samples x 4 presenters = 24 default production calls must not write diagnostics, HTTP bodies, or raw error objects.
+			for (const sample of samples) {
+				assertNoTechnicalLeak(presentError(sample).message);
+				assertNoTechnicalLeak(presentOnboardingError(sample).message);
+				assertNoTechnicalLeak(presentBackupError(sample).message);
+				assertNoTechnicalLeak(presentConnectionError(sample).message);
+			}
+
+			assert.equal(
+				warnCalls.length,
+				0,
+				`Expected 0 console.warn calls in default production logging, got ${warnCalls.length}`
+			);
+			assert.equal(
+				errorCalls.length,
+				0,
+				`Expected 0 console.error calls in default production logging, got ${errorCalls.length}`
+			);
+
+			// Explicit development diagnostics (`logDiagnostics: true`) remain available across all four presenters.
+			presentError(samples[0], { context: 'general', logDiagnostics: true });
+			presentOnboardingError(samples[0], { logDiagnostics: true });
+			presentBackupError(samples[0], undefined, { logDiagnostics: true });
+			presentConnectionError(samples[0], { logDiagnostics: true });
+			presentError(mappedLegacyStorageError, { context: 'general', logDiagnostics: true });
+			presentError(rawOpaqueError, { context: 'general', logDiagnostics: true });
+
+			assert.equal(warnCalls.length, 5);
+			for (const call of warnCalls.slice(0, 4)) {
+				assert.equal(call[0], '[catmos] Structured WASM error:');
+				assert.equal((call[1] as { diagnostic?: string }).diagnostic, syntheticDiagnostic);
+			}
+			assert.equal(warnCalls[4][0], '[catmos] Mapped runtime error:');
+			assert.equal(
+				(warnCalls[4][1] as { diagnostic?: string }).diagnostic,
+				mappedLegacyStorageError.message
+			);
+			assert.equal(errorCalls.length, 1);
+			assert.equal(errorCalls[0][0], '[catmos] Unexpected runtime error:');
+			assert.equal((errorCalls[0][1] as { error?: unknown }).error, rawOpaqueError);
+		} finally {
+			console.warn = origWarn;
+			console.error = origError;
+		}
+	});
 });
 
 describe('Typed recoveryAction, chat-errors, enrollment, and UI surfaces', () => {

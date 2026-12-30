@@ -116,6 +116,11 @@ export function describeChatError(
 	};
 }
 
+function logUnexpectedError(context: string, err: unknown, code: string | null): void {
+	if (err === undefined || err === null) return;
+	console.error('[catmos] Unexpected runtime error:', { context, code, error: err });
+}
+
 /** Plain-language description for invite-link and join-request errors. */
 export function describeInviteLinkError(err: unknown): ChatErrorDescription {
 	if (isWasmTrap(err)) {
@@ -124,11 +129,16 @@ export function describeInviteLinkError(err: unknown): ChatErrorDescription {
 	if (isScopeRefusal(err)) {
 		return { code: 'InsufficientPermissions', message: SCOPE_REFUSAL_MESSAGE, retryable: false };
 	}
+	const fallback = 'Could not complete this invite link action.';
 	const presented = presentError(err, {
 		context: 'invite-link',
-		fallback: 'Could not complete this invite link action.',
-		logTag: 'invite-link'
+		fallback,
+		logTag: 'invite-link',
+		logDiagnostics: false
 	});
+	if (presented.message === fallback) {
+		logUnexpectedError('invite-link', err, presented.code);
+	}
 	return {
 		code: presented.code,
 		message: presented.message,
@@ -147,11 +157,16 @@ export function describeCreateConversationError(
 	if (isScopeRefusal(err)) {
 		return { code: 'InsufficientPermissions', message: SCOPE_REFUSAL_MESSAGE, retryable: false };
 	}
+	const fallback = 'Could not create conversation.';
 	const presented = presentError(err, {
 		context: kind === 'direct' ? 'create-direct' : 'create-group',
-		fallback: 'Could not create conversation.',
-		logTag: `create-conversation:${kind}`
+		fallback,
+		logTag: `create-conversation:${kind}`,
+		logDiagnostics: false
 	});
+	if (presented.message === fallback) {
+		logUnexpectedError(`create-conversation:${kind}`, err, presented.code);
+	}
 	return {
 		code: presented.code,
 		message: presented.message,
