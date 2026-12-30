@@ -1,6 +1,9 @@
 // Runs inside a dedicated Worker — has access to OPFS SAH for synchronous SQLite I/O.
 import * as Comlink from 'comlink';
 import init, * as wasm from 'catbird-mls-web';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	decodeBase64Bytes,
 	extractMessageDetails,

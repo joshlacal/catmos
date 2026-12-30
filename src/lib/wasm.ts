@@ -139,9 +139,13 @@ import {
 	setLocalStateResetNotice,
 	setWelcomeDone
 } from './onboarding.ts';
+import { presentOnboardingError } from './error-presenter.ts';
+import { registerWasmErrorTransferHandler } from './wasm-error.ts';
 import { humanizeWasmError, isWasmTrap } from './wasm-recovery.ts';
-import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE, userFacingError } from './scope-refusal.ts';
+import { isScopeRefusal, SCOPE_REFUSAL_MESSAGE } from './scope-refusal.ts';
 import { requestStoragePersistence } from './storage-persistence.ts';
+
+registerWasmErrorTransferHandler();
 import {
 	hasWorkerMethod,
 	resolveRuntimeCapabilities,
@@ -3414,9 +3418,7 @@ export function scopeRefusalAsSignInAgain(next: ChatEnrollment): ChatEnrollment 
 }
 
 function describeEnrollmentError(err: unknown): string {
-	return isWasmTrap(err)
-		? humanizeWasmError(err)
-		: userFacingError(err, 'We could not finish setting up Catbird Chat. Try again.');
+	return presentOnboardingError(err).message;
 }
 
 /** Another device can approve this one. */
