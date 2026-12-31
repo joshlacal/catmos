@@ -24,6 +24,10 @@ const RETRYABLE_CODES = new Set([
 	'RelationshipPolicyUnavailable',
 	'CapacityUnavailable',
 	'RateLimited',
+	'RateLimitExceeded',
+	'ChannelAuthRateLimited',
+	'ChannelAuthorizationRequired',
+	'DelegationTokenRejected',
 	'ServiceUnavailable',
 	'Timeout',
 	'EpochMismatch'
@@ -97,6 +101,13 @@ export function chatErrorCode(err: unknown): string | null {
 		if (match) return match[1];
 	}
 	const knownDirectCodes = [
+		'SpacesUnsupportedByPds',
+		'ChannelAuthorizationRequired',
+		'DelegationTokenRejected',
+		'ChannelAccessDenied',
+		'PublicReadSpaceForbidden',
+		'ChannelAuthRateLimited',
+		'RateLimitExceeded',
 		'NotAllowedByInviteLink',
 		'BlockedRelationship',
 		'RemovedFromConversation',
@@ -143,6 +154,19 @@ function logUnexpectedError(context: string, err: unknown, code: string | null):
 
 function generalMessageForCode(code: string): string | null {
 	switch (code) {
+		case 'SpacesUnsupportedByPds':
+			return 'Your Personal Data Server does not support ATProto Spaces delegation tokens required for Atmosphere Group workspace channels. Ask your PDS provider to enable com.atproto.space.getDelegationToken or use a Spaces-enabled PDS.';
+		case 'ChannelAuthorizationRequired':
+			return 'This workspace channel requires fresh membership verification. Try again in a moment.';
+		case 'DelegationTokenRejected':
+			return 'Your workspace channel authorization could not be verified. Refresh your session and try again.';
+		case 'ChannelAccessDenied':
+			return 'You do not have access to this workspace channel.';
+		case 'PublicReadSpaceForbidden':
+			return 'This channel cannot be used because its workspace Space is configured as public-read. Ask a workspace admin to fix Space permissions.';
+		case 'ChannelAuthRateLimited':
+		case 'RateLimitExceeded':
+			return 'Too many workspace authorization requests. Wait a moment, then try again.';
 		case 'RateLimited':
 			return 'Too many requests in a short time. Wait a moment, then try again.';
 		case 'CapacityUnavailable':
@@ -308,6 +332,19 @@ export function describeChatError(
 }
 function inviteErrorMessageForCode(code: string): string | null {
 	switch (code) {
+		case 'SpacesUnsupportedByPds':
+			return 'Your Personal Data Server does not support ATProto Spaces delegation tokens required to join Atmosphere Group workspace channels.';
+		case 'ChannelAuthorizationRequired':
+			return 'This workspace channel requires membership verification before joining. Try again in a moment.';
+		case 'DelegationTokenRejected':
+			return 'Your workspace authorization token was rejected. Refresh your workspace session and try again.';
+		case 'ChannelAccessDenied':
+			return 'You do not have permission to join this workspace channel.';
+		case 'PublicReadSpaceForbidden':
+			return 'This channel cannot be joined because its workspace Space is configured as public-read.';
+		case 'ChannelAuthRateLimited':
+		case 'RateLimitExceeded':
+			return 'Too many workspace authorization requests. Wait a moment, then try again.';
 		case 'NotAllowedByInviteLink':
 			return 'This invite link is restricted to specific accounts and cannot be used with your signed-in account.';
 		case 'BlockedRelationship':
@@ -370,6 +407,19 @@ function messageForCode(code: string, kind: ConversationKind): string | null {
 			return `Catbird could not check whether ${who} accepts new chats, because one of the services it asks did not answer. Nothing was sent. Try again in a moment.`;
 		case 'CapacityUnavailable':
 			return 'The chat service is busy right now. Nothing was sent. Try again in a moment.';
+		case 'SpacesUnsupportedByPds':
+			return 'Your Personal Data Server does not support ATProto Spaces delegation tokens required for Atmosphere Group workspace channels. Ask your PDS provider to enable com.atproto.space.getDelegationToken or use a Spaces-enabled PDS.';
+		case 'ChannelAuthorizationRequired':
+			return 'This workspace channel requires fresh membership verification. Try again in a moment.';
+		case 'DelegationTokenRejected':
+			return 'Your workspace channel authorization could not be verified. Refresh your session and try again.';
+		case 'ChannelAccessDenied':
+			return 'You do not have access to this workspace channel.';
+		case 'PublicReadSpaceForbidden':
+			return 'This channel cannot be used because its workspace Space is configured as public-read. Ask a workspace admin to fix Space permissions.';
+		case 'ChannelAuthRateLimited':
+		case 'RateLimitExceeded':
+			return 'Too many workspace authorization requests. Wait a moment, then try again.';
 		case 'RateLimited':
 			return 'Too many requests in a short time. Wait a moment, then try again.';
 		case 'MessagesDisabled':
@@ -439,6 +489,19 @@ function inspectorErrorMessageForCode(code: string): string | null {
 			return 'Approve this device from another device or unlock your encrypted backup before continuing.';
 		case 'DirectParticipantMutationForbidden':
 			return 'This action is only available for group conversations.';
+		case 'SpacesUnsupportedByPds':
+			return 'Your Personal Data Server does not support ATProto Spaces delegation tokens required for Atmosphere Group workspace channels. Ask your PDS provider to enable com.atproto.space.getDelegationToken or use a Spaces-enabled PDS.';
+		case 'ChannelAuthorizationRequired':
+			return 'This workspace channel requires fresh membership verification. Try again in a moment.';
+		case 'DelegationTokenRejected':
+			return 'Your workspace channel authorization could not be verified. Refresh your session and try again.';
+		case 'ChannelAccessDenied':
+			return 'You do not have access to this workspace channel.';
+		case 'PublicReadSpaceForbidden':
+			return 'This channel cannot be used because its workspace Space is configured as public-read. Ask a workspace admin to fix Space permissions.';
+		case 'ChannelAuthRateLimited':
+		case 'RateLimitExceeded':
+			return 'Too many workspace authorization requests. Wait a moment, then try again.';
 		case 'RateLimited':
 			return 'Too many requests in a short time. Wait a moment, then try again.';
 		case 'CapacityUnavailable':

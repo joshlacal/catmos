@@ -32,6 +32,10 @@ export interface Conversation {
 	avatarDataUrl?: string;
 	/** True while this device joined via invite link and is awaiting its MLS Welcome. */
 	awaitingLeaf?: boolean;
+	/** Wire conversation kind (`direct`, `group`, or workspace `channel`). */
+	conversationKind?: 'direct' | 'group' | 'channel';
+	/** Unread mention count for workspace channels. */
+	mentionCount?: number;
 }
 
 export interface Message {
@@ -57,6 +61,8 @@ export interface Message {
 	/** Post, link or GIF card in the wire shape `{ type, data }`. */
 	embed?: DisplayEmbed;
 	reactions?: Record<string, string[]>;
+	/** True when `senderDid` is in the signed-in user's local Bluesky block list in a workspace channel (`Spec §6.1`). */
+	collapsedByLocalBlock?: boolean;
 }
 
 export interface ImageAttachment {
@@ -143,13 +149,19 @@ export interface AuthState {
 	displayName?: string;
 	avatar?: string;
 	grantedScopes?: string[];
+	/** Approving personal member DID when signed in as `"Acting as @group via @member"` (`Spec §9.2`). */
+	approvingMemberDid?: string | null;
+	/** Optional handle for `@member` in a group session banner/prompt. */
+	approvingMemberHandle?: string | null;
+	/** Whether `@member` currently has an authenticated personal session on this device (`Spec §9.2`). */
+	approvingMemberAuthenticated?: boolean;
 }
 
 export interface GroupMember {
 	did: string;
 	handle: string;
 	displayName?: string;
-	role: 'admin' | 'member';
+	role: 'admin' | 'moderator' | 'member';
 	status?: 'active' | 'pending';
 }
 
