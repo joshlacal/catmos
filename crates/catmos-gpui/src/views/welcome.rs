@@ -440,15 +440,24 @@ impl WelcomeView {
         logout_flow(cx);
     }
 
+    /// Whether a browser permission request is still waiting for its answer.
+    fn permission_request_pending(&self, cx: &App) -> bool {
+        AppStores::global(cx).auth.read(cx).waiting_for_oauth
+    }
+
+    fn blocked_error_text(&self, cx: &App) -> Option<String> {
+        self.blocked_error
+            .clone()
+            .or_else(|| AppStores::global(cx).auth.read(cx).error.clone())
+    }
+
     fn handle_upgrade_scopes(&mut self, cx: &mut Context<Self>) {
-        self.blocked_busy = true;
         self.blocked_error = None;
         if let Err(err) = upgrade_scopes_flow(cx) {
             self.blocked_error = Some(WelcomeFlow::plain_backup_message(
                 &err,
                 "Could not open Bluesky authorization.",
             ));
-            self.blocked_busy = false;
         }
         cx.notify();
     }
@@ -825,8 +834,10 @@ impl WelcomeView {
                 "One more permission".to_string(),
                 "Catbird Chat needs permission to keep your encrypted backup in your Bluesky account."
                     .to_string(),
-                if self.blocked_busy {
-                    "Opening Bluesky…"
+                // Pressing again replaces the pending request, so a closed
+                // browser tab is never a dead end.
+                if self.permission_request_pending(cx) {
+                    "Open Bluesky again"
                 } else {
                     "Continue to Bluesky"
                 },
@@ -954,7 +965,7 @@ impl WelcomeView {
                     ),
             );
 
-        if let Some(err) = &self.blocked_error {
+        if let Some(err) = self.blocked_error_text(cx) {
             card = card.child(
                 div()
                     .flex()
@@ -967,7 +978,7 @@ impl WelcomeView {
                     .text_color(c.danger)
                     .text_size(theme.font_size_caption())
                     .child(catmos_icon(CatmosIcon::AlertTriangle, 15.0, c.danger))
-                    .child(err.clone()),
+                    .child(err),
             );
         }
 
@@ -2180,6 +2191,35 @@ mod tests {
             protected,
             ..Default::default()
         }
+    }
+
+    #[gpui::test]
+    async fn permission_step_recovers_when_the_browser_sign_in_ends(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let engine = DesktopEngine::new(temp.path().to_path_buf(), Arc::new(NoopBrowser));
+        cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            AppStores::install(cx, engine);
+        });
+        let stores = cx.update(|cx| AppStores::global(cx).clone());
+        let (view, cx) = cx.add_window_view(WelcomeView::new);
+
+        stores
+            .auth
+            .update(cx, |auth, cx| auth.set_waiting_for_oauth(true, cx));
+        assert!(view.update(cx, |v, cx| v.permission_request_pending(cx)));
+
+        stores
+            .auth
+            .update(cx, |auth, cx| auth.set_error("Login timed out", cx));
+        assert!(!view.update(cx, |v, cx| v.permission_request_pending(cx)));
+        assert!(
+            view.update(cx, |v, cx| v.blocked_error_text(cx)).is_some(),
+            "a failed sign-in must be shown on the permission step"
+        );
     }
 
     #[gpui::test]

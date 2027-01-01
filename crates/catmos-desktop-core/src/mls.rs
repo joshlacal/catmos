@@ -1375,6 +1375,13 @@ fn collect_archive_candidate_conversation_ids(
     ids.into_iter().collect()
 }
 
+/// Shown when a recovery code is requested before this device has a chat identity.
+pub const DEVICE_NOT_ENROLLED_MESSAGE: &str =
+    "This computer is not set up for encrypted chat yet. Try setting up chat again.";
+/// Shown when a recovery code is requested while another device still has to approve this one.
+pub const DEVICE_PENDING_APPROVAL_MESSAGE: &str =
+    "Approve this computer from one of your other devices first, then save a recovery code.";
+
 pub struct DesktopMlsManager {
     data_dir: PathBuf,
     keystore: Arc<DesktopKeyStore>,
@@ -1838,8 +1845,24 @@ impl DesktopMlsManager {
                 .collect()
         });
         let was_opted_in = self.is_opted_in(did);
-        let client = self.open_or_get_client(did)?;
-        if let Err(err) = client.enroll_device(&scopes) {
+        let mut client = self.open_or_get_client(did)?;
+        // The marker says this install enrolled before, but the signer went with the old
+        // database. The server and the account's public record still bind the old device ID to
+        // that lost key, so this computer has to join as a new device.
+        if was_opted_in && !Self::has_enrollment_identity(&client)? {
+            tracing::warn!(
+                "Chat signer is missing for an opted-in account; enrolling as a new device"
+            );
+            client = self.replace_unenrolled_device(did, client)?;
+        }
+        let mut enrolled = client.enroll_device(&scopes);
+        if matches!(&enrolled, Err(MLSError::InvalidState(code)) if code == "EnrollmentDeviceIdentityMismatch")
+            && !Self::has_enrollment_identity(&client)?
+        {
+            client = self.replace_unenrolled_device(did, client)?;
+            enrolled = client.enroll_device(&scopes);
+        }
+        if let Err(err) = enrolled {
             if !was_opted_in {
                 let _ = self.set_opted_in(did, false);
             }
@@ -1847,6 +1870,35 @@ impl DesktopMlsManager {
         }
         self.set_opted_in(did, true)?;
         client.labyrinth_status().map_err(|e| e.to_string())
+    }
+
+    /// Whether the local database holds a device signer. The opt-in marker alone is not proof:
+    /// it outlives the database when that is reset or removed.
+    fn has_enrollment_identity(client: &CatbirdMlsClient) -> Result<bool, String> {
+        client
+            .db()
+            .read_tx(|tx| Ok(tx.get_account_meta("enrolled_signer_json")?.is_some()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Discard a local identity that never finished enrolling, and reopen under a fresh device
+    /// ID. Callers must first check that the database holds no signer.
+    fn replace_unenrolled_device(
+        &self,
+        did: &str,
+        client: Arc<CatbirdMlsClient>,
+    ) -> Result<Arc<CatbirdMlsClient>, String> {
+        let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
+        let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
+        self.clients
+            .lock()
+            .map_err(|_| "MLS client map mutex poisoned".to_string())?
+            .remove(&did_hash);
+        // Close the handle before its files go away; background work may still hold the client.
+        client.prepare_for_background().map_err(|e| e.to_string())?;
+        drop(client);
+        self.perform_clean_slate_local_reset(&did_hash)?;
+        self.open_or_get_client(did)
     }
 
     #[cfg(test)]
@@ -1870,6 +1922,9 @@ impl DesktopMlsManager {
             return Ok(None);
         }
         let client = self.open_or_get_client(did)?;
+        if !Self::has_enrollment_identity(&client)? {
+            return Ok(None);
+        }
         client
             .labyrinth_status()
             .map(Some)
@@ -1878,6 +1933,15 @@ impl DesktopMlsManager {
 
     pub fn setup_recovery_code(&self, did: &str) -> Result<String, String> {
         let client = self.open_or_get_client(did)?;
+        if !Self::has_enrollment_identity(&client)? {
+            return Err(DEVICE_NOT_ENROLLED_MESSAGE.to_string());
+        }
+        if client
+            .is_device_pending_approval()
+            .map_err(|e| e.to_string())?
+        {
+            return Err(DEVICE_PENDING_APPROVAL_MESSAGE.to_string());
+        }
         client.setup_recovery_code().map_err(|e| e.to_string())
     }
 
@@ -4189,6 +4253,7 @@ mod tests {
         archive_auth: Arc<native_archive_auth::NativeArchiveAuthFixture>,
         state: Mutex<LiveMockState>,
         delete_fault: AtomicBool,
+        pending_approval: AtomicBool,
     }
 
     impl FaultableLiveTransport {
@@ -4201,6 +4266,7 @@ mod tests {
                 )),
                 state: Mutex::new(LiveMockState::default()),
                 delete_fault: AtomicBool::new(false),
+                pending_approval: AtomicBool::new(false),
             })
         }
 
@@ -4323,7 +4389,15 @@ mod tests {
                         } else {
                             b["signaturePublicKey"].clone()
                         };
+                        let status = if self.pending_approval.load(Ordering::SeqCst) {
+                            "pending_approval"
+                        } else {
+                            "active"
+                        };
                         let keys = st.chat_keys.entry(self.did.clone()).or_default();
+                        if keys.iter().any(|(id, key)| *id == dev && *key != pk) {
+                            return Self::err_json(409, "DeviceAlreadyExists");
+                        }
                         if !keys.iter().any(|(_, existing)| existing == &pk) {
                             keys.push((dev.clone(), pk.clone()));
                         }
@@ -4333,7 +4407,7 @@ mod tests {
                                 "keyId": key_id,
                                 "signaturePublicKey": pk,
                                 "authGeneration": 1,
-                                "status": "active",
+                                "status": status,
                                 "createdAt": "2026-11-14T00:00:00.000Z",
                                 "updatedAt": "2026-11-14T00:00:00.000Z",
                                 "availablePackageCount": 2,
@@ -4341,6 +4415,8 @@ mod tests {
                             }
                         }))
                     }
+                    // Only reached to read back a device ID held under another key.
+                    "blue.catbird.chat.getOwnDevices" => Self::err_json(401, "InvalidSignature"),
                     "blue.catbird.chat.publishDirectRequestKeys" => {
                         Self::ok_json(serde_json::json!({ "published": true }))
                     }
@@ -4518,6 +4594,127 @@ mod tests {
                 .join(format!("{did_hash}.db"))
                 .exists()
         );
+    }
+
+    /// An account that enrolled on this install, then lost its local database while the
+    /// opt-in marker and device ID file survived. Returns the old device ID.
+    fn lose_local_db_after_enrolling(
+        data_dir: &Path,
+        did: &str,
+        live_tx: &Arc<FaultableLiveTransport>,
+    ) -> (DesktopMlsManager, String) {
+        let first = live_manager(data_dir, live_tx);
+        first
+            .enable_and_enroll(did, None)
+            .expect("first enrollment");
+        let old_device = first.current_device_id(did).unwrap().unwrap();
+        let keystore = Arc::clone(&first.keystore);
+        drop(first);
+        let did_hash = account_did_hash_hex(did).unwrap();
+        for suffix in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(
+                data_dir
+                    .join("catbird-mls")
+                    .join(format!("{did_hash}.{suffix}")),
+            );
+        }
+        let mut reopened = live_manager(data_dir, live_tx);
+        reopened.keystore = keystore;
+        (reopened, old_device)
+    }
+
+    fn live_manager(data_dir: &Path, live_tx: &Arc<FaultableLiveTransport>) -> DesktopMlsManager {
+        DesktopMlsManager::new_with_live_transport_for_testing(
+            data_dir.to_path_buf(),
+            Arc::clone(live_tx) as Arc<dyn PlatformTransport>,
+            LIVE_PDS_URL,
+            LIVE_DS_URL,
+            LIVE_DS_DID,
+        )
+    }
+
+    #[test]
+    fn signer_missing_is_not_reported_as_enrolled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmoslostsigneraaaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let (mgr, _) = lose_local_db_after_enrolling(tmp.path(), did, &live_tx);
+
+        assert!(mgr.is_opted_in(did));
+        assert!(
+            mgr.status(did).expect("status").is_none(),
+            "a surviving opt-in marker must not stand in for device enrollment"
+        );
+        let err = mgr
+            .setup_recovery_code(did)
+            .expect_err("no recovery code before this device is enrolled");
+        assert_eq!(err, DEVICE_NOT_ENROLLED_MESSAGE);
+    }
+
+    #[test]
+    fn signer_missing_reenrolls_under_a_fresh_device_id() {
+        // The server either still holds the old device, or was reset and forgot it while the
+        // account's public device record survived.
+        for server_forgot_device in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let did = "did:plc:catmosreenrollaaaaaaaaaa";
+            let live_tx = FaultableLiveTransport::new(did);
+            let (mgr, old_device) = lose_local_db_after_enrolling(tmp.path(), did, &live_tx);
+            if server_forgot_device {
+                live_tx.state.lock().unwrap().chat_keys.clear();
+            }
+
+            mgr.enable_and_enroll(did, None).unwrap_or_else(|e| {
+                panic!("re-enroll (server_forgot_device={server_forgot_device}): {e}")
+            });
+            assert!(mgr.status(did).expect("status").is_some());
+            assert_ne!(mgr.current_device_id(did).unwrap().unwrap(), old_device);
+        }
+    }
+
+    #[test]
+    fn signer_mismatch_on_server_replaces_the_device_id_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosmismatchaaaaaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let (mgr, old_device) = lose_local_db_after_enrolling(tmp.path(), did, &live_tx);
+        // Without the marker nothing local says this ID was used before; only the server does.
+        mgr.set_opted_in(did, false).unwrap();
+        live_tx.state.lock().unwrap().repo.clear();
+
+        mgr.enable_and_enroll(did, None).expect("enroll");
+        assert!(mgr.is_opted_in(did));
+        assert_ne!(mgr.current_device_id(did).unwrap().unwrap(), old_device);
+    }
+
+    #[test]
+    fn signer_present_keeps_its_device_id_when_enrolling_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmoskeepidentityaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let mgr = live_manager(tmp.path(), &live_tx);
+        mgr.enable_and_enroll(did, None).expect("enroll");
+        let device = mgr.current_device_id(did).unwrap();
+        mgr.enable_and_enroll(did, None).expect("enroll again");
+        assert_eq!(mgr.current_device_id(did).unwrap(), device);
+        assert!(mgr.status(did).unwrap().is_some());
+    }
+
+    #[test]
+    fn signer_awaiting_approval_cannot_create_a_recovery_code() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmospendingcodeaaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        live_tx.pending_approval.store(true, Ordering::SeqCst);
+        let mgr = live_manager(tmp.path(), &live_tx);
+        mgr.enable_and_enroll(did, None).expect("enroll");
+        assert!(mgr.is_device_pending_approval(did).unwrap());
+        assert!(
+            mgr.status(did).unwrap().is_some(),
+            "pending is enrolled, so onboarding shows approval instead of enrolling again"
+        );
+        let err = mgr.setup_recovery_code(did).expect_err("pending device");
+        assert_eq!(err, DEVICE_PENDING_APPROVAL_MESSAGE);
     }
 
     #[test]
