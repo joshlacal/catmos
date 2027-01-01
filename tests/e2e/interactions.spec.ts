@@ -207,7 +207,13 @@ test.describe('Interactive chat workspace flows', () => {
 
 			const log = page.getByRole('log', { name: 'Messages' });
 			const jump = page.getByRole('button', { name: 'Jump to latest' });
-			const fromEnd = () => log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+			// The virtual list paints estimated rows before measuring and pinning its tail.
+			const fromEnd = () =>
+				log.evaluate(async (el) => {
+					await new Promise(requestAnimationFrame);
+					await new Promise(requestAnimationFrame);
+					return el.scrollHeight - el.clientHeight - el.scrollTop;
+				});
 			const checkPlacement = async () => {
 				await expect(jump).toBeInViewport();
 				const [button, viewport] = await Promise.all([jump.boundingBox(), log.boundingBox()]);
