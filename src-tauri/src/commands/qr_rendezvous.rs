@@ -401,7 +401,7 @@ pub async fn qr_rendezvous_poll_login(
 
             // Stage 3: handoff_bundle -> decrypt, delete channel, apply Partridge handoff if
             // already signed in for `bundle.did`, or prompt standard ATProto OAuth sign-in.
-            let active = {
+            let mut active = {
                 let mut guard = state.qr_initiator.lock().await;
                 guard
                     .take()
@@ -887,7 +887,7 @@ pub async fn qr_rendezvous_confirm_handoff(
     let mgr = state.mls_manager.clone();
     let expected_code = active.responder.check_code().to_string();
     let requested_jkt = active.responder.offer.jkt_new.clone();
-    let responder = active.responder;
+    let mut responder = active.responder;
 
     run_blocking(move || {
         let delete_url = channel_url.clone();
@@ -985,7 +985,7 @@ mod tests {
             catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json).expect("parse qr");
         assert_eq!(parsed.r, channel_url);
 
-        let responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
+        let mut responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
             &parsed,
             &initiator.offer_bytes,
         )
@@ -1012,7 +1012,7 @@ mod tests {
         };
 
         // Wrong check code must fail closed before sealing (consumes responder state).
-        let responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
+        let mut responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
             &parsed,
             &initiator.offer_bytes,
         )

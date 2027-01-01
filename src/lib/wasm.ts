@@ -155,6 +155,86 @@ import {
 	resolveRuntimeCapabilities,
 	type RuntimeCapabilities
 } from './capabilities.ts';
+import {
+	defaultChannelNotificationMode,
+	normalizeChannelNotificationMode,
+	requestAtgrpJoin as requestAtgrpJoinToken,
+	requestWorkspaceAdmissionToken,
+	type CategoryRecordDto,
+	type ChannelArchiveFlushReport,
+	type ChannelArchiveIndexerConfig,
+	type ChannelAuthOutageState,
+	type ChannelD1QuarantineRecord,
+	type ChannelDelegationLeaseRecord,
+	type ChannelEraStateDto,
+	type ChannelHistoryVisibilityDto,
+	type ChannelNotificationMode,
+	type ChannelReconciliationOutcome,
+	type ChannelRecordDto,
+	type ChannelRosterLeaf,
+	type ChannelScrollbackPage,
+	type ChannelVerificationProgress,
+	type CreateChannelInput,
+	type CreateWorkspaceInput,
+	type EnableChannelsInput,
+	type JoinChannelInput,
+	type JoinChannelOd1cInput,
+	type JoinedGroupWithoutChannels,
+	type MlsSessionRouting,
+	type PaginatedRosterPage,
+	type PartridgeV2GoldenVectorReport,
+	type PostPolicyRejectionRecord,
+	type SessionIdentityContext,
+	type SetWorkspaceBindingResult,
+	type UpdateChannelCategoryInput,
+	type VerifiedChannelArchiveMessage,
+	type WorkspaceAdmissionOutput,
+	type WorkspaceBinding,
+	type WorkspaceBindingStatus,
+	type WorkspaceDiscoveryResult,
+	type WorkspaceDriftReport,
+	type WorkspaceJoinRequestOutput,
+	type WorkspaceSnapshotDto,
+	type WorkspaceSummary
+} from './workspaces.ts';
+
+export type {
+	CategoryRecordDto,
+	ChannelArchiveFlushReport,
+	ChannelArchiveIndexerConfig,
+	ChannelAuthOutageState,
+	ChannelD1QuarantineRecord,
+	ChannelDelegationLeaseRecord,
+	ChannelEraStateDto,
+	ChannelHistoryVisibilityDto,
+	ChannelNotificationMode,
+	ChannelReconciliationOutcome,
+	ChannelRecordDto,
+	ChannelRosterLeaf,
+	ChannelScrollbackPage,
+	ChannelVerificationProgress,
+	CreateChannelInput,
+	CreateWorkspaceInput,
+	EnableChannelsInput,
+	JoinChannelInput,
+	JoinChannelOd1cInput,
+	PaginatedRosterPage,
+	PartridgeV2GoldenVectorReport,
+	JoinedGroupWithoutChannels,
+	MlsSessionRouting,
+	PostPolicyRejectionRecord,
+	SessionIdentityContext,
+	SetWorkspaceBindingResult,
+	UpdateChannelCategoryInput,
+	VerifiedChannelArchiveMessage,
+	WorkspaceAdmissionOutput,
+	WorkspaceBinding,
+	WorkspaceBindingStatus,
+	WorkspaceDiscoveryResult,
+	WorkspaceDriftReport,
+	WorkspaceSnapshotDto,
+	WorkspaceSummary
+};
 
 export { resolveRuntimeCapabilities, type RuntimeCapabilities };
 
@@ -534,15 +614,16 @@ async function callWorker<T>(
 			w = await ensureUnifiedBrowserClientOpen(options.did);
 		} else if (mode === 'client') {
 			const saved = readBrowserAuth();
+			const effectiveDid = resolveEffectiveBrowserMlsDid(saved);
 			if (_restoreAuthOnNextOpen) {
-				if (saved?.did) {
-					w = await ensureUnifiedBrowserClientOpen(saved.did);
+				if (effectiveDid) {
+					w = await ensureUnifiedBrowserClientOpen(effectiveDid);
 				} else {
 					w = getWorker();
 					await ensureWorkerAuthRestored(w);
 				}
-			} else if (saved?.did && (!_worker || _openUnifiedClientWorker !== _worker)) {
-				w = await ensureUnifiedBrowserClientOpen(saved.did);
+			} else if (effectiveDid && (!_worker || _openUnifiedClientWorker !== _worker)) {
+				w = await ensureUnifiedBrowserClientOpen(effectiveDid);
 			} else {
 				w = getWorker();
 			}
@@ -1068,8 +1149,11 @@ async function mintChatServiceAuthToken(did: string, lxm: string): Promise<strin
 export async function initWasm(did?: string): Promise<void> {
 	if (isTauri) return;
 
+	// Enforce `Session.member` guard unconditionally before returning any cached `_wasmReady`.
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(readBrowserAuth());
 	const resolvedDid = (
 		did ??
+		effectiveSavedDid ??
 		(typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SS_ACTIVE_DID) : null) ??
 		''
 	).trim();
@@ -1172,6 +1256,43 @@ export interface BrowserAuthSessionSummary {
 	handle?: string;
 	pds?: string;
 	grantedScopes?: string[];
+	approvingMemberDid?: string | null;
+	approvingMemberHandle?: string | null;
+	approvingMemberAuthenticated?: boolean;
+}
+
+/**
+ * Resolve the effective personal MLS account DID from a saved browser session (`Spec §9.2`).
+ *
+ * When acting as `@group via @member` (`approvingMemberDid` set):
+ * - Rejects whenever `approvingMemberAuthenticated === false` (sign in as `@member` first).
+ * - Rejects with `GroupSessionMlsForbidden` if `approvingMemberDid` equals `saved.did`.
+ * - Returns normalized `approvingMemberDid` so MLS never opens or enrolls `groupDid`.
+ */
+export function resolveEffectiveBrowserMlsDid(
+	saved: BrowserAuthSessionSummary | null
+): string | null {
+	if (!saved?.did) return null;
+	const sessionDid = normalizeAccountDid(saved.did);
+	const rawMember = saved.approvingMemberDid?.trim();
+	if (rawMember) {
+		if (saved.approvingMemberAuthenticated === false) {
+			const label = saved.approvingMemberHandle
+				? `@${saved.approvingMemberHandle.replace(/^@/, '')}`
+				: rawMember;
+			throw new Error(
+				`Sign in as ${label} on this device to use encrypted chat. Group accounts never hold encryption keys.`
+			);
+		}
+		const memberDid = normalizeAccountDid(rawMember);
+		if (memberDid === sessionDid) {
+			throw new Error(
+				`GroupSessionMlsForbidden: invalid group session where approving member DID equals group DID "${sessionDid}".`
+			);
+		}
+		return memberDid;
+	}
+	return sessionDid;
 }
 
 let _browserSession: BrowserAuthSessionSummary | null = null;
@@ -1210,15 +1331,32 @@ function didKey(did: string, suffix: string): string {
 export function persistBrowserAuth(
 	did: string,
 	sessionId = 'petrel-oauth',
-	meta?: { handle?: string; pds?: string; grantedScopes?: string[] }
+	meta?: {
+		handle?: string;
+		pds?: string;
+		grantedScopes?: string[];
+		approvingMemberDid?: string | null;
+		approvingMemberHandle?: string | null;
+		approvingMemberAuthenticated?: boolean;
+	}
 ): void {
 	const canonicalDid = normalizeAccountDid(did);
+	const normalizedMember = meta?.approvingMemberDid?.trim()
+		? normalizeAccountDid(meta.approvingMemberDid)
+		: null;
 	_browserSession = {
 		did: canonicalDid,
 		sessionId,
 		handle: meta?.handle,
 		pds: meta?.pds,
-		grantedScopes: meta?.grantedScopes
+		grantedScopes: meta?.grantedScopes,
+		...(normalizedMember
+			? {
+					approvingMemberDid: normalizedMember,
+					approvingMemberHandle: meta?.approvingMemberHandle ?? null,
+					approvingMemberAuthenticated: meta?.approvingMemberAuthenticated !== false
+				}
+			: {})
 	};
 	if (typeof sessionStorage !== 'undefined') {
 		sessionStorage.setItem(SS_ACTIVE_DID, canonicalDid);
@@ -1298,11 +1436,18 @@ async function probePdsSpacesSupportDetailed(): Promise<'supported' | 'unsupport
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return 'unknown';
+	let actorDid: string | null;
+	try {
+		actorDid = resolveEffectiveBrowserMlsDid(saved);
+	} catch {
+		return 'unknown';
+	}
+	if (!actorDid) return 'unknown';
 	try {
 		const resp = await callWorker(
 			(w) =>
 				w.oauthPdsExchange(
-					saved.did,
+					actorDid,
 					'GET',
 					'/xrpc/com.atproto.space.getSpace',
 					[],
@@ -2545,10 +2690,11 @@ export async function reportSpam(
 		return tauriInvoke('report_spam', { conversationId, reportedDid, reason });
 	}
 	const saved = readBrowserAuth();
-	if (!saved) throw new Error('Not authenticated');
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
 	const body: Record<string, string> = { convoId: conversationId, reportedDid };
 	if (reason) body.reason = reason;
-	const serviceJwt = await mintChatServiceAuthToken(saved.did, 'blue.catbird.chat.reportSpam');
+	const serviceJwt = await mintChatServiceAuthToken(actorDid, 'blue.catbird.chat.reportSpam');
 	const resp = await fetch(`${HOME_DS_URL}/xrpc/blue.catbird.chat.reportSpam`, {
 		method: 'POST',
 		headers: {
@@ -2582,8 +2728,14 @@ import {
 
 export { extractBlockRecordKey };
 
+/** The account whose block list applies: the approving member in a group session, else the signed-in account. */
+function browserBlockAccountDid(): string | null {
+	const saved = readBrowserAuth();
+	return stripDidFragment(saved?.approvingMemberDid || saved?.did) || null;
+}
+
 function resolveActiveBlockAccountDid(): string | null {
-	return getBlockCacheActiveDid() ?? (stripDidFragment(readBrowserAuth()?.did) || null);
+	return getBlockCacheActiveDid() ?? browserBlockAccountDid();
 }
 
 function isSameBlockCacheSession(expectedDid: string | null, expectedGen: number): boolean {
@@ -2609,10 +2761,12 @@ export async function createBlock(targetDid: string): Promise<void> {
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
-	const savedBareDid = stripDidFragment(saved.did) || null;
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(actorDid) || null;
 	const sessionGen = getBlockCacheSessionGeneration();
 	const body = {
-		repo: saved.did,
+		repo: actorDid,
 		collection: 'app.bsky.graph.block',
 		record: {
 			$type: 'app.bsky.graph.block',
@@ -2623,7 +2777,7 @@ export async function createBlock(targetDid: string): Promise<void> {
 	const resp = await callWorker(
 		(w) =>
 			w.oauthPdsExchange(
-				saved.did,
+				actorDid,
 				'POST',
 				'/xrpc/com.atproto.repo.createRecord',
 				[],
@@ -2639,7 +2793,7 @@ export async function createBlock(targetDid: string): Promise<void> {
 	}
 	if (
 		isSameBlockCacheSession(savedBareDid, sessionGen) &&
-		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+		browserBlockAccountDid() === savedBareDid
 	) {
 		addBlockedDidToCache(savedBareDid, targetDid);
 	}
@@ -2672,13 +2826,15 @@ export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<
 	}
 	const saved = readBrowserAuth();
 	if (!saved) return blocked;
-	const savedBareDid = stripDidFragment(saved.did) || null;
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) return blocked;
+	const savedBareDid = stripDidFragment(actorDid) || null;
 
 	let cursor: string | undefined;
 	// Safety cap to prevent runaway pagination (1000 entries * 100 per page = 100k DIDs).
 	for (let page = 0; page < 1000; page++) {
 		const params = new URLSearchParams({
-			repo: saved.did,
+			repo: actorDid,
 			collection: 'app.bsky.graph.block',
 			limit: '100'
 		});
@@ -2686,7 +2842,7 @@ export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<
 		const resp = await callWorker(
 			(w) =>
 				w.oauthPdsExchange(
-					saved.did,
+					actorDid,
 					'GET',
 					`/xrpc/com.atproto.repo.listRecords?${params.toString()}`,
 					[],
@@ -2713,7 +2869,7 @@ export async function listOwnBlocks(opts?: { forceRefresh?: boolean }): Promise<
 	}
 	if (
 		isSameBlockCacheSession(savedBareDid, sessionGen) &&
-		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+		browserBlockAccountDid() === savedBareDid
 	) {
 		writeCachedBlocks(savedBareDid, blocked);
 	}
@@ -2738,20 +2894,22 @@ export async function deleteBlock(targetDid: string): Promise<number> {
 	}
 	const saved = readBrowserAuth();
 	if (!saved) throw new Error('Not authenticated');
-	const savedBareDid = stripDidFragment(saved.did) || null;
+	const actorDid = resolveEffectiveBrowserMlsDid(saved);
+	if (!actorDid) throw new Error('Not authenticated');
+	const savedBareDid = stripDidFragment(actorDid) || null;
 	const sessionGen = getBlockCacheSessionGeneration();
 	const cfg = getBrowserOAuthConfig();
 	const deleted = await deleteBlockViaPdsExchange(
-		saved.did,
+		actorDid,
 		cleanTarget,
 		(method, path, body, contentType) =>
-			callWorker((w) => w.oauthPdsExchange(saved.did, method, path, [], body, contentType, cfg), {
+			callWorker((w) => w.oauthPdsExchange(actorDid, method, path, [], body, contentType, cfg), {
 				mode: 'auth'
 			})
 	);
 	if (
 		isSameBlockCacheSession(savedBareDid, sessionGen) &&
-		stripDidFragment(readBrowserAuth()?.did) === savedBareDid
+		browserBlockAccountDid() === savedBareDid
 	) {
 		removeBlockedDidFromCache(savedBareDid, cleanTarget);
 	}
@@ -3063,8 +3221,16 @@ export interface OtcPairingCompletionView {
 async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<WorkerApi>> {
 	const accountDid = normalizeAccountDid(did);
 	const savedAuth = readBrowserAuth();
-	if (savedAuth && normalizeAccountDid(savedAuth.did) !== accountDid) {
-		throw new Error('The signed-in account changed before the encrypted chat client opened.');
+	if (savedAuth) {
+		const effectiveSavedDid = resolveEffectiveBrowserMlsDid(savedAuth);
+		if (savedAuth.approvingMemberDid && accountDid === normalizeAccountDid(savedAuth.did)) {
+			throw new Error(
+				`GroupSessionMlsForbidden: cannot open encrypted chat client for group DID "${accountDid}"; route through approving member "${effectiveSavedDid}".`
+			);
+		}
+		if (effectiveSavedDid && effectiveSavedDid !== accountDid) {
+			throw new Error('The signed-in account changed before the encrypted chat client opened.');
+		}
 	}
 	if (
 		_worker &&
@@ -3089,6 +3255,9 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 		const w = getWorker();
 		try {
 			await ensureWorkerAuthRestored(w);
+			// Always open WasmMlsClient strictly on the personal `@member` DID (never `groupDid`).
+			// Pass `approvingMemberDid` only as metadata when distinct from `accountDid` (never equal
+			// to `accountDid`, which Rust `resolve_mls_actor_identity` forbids).
 			const openResult = await w.openUnifiedClient({
 				accountDid,
 				deviceId: getOrCreateBrowserDeviceId(didHash),
@@ -3097,7 +3266,8 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				pdsEndpoint: savedAuth?.pds ?? '',
 				dbKeyHex,
 				authToken,
-				oauthConfig: getBrowserOAuthConfig()
+				oauthConfig: getBrowserOAuthConfig(),
+				approvingMemberDid: null
 			});
 			_lastClientOpenResetLocalState = Boolean(
 				(openResult as { localStateWasReset?: boolean } | null | undefined)?.localStateWasReset
@@ -3299,8 +3469,13 @@ async function retryDeviceRecord(
 	grantedScopes: readonly string[],
 	attempt: number
 ): Promise<void> {
-	const savedDid = readBrowserAuth()?.did;
-	if (!savedDid || normalizeAccountDid(savedDid) !== accountDid) return;
+	let effectiveSavedDid: string | null = null;
+	try {
+		effectiveSavedDid = resolveEffectiveBrowserMlsDid(readBrowserAuth());
+	} catch {
+		return;
+	}
+	if (!effectiveSavedDid || effectiveSavedDid !== accountDid) return;
 	if (!isMlsOptedInForDid(accountDid)) return;
 	try {
 		await callWorker(
@@ -5450,4 +5625,877 @@ export async function listOwnJoinRequests(includeResolved = false): Promise<OwnJ
 	return (await callInviteWorker((w) =>
 		requireWorkerMethod(w, 'listOwnJoinRequests')(includeResolved)
 	)) as OwnJoinRequestInfo[];
+}
+
+// ---------------------------------------------------------------------------
+// Atmosphere Groups Workspaces & MLS Channels (`Phase 1`, `Spec §4–§5`, `§9`)
+// ---------------------------------------------------------------------------
+
+const LEGACY_TAURI_WORKSPACES_UNSUPPORTED =
+	'Workspaces and channels are available in Catmos Web and Catmos GPUI desktop, not the legacy Tauri shell.';
+
+/**
+ * Request an Option 5A founder admission JWT from Nest (`POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission`,
+ * defaulting to `https://api.catbird.blue` with PDS `ServiceJWT` `aud=did:web:api.catbird.blue#atproto_gateway`,
+ * env-overridable via `VITE_CATMOS_ADMISSION_ENDPOINT` / `CATMOS_ADMISSION_ENDPOINT` and
+ * `VITE_CATMOS_ADMISSION_DID` / `CATMOS_ADMISSION_DID`).
+ */
+export async function requestWorkspaceAdmission(options?: {
+	actorDid?: string;
+	groupHostDid?: string | null;
+	endpoint?: string | null;
+	admissionDid?: string | null;
+	fetchFn?: typeof fetch;
+}): Promise<WorkspaceAdmissionOutput> {
+	const saved = readBrowserAuth();
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(saved);
+	const actorDid = stripDidFragment(options?.actorDid ?? effectiveSavedDid ?? '');
+	if (!actorDid.startsWith('did:')) {
+		throw new Error('Sign in with your personal Bluesky account to create a workspace.');
+	}
+	return requestWorkspaceAdmissionToken({
+		actorDid,
+		groupHostDid: options?.groupHostDid ?? null,
+		endpoint: options?.endpoint ?? null,
+		admissionDid: options?.admissionDid ?? null,
+		fetchFn: options?.fetchFn,
+		mintServiceToken: async (did, audience, lxm) => {
+			if (isTauri) {
+				throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+			}
+			return callWorker((w) => w.oauthServiceToken(did, audience, lxm, getBrowserOAuthConfig()), {
+				mode: 'auth'
+			});
+		}
+	});
+}
+
+/**
+ * Call `POST ${hostOrigin}/xrpc/org.atgrp.requestJoin` against the target `group-host`
+ * with a PDS `ServiceJWT` (`aud = ${hostDid}#atgrp`, `lxm = org.atgrp.requestJoin`).
+ */
+export async function requestAtgrpJoin(options: {
+	actorDid?: string;
+	groupDid: string;
+	hostOrigin: string;
+	hostDid: string;
+	inviteUri?: string | null;
+	message?: string | null;
+	fetchFn?: typeof fetch;
+}): Promise<WorkspaceJoinRequestOutput> {
+	const saved = readBrowserAuth();
+	const effectiveSavedDid = resolveEffectiveBrowserMlsDid(saved);
+	const actorDid = stripDidFragment(options.actorDid ?? effectiveSavedDid ?? '');
+	if (!actorDid.startsWith('did:')) {
+		throw new Error('Sign in with your personal Bluesky account to join a workspace.');
+	}
+	return requestAtgrpJoinToken({
+		actorDid,
+		groupDid: options.groupDid,
+		hostOrigin: options.hostOrigin,
+		hostDid: options.hostDid,
+		inviteUri: options.inviteUri ?? null,
+		message: options.message ?? null,
+		fetchFn: options.fetchFn,
+		mintServiceToken: async (did, audience, lxm) => {
+			if (isTauri) {
+				throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+			}
+			return callWorker((w) => w.oauthServiceToken(did, audience, lxm, getBrowserOAuthConfig()), {
+				mode: 'auth'
+			});
+		}
+	});
+}
+
+export async function setSessionMemberDid(approvingMemberDid: string | null): Promise<void> {
+	if (isTauri) return;
+	await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'setSessionMemberDid');
+			return fn ? fn(approvingMemberDid) : undefined;
+		},
+		{ mode: 'client' }
+	);
+}
+
+export async function getSessionMlsRouting(): Promise<MlsSessionRouting> {
+	if (isTauri) {
+		const saved = readBrowserAuth();
+		return { PersonalAccount: { actor_did: saved?.did ?? '' } };
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'sessionMlsRouting')()
+	)) as MlsSessionRouting;
+}
+
+export async function setLocalBlockedDids(blockedDids: string[]): Promise<void> {
+	if (isTauri) return;
+	if (!_worker && !readBrowserAuth()?.did) return;
+	await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'setLocalBlockedDids');
+			return fn ? fn(blockedDids) : undefined;
+		},
+		{ mode: 'client' }
+	);
+}
+
+export async function listLocalBlockedDids(): Promise<string[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listLocalBlockedDids');
+			return fn ? fn() : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as string[]) : [];
+}
+
+export async function listPostPolicyRejections(
+	conversationId: string
+): Promise<PostPolicyRejectionRecord[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listPostPolicyRejections');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as PostPolicyRejectionRecord[]) : [];
+}
+
+export async function cacheWorkspaceHostHint(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string
+): Promise<void> {
+	if (isTauri) return;
+	await callWorker((w) => {
+		const fn = getWorkerMethod(w, 'cacheWorkspaceHostHint');
+		return fn ? fn(groupDid, hostOrigin, hostDid) : undefined;
+	});
+}
+
+export async function discoverJoinedGroupsPartitioned(): Promise<WorkspaceDiscoveryResult> {
+	if (isTauri) {
+		return { workspaces: [], withoutChannels: [] };
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'discoverJoinedGroupsPartitioned')()
+	)) as WorkspaceDiscoveryResult;
+}
+
+export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
+	if (isTauri) {
+		return [];
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'listWorkspaces')()
+	)) as WorkspaceSummary[];
+}
+
+export async function listJoinedGroupsWithoutChannels(): Promise<JoinedGroupWithoutChannels[]> {
+	if (isTauri) {
+		return [];
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'listJoinedGroupsWithoutChannels')()
+	)) as JoinedGroupWithoutChannels[];
+}
+
+export async function createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceSummary> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'createWorkspace')(input)
+	)) as WorkspaceSummary;
+}
+
+export async function enableChannelsForGroup(
+	input: EnableChannelsInput
+): Promise<WorkspaceSummary> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'enableChannelsForGroup')(input)
+	)) as WorkspaceSummary;
+}
+
+export async function createCategory(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string,
+	name: string,
+	order: number,
+	collapsedByDefault = false
+): Promise<CategoryRecordDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'createCategory')(
+			groupDid,
+			hostOrigin,
+			hostDid,
+			name,
+			order,
+			collapsedByDefault
+		)
+	)) as CategoryRecordDto;
+}
+
+export async function createChannel(input: CreateChannelInput): Promise<ChannelRecordDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'createChannel')(input)
+	)) as ChannelRecordDto;
+}
+
+export async function joinChannel(input: JoinChannelInput): Promise<RedeemInviteLinkResult> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'joinChannel')(input)
+	)) as RedeemInviteLinkResult;
+}
+
+export async function updateChannelCategory(
+	input: UpdateChannelCategoryInput
+): Promise<ChannelRecordDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'updateChannelCategory')(input)
+	)) as ChannelRecordDto;
+}
+
+export async function fetchWorkspaceSnapshot(
+	hostOrigin: string,
+	hostDid: string,
+	groupDid: string,
+	extraChannelSpaceUris: string[] = []
+): Promise<WorkspaceSnapshotDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'fetchWorkspaceSnapshot')(
+			hostOrigin,
+			hostDid,
+			groupDid,
+			extraChannelSpaceUris
+		)
+	)) as WorkspaceSnapshotDto;
+}
+
+export async function inspectWorkspaceChannelDrift(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string,
+	channelSpaceUri: string,
+	channelRkey: string,
+	conversationId: string
+): Promise<WorkspaceDriftReport> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'inspectWorkspaceChannelDrift')(
+			groupDid,
+			hostOrigin,
+			hostDid,
+			channelSpaceUri,
+			channelRkey,
+			conversationId
+		)
+	)) as WorkspaceDriftReport;
+}
+
+export async function reconcileWorkspaceChannel(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string,
+	channelSpaceUri: string,
+	channelRkey: string,
+	conversationId: string
+): Promise<ChannelReconciliationOutcome> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'reconcileWorkspaceChannel')(
+			groupDid,
+			hostOrigin,
+			hostDid,
+			channelSpaceUri,
+			channelRkey,
+			conversationId
+		)
+	)) as ChannelReconciliationOutcome;
+}
+
+export async function reconcileWorkspaceEjection(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string,
+	ejectedDid: string,
+	ejectedPriorRoles: string[] | null = null
+): Promise<ChannelReconciliationOutcome[]> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'reconcileWorkspaceEjection')(
+			groupDid,
+			hostOrigin,
+			hostDid,
+			ejectedDid,
+			ejectedPriorRoles
+		)
+	)) as ChannelReconciliationOutcome[];
+}
+
+export async function updateChannelWorkspaceBinding(
+	conversationId: string,
+	binding: WorkspaceBinding
+): Promise<unknown> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return callWorker((w) =>
+		requireWorkerMethod(w, 'updateChannelWorkspaceBinding')(conversationId, binding)
+	);
+}
+
+export async function changeChannelParticipantRole(
+	conversationId: string,
+	targetDid: string,
+	role: 'admin' | 'moderator' | 'member'
+): Promise<void> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	await callWorker((w) =>
+		requireWorkerMethod(w, 'changeParticipantRole')(conversationId, targetDid, role)
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Scalable MLS Channels Bridge (`Spec §6.4–§6.5`, `OQ-7`)
+// ---------------------------------------------------------------------------
+
+export async function getConversationRosterPage(
+	conversationId: string,
+	options: {
+		cursor?: string | null;
+		limit?: number | null;
+		rosterVersion?: number | null;
+	} = {}
+): Promise<PaginatedRosterPage> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'getConversationRosterPage')(
+			conversationId,
+			options.cursor ?? null,
+			options.limit ?? null,
+			options.rosterVersion ?? null
+		)
+	)) as PaginatedRosterPage;
+}
+
+export async function fetchCompleteConversationRoster(
+	conversationId: string
+): Promise<PaginatedRosterPage> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'fetchCompleteConversationRoster')(conversationId)
+	)) as PaginatedRosterPage;
+}
+
+export async function getChannelVerificationProgress(
+	conversationId: string
+): Promise<ChannelVerificationProgress | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelVerificationProgress');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelVerificationProgress) : null;
+}
+
+export async function advanceChannelD1VerificationBacklog(
+	conversationId: string,
+	maxDids?: number | null
+): Promise<ChannelVerificationProgress | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'advanceChannelD1VerificationBacklog');
+			return fn ? fn(conversationId, maxDids ?? null) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelVerificationProgress) : null;
+}
+
+export async function listChannelD1QuarantinedEntries(
+	conversationId: string
+): Promise<ChannelD1QuarantineRecord[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listChannelD1QuarantinedEntries');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as ChannelD1QuarantineRecord[]) : [];
+}
+
+export async function getChannelNotificationMode(
+	conversationId: string,
+	fallbackMemberCount = 0
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		return defaultChannelNotificationMode(fallbackMemberCount);
+	}
+	const raw = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelNotificationMode');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return normalizeChannelNotificationMode(raw, fallbackMemberCount);
+}
+
+export async function setChannelNotificationMode(
+	conversationId: string,
+	mode: ChannelNotificationMode
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	const saved = await callWorker((w) =>
+		requireWorkerMethod(w, 'setChannelNotificationMode')(conversationId, mode)
+	);
+	return normalizeChannelNotificationMode(saved);
+}
+
+export async function fetchChannelNotificationMode(
+	conversationId: string,
+	fallbackMemberCount = 0
+): Promise<ChannelNotificationMode> {
+	if (isTauri) {
+		return defaultChannelNotificationMode(fallbackMemberCount);
+	}
+	const raw = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'fetchChannelNotificationMode');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return normalizeChannelNotificationMode(raw, fallbackMemberCount);
+}
+
+export async function listDormantChannelLeaves(
+	conversationId: string
+): Promise<ChannelRosterLeaf[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listDormantChannelLeaves');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as ChannelRosterLeaf[]) : [];
+}
+
+export async function cleanupDormantChannelLeaves(
+	conversationId: string,
+	maxRemovals = 30
+): Promise<number> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	const count = await callWorker((w) =>
+		requireWorkerMethod(w, 'cleanupDormantChannelLeaves')(conversationId, maxRemovals)
+	);
+	return Number(count ?? 0);
+}
+
+export async function autoRotateChannelInviteLinksIfNeeded(
+	conversationId: string
+): Promise<InviteLinkInfo[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'autoRotateChannelInviteLinksIfNeeded');
+			return fn ? fn(conversationId) : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as InviteLinkInfo[]) : [];
+}
+
+export async function committerFulfillmentDelayMs(conversationId: string): Promise<number> {
+	if (isTauri) return 0;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'committerFulfillmentDelayMs');
+			return fn ? fn(conversationId) : 0;
+		},
+		{ mode: 'client' }
+	);
+	return Number(res ?? 0);
+}
+
+export async function runChannelMaintenanceIfDue(conversationId: string): Promise<boolean> {
+	if (isTauri) return false;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'runChannelMaintenanceIfDue');
+			return fn ? fn(conversationId) : false;
+		},
+		{ mode: 'client' }
+	);
+	return Boolean(res);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Partridge v2 O(1) Channel Archives & 1-request Scrollback
+// ---------------------------------------------------------------------------
+
+export async function verifyPartridgeV2GoldenVectors(
+	vectorsJson: string
+): Promise<PartridgeV2GoldenVectorReport> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	const res = await callWorker(
+		(w) => requireWorkerMethod(w, 'verifyPartridgeV2GoldenVectors')(vectorsJson),
+		{ mode: 'raw' }
+	);
+	return res as PartridgeV2GoldenVectorReport;
+}
+
+export async function getChannelEraState(
+	conversationId: string
+): Promise<ChannelEraStateDto | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelEraState');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelEraStateDto) : null;
+}
+
+export async function setChannelHistoryVisibility(
+	conversationId: string,
+	visibility: ChannelHistoryVisibilityDto
+): Promise<void> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	await callWorker((w) =>
+		requireWorkerMethod(w, 'setChannelHistoryVisibility')(conversationId, visibility)
+	);
+}
+
+export async function getChannelHistoryVisibility(
+	conversationId: string
+): Promise<ChannelHistoryVisibilityDto | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelHistoryVisibility');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return (res as ChannelHistoryVisibilityDto | null) ?? null;
+}
+
+export async function setChannelArchiveIndexerConfig(
+	conversationId: string,
+	archiveIndexerDid?: string | null,
+	archiveIndexerEndpoint?: string | null
+): Promise<void> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	await callWorker((w) =>
+		requireWorkerMethod(w, 'setChannelArchiveIndexerConfig')(
+			conversationId,
+			archiveIndexerDid ?? null,
+			archiveIndexerEndpoint ?? null
+		)
+	);
+}
+
+export async function getChannelArchiveIndexerConfig(
+	conversationId: string
+): Promise<ChannelArchiveIndexerConfig | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelArchiveIndexerConfig');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelArchiveIndexerConfig) : null;
+}
+
+export async function requestChannelEraRoll(conversationId: string): Promise<ChannelEraStateDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'requestChannelEraRoll')(conversationId)
+	)) as ChannelEraStateDto;
+}
+
+export async function flushChannelArchiveV2(
+	conversationId: string
+): Promise<ChannelArchiveFlushReport> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'flushChannelArchiveV2')(conversationId)
+	)) as ChannelArchiveFlushReport;
+}
+
+export async function flushChannelKeyringToMailbox(
+	conversationId: string,
+	force = false
+): Promise<number> {
+	if (isTauri) return 0;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'flushChannelKeyringToMailbox');
+			return fn ? fn(conversationId, force) : 0;
+		},
+		{ mode: 'client' }
+	);
+	return Number(res ?? 0);
+}
+
+export async function restoreChannelKeyringFromMailbox(conversationId: string): Promise<number> {
+	if (isTauri) return 0;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'restoreChannelKeyringFromMailbox');
+			return fn ? fn(conversationId) : 0;
+		},
+		{ mode: 'client' }
+	);
+	return Number(res ?? 0);
+}
+
+export async function fetchChannelScrollbackPage(
+	conversationId: string,
+	options: {
+		beforeSeq?: number | null;
+		afterSeq?: number | null;
+		eraId?: number | null;
+		limit?: number | null;
+	} = {}
+): Promise<ChannelScrollbackPage | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'fetchChannelScrollbackPage');
+			return fn
+				? fn(
+						conversationId,
+						options.beforeSeq ?? null,
+						options.afterSeq ?? null,
+						options.eraId ?? null,
+						options.limit ?? null
+					)
+				: null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelScrollbackPage) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4: OD-1C Delegation-Token Auth, setWorkspaceBinding & Outage Signals
+// ---------------------------------------------------------------------------
+
+export async function setOd1cEnforcementEnabled(enabled: boolean): Promise<void> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	await callWorker((w) => requireWorkerMethod(w, 'setOd1cEnforcementEnabled')(enabled));
+}
+
+export async function isOd1cEnforcementEnabled(): Promise<boolean> {
+	if (isTauri) return false;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'isOd1cEnforcementEnabled');
+			return fn ? fn() : false;
+		},
+		{ mode: 'client' }
+	);
+	return Boolean(res);
+}
+
+export async function setChannelOd1cEnabled(
+	conversationId: string,
+	enabled: boolean
+): Promise<void> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	await callWorker((w) => requireWorkerMethod(w, 'setChannelOd1cEnabled')(conversationId, enabled));
+}
+
+export async function isChannelOd1cEnabled(conversationId: string): Promise<boolean> {
+	if (isTauri) return false;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'isChannelOd1cEnabled');
+			return fn ? fn(conversationId) : false;
+		},
+		{ mode: 'client' }
+	);
+	return Boolean(res);
+}
+
+export async function setWorkspaceBinding(
+	conversationId: string,
+	binding: WorkspaceBinding
+): Promise<SetWorkspaceBindingResult> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'setWorkspaceBinding')(conversationId, binding)
+	)) as SetWorkspaceBindingResult;
+}
+
+export async function joinChannelWithDelegation(
+	input: JoinChannelOd1cInput
+): Promise<RedeemInviteLinkResult> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'joinChannelWithDelegation')(input)
+	)) as RedeemInviteLinkResult;
+}
+
+export async function mintChannelDelegationToken(
+	channelSpaceUri: string,
+	groupDid: string
+): Promise<string> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return String(
+		await callWorker((w) =>
+			requireWorkerMethod(w, 'mintChannelDelegationToken')(channelSpaceUri, groupDid)
+		)
+	);
+}
+
+export async function stripChannelInviteSecret(
+	groupDid: string,
+	hostOrigin: string,
+	hostDid: string,
+	channelSpaceUri: string,
+	channelRkey: string
+): Promise<ChannelRecordDto> {
+	if (isTauri) {
+		throw new Error(LEGACY_TAURI_WORKSPACES_UNSUPPORTED);
+	}
+	return (await callWorker((w) =>
+		requireWorkerMethod(w, 'stripChannelInviteSecret')(
+			groupDid,
+			hostOrigin,
+			hostDid,
+			channelSpaceUri,
+			channelRkey
+		)
+	)) as ChannelRecordDto;
+}
+
+export async function getChannelDelegationLease(
+	channelSpaceUri: string
+): Promise<ChannelDelegationLeaseRecord | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelDelegationLease');
+			return fn ? fn(channelSpaceUri) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelDelegationLeaseRecord) : null;
+}
+
+export async function getSpaceAuthOutageState(
+	channelSpaceUri: string
+): Promise<ChannelAuthOutageState | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getSpaceAuthOutageState');
+			return fn ? fn(channelSpaceUri) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelAuthOutageState) : null;
+}
+
+export async function getChannelAuthOutageState(
+	conversationId: string
+): Promise<ChannelAuthOutageState | null> {
+	if (isTauri) return null;
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'getChannelAuthOutageState');
+			return fn ? fn(conversationId) : null;
+		},
+		{ mode: 'client' }
+	);
+	return res ? (res as ChannelAuthOutageState) : null;
+}
+
+export async function listActiveChannelAuthOutages(): Promise<ChannelAuthOutageState[]> {
+	if (isTauri) return [];
+	const res = await callWorker(
+		(w) => {
+			const fn = getWorkerMethod(w, 'listActiveChannelAuthOutages');
+			return fn ? fn() : [];
+		},
+		{ mode: 'client' }
+	);
+	return Array.isArray(res) ? (res as ChannelAuthOutageState[]) : [];
 }

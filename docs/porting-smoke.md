@@ -16,7 +16,7 @@ Date: 2026-02-14
 | `npm run check:windows` | BLOCKED | Cross-compile from macOS to `x86_64-pc-windows-msvc` needs Windows C toolchain/sysroot (C headers missing for `ring`). |
 | `npm run check` | PASS (warnings only) | Svelte type check passes with existing pre-existing a11y warnings. |
 | `npm run build` | PASS (warnings only) | Production build completes with same pre-existing a11y warnings. |
-| `npm run test:e2e` | PASS | Playwright Chromium E2E suite verifies all 24 offline `?demo=` scenarios, interactive flows, and WCAG 2.2 AA accessibility via `@axe-core/playwright`. |
+| `npm run test:e2e` | PASS | Playwright Chromium E2E suite verifies all 31 offline `?demo=` scenarios, interactive flows, and WCAG 2.2 AA accessibility via `@axe-core/playwright`. |
 | `npm run test:e2e:prod` | PASS | Playwright production preview smoke test (`vite preview` over `build/`) verifies hydration, CSP headers, and service worker registration. |
 | `npm run tauri -- --version` | PASS | `tauri-cli 2.10.0`. |
 | `npm run tauri -- android init --ci` | BLOCKED | Android SDK found, but NDK missing (`failed to ensure Android environment`). |

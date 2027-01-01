@@ -891,6 +891,14 @@ impl TauriTransport {
         request: &PlatformHttpRequest,
     ) -> Result<PlatformHttpResponse, MLSError> {
         if !supports {
+            // A server without Spaces still serves public records; this account has none.
+            if request.url.contains("/xrpc/com.atproto.repo.getRecord?") {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: b"{\"error\":\"RecordNotFound\"}".to_vec(),
+                });
+            }
             return Ok(PlatformHttpResponse {
                 status: 501,
                 headers: Vec::new(),
@@ -1962,10 +1970,14 @@ impl TauriMlsManager {
         let open = CatbirdMlsClient::open_offline_archive_for_test;
         #[cfg(not(test))]
         let open = CatbirdMlsClient::open;
+        let transport = Arc::clone(&self.transport) as Arc<dyn PlatformTransport>;
+        // Public reads, such as the Spaces check, otherwise leave the offline test transport.
+        #[cfg(test)]
+        let transport = catbird_mls::client::traits::in_memory_public_reads(transport);
         let client = open(
             cfg,
             Arc::clone(&self.keystore) as Arc<dyn PlatformKeyStore>,
-            Arc::clone(&self.transport) as Arc<dyn PlatformTransport>,
+            transport,
             Some(observer),
         )
         .map_err(|e| e.to_string())?;
@@ -4693,7 +4705,7 @@ mod tests {
         let err = mgr
             .enable_and_enroll_for_test(did, Some(false), None)
             .expect_err("PDS without Spaces must reject enrollment");
-        assert!(err.contains("Spaces"));
+        assert!(err.contains("does not support encrypted chat"), "{err}");
         assert!(!mgr.is_opted_in(did));
     }
 
