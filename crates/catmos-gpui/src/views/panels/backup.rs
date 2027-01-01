@@ -89,6 +89,13 @@ pub fn format_recovery_code_10x4(raw: &str) -> Vec<String> {
     WelcomeFlow::group_recovery_code(raw)
 }
 
+fn active_device_label(count: usize) -> String {
+    match count {
+        1 => "1 active device".to_owned(),
+        _ => format!("{count} active devices"),
+    }
+}
+
 fn random_six_digit_code() -> String {
     let n: u32 = rand::rng().random_range(0..1_000_000);
     format!("{n:06}")
@@ -1549,9 +1556,9 @@ impl Render for BackupSettingsView {
                 "Pending server archive"
             };
             let gen_label = if st.recovery_generation > 0 {
-                format!("Generation #{}", st.recovery_generation)
+                format!("Recovery generation #{}", st.recovery_generation)
             } else {
-                "Not generated yet".to_string()
+                "No recovery generation yet".to_string()
             };
 
             status_card = status_card
@@ -1575,9 +1582,9 @@ impl Render for BackupSettingsView {
                             div()
                                 .text_color(c.text_secondary)
                                 .child(format!(
-                                    "Recovery generation: {gen_label} · Epoch #{} · {} active device(s)",
+                                    "{gen_label} · Epoch #{} · {}",
                                     st.epoch_seq,
-                                    st.active_device_ids.len()
+                                    active_device_label(st.active_device_ids.len())
                                 )),
                         )
                         .when(!st.mailbox_space_uri.is_empty(), |el| {
@@ -2572,6 +2579,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn device_count_uses_the_right_plural() {
+        assert_eq!(active_device_label(0), "0 active devices");
+        assert_eq!(active_device_label(1), "1 active device");
+        assert_eq!(active_device_label(2), "2 active devices");
+    }
+
     fn sample_device(id: &str, name: &str, is_current: bool, status: &str) -> RegisteredDeviceInfo {
         RegisteredDeviceInfo {
             device_id: id.to_string(),
@@ -2720,8 +2734,9 @@ mod tests {
                 Some(LabyrinthBackupStatus {
                     backup_enabled: true,
                     archive_established: true,
-                    mailbox_space_uri: "at://did:plc:alice0000000000000000001/space/mailbox"
-                        .to_string(),
+                    mailbox_space_uri: catbird_mls::client::personal_mailbox_space_uri(
+                        "did:plc:alice0000000000000000001",
+                    ),
                     has_recovery_code: true,
                     has_passkey_prf: false,
                     recovery_needs_attention: false,

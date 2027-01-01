@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use catbird_mls::client::{LabyrinthBackupStatus, RegisteredDeviceInfo};
+use catbird_mls::client::{
+    LabyrinthBackupStatus, RegisteredDeviceInfo, personal_mailbox_space_uri,
+};
 use catmos_desktop_core::{
     AudioAttachment, AuthResponse, CategoryRecordDto, ChannelHistoryPolicy, ChannelPostPolicy,
     ChannelRecordDto, Conversation, GroupMember, ImageAttachment, JoinedGroupWithoutChannels,
@@ -27,6 +29,8 @@ use crate::views::chat::media_cache::{
     CachedChatImage, ChatImageCache, bgra_frame_to_render_image,
 };
 use crate::views::welcome::WelcomeStep;
+
+const DEMO_ACCOUNT_DID: &str = "did:plc:demo00000000000000000001";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoScreen {
@@ -188,7 +192,7 @@ impl DemoConfig {
     pub fn sample_group_members() -> Vec<GroupMember> {
         vec![
             GroupMember {
-                did: "did:plc:demo00000000000000000001".to_string(),
+                did: DEMO_ACCOUNT_DID.to_owned(),
                 handle: "josh.catbird.blue".to_string(),
                 display_name: Some("Josh".to_string()),
                 role: "admin".to_string(),
@@ -213,7 +217,7 @@ impl DemoConfig {
         LabyrinthBackupStatus {
             backup_enabled: true,
             archive_established: true,
-            mailbox_space_uri: "at://did:plc:demo00000000000000000001/space/mailbox".to_string(),
+            mailbox_space_uri: personal_mailbox_space_uri(DEMO_ACCOUNT_DID),
             has_recovery_code: true,
             has_passkey_prf: false,
             recovery_needs_attention: false,
@@ -288,7 +292,7 @@ impl DemoConfig {
             return;
         }
 
-        let own_did = "did:plc:demo00000000000000000001".to_string();
+        let own_did = DEMO_ACCOUNT_DID.to_owned();
         let alice_did = "did:plc:demo00000000000000000002".to_string();
         let bob_did = "did:plc:demo00000000000000000003".to_string();
 
@@ -1402,7 +1406,16 @@ impl gpui::Global for DemoTempDirGuard {}
 
 #[cfg(test)]
 mod tests {
-    use super::parse_window_size;
+    use super::{DemoConfig, parse_window_size};
+
+    #[test]
+    fn sample_backup_is_in_the_demo_accounts_personal_space() {
+        let owner = &DemoConfig::sample_group_members()[0].did;
+        assert_eq!(
+            DemoConfig::sample_backup_status().mailbox_space_uri,
+            format!("at:space/{owner}/blue.catbird.partridge.mailbox/self")
+        );
+    }
 
     #[test]
     fn demo_sizes_respect_the_window_minimum() {
