@@ -151,6 +151,62 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	for (const state of ['active', 'idle'] as const) {
+		test(`Backup overlaps the device read with the Spaces probe only when enrolled (${state})`, async ({
+			page
+		}) => {
+			const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=settings');
+			// Hold the server probe open. Check ordering without a latency threshold.
+			const probe = await page.evaluateHandle(async (state) => {
+				const fixturesPath = '/src/lib/dev/fixtures.ts';
+				const wasmPath = '/src/lib/wasm.ts';
+				const enrollmentPath = '/src/lib/stores/enrollment.ts';
+				const fixtures = (await import(
+					/* @vite-ignore */ fixturesPath
+				)) as typeof import('../../src/lib/dev/fixtures.ts');
+				const wasm = (await import(
+					/* @vite-ignore */ wasmPath
+				)) as typeof import('../../src/lib/wasm.ts');
+				const enrollment = (await import(
+					/* @vite-ignore */ enrollmentPath
+				)) as typeof import('../../src/lib/stores/enrollment.ts');
+				const data = fixtures.createDemoDataset();
+				const instance = fixtures.createDemoWorkerFactory(data)();
+				const { oauthPdsExchange, listRegisteredDevices } = instance.worker;
+				const counts = { probes: 0, devices: 0 };
+				let release!: () => void;
+				const held = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				Object.assign(instance.worker, {
+					oauthPdsExchange: async (...args: Parameters<typeof oauthPdsExchange>) => {
+						counts.probes++;
+						await held;
+						return oauthPdsExchange(...args);
+					},
+					listRegisteredDevices: async () => {
+						counts.devices++;
+						return listRegisteredDevices();
+					}
+				});
+				wasm.__setWorkerFactoryForTests(() => instance);
+				await wasm.initWasm(data.user.did);
+				enrollment.setChatEnrollment({ did: data.user.did, state });
+				return { counts, release };
+			}, state);
+			await page.getByRole('tab', { name: 'Backup', exact: true }).click();
+			const readCounts = () => probe.evaluate(({ counts }) => counts);
+			await expect.poll(readCounts).toEqual({ probes: 1, devices: state === 'active' ? 1 : 0 });
+			const sync = page.getByRole('button', { name: 'Sync now', exact: true });
+			await expect(sync).toBeHidden();
+			await probe.evaluate(({ release }) => release());
+			await expect(sync).toBeVisible();
+			expect(await readCounts()).toEqual({ probes: 1, devices: 1 });
+			expect(pageErrors).toEqual([]);
+			expect(consoleErrors).toEqual([]);
+		});
+	}
+
 	test('syncs backup history and flushes queue from Backup settings in offline demo', async ({
 		page
 	}) => {
