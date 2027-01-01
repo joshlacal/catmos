@@ -25,6 +25,7 @@ use crate::state::enrollment::{
     ChatEnrollment, ChatEnrollmentState, ensure_chat_enrolled, refresh_chat_enrollment,
 };
 use crate::state::ui::AppRoute;
+use crate::state::workspaces::effective_mls_did;
 use crate::theme::{CatbirdTheme, ThemeScheme};
 
 fn scheme_icon(scheme: ThemeScheme) -> CatmosIcon {
@@ -310,27 +311,20 @@ impl WelcomeView {
             cx.new(|cx| InputState::new(window, cx).placeholder("XXXX XXXX XXXX …"));
 
         let stores = AppStores::global(cx).clone();
-        let initial_did = stores.auth.read(cx).current_did().map(ToOwned::to_owned);
-        let auth_sub = cx.observe(&stores.auth, |this, auth_entity, cx| {
-            let next_did = auth_entity.read(cx).current_did().map(ToOwned::to_owned);
-            if this.active_did != next_did {
-                this.active_did = next_did;
-                this.reset_wizard_state();
-            }
+        let initial_did = effective_mls_did(cx);
+        let auth_sub = cx.observe(&stores.auth, |this, _, cx| {
+            this.sync_chat_actor(cx);
             cx.notify();
         });
-        let enrollment_sub = cx.observe(&stores.enrollment, |this, enrollment_entity, cx| {
-            // Apply optional `?step=protect` override once classified.
-            let ui_override = AppStores::global(cx).ui.read(cx).welcome_step_override;
-            let enrollment = &enrollment_entity.read(cx).current;
-            if this.frozen_plan.is_none()
-                && let Some(WelcomeStep::Protect) = ui_override
-                && let Some(plan) = WelcomeFlow::deep_link_plan(enrollment, Some("protect"))
-            {
-                this.step = WelcomeFlow::resolve_start_step(&plan, Some(WelcomeStep::Protect));
-                this.frozen_plan = Some(plan);
-            }
+        let workspace_sub = cx.observe(&stores.workspaces, |this, _, cx| this.sync_chat_actor(cx));
+        let enrollment_sub = cx.observe(&stores.enrollment, |this, _, cx| {
+            this.apply_protection_link(cx);
             cx.notify();
+        });
+        let route_sub = cx.observe(&stores.ui, |this, _, cx| {
+            if this.apply_protection_link(cx) {
+                cx.notify();
+            }
         });
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
         let input_sub = cx.subscribe_in(
@@ -349,7 +343,7 @@ impl WelcomeView {
             },
         );
 
-        Self {
+        let mut view = Self {
             active_did: initial_did,
             frozen_plan: None,
             step: WelcomeStep::Hello,
@@ -368,8 +362,45 @@ impl WelcomeView {
             pairing_error: None,
             blocked_busy: false,
             blocked_error: None,
-            _subscriptions: vec![auth_sub, enrollment_sub, prefs_sub, input_sub],
+            _subscriptions: vec![
+                auth_sub,
+                workspace_sub,
+                enrollment_sub,
+                route_sub,
+                prefs_sub,
+                input_sub,
+            ],
+        };
+        view.apply_protection_link(cx);
+        view
+    }
+
+    fn sync_chat_actor(&mut self, cx: &mut Context<Self>) {
+        let next_did = effective_mls_did(cx);
+        if self.active_did != next_did {
+            self.active_did = next_did;
+            self.reset_wizard_state();
+            cx.notify();
         }
+    }
+
+    // Enrollment and the route can arrive in either order, or both before the view opens.
+    fn apply_protection_link(&mut self, cx: &App) -> bool {
+        let stores = AppStores::global(cx);
+        let ui = stores.ui.read(cx);
+        if self.frozen_plan.is_some()
+            || ui.route != AppRoute::Welcome
+            || ui.welcome_step_override != Some(WelcomeStep::Protect)
+        {
+            return false;
+        }
+        let enrollment = &stores.enrollment.read(cx).current;
+        let Some(plan) = WelcomeFlow::deep_link_plan(enrollment, Some("protect")) else {
+            return false;
+        };
+        self.step = WelcomeFlow::resolve_start_step(&plan, ui.welcome_step_override);
+        self.frozen_plan = Some(plan);
+        true
     }
 
     fn reset_wizard_state(&mut self) {
@@ -424,7 +455,7 @@ impl WelcomeView {
 
     pub fn finish_welcome(&mut self, cx: &mut Context<Self>) {
         let stores = AppStores::global(cx).clone();
-        if let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) {
+        if let Some(did) = effective_mls_did(cx) {
             stores.prefs.update(cx, |prefs, cx| {
                 let _ = prefs.set_welcome_completed(&did, true, cx);
             });
@@ -433,6 +464,7 @@ impl WelcomeView {
             ui.welcome_step_override = None;
             ui.set_route(AppRoute::Workspace, cx);
         });
+        self.reset_wizard_state();
         cx.notify();
     }
 
@@ -464,7 +496,7 @@ impl WelcomeView {
 
     fn handle_retry_blocked(&mut self, cx: &mut Context<Self>) {
         let stores = AppStores::global(cx).clone();
-        let Some(user) = stores.auth.read(cx).user.clone() else {
+        let Some(did) = effective_mls_did(cx) else {
             return;
         };
         let state = stores.enrollment.read(cx).current.state;
@@ -474,9 +506,10 @@ impl WelcomeView {
             state,
             ChatEnrollmentState::Error | ChatEnrollmentState::BlockedSpaces
         ) {
-            ensure_chat_enrolled(user.did, user.granted_scopes, cx);
+            let scopes = stores.enrollment.read(cx).scopes_for(&did);
+            ensure_chat_enrolled(did, scopes, cx);
         } else {
-            refresh_chat_enrollment(user.did, cx);
+            refresh_chat_enrollment(did, cx);
         }
         self.blocked_busy = false;
         cx.notify();
@@ -490,7 +523,7 @@ impl WelcomeView {
             cx.notify();
             return;
         }
-        let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+        let Some(did) = effective_mls_did(cx) else {
             return;
         };
         self.protect_busy = true;
@@ -503,9 +536,11 @@ impl WelcomeView {
             engine.labyrinth_setup_recovery_code(did_for_task).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor { return; }
                 view.protect_busy = false;
                 match outcome {
                     Ok(Ok(code)) if !code.trim().is_empty() => {
@@ -557,6 +592,7 @@ impl WelcomeView {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             let status = match result {
@@ -569,6 +605,9 @@ impl WelcomeView {
                 Err(_) => "Save dialog closed.".to_string(),
             };
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.protect_status = status;
                 cx.notify();
             });
@@ -584,7 +623,7 @@ impl WelcomeView {
             return;
         }
         let stores = AppStores::global(cx).clone();
-        let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+        let Some(did) = effective_mls_did(cx) else {
             return;
         };
         self.restore_busy = true;
@@ -599,9 +638,13 @@ impl WelcomeView {
                 .await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.restore_busy = false;
                 match outcome {
                     Ok(Ok(_)) => {
@@ -626,7 +669,7 @@ impl WelcomeView {
 
     fn begin_device_pairing(&mut self, cx: &mut Context<Self>) {
         let stores = AppStores::global(cx).clone();
-        let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+        let Some(did) = effective_mls_did(cx) else {
             return;
         };
         let is_needs_restore =
@@ -661,9 +704,13 @@ impl WelcomeView {
             }
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 match outcome {
                     Ok(Ok(offer)) => {
                         view.pairing_offer = Some(offer);
@@ -690,7 +737,7 @@ impl WelcomeView {
             return;
         };
         let stores = AppStores::global(cx).clone();
-        let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) else {
+        let Some(did) = effective_mls_did(cx) else {
             return;
         };
         self.pairing_waiting = true;
@@ -704,9 +751,11 @@ impl WelcomeView {
             engine.labyrinth_complete_otc(did_for_task, code).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor { return; }
                 view.pairing_waiting = false;
                 match outcome {
                     Ok(Ok(_)) => {
@@ -2191,6 +2240,70 @@ mod tests {
             protected,
             ..Default::default()
         }
+    }
+
+    #[gpui::test]
+    async fn protect_link_opens_after_enrollment_has_already_finished(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let engine = DesktopEngine::new(temp.path().to_path_buf(), Arc::new(NoopBrowser));
+        cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.enrollment.update(cx, |e, cx| {
+                e.set(enrollment_with(ChatEnrollmentState::Active, false), cx);
+            });
+            stores.ui.update(cx, |ui, cx| {
+                ui.open_welcome_step(Some(WelcomeStep::Protect), cx)
+            });
+        });
+        let (view, cx) = cx.add_window_view(WelcomeView::new);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.current_step()),
+            WelcomeStep::Protect
+        );
+        view.update_in(cx, |v, _, cx| v.advance_step(cx));
+        // A duplicate route event cannot rewind an active flow.
+        cx.update(|_, cx| {
+            let ui = AppStores::global(cx).ui.clone();
+            ui.update(cx, |ui, cx| {
+                ui.open_welcome_step(Some(WelcomeStep::Protect), cx)
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.current_step()),
+            WelcomeStep::Done
+        );
+        // A later visit must not inherit the completed flow. Restore still wins.
+        view.update_in(cx, |v, _, cx| v.finish_welcome(cx));
+        cx.update(|_, cx| {
+            let stores = AppStores::global(cx).clone();
+            stores.enrollment.update(cx, |e, cx| {
+                e.set(
+                    enrollment_with(ChatEnrollmentState::NeedsRestore, false),
+                    cx,
+                );
+            });
+            stores.ui.update(cx, |ui, cx| {
+                ui.open_welcome_step(Some(WelcomeStep::Protect), cx)
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.current_step()),
+            WelcomeStep::Hello
+        );
+        cx.update(|_, cx| {
+            let enrollment = AppStores::global(cx).enrollment.clone();
+            enrollment.update(cx, |e, cx| {
+                e.set(enrollment_with(ChatEnrollmentState::Active, false), cx)
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.current_step()),
+            WelcomeStep::Protect
+        );
     }
 
     #[gpui::test]

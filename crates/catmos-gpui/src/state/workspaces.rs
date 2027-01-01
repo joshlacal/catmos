@@ -1199,7 +1199,14 @@ pub fn effective_mls_did(cx: &App) -> Option<String> {
         }
         return Some(member_did.clone());
     }
-    stores.auth.read(cx).current_did().map(ToOwned::to_owned)
+    // The group can already be visible while its personal routing check is starting.
+    stores
+        .auth
+        .read(cx)
+        .user
+        .as_ref()
+        .filter(|user| user.approving_member_did.is_none())
+        .map(|user| user.did.clone())
 }
 
 /// Discovery asks every joined group's host several questions, so change events, which can arrive
@@ -1608,24 +1615,8 @@ pub fn update_channel_notification_mode(
     cx: &mut App,
 ) {
     let stores = AppStores::global(cx).clone();
-    let prev_mode = stores
-        .workspaces
-        .read(cx)
-        .channel_notification_modes
-        .get(&conversation_id)
-        .copied();
-
-    stores.workspaces.update(cx, |ws, cx| {
-        ws.set_channel_notification_mode(conversation_id.clone(), mode, cx);
-    });
-    let should_mute = mode == ChannelNotificationMode::Muted;
-    stores.prefs.update(cx, |prefs, cx| {
-        if prefs.is_muted(&conversation_id) != should_mute {
-            let _ = prefs.toggle_mute(&conversation_id, cx);
-        }
-    });
-
     if DemoMode::is_active(cx) {
+        apply_notification_mode(&conversation_id, mode, cx);
         stores.ui.update(cx, |ui, cx| {
             ui.push_toast(
                 format!(
@@ -1663,51 +1654,59 @@ pub fn update_channel_notification_mode(
     cx.spawn(async move |cx| {
         let outcome = task.await;
         cx.update(|cx| {
-            workspaces_entity.update(cx, |ws, cx| {
-                ws.set_updating_notification_mode(None, cx);
-                match outcome {
-                    Ok(Ok(confirmed)) => {
-                        ws.set_channel_notification_mode(conversation_id.clone(), confirmed, cx);
-                        ui_entity.update(cx, |ui, cx| {
-                            ui.push_toast(
-                                format!(
-                                    "Channel notifications: {}.",
-                                    channel_notification_mode_label(confirmed)
-                                ),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        });
-                    }
-                    Ok(Err(err)) => {
-                        if let Some(prev) = prev_mode {
-                            ws.set_channel_notification_mode(conversation_id.clone(), prev, cx);
-                        } else {
-                            ws.channel_notification_modes.remove(&conversation_id);
-                            cx.notify();
-                        }
-                        ui_entity.update(cx, |ui, cx| {
-                            ui.push_toast(
-                                format!("Failed to update channel notifications: {err}"),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    }
-                    Err(join_err) => {
-                        ui_entity.update(cx, |ui, cx| {
-                            ui.push_toast(
-                                format!("Notification update cancelled: {join_err}"),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    }
+            if effective_mls_did(cx).as_deref() != Some(did.as_str()) {
+                return;
+            }
+            workspaces_entity.update(cx, |ws, cx| ws.set_updating_notification_mode(None, cx));
+            match outcome {
+                Ok(Ok(confirmed)) => {
+                    apply_notification_mode(&conversation_id, confirmed, cx);
+                    ui_entity.update(cx, |ui, cx| {
+                        ui.push_toast(
+                            format!(
+                                "Channel notifications: {}.",
+                                channel_notification_mode_label(confirmed)
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
                 }
-            });
+                Ok(Err(err)) => {
+                    ui_entity.update(cx, |ui, cx| {
+                        ui.push_toast(
+                            format!("Failed to update channel notifications: {err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+                Err(join_err) => {
+                    ui_entity.update(cx, |ui, cx| {
+                        ui.push_toast(
+                            format!("Notification update cancelled: {join_err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+            }
         });
     })
     .detach();
+}
+
+// Persist the mode and the matching local mute flag together only once confirmed.
+fn apply_notification_mode(conversation_id: &str, mode: ChannelNotificationMode, cx: &mut App) {
+    let stores = AppStores::global(cx).clone();
+    stores.workspaces.update(cx, |ws, cx| {
+        ws.set_channel_notification_mode(conversation_id.to_owned(), mode, cx);
+    });
+    stores.prefs.update(cx, |prefs, cx| {
+        if prefs.is_muted(conversation_id) != (mode == ChannelNotificationMode::Muted) {
+            prefs.toggle_mute(conversation_id, cx);
+        }
+    });
 }
 
 /// Loads Wave 3 Partridge v2 era/visibility state and Wave 4 OD-1C enforcement + Policy B
@@ -1850,6 +1849,9 @@ pub fn load_channel_scrollback_page(
     cx.spawn(async move |cx| {
         let outcome = task.await;
         cx.update(|cx| {
+            if effective_mls_did(cx).as_deref() != Some(did.as_str()) {
+                return;
+            }
             workspaces_entity.update(cx, |ws, cx| {
                 ws.set_scrollback_loading(conversation_id.clone(), false, cx);
             });
@@ -1863,7 +1865,13 @@ pub fn load_channel_scrollback_page(
                         ws.set_channel_scrollback_status(conversation_id.clone(), status, cx);
                     });
                     messages_entity.update(cx, |store, cx| {
-                        store.prepend_older_messages(&conversation_id, older_msgs, has_more, cx);
+                        store.prepend_archive_page(
+                            &conversation_id,
+                            older_msgs,
+                            has_more,
+                            page.next_before_seq,
+                            cx,
+                        );
                     });
                     if loaded > 0 {
                         ui_entity.update(cx, |u, cx| {

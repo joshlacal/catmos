@@ -455,8 +455,16 @@ impl DesktopEngine {
         }
     }
 
-    async fn activate_session(&self, auth: &Arc<DesktopAuth>, signed_in: SignedIn) -> AuthResponse {
+    pub(crate) async fn bind_chat_session(&self, auth: &Arc<DesktopAuth>, signed_in: &SignedIn) {
         self.set_session_did(signed_in.did.clone());
+        // A group token must never back the chat transport. The UI will request
+        // the approving member's own saved session or prompt them to sign in.
+        if signed_in.approving_member_did.is_some() {
+            self.stop_background_tasks_and_subscriptions().await;
+            self.mls_manager.set_account_did(None);
+            self.mls_manager.set_account_auth(None);
+            return;
+        }
         self.mls_manager
             .set_account_did(Some(signed_in.did.clone()));
         self.mls_manager.set_account_auth(Some((
@@ -464,32 +472,22 @@ impl DesktopEngine {
             Arc::new(SessionSigner::new(Arc::clone(auth), signed_in.did.clone())),
         )));
 
-        // ctl #2: Chat/Spaces is strictly OFF by default on fresh sign-ins.
+        // GPUI refreshes conversations when enrollment becomes usable. Waiting
+        // for another network sync here would delay even an offline restore.
         if self.mls_manager.is_opted_in(&signed_in.did) {
-            let mgr = self.mls_manager.clone();
-            let did_for_sync = signed_in.did.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = mgr.sync(&did_for_sync) {
-                    log_catmos!("Initial unified MLS sync warning: {}", e);
-                }
-            })
-            .await;
             self.start_kp_monitor(signed_in.did.clone()).await;
             self.start_sync_loop(signed_in.did.clone()).await;
         }
+    }
 
-        if let Ok(entry) = crate::native_keyring::entry("catmos", "user_did") {
+    async fn activate_session(&self, auth: &Arc<DesktopAuth>, signed_in: SignedIn) -> AuthResponse {
+        self.bind_chat_session(auth, &signed_in).await;
+        if signed_in.approving_member_did.is_none()
+            && let Ok(entry) = crate::native_keyring::entry("catmos", "user_did")
+        {
             let _ = entry.set_password(&signed_in.did);
         }
-
-        AuthResponse {
-            did: signed_in.did,
-            handle: signed_in.handle,
-            display_name: None,
-            avatar: None,
-            granted_scopes: signed_in.granted_scopes,
-            approving_member_did: None,
-        }
+        signed_in.into()
     }
 
     fn sign_out_locally(&self) {
@@ -1039,7 +1037,7 @@ impl DesktopEngine {
                 && mark_read.unwrap_or(true)
                 && let Some(max_seq) = listed.iter().map(|(r, _)| r.seq).max().filter(|s| *s > 0)
             {
-                let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
+                let _ = mgr.mark_conversation_read(&did, &convo_id, max_seq);
             }
             Ok::<_, String>((listed, folded))
         })
@@ -1169,7 +1167,7 @@ impl DesktopEngine {
             let (listed, folded) =
                 mgr.list_displayable_messages_reactions_and_blocks(&did, &convo_id, None, 50)?;
             if let Some(max_seq) = listed.iter().map(|(r, _)| r.seq).max().filter(|s| *s > 0) {
-                let _ = mgr.advance_read_state(&did, &convo_id, max_seq as u64);
+                let _ = mgr.mark_conversation_read(&did, &convo_id, max_seq);
             }
             Ok::<_, String>((listed, folded))
         })
@@ -2980,7 +2978,12 @@ impl DesktopEngine {
 
         let member_session = if let Some(auth) = auth_opt {
             match auth.stored_session_for(&normalized_member).await {
-                Ok(Some(signed_in)) => Some((auth, signed_in)),
+                Ok(Some(signed_in))
+                    if signed_in.did == normalized_member
+                        && signed_in.approving_member_did.is_none() =>
+                {
+                    Some((auth, signed_in))
+                }
                 _ => None,
             }
         } else {
@@ -2988,21 +2991,8 @@ impl DesktopEngine {
         };
 
         if let Some((auth, signed_in)) = member_session {
-            self.set_session_did(signed_in.did.clone());
-            self.mls_manager
-                .set_account_did(Some(signed_in.did.clone()));
-            self.mls_manager.set_account_auth(Some((
-                signed_in.pds.clone(),
-                Arc::new(SessionSigner::new(Arc::clone(&auth), signed_in.did.clone())),
-            )));
-            Ok(Some(AuthResponse {
-                did: signed_in.did,
-                handle: signed_in.handle,
-                display_name: None,
-                avatar: None,
-                granted_scopes: signed_in.granted_scopes,
-                approving_member_did: None,
-            }))
+            self.bind_chat_session(&auth, &signed_in).await;
+            Ok(Some(signed_in.into()))
         } else {
             self.mls_manager.set_account_did(None);
             self.mls_manager.set_account_auth(None);
