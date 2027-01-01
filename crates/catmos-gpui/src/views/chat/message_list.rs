@@ -29,7 +29,6 @@ use crate::platform::clipboard;
 use crate::runtime;
 use crate::state::messages::{DEFAULT_MESSAGE_PAGE_SIZE, is_channel, local_page_has_more};
 use crate::state::profiles::fetch_profiles_if_missing;
-use crate::state::workspaces::{effective_mls_did, load_channel_scrollback_page};
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
@@ -490,6 +489,8 @@ impl MessageListView {
 
     /// Requests the next older page using the oldest cached message's `sequence_number` cursor.
     pub fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        use crate::state::workspaces::{effective_mls_did, load_channel_scrollback_page};
+
         let Some(convo_id) = self.active_conversation_id.clone() else {
             return;
         };
