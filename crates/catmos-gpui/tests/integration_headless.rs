@@ -111,7 +111,11 @@ fn boot_headless_app(
     let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
     cx.update(|cx| {
-        catmos_gpui::runtime::init(cx);
+        // The demo matrix opens several windows in one app. Replacing the runtime
+        // here would synchronously join workers from the previous window.
+        if catmos_gpui::runtime::try_handle(cx).is_none() {
+            catmos_gpui::runtime::init(cx);
+        }
         gpui_kit::init(cx);
         init_app_globals(cx, engine, true);
     });
@@ -785,9 +789,7 @@ async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
         ),
         (DemoScreen::Backup, ThemeScheme::TrueBlack),
     ] {
-        // Each screen owns its windows, stores and runtime, as a new demo launch does.
-        let mut screen_app = cx.new_app();
-        let (_tmp, app_view, visual_cx) = boot_headless_app(&mut screen_app);
+        let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
         let cfg = DemoConfig {
             screen,
             scheme,
@@ -834,7 +836,6 @@ async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
             }
             _ => {}
         }
-        screen_app.quit();
     }
 }
 
