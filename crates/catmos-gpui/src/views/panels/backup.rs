@@ -2628,6 +2628,18 @@ mod tests {
             ws.set_group_session_chat_state(GroupSessionChatState::CheckingMemberSession, cx);
         });
         assert!(view.read_with(cx, |v, _| v.active_did.is_none()));
+        view.update(cx, |_, cx| {
+            crate::state::dispatch_desktop_event(
+                catmos_desktop_core::DesktopEvent::PlatformChange(
+                    catbird_mls::client::PlatformChangeEvent::LabyrinthStatusChanged {
+                        epoch_seq: 1,
+                    },
+                ),
+                cx,
+            );
+            // No member session yet. A group event must not start enrollment.
+            assert!(stores.enrollment.read(cx).current.did.is_empty());
+        });
         stores.workspaces.update(cx, |ws, cx| {
             ws.set_group_session_chat_state(GroupSessionChatState::Ready, cx)
         });

@@ -344,9 +344,7 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             }
             PlatformChangeEvent::LabyrinthStatusChanged { .. }
             | PlatformChangeEvent::SpacesEligibilityChanged { .. } => {
-                if let Some(did) = stores.auth.read(cx).current_did().map(ToOwned::to_owned) {
-                    enrollment::refresh_chat_enrollment(did, cx);
-                }
+                enrollment::refresh_after_status_change(cx);
             }
             PlatformChangeEvent::UnrecognizedOwnDeviceDetected { .. }
             | PlatformChangeEvent::UnexpectedOwnLeafAdded { .. }
