@@ -216,15 +216,9 @@ def check_web_provenance(root, pins):
 
 
 def check_cargo_metadata(root):
-    # Path dependencies have no repository identity in Cargo.lock. Check the selected
-    # manifests from the same desktop graph that the Tauri build will compile.
-    metadata = json.loads(run(root / "src-tauri", "cargo", "metadata", "--locked", "--format-version", "1"))
-    for package in metadata["packages"]:
-        name = package["name"]
-        if name == "catbird-atproto" or name == "jacquard" or name.startswith(("jacquard-", "jacquard_")):
-            sys.exit(f"Cargo selected a retired dependency: {name}")
-
-    for package, relative in {
+    # Cargo.lock cannot identify path dependencies. Both builds use petrel-spaces,
+    # but only the browser wrapper still needs atproto-spaces.
+    sources = {
         "catbird_mls": "catbird-mls/Cargo.toml",
         "atproto-spaces": "catbird-atproto/atproto-spaces/Cargo.toml",
         "petrel-spaces": "Petrel/rust/petrel-spaces/Cargo.toml",
@@ -234,10 +228,25 @@ def check_cargo_metadata(root):
         "petrel-core": "Petrel/rust/petrel-core/Cargo.toml",
         "petrel-api": "Petrel/rust/petrel-api/Cargo.toml",
         "petrel-catbird": "PetrelCatbird/rust/petrel-catbird/Cargo.toml",
-    }.items():
-        manifests = [Path(p["manifest_path"]).resolve() for p in metadata["packages"] if p["name"] == package]
-        if manifests != [(root.parent / relative).resolve()]:
-            sys.exit(f"Cargo selected an unexpected source for {package}")
+    }
+    for project, flags in (
+        (root / "src-tauri", ()),
+        (root.parent / "catbird-mls-web", ("--filter-platform", "wasm32-unknown-unknown")),
+    ):
+        metadata = json.loads(run(project, "cargo", "metadata", "--locked", "--format-version", "1", *flags))
+        selected = {}
+        for package in metadata["packages"]:
+            name = package["name"]
+            if name == "catbird-atproto" or name == "jacquard" or name.startswith(("jacquard-", "jacquard_")):
+                sys.exit(f"{project.name}: Cargo selected a retired dependency: {name}")
+            if name in sources:
+                selected.setdefault(name, []).append(Path(package["manifest_path"]).resolve())
+
+        for package, relative in sources.items():
+            if project == root / "src-tauri" and package == "atproto-spaces" and package not in selected:
+                continue
+            if selected.get(package) != [(root.parent / relative).resolve()]:
+                sys.exit(f"{project.name}: Cargo selected an unexpected source for {package}")
 
 
 def normalize_crate_svh(text):
