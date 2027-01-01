@@ -114,6 +114,15 @@ function insertSortedByRecent(
 	return result;
 }
 
+// A regular list refresh does not invalidate a pending creation. Only a reset
+// ends this store's lifetime, including when the replacement list is empty.
+let storeResetGeneration = 0;
+
+function currentUntilReset() {
+	const generation = storeResetGeneration;
+	return () => generation === storeResetGeneration;
+}
+
 function createConversationsStore() {
 	const { subscribe, set, update } = writable<ConversationsStore>({
 		items: [],
@@ -174,6 +183,7 @@ function createConversationsStore() {
 
 	return {
 		subscribe,
+		currentUntilReset,
 		findDirectConversation(targetDid: string): string | null {
 			const targetAccount = stripDidFragment(targetDid);
 			if (!targetAccount) return null;
@@ -253,8 +263,12 @@ function createConversationsStore() {
 			}));
 		},
 		async createGroup(name: string, memberDids: string[], description?: string) {
+			const isCurrent = currentUntilReset();
 			backgroundSyncRevision += 1;
 			const conversation = await api.createGroup(name, memberDids, description);
+			// The worker may already have created the group. Do not select it
+			// or hand it to an invite dialog belonging to a replacement list.
+			if (!isCurrent()) return null;
 			update((s) => ({
 				...s,
 				items: s.items.some((c) => c.id === conversation.id) ? s.items : [conversation, ...s.items],
@@ -336,7 +350,7 @@ function createConversationsStore() {
 		reset() {
 			loadRevision += 1;
 			backgroundSyncRevision += 1;
-			reconcileGeneration += 1;
+			storeResetGeneration += 1;
 			inFlightReconcile = null;
 			set({ items: [], selectedId: null, loading: false, error: null });
 		}
@@ -429,7 +443,6 @@ export async function unblockUser(targetDid: string): Promise<number> {
 	return deleted;
 }
 
-let reconcileGeneration = 0;
 let inFlightReconcile: {
 	activeDid: string;
 	blockSessionGen: number;
@@ -497,7 +510,7 @@ export async function reconcileBlockedConversations(): Promise<number> {
 	if (!activeDid) return 0;
 
 	const blockSessionGen = getBlockCacheSessionGeneration();
-	const storeResetGen = reconcileGeneration;
+	const storeResetGen = storeResetGeneration;
 
 	if (
 		inFlightReconcile &&
@@ -509,7 +522,7 @@ export async function reconcileBlockedConversations(): Promise<number> {
 	}
 
 	const isSameSession = () =>
-		storeResetGen === reconcileGeneration &&
+		storeResetGen === storeResetGeneration &&
 		blockSessionGen === getBlockCacheSessionGeneration() &&
 		resolveActiveReconcileAccountDid() === activeDid;
 
