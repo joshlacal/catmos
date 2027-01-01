@@ -584,22 +584,14 @@ impl Render for CatmosApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine};
     use gpui::TestAppContext;
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn catmos_app_routes_auth_to_welcome_to_workspace(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         cx.update(|cx| {
             crate::runtime::init(cx);

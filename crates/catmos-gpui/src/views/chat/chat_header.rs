@@ -1659,23 +1659,15 @@ mod tests {
     }
 
     use catmos_desktop_core::{
-        BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, QuarantineStateView,
+        Conversation, DesktopEngine, DesktopPreferences, QuarantineStateView,
     };
     use gpui::{TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn quarantine_banner_gates_reset_confirm_flow_by_admin_role(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1762,7 +1754,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1847,7 +1839,7 @@ mod tests {
 
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);

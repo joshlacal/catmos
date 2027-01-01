@@ -2205,18 +2205,11 @@ impl Render for MessageListView {
 mod tests {
     use super::*;
     use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopPreferences,
-        ProfileView, TypingEvent,
+        AuthResponse, Conversation, DecodedAudio, DesktopEngine, DesktopPreferences, ProfileView,
+        TypingEvent,
     };
     use chrono::{Duration as ChronoDuration, Utc};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     fn make_message(id: &str, seq: u64, sender: &str, content: &str) -> Message {
         Message {
@@ -2318,7 +2311,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -2578,7 +2571,7 @@ mod tests {
     async fn quote_navigation_preserves_find_on_miss_and_returns_by_id(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
         let history = |range: std::ops::Range<u64>| {
             range
                 .map(|seq| make_message(&format!("m-{seq}"), seq, "did:plc:alice", "Message"))
@@ -2663,7 +2656,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -2836,7 +2829,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let mut day1_a = make_message("d1-a", 1, "did:plc:alice0000000000000000000", "Day 1 a");
         day1_a.timestamp = "2026-12-21T12:00:00Z".to_string();

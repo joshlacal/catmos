@@ -2867,17 +2867,8 @@ impl Render for SidebarView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences, ProfileView,
-    };
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences, ProfileView};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     fn sample_convo(
         id: &str,
@@ -2907,7 +2898,7 @@ mod tests {
     async fn sidebar_filters_pins_mutes_follows_and_connection_status(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);

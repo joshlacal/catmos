@@ -255,26 +255,18 @@ mod tests {
     use super::*;
     use crate::platform::lifecycle::install_app_identity;
     use crate::state::{AppRoute, AppStores};
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, Conversation, DesktopEngine};
+    use catmos_desktop_core::{AuthResponse, Conversation, DesktopEngine};
     use gpui::{
         AppContext, Context, Empty, IntoElement, Render, SystemNotificationResponse,
         TestAppContext, Window, WindowAppearance,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::Arc;
 
     struct DummyView;
     impl Render for DummyView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             Empty
-        }
-    }
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
         }
     }
 
@@ -461,7 +453,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             install_app_identity(cx);

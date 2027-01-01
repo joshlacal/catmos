@@ -1149,15 +1149,8 @@ impl Render for NewConversationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn new_conversation_dialog_gates_opt_in_status_and_validates_group_mode(
@@ -1165,7 +1158,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
 
         cx.update(|cx| {
             crate::runtime::init(cx);

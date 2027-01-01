@@ -4,9 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use catmos_desktop_core::{
-    AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopEvent,
-    MemberRole, Message, QuarantineStateView, ReactionEvent, WorkspaceBindingStatus,
-    WsConnectionStatus,
+    AuthResponse, Conversation, DecodedAudio, DesktopEngine, DesktopEvent, MemberRole, Message,
+    QuarantineStateView, ReactionEvent, WorkspaceBindingStatus, WsConnectionStatus,
 };
 use catmos_gpui::app::{CatmosApp, init_app_globals};
 use catmos_gpui::audio::AudioPlayerController;
@@ -26,13 +25,6 @@ use catmos_gpui::views::chat::{CachedChatImage, ChatImageCache};
 use gpui::{Focusable, RenderImage, SystemNotificationResponse, TestAppContext, VisualTestContext};
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
-
-struct NoopBrowser;
-impl BrowserOpener for NoopBrowser {
-    fn open_url(&self, _url: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 fn sample_user() -> AuthResponse {
     AuthResponse {
@@ -116,7 +108,7 @@ fn boot_headless_app(
     &mut VisualTestContext,
 ) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+    let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
     cx.update(|cx| {
         catmos_gpui::runtime::init(cx);
@@ -793,7 +785,9 @@ async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
         ),
         (DemoScreen::Backup, ThemeScheme::TrueBlack),
     ] {
-        let (_tmp, app_view, visual_cx) = boot_headless_app(cx);
+        // Each screen owns its windows, stores and runtime, as a new demo launch does.
+        let mut screen_app = cx.new_app();
+        let (_tmp, app_view, visual_cx) = boot_headless_app(&mut screen_app);
         let cfg = DemoConfig {
             screen,
             scheme,
@@ -840,6 +834,7 @@ async fn demo_mode_populates_deterministic_fixtures_for_all_screens_and_themes(
             }
             _ => {}
         }
+        screen_app.quit();
     }
 }
 
@@ -849,7 +844,7 @@ async fn closed_window_notification_click_reopens_main_window_and_selects_conver
 ) {
     cx.executor().allow_parking();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+    let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
     cx.update(|cx| {
         catmos_gpui::runtime::init(cx);

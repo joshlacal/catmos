@@ -2350,22 +2350,14 @@ impl Render for CreateChannelModalView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn create_channel_modal_history_visibility_modes_and_validation(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         cx.update(|cx| {
             crate::runtime::init(cx);

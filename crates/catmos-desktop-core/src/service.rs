@@ -22,6 +22,7 @@ use crate::mls::{
     DesktopMlsManager, LabyrinthArchiveRestoreSummary, extract_workspace_binding_from_metadata_row,
     is_displayable_message_payload,
 };
+use crate::native_keyring::KeyringAccess;
 use crate::prefs::PrefsStore;
 use crate::realtime::{RealtimeStreamController, TypingThrottle};
 use crate::recovery::actionable_error;
@@ -242,6 +243,7 @@ struct PendingQrResponderState {
 pub struct DesktopEngine {
     pub mls_manager: Arc<DesktopMlsManager>,
     prefs: PrefsStore,
+    keyring: KeyringAccess,
     browser: Arc<dyn BrowserOpener>,
     event_tx: broadcast::Sender<DesktopEvent>,
     /// DID of the signed-in account.
@@ -277,14 +279,39 @@ impl DesktopEngine {
     /// `data_dir` and never opens SQLite DBs or hits MLS endpoints before
     /// per-DID opt-in.
     pub fn new(data_dir: PathBuf, browser: Arc<dyn BrowserOpener>) -> Arc<Self> {
+        Self::with_keyring(data_dir, browser, KeyringAccess::System)
+    }
+
+    /// For demo windows and headless tests. Supply a disposable data directory.
+    /// A temporary directory alone cannot isolate system-wide credentials.
+    pub fn new_isolated(data_dir: PathBuf) -> Arc<Self> {
+        struct DisabledBrowser;
+        impl BrowserOpener for DisabledBrowser {
+            fn open_url(&self, _url: &str) -> Result<(), String> {
+                Err("Browser access is disabled for this fixture".into())
+            }
+        }
+        Self::with_keyring(data_dir, Arc::new(DisabledBrowser), KeyringAccess::Disabled)
+    }
+
+    fn with_keyring(
+        data_dir: PathBuf,
+        browser: Arc<dyn BrowserOpener>,
+        keyring: KeyringAccess,
+    ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(DESKTOP_EVENT_BUS_CAPACITY);
-        let mls_manager = Arc::new(DesktopMlsManager::new(data_dir.clone(), event_tx.clone()));
+        let mls_manager = Arc::new(DesktopMlsManager::with_keyring(
+            data_dir.clone(),
+            event_tx.clone(),
+            keyring,
+        ));
         let prefs = PrefsStore::new(data_dir.clone());
         Arc::new(Self {
             mls_manager,
             prefs,
             browser,
             event_tx,
+            keyring,
             session_did: RwLock::new(None),
             auth: std::sync::Mutex::new(None),
             ws_handles: Arc::new(Mutex::new(HashMap::new())),
@@ -321,6 +348,7 @@ impl DesktopEngine {
             prefs,
             browser,
             event_tx,
+            keyring: KeyringAccess::Disabled,
             session_did: RwLock::new(Some(did)),
             auth: std::sync::Mutex::new(None),
             ws_handles: Arc::new(Mutex::new(HashMap::new())),
@@ -386,6 +414,9 @@ impl DesktopEngine {
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
+        if self.keyring == KeyringAccess::Disabled {
+            return Err("Sign-in is unavailable in this demo".into());
+        }
         let opened = Arc::new(DesktopAuth::open(
             &self.data_dir,
             &DesktopMlsManager::home_ds_did(),
@@ -400,7 +431,8 @@ impl DesktopEngine {
         {
             return Ok(did);
         }
-        crate::native_keyring::entry("catmos", "user_did")
+        self.keyring
+            .entry("catmos", "user_did")
             .and_then(|e| e.get_password())
             .map_err(|_| "Not authenticated".to_string())
             .and_then(|d| {
@@ -483,7 +515,7 @@ impl DesktopEngine {
     async fn activate_session(&self, auth: &Arc<DesktopAuth>, signed_in: SignedIn) -> AuthResponse {
         self.bind_chat_session(auth, &signed_in).await;
         if signed_in.approving_member_did.is_none()
-            && let Ok(entry) = crate::native_keyring::entry("catmos", "user_did")
+            && let Ok(entry) = self.keyring.entry("catmos", "user_did")
         {
             let _ = entry.set_password(&signed_in.did);
         }
@@ -494,7 +526,7 @@ impl DesktopEngine {
         self.mls_manager.set_account_did(None);
         self.mls_manager.set_account_auth(None);
         self.clear_session_auth();
-        clear_saved_session_credentials();
+        clear_saved_session_credentials(self.keyring);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -588,7 +620,10 @@ impl DesktopEngine {
     }
 
     pub async fn try_restore_session(&self) -> DesktopResult<Option<AuthResponse>> {
-        if let Ok(entry) = crate::native_keyring::entry("catmos", "session_id") {
+        if self.keyring == KeyringAccess::Disabled {
+            return Ok(None);
+        }
+        if let Ok(entry) = self.keyring.entry("catmos", "session_id") {
             let _ = entry.delete_credential();
         }
 
@@ -640,7 +675,9 @@ impl DesktopEngine {
             }
         }
         self.sign_out_locally();
-        purge_diagnostic_logs();
+        if self.keyring == KeyringAccess::System {
+            purge_diagnostic_logs();
+        }
         Ok(())
     }
 
@@ -681,7 +718,9 @@ impl DesktopEngine {
             log_catmos!("Account deletion could not clear the saved session: {}", e);
         }
         self.sign_out_locally();
-        purge_diagnostic_logs();
+        if self.keyring == KeyringAccess::System {
+            purge_diagnostic_logs();
+        }
         Ok(())
     }
 
@@ -2518,6 +2557,10 @@ impl DesktopEngine {
         relay_url: Option<String>,
         device_label: Option<String>,
     ) -> DesktopResult<QrRendezvousStartView> {
+        // QR setup allows a missing OAuth client, so guard the relay independently.
+        if self.keyring == KeyringAccess::Disabled {
+            return Err("Sign-in is unavailable in this demo".into());
+        }
         // Clean up any previous abandoned QR session before starting a fresh one.
         if let Some(prev) = self.qr_initiator.lock().await.take() {
             let tx = self.mls_manager.transport();
@@ -4174,9 +4217,9 @@ fn spawn_unified_sync_loop(
     })
 }
 
-fn clear_saved_session_credentials() {
+fn clear_saved_session_credentials(keyring: KeyringAccess) {
     for key in ["session_id", "user_did", "chat_dpop_jkt"] {
-        if let Ok(entry) = crate::native_keyring::entry("catmos", key) {
+        if let Ok(entry) = keyring.entry("catmos", key) {
             let _ = entry.delete_credential();
         }
     }
@@ -4786,6 +4829,27 @@ mod tests {
     use catbird_mls::storage::MessageRow;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn isolated_desktop_cannot_restore_or_start_a_system_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = super::DesktopEngine::new_isolated(tmp.path().to_owned());
+        assert!(engine.try_restore_session().await.unwrap().is_none());
+        assert!(engine.auth().is_err());
+        assert!(engine.start_login("fixture.invalid".into()).await.is_err());
+        assert!(engine.qr_rendezvous_start_login(None, None).await.is_err());
+        assert_eq!(
+            engine
+                .get_group_members("fixture".into())
+                .await
+                .unwrap_err(),
+            "Not authenticated"
+        );
+        engine.logout().await.unwrap();
+        assert!(engine.current_did().is_none());
+        assert!(!tmp.path().join("oauth").exists());
+        assert!(!tmp.path().join("mls").exists());
+    }
 
     #[tokio::test]
     async fn only_an_asked_for_refresh_counts_as_a_sync() {

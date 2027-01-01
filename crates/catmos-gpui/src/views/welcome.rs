@@ -2222,16 +2222,8 @@ impl Render for WelcomeView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     fn enrollment_with(state: ChatEnrollmentState, protected: bool) -> ChatEnrollment {
         ChatEnrollment {
@@ -2246,7 +2238,7 @@ mod tests {
     async fn protect_link_opens_after_enrollment_has_already_finished(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let temp = tempfile::tempdir().unwrap();
-        let engine = DesktopEngine::new(temp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(temp.path().to_path_buf());
         cx.update(|cx| {
             crate::runtime::init(cx);
             gpui_kit::init(cx);
@@ -2310,7 +2302,7 @@ mod tests {
     async fn permission_step_recovers_when_the_browser_sign_in_ends(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let temp = tempfile::tempdir().unwrap();
-        let engine = DesktopEngine::new(temp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(temp.path().to_path_buf());
         cx.update(|cx| {
             crate::runtime::init(cx);
             gpui_kit::init(cx);
@@ -2397,7 +2389,7 @@ mod tests {
 
         // Headless WelcomeView rendering across blocked & wizard transitions.
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
         cx.update(|cx| {
             crate::runtime::init(cx);
             gpui_kit::init(cx);

@@ -4915,20 +4915,13 @@ impl Render for ConversationInspectorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
     use std::sync::Arc;
 
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     fn seed_inspector_stores(cx: &mut TestAppContext) -> Arc<DesktopEngine> {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
         let engine_clone = Arc::clone(&engine);
         cx.update(|cx| {
             crate::runtime::init(cx);

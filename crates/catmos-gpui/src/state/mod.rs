@@ -442,27 +442,19 @@ pub fn spawn_event_pump(cx: &mut App) -> Task<()> {
 mod tests {
     use super::*;
     use catmos_desktop_core::{
-        BrowserOpener, Conversation, DesktopPreferences, Message, QuarantineClearedEvent,
-        QuarantineEnteredEvent, QuarantineStateView, ReactionEvent, TypingEvent,
-        WsConnectionStatus,
+        Conversation, DesktopPreferences, Message, QuarantineClearedEvent, QuarantineEnteredEvent,
+        QuarantineStateView, ReactionEvent, TypingEvent, WsConnectionStatus,
     };
     use chrono::{Duration, Utc};
     use gpui::{TestAppContext, WindowAppearance};
     use std::collections::HashMap;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn channel_mode_filters_alerts_without_dropping_messages(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| crate::platform::install_app_identity(cx));
         let tmp = tempfile::tempdir().unwrap();
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
             gpui_kit::init(cx);
@@ -547,7 +539,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         cx.update(|cx| {
             crate::runtime::init(cx);

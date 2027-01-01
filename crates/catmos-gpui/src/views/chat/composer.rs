@@ -2492,18 +2492,11 @@ mod tests {
     use super::*;
     use crate::audio::PcmWriterSession;
     use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, Message,
+        AuthResponse, Conversation, DesktopEngine, DesktopPreferences, Message,
     };
     use gpui::{EntityInputHandler, TestAppContext, WindowAppearance};
     use std::collections::HashMap;
     use std::io::Cursor;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     pub(super) fn sample_png() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 120, 220, 255]));
@@ -2534,7 +2527,7 @@ mod tests {
     pub(super) fn composer_fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, AppStores) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -3399,7 +3392,7 @@ mod tests {
 
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let self_did = "did:plc:self00000000000000000000";
         let alice_did = "did:plc:alice0000000000000000000";
@@ -3759,7 +3752,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let self_did = "did:plc:self00000000000000000000";
         let alice_did = "did:plc:alice0000000000000000000";

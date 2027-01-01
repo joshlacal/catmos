@@ -2568,16 +2568,8 @@ impl Render for BackupSettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[test]
     fn device_count_uses_the_right_plural() {
@@ -2610,7 +2602,7 @@ mod tests {
         use crate::state::GroupSessionChatState;
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().unwrap();
-        let engine = DesktopEngine::new(tmp.path().to_owned(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_owned());
         let group = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
         let member = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
         let stores = cx.update(|cx| {
@@ -2680,7 +2672,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
 
         cx.update(|cx| {
             crate::runtime::init(cx);

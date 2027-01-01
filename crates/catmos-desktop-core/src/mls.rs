@@ -55,6 +55,7 @@ use tokio::sync::broadcast;
 
 use crate::events::DesktopEvent;
 use crate::history_catch_up::{HISTORY_LOCKED_MESSAGE, HistoryCatchUp, HistoryPass};
+use crate::native_keyring::KeyringAccess;
 use crate::sync_gate::SyncGate;
 use crate::types::{
     JoinWorkspaceInput, JoinWorkspaceResult, WorkspaceDiscoverySnapshot, WorkspaceHostIssue,
@@ -63,7 +64,7 @@ use crate::types::{
 const KEYRING_SERVICE: &str = "blue.catbird.catmos.clean-slate";
 
 enum KeyStoreBackend {
-    OsKeyring,
+    OsKeyring(KeyringAccess),
     #[cfg(test)]
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
     /// Reads and writes work, but the OS refuses deletes, as macOS can for an entry that a
@@ -86,8 +87,12 @@ pub struct DesktopKeyStore {
 
 impl DesktopKeyStore {
     pub fn new_os_keyring() -> Self {
+        Self::with_keyring(KeyringAccess::System)
+    }
+
+    fn with_keyring(access: KeyringAccess) -> Self {
         Self {
-            backend: KeyStoreBackend::OsKeyring,
+            backend: KeyStoreBackend::OsKeyring(access),
             dpop_tokens: Mutex::new(HashMap::new()),
         }
     }
@@ -124,8 +129,8 @@ impl DesktopKeyStore {
 
     fn read_secret(&self, label: &str) -> Result<Option<Vec<u8>>, MLSError> {
         match &self.backend {
-            KeyStoreBackend::OsKeyring => {
-                let entry = crate::native_keyring::entry(KEYRING_SERVICE, label).map_err(|e| {
+            KeyStoreBackend::OsKeyring(access) => {
+                let entry = access.entry(KEYRING_SERVICE, label).map_err(|e| {
                     MLSError::Internal(format!(
                         "OS keyring unavailable while opening `{label}`: {e}"
                     ))
@@ -166,8 +171,8 @@ impl DesktopKeyStore {
 
     fn write_secret(&self, label: &str, bytes: &[u8]) -> Result<(), MLSError> {
         match &self.backend {
-            KeyStoreBackend::OsKeyring => {
-                let entry = crate::native_keyring::entry(KEYRING_SERVICE, label).map_err(|e| {
+            KeyStoreBackend::OsKeyring(access) => {
+                let entry = access.entry(KEYRING_SERVICE, label).map_err(|e| {
                     MLSError::Internal(format!(
                         "OS keyring unavailable while opening `{label}`: {e}"
                     ))
@@ -199,8 +204,8 @@ impl DesktopKeyStore {
 
     fn delete_secret(&self, label: &str) -> Result<(), MLSError> {
         match &self.backend {
-            KeyStoreBackend::OsKeyring => {
-                let entry = crate::native_keyring::entry(KEYRING_SERVICE, label).map_err(|e| {
+            KeyStoreBackend::OsKeyring(access) => {
+                let entry = access.entry(KEYRING_SERVICE, label).map_err(|e| {
                     MLSError::Internal(format!(
                         "OS keyring unavailable while deleting `{label}`: {e}"
                     ))
@@ -1539,13 +1544,21 @@ pub(crate) fn extract_workspace_binding_from_metadata_row(
 
 impl DesktopMlsManager {
     pub fn new(data_dir: PathBuf, event_tx: broadcast::Sender<DesktopEvent>) -> Self {
+        Self::with_keyring(data_dir, event_tx, KeyringAccess::System)
+    }
+
+    pub(crate) fn with_keyring(
+        data_dir: PathBuf,
+        event_tx: broadcast::Sender<DesktopEvent>,
+        access: KeyringAccess,
+    ) -> Self {
         #[cfg(test)]
         let transport = Arc::new(DesktopTransport::new(None));
         #[cfg(not(test))]
         let transport = Arc::new(DesktopTransport::new());
         Self {
             data_dir,
-            keystore: Arc::new(DesktopKeyStore::new_os_keyring()),
+            keystore: Arc::new(DesktopKeyStore::with_keyring(access)),
             transport,
             observer: Arc::new(DesktopChangeObserver::with_sender(event_tx)),
             clients: Mutex::new(HashMap::new()),
@@ -5407,6 +5420,16 @@ mod tests {
     pub(super) const LIVE_PDS_URL: &str = "https://pds.catmos.test";
     pub(super) const LIVE_DS_URL: &str = "https://ds.catmos.test";
     pub(super) const LIVE_DS_DID: &str = "did:web:ds.catmos.test";
+
+    #[test]
+    fn isolated_desktop_rejects_all_mls_key_operations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = crate::DesktopEngine::new_isolated(tmp.path().to_owned());
+        let store = &engine.mls_manager().keystore;
+        assert!(store.read_secret("fixture").is_err());
+        assert!(store.write_secret("fixture", b"demo").is_err());
+        assert!(store.delete_secret("fixture").is_err());
+    }
 
     struct FixtureAuth {
         seen: Mutex<Vec<(String, String)>>,

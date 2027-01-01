@@ -3,9 +3,33 @@
 //! keyring 4's convenience defaults switch Linux from keyutils to Secret Service,
 //! and the new keyutils store changes its default description. Either change
 //! would hide existing SQLCipher keys, so choose the backend and name explicitly.
+#[cfg(not(test))]
 use keyring::api::CredentialStoreApi;
 use keyring::{Entry, Result};
 
+/// A disposable desktop must not inherit accounts from a live installation.
+/// Access belongs to the engine, including work dispatched to other threads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyringAccess {
+    System,
+    Disabled,
+}
+
+impl KeyringAccess {
+    pub(crate) fn entry(self, service: &str, user: &str) -> Result<Entry> {
+        match self {
+            Self::System => entry(service, user),
+            Self::Disabled => Err(keyring::Error::NoDefaultStore),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn entry(_service: &str, _user: &str) -> Result<Entry> {
+    panic!("desktop unit tests must never use the system keyring")
+}
+
+#[cfg(not(test))]
 pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
     #[cfg(target_os = "macos")]
     {
