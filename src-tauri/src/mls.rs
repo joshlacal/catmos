@@ -533,6 +533,150 @@ async fn platform_response(resp: reqwest::Response) -> Result<PlatformHttpRespon
     })
 }
 
+/// Maximum response body size accepted from the QR rendezvous relay (64 KiB).
+/// Relay frames are bounded to 16 KiB by the protocol (`MAX_RENDEZVOUS_FRAME_BYTES`)
+/// and channel creation JSON is a few hundred bytes.
+pub const QR_RELAY_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+async fn bounded_qr_relay_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let status = resp.status().as_u16();
+    if (300..400).contains(&status) && status != 304 {
+        return Err(MLSError::Internal(format!(
+            "QR rendezvous relay returned disallowed redirect (HTTP {status})"
+        )));
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(MLSError::Internal(format!(
+                "QR rendezvous relay response exceeded {max_bytes}-byte limit"
+            )));
+        }
+    }
+    let headers = resp
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str().ok().map(|val| PlatformHttpHeader {
+                name: k.as_str().to_string(),
+                value: val.to_string(),
+            })
+        })
+        .collect();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MLSError::Internal(format!(
+            "read QR relay HTTP body: {}",
+            format_reqwest_error(&e)
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MLSError::Internal(format!(
+                "QR rendezvous relay response exceeded {max_bytes}-byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(PlatformHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// Isolated, unauthenticated, no-redirect HTTP transport exclusively for QR rendezvous
+/// relay calls. Never accesses `account_auth`, OAuth DPoP keys, or `getServiceAuth`.
+pub struct QrRendezvousTransport {
+    client: reqwest::Client,
+    max_response_bytes: usize,
+}
+
+impl QrRendezvousTransport {
+    pub fn new() -> Self {
+        Self::with_max_response_bytes(QR_RELAY_MAX_RESPONSE_BYTES)
+    }
+
+    pub fn with_max_response_bytes(max_response_bytes: usize) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build no-redirect QR rendezvous HTTP client");
+        Self {
+            client,
+            max_response_bytes,
+        }
+    }
+}
+
+impl Default for QrRendezvousTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlatformTransport for QrRendezvousTransport {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        let client = self.client.clone();
+        let max_bytes = self.max_response_bytes;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tauri_http_runtime().spawn(async move {
+            let outcome: Result<PlatformHttpResponse, MLSError> = async move {
+                let method = reqwest::Method::from_bytes(request.method.as_bytes())
+                    .map_err(|e| MLSError::invalid_input(format!("invalid HTTP method: {e}")))?;
+                let mut builder = client.request(method, &request.url);
+                for h in &request.headers {
+                    // Never forward authentication or DPoP headers to the stateless relay.
+                    if h.name.eq_ignore_ascii_case("authorization")
+                        || h.name.eq_ignore_ascii_case("dpop")
+                    {
+                        continue;
+                    }
+                    builder = builder.header(&h.name, &h.value);
+                }
+                if let Some(body) = request.body {
+                    builder = builder.body(body);
+                }
+                let resp = builder.send().await.map_err(|e| {
+                    MLSError::Internal(format!(
+                        "QR relay HTTP transport failed: {}",
+                        format_reqwest_error(&e)
+                    ))
+                })?;
+                bounded_qr_relay_response(resp, max_bytes).await
+            }
+            .await;
+            let _ = tx.send(outcome);
+        });
+        rx.recv().map_err(|_| {
+            MLSError::Internal("QR relay HTTP transport worker channel closed".to_string())
+        })?
+    }
+
+    fn connect_realtime_stream(
+        &self,
+        _url: String,
+        _resume_from_cursor: Option<i64>,
+    ) -> Result<(), MLSError> {
+        Err(MLSError::invalid_input(
+            "realtime streams are not supported on QR rendezvous transport",
+        ))
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        Ok(())
+    }
+}
+
+/// Process-global unauthenticated, no-redirect transport for desktop QR rendezvous calls.
+pub fn qr_rendezvous_transport() -> Arc<QrRendezvousTransport> {
+    static TRANSPORT: OnceLock<Arc<QrRendezvousTransport>> = OnceLock::new();
+    Arc::clone(TRANSPORT.get_or_init(|| Arc::new(QrRendezvousTransport::new())))
+}
+
 struct WarmSendServiceAuth {
     account_did: Option<String>,
     audience: String,
