@@ -34,6 +34,7 @@
 		isTauri,
 		listRegisteredLabyrinthDevices,
 		onDeviceRecordSaved,
+		prefetchOpenLabyrinthDevices,
 		probePdsSpacesSupport,
 		refreshChatEnrollment,
 		registerLabyrinthPasskeyPrf,
@@ -226,8 +227,12 @@
 		// and recovery on the probe-first path, and never reuse a list across visits.
 		const enrollment = getChatEnrollment();
 		const deviceList =
-			!isTauri && enrollment.did === did && enrollment.state === 'active' && isMlsOptedInForDid(did)
-				? listRegisteredLabyrinthDevices(did).catch(() => null)
+			!isTauri &&
+			enrollment.did === did &&
+			enrollment.state === 'active' &&
+			spacesGate.missingScopes.length === 0 &&
+			isMlsOptedInForDid(did)
+				? prefetchOpenLabyrinthDevices(did)
 				: undefined;
 		try {
 			const supported = await probePdsSpacesSupport();

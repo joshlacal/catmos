@@ -3211,6 +3211,15 @@ export interface OtcPairingCompletionView {
 	new_epoch_seq: number;
 }
 
+function openUnifiedClientForDid(did: string): Remote<WorkerApi> | null {
+	return _worker &&
+		_openUnifiedClientWorker === _worker &&
+		_openUnifiedClientDid === did &&
+		!_restoreAuthOnNextOpen
+		? _worker
+		: null;
+}
+
 async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<WorkerApi>> {
 	const accountDid = normalizeAccountDid(did);
 	const savedAuth = readBrowserAuth();
@@ -3225,14 +3234,8 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 			throw new Error('The signed-in account changed before the encrypted chat client opened.');
 		}
 	}
-	if (
-		_worker &&
-		_openUnifiedClientWorker === _worker &&
-		_openUnifiedClientDid === accountDid &&
-		!_restoreAuthOnNextOpen
-	) {
-		return _worker;
-	}
+	const existing = openUnifiedClientForDid(accountDid);
+	if (existing) return existing;
 	if (
 		_openUnifiedClientPromise &&
 		_openUnifiedClientPromise.did === accountDid &&
@@ -4904,6 +4907,17 @@ export async function isLabyrinthDevicePendingApproval(did: string): Promise<boo
 	}
 	if (!isMlsOptedInForDid(did)) return false;
 	return callWorker((w) => w.isDevicePendingApproval(), { did });
+}
+
+/** Only overlap a directory read on an already-open personal client. Never start
+ * or restore a worker, or race another client open, to speculate on a probe. */
+export function prefetchOpenLabyrinthDevices(
+	did: string
+): Promise<LabyrinthDeviceMetadataView[] | null> | undefined {
+	if (isTauri || _openUnifiedClientPromise || !openUnifiedClientForDid(did)) return;
+	const saved = readBrowserAuth();
+	if (saved?.did !== did || saved.approvingMemberDid) return;
+	return listRegisteredLabyrinthDevices(did).catch(() => null);
 }
 
 export async function listRegisteredLabyrinthDevices(

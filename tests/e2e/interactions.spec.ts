@@ -151,8 +151,15 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
-	for (const state of ['active', 'idle'] as const) {
-		test(`Backup overlaps the device read with the Spaces probe only when enrolled (${state})`, async ({
+	for (const state of [
+		'active',
+		'idle',
+		'cold',
+		'missing scopes',
+		'opted out',
+		'switch account'
+	] as const) {
+		test(`Backup only overlaps the Spaces probe with an open, authorized client (${state})`, async ({
 			page
 		}) => {
 			const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=settings');
@@ -172,8 +179,12 @@ test.describe('Interactive chat workspace flows', () => {
 				)) as typeof import('../../src/lib/stores/enrollment.ts');
 				const data = fixtures.createDemoDataset();
 				const instance = fixtures.createDemoWorkerFactory(data)();
-				const { oauthPdsExchange, listRegisteredDevices } = instance.worker;
-				const counts = { probes: 0, devices: 0 };
+				const authPath = '/src/lib/stores/auth.ts';
+				const { auth } = (await import(
+					/* @vite-ignore */ authPath
+				)) as typeof import('../../src/lib/stores/auth.ts');
+				const { oauthPdsExchange, listRegisteredDevices, openUnifiedClient } = instance.worker;
+				const counts = { probes: 0, devices: 0, opens: 0 };
 				let release!: () => void;
 				const held = new Promise<void>((resolve) => {
 					release = resolve;
@@ -182,7 +193,12 @@ test.describe('Interactive chat workspace flows', () => {
 					oauthPdsExchange: async (...args: Parameters<typeof oauthPdsExchange>) => {
 						counts.probes++;
 						await held;
-						return oauthPdsExchange(...args);
+						const response = await oauthPdsExchange(...args);
+						return state === 'cold' ? { ...response, status: 501 } : response;
+					},
+					openUnifiedClient: async (...args: Parameters<typeof openUnifiedClient>) => {
+						counts.opens++;
+						return openUnifiedClient(...args);
 					},
 					listRegisteredDevices: async () => {
 						counts.devices++;
@@ -190,18 +206,60 @@ test.describe('Interactive chat workspace flows', () => {
 					}
 				});
 				wasm.__setWorkerFactoryForTests(() => instance);
-				await wasm.initWasm(data.user.did);
-				enrollment.setChatEnrollment({ did: data.user.did, state });
-				return { counts, release };
+				if (state !== 'cold') await wasm.initWasm(data.user.did);
+				if (state === 'opted out') {
+					const uiPath = '/src/lib/labyrinth-ui.ts';
+					const { setMlsOptedInForDid } = (await import(
+						/* @vite-ignore */ uiPath
+					)) as typeof import('../../src/lib/labyrinth-ui.ts');
+					setMlsOptedInForDid(data.user.did, false);
+				}
+				if (state === 'missing scopes') auth.setUser({ ...data.user, grantedScopes: [] });
+				enrollment.setChatEnrollment({
+					did: data.user.did,
+					state: state === 'idle' ? 'idle' : 'active'
+				});
+				const switchDid = () =>
+					auth.setUser({
+						...data.user,
+						did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
+						grantedScopes: []
+					});
+				return { counts, release, switchDid };
 			}, state);
 			await page.getByRole('tab', { name: 'Backup', exact: true }).click();
 			const readCounts = () => probe.evaluate(({ counts }) => counts);
-			await expect.poll(readCounts).toEqual({ probes: 1, devices: state === 'active' ? 1 : 0 });
+			await expect.poll(readCounts).toEqual({
+				probes: 1,
+				devices: state === 'active' || state === 'switch account' ? 1 : 0,
+				opens: state === 'cold' ? 0 : 1
+			});
 			const sync = page.getByRole('button', { name: 'Sync now', exact: true });
 			await expect(sync).toBeHidden();
+			if (state === 'switch account') {
+				await probe.evaluate(({ switchDid }) => switchDid());
+				await expect.poll(async () => (await readCounts()).probes).toBe(2);
+			}
 			await probe.evaluate(({ release }) => release());
-			await expect(sync).toBeVisible();
-			expect(await readCounts()).toEqual({ probes: 1, devices: 1 });
+			if (state === 'active' || state === 'idle') {
+				await expect(sync).toBeVisible();
+				expect(await readCounts()).toEqual({ probes: 1, devices: 1, opens: 1 });
+			} else if (state === 'opted out') {
+				await expect(page.getByText('Setting up your backup…')).toBeVisible();
+				await expect(sync).toBeHidden();
+				expect((await readCounts()).devices).toBe(0);
+			} else {
+				await expect(
+					page.getByText(
+						state === 'cold' ? /doesn't support ATProto Spaces/ : /needs permission to store/
+					)
+				).toBeVisible();
+				await expect(sync).toBeHidden();
+				if (state === 'switch account') {
+					await expect(page.getByText('Backup is on', { exact: true })).toBeHidden();
+					expect((await readCounts()).devices).toBe(1);
+				}
+			}
 			expect(pageErrors).toEqual([]);
 			expect(consoleErrors).toEqual([]);
 		});
