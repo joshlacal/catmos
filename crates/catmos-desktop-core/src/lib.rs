@@ -21,6 +21,7 @@ pub mod prefs;
 pub mod realtime;
 pub mod recovery;
 pub mod service;
+mod sync_gate;
 pub mod types;
 
 pub use catbird_mls;

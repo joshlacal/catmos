@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 
 use crate::events::DesktopEvent;
+use crate::sync_gate::SyncGate;
 
 const KEYRING_SERVICE: &str = "blue.catbird.catmos.clean-slate";
 
@@ -1405,6 +1406,7 @@ pub struct DesktopMlsManager {
     read_state_watermarks: Mutex<HashMap<(String, String), MailboxReadStateRecord>>,
     pre_reset_metadata: Mutex<HashMap<(String, String), GroupMetadataSnapshot>>,
     open_attempts: AtomicUsize,
+    sync_gates: Mutex<HashMap<String, Arc<SyncGate>>>,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1501,6 +1503,7 @@ impl DesktopMlsManager {
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
+            sync_gates: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1517,6 +1520,7 @@ impl DesktopMlsManager {
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
+            sync_gates: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1537,6 +1541,7 @@ impl DesktopMlsManager {
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
+            sync_gates: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1559,6 +1564,7 @@ impl DesktopMlsManager {
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
+            sync_gates: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1586,6 +1592,7 @@ impl DesktopMlsManager {
             read_state_watermarks: Mutex::new(HashMap::new()),
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
+            sync_gates: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -2128,14 +2135,26 @@ impl DesktopMlsManager {
         client.is_device_pending_approval().unwrap_or(false)
     }
 
+    fn sync_gate(&self, did: &str) -> Arc<SyncGate> {
+        let mut gates = self
+            .sync_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(gates.entry(did.trim().to_string()).or_default())
+    }
+
+    /// Fetches and applies what is new on the servers. Overlapping calls share a pass, and a
+    /// rate limit pauses later ones (see [`SyncGate`]).
     pub fn sync(&self, did: &str) -> Result<u32, String> {
         let client = self.open_or_get_client(did)?;
-        if self.refresh_pending_device_approval_if_needed(&client) {
-            return Ok(0);
-        }
-        let applied = client.sync().map_err(|e| e.to_string())?;
-        let _ = client.fulfill_pending_group_leaves();
-        Ok(applied)
+        self.sync_gate(did).run(|| {
+            if self.refresh_pending_device_approval_if_needed(&client) {
+                return Ok(0);
+            }
+            let applied = client.sync().map_err(|e| e.to_string())?;
+            let _ = client.fulfill_pending_group_leaves();
+            Ok(applied)
+        })
     }
 
     pub fn current_device_id(&self, did: &str) -> Result<Option<String>, String> {
@@ -2438,7 +2457,10 @@ impl DesktopMlsManager {
             summary.errors.push(format!(
                 "Device {dev_label} is waiting for approval. Open Catbird on a device you already use, go to Settings, then Account & Security, then Devices, and approve {dev_label}. Then tap Sync now."
             ));
-        } else if let Err(err) = client.sync() {
+        } else if let Err(err) = self
+            .sync_gate(did)
+            .run(|| client.sync().map_err(|e| e.to_string()))
+        {
             // Step 1: Run live sync so `blue.catbird.chat.getConversations` populates
             // `conversation_kind:<cid>` for every active conversation (and processes any pending Welcomes).
             summary.errors.push(format!("sync: {err}"));
@@ -4313,6 +4335,7 @@ mod tests {
         repo: BTreeMap<(String, String, String), serde_json::Value>,
         heads: HashMap<String, Vec<serde_json::Value>>,
         chat_keys: HashMap<String, Vec<(String, serde_json::Value)>>,
+        inventory_reads: usize,
     }
 
     struct FaultableLiveTransport {
@@ -4484,6 +4507,10 @@ mod tests {
                     }
                     // Only reached to read back a device ID held under another key.
                     "blue.catbird.chat.getOwnDevices" => Self::err_json(401, "InvalidSignature"),
+                    "blue.catbird.chat.getConversations" => {
+                        st.inventory_reads += 1;
+                        Self::err_json(429, "RateLimited")
+                    }
                     "blue.catbird.chat.publishDirectRequestKeys" => {
                         Self::ok_json(serde_json::json!({ "published": true }))
                     }
@@ -4698,6 +4725,21 @@ mod tests {
             LIVE_DS_URL,
             LIVE_DS_DID,
         )
+    }
+
+    #[test]
+    fn a_rate_limited_sync_is_not_repeated_at_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosratelimitedaaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let mgr = live_manager(tmp.path(), &live_tx);
+        mgr.enable_and_enroll(did, None).expect("enroll");
+
+        let refused = mgr.sync(did).expect_err("the delivery service refuses");
+        assert!(refused.contains("RateLimited"), "{refused}");
+        assert_eq!(live_tx.state.lock().unwrap().inventory_reads, 1);
+        let paused = mgr.sync(did).expect_err("still cooling down");
+        assert!(paused.contains("sync paused"), "{paused}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine;
@@ -246,6 +247,7 @@ pub struct DesktopEngine {
     realtime_controller: Mutex<Option<RealtimeStreamController>>,
     typing_throttle: std::sync::Mutex<TypingThrottle>,
     pub kp_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    conversation_syncs: AtomicUsize,
     pub sync_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
     data_dir: PathBuf,
     /// Bumped whenever a pending desktop sign-in stops being the current one:
@@ -284,6 +286,7 @@ impl DesktopEngine {
             realtime_controller: Mutex::new(None),
             typing_throttle: std::sync::Mutex::new(TypingThrottle::new()),
             kp_monitor: Mutex::new(None),
+            conversation_syncs: AtomicUsize::new(0),
             sync_loop: Mutex::new(None),
             data_dir,
             login_generation: tokio::sync::watch::Sender::new(0),
@@ -319,6 +322,7 @@ impl DesktopEngine {
             realtime_controller: Mutex::new(None),
             typing_throttle: std::sync::Mutex::new(TypingThrottle::new()),
             kp_monitor: Mutex::new(None),
+            conversation_syncs: AtomicUsize::new(0),
             sync_loop: Mutex::new(None),
             data_dir,
             login_generation: tokio::sync::watch::Sender::new(0),
@@ -681,15 +685,37 @@ impl DesktopEngine {
     // Conversations & Messaging
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// Syncs with the servers, then lists this account's conversations.
     pub async fn get_conversations(&self) -> DesktopResult<Vec<Conversation>> {
+        self.conversation_syncs.fetch_add(1, Ordering::SeqCst);
         let did = self.require_authenticated_did()?;
+        self.conversations(did, true).await
+    }
+
+    /// Lists the conversations already on this Mac. Use this to react to a change event: a sync
+    /// reports its own changes, so syncing again in response never ends.
+    pub async fn get_local_conversations(&self) -> DesktopResult<Vec<Conversation>> {
+        let did = self.current_did().ok_or("Not authenticated")?;
+        self.conversations(did, false).await
+    }
+
+    /// How often [`Self::get_conversations`] was asked to sync since launch.
+    pub fn conversation_syncs(&self) -> usize {
+        self.conversation_syncs.load(Ordering::SeqCst)
+    }
+
+    async fn conversations(
+        &self,
+        did: String,
+        sync_first: bool,
+    ) -> DesktopResult<Vec<Conversation>> {
         if !self.mls_manager.is_opted_in(&did) {
             return Ok(vec![]);
         }
 
         let mgr = self.mls_manager.clone();
         let rows = tokio::task::spawn_blocking(move || {
-            if let Err(e) = mgr.sync(&did) {
+            if sync_first && let Err(e) = mgr.sync(&did) {
                 log_catmos!(" unified sync warning in get_conversations: {}", e);
             }
             mgr.list_conversations_detailed(&did, 100)
@@ -2973,22 +2999,37 @@ fn spawn_unified_kp_monitor(
     })
 }
 
+/// New messages arrive over the realtime connection, which also syncs after every reconnect;
+/// this loop only catches what that missed.
+const BACKGROUND_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Nothing announces an approval, so a device waiting for one checks more often.
+const APPROVAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn spawn_unified_sync_loop(
     mgr: Arc<DesktopMlsManager>,
     did: String,
 ) -> tokio::task::JoinHandle<()> {
-    use catbird_mls::constants::SYNC_INTERVAL_SECS;
     tokio::spawn(async move {
+        let mut wait = APPROVAL_CHECK_INTERVAL;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(SYNC_INTERVAL_SECS)).await;
+            tokio::time::sleep(wait).await;
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let waiting_for_approval = tokio::task::spawn_blocking(move || {
                 if let Err(e) = mgr_tick.sync(&did_tick) {
                     tracing::debug!("Unified sync cycle warning: {}", e);
                 }
+                mgr_tick
+                    .is_device_pending_approval(&did_tick)
+                    .unwrap_or(false)
             })
-            .await;
+            .await
+            .unwrap_or(false);
+            wait = if waiting_for_approval {
+                APPROVAL_CHECK_INTERVAL
+            } else {
+                BACKGROUND_SYNC_INTERVAL
+            };
         }
     })
 }
@@ -3458,6 +3499,24 @@ mod tests {
     use catbird_mls::storage::MessageRow;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn only_an_asked_for_refresh_counts_as_a_sync() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = super::DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(super::SystemBrowserOpener),
+            Arc::new(super::DesktopMlsManager::new_for_testing(
+                tmp.path().to_path_buf(),
+                true,
+            )),
+            "did:plc:catmosrefreshaaaaaaaaaaa".to_string(),
+        );
+        engine.get_local_conversations().await.expect("local list");
+        assert_eq!(engine.conversation_syncs(), 0);
+        engine.get_conversations().await.expect("synced list");
+        assert_eq!(engine.conversation_syncs(), 1);
+    }
 
     fn row_with_payload(payload_json: String) -> MessageRow {
         MessageRow {

@@ -385,7 +385,7 @@ pub async fn recv_event_or_resync(
     }
 }
 
-fn is_rate_limited_error(msg: &str) -> bool {
+pub(crate) fn is_rate_limited_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("ratelimited") || lower.contains("rate_limited") || lower.contains("http 429")
 }
@@ -678,9 +678,20 @@ async fn run_realtime_stream_loop(
             WsConnectionStatus::Connected,
         ));
         if had_disconnect {
-            let _ = event_tx.send(DesktopEvent::PlatformChange(
-                catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
-            ));
+            // Listeners of this event only re-read local rows, so fetch what was missed first.
+            let mgr_catch_up = Arc::clone(&mgr);
+            let did_catch_up = did.clone();
+            let event_tx_catch_up = event_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if mgr_catch_up.is_opted_in(&did_catch_up)
+                    && let Err(err) = mgr_catch_up.sync(&did_catch_up)
+                {
+                    tracing::debug!("Sync after reconnect: {err}");
+                }
+                let _ = event_tx_catch_up.send(DesktopEvent::PlatformChange(
+                    catbird_mls::client::PlatformChangeEvent::ConversationsUpdated,
+                ));
+            });
         }
 
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);

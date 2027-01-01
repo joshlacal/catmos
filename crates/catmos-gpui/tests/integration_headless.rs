@@ -1377,3 +1377,32 @@ async fn offline_enter_preserves_draft_reply_and_photo(cx: &mut TestAppContext) 
         assert!(view.error().is_none());
     });
 }
+
+/// A sync reports its own changes, so syncing again in response to them never ends. On a real
+/// account that loop ran 16 times a second until the PDS refused every request.
+#[gpui::test]
+async fn change_events_do_not_start_another_sync(cx: &mut TestAppContext) {
+    use catmos_desktop_core::catbird_mls::client::PlatformChangeEvent;
+
+    cx.executor().allow_parking();
+    let (_tmp, _app_view, visual_cx) = boot_headless_app(cx);
+    let engine = visual_cx.update(|_window, cx| AppStores::global(cx).engine.clone());
+    let before = engine.conversation_syncs();
+
+    visual_cx.update(|_window, cx| {
+        let conversation_id = "01900000-0000-7000-8000-0000000000aa".to_string();
+        for event in [
+            DesktopEvent::PlatformChange(PlatformChangeEvent::ConversationsUpdated),
+            DesktopEvent::PlatformChange(PlatformChangeEvent::RequestsUpdated),
+            DesktopEvent::PlatformChange(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.clone(),
+            }),
+            DesktopEvent::RefreshGroup { conversation_id },
+        ] {
+            dispatch_desktop_event(event, cx);
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    visual_cx.run_until_parked();
+    assert_eq!(engine.conversation_syncs() - before, 0);
+}
