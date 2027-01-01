@@ -352,6 +352,9 @@ function toTransferableBytes(bytes: Uint8Array): Uint8Array {
 // ---------------------------------------------------------------------------
 
 let _worker: Remote<WorkerApi> | null = null;
+// A conversation spans preparation, creation and (for direct chats) a request
+// read. A tab handoff must stop the next step even before the old worker closes.
+let _workerLifetime = new AbortController();
 let _rawWorker: { terminate(): void } | null = null;
 let _workerDid: string | null = null;
 let _wasmReady: Promise<void> | null = null;
@@ -381,6 +384,8 @@ export function __getWorkerStateForTests(): {
 }
 
 function terminateWorkerInstance(): void {
+	_workerLifetime.abort();
+	_workerLifetime = new AbortController();
 	_lastWarmSendAuthMs = 0;
 	_restoreAuthOnNextOpen = false;
 	_lastClientOpenResetLocalState = false;
@@ -654,6 +659,7 @@ async function ensureWorkerAuthRestored(w: Remote<WorkerApi>): Promise<void> {
  */
 export async function suspendWorkerForTabHandoff(): Promise<void> {
 	if (isTauri) return;
+	_workerLifetime.abort();
 	if (_replenishInterval) {
 		clearInterval(_replenishInterval);
 		_replenishInterval = null;
@@ -2065,16 +2071,23 @@ export async function createGroup(
 	description?: string
 ): Promise<Conversation> {
 	let item: Conversation;
+	const lifetime = _workerLifetime.signal;
 	if (isTauri) {
 		item = await tauriInvoke<Conversation>('create_group', { name, memberDids, description });
 	} else {
+		lifetime.throwIfAborted();
 		await replenishKeyPackages();
-		item = (await callWorker((w) =>
-			w.createConversation(name, memberDids, description)
-		)) as Conversation;
+		lifetime.throwIfAborted();
+		item = (await callWorker((w) => {
+			// Opening a cold client can itself yield to a handoff.
+			lifetime.throwIfAborted();
+			return w.createConversation(name, memberDids, description);
+		})) as Conversation;
+		lifetime.throwIfAborted();
 	}
 	if (name.trim() || memberDids.length !== 1) return item;
 	const items = projectDirectRequests([item], await listDirectRequests());
+	if (!isTauri) lifetime.throwIfAborted();
 	return items.find((conversation) => conversation.id === item.id) ?? item;
 }
 
