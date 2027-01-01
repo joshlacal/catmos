@@ -8,6 +8,13 @@
     "core:window:allow-show",
     "core:window:allow-unminimize",
     "notification:default",
-    "shell:allow-open"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "https://bsky.app/intent/compose[?]text=*"
+        }
+      ]
+    }
   ]
 }

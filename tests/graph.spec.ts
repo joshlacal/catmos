@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test, { afterEach } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
 	__setGraphDepsForTest,
 	getChatPresence,
@@ -9,6 +12,9 @@ import {
 	normalizePresenceDids,
 	openInvite
 } from '../src/lib/graph.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 afterEach(() => __setGraphDepsForTest(null));
 
@@ -168,6 +174,129 @@ test('invite does not treat a null window handle as a blocked pop-up', async () 
 	}
 	assert.equal(args[1], '_blank');
 	assert.equal(args[2], undefined);
+});
+
+/**
+ * Matches Rust's `glob::Pattern::matches` (default `MatchOptions`: case-sensitive,
+ * `*` matches any sequence, `?` matches any single character, `[...]` matches a
+ * character class), which `tauri-plugin-opener` 2.7.3 uses in `src/scope.rs`.
+ */
+function globPatternMatches(pattern: string, candidate: string): boolean {
+	let regex = '^';
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i];
+		if (ch === '*') {
+			regex += '[\\s\\S]*';
+		} else if (ch === '?') {
+			regex += '[\\s\\S]';
+		} else if (ch === '[') {
+			const end = pattern.indexOf(']', i + 1);
+			if (end === -1) {
+				regex += '\\[';
+			} else {
+				let cls = pattern.slice(i + 1, end);
+				const negated = cls.startsWith('!');
+				if (negated) cls = cls.slice(1);
+				const escaped = cls.replace(/[\\^$-]/g, '\\$&');
+				regex += `[${negated ? '^' : ''}${escaped}]`;
+				i = end;
+			}
+		} else {
+			regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+		}
+	}
+	regex += '$';
+	return new RegExp(regex).test(candidate);
+}
+
+test('desktop capability scopes opener:allow-open-url to the generated Bluesky compose invite URL', () => {
+	interface OpenerScopeEntry {
+		url?: unknown;
+		path?: unknown;
+		app?: unknown;
+	}
+	interface ScopedPermission {
+		identifier: string;
+		allow?: OpenerScopeEntry[];
+		deny?: OpenerScopeEntry[];
+	}
+	const caps = JSON.parse(
+		fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/capabilities/default.json'), 'utf8')
+	) as {
+		windows: string[];
+		permissions: Array<string | ScopedPermission>;
+	};
+
+	assert.ok(caps.windows.includes('main'));
+
+	// Broad or unscoped opener permissions must stay out of the main window capability.
+	for (const forbidden of [
+		'opener:default',
+		'opener:allow-default-urls',
+		'opener:allow-open-url',
+		'opener:allow-open-path',
+		'opener:allow-reveal-item-in-dir'
+	]) {
+		assert.ok(
+			!caps.permissions.includes(forbidden),
+			`main capability must not grant broad/unscoped permission ${forbidden}`
+		);
+	}
+
+	const openerPerms = caps.permissions.filter(
+		(p): p is ScopedPermission => typeof p === 'object' && p.identifier.startsWith('opener:')
+	);
+	assert.equal(openerPerms.length, 1);
+	const openUrlPerm = openerPerms[0];
+	assert.equal(openUrlPerm.identifier, 'opener:allow-open-url');
+	assert.ok(Array.isArray(openUrlPerm.allow) && openUrlPerm.allow.length > 0);
+
+	const allowPatterns = openUrlPerm.allow.map((entry) => {
+		assert.equal(typeof entry.url, 'string', 'allow entry must specify a URL pattern');
+		assert.equal(entry.path, undefined, 'file path entries must stay out of scope');
+		assert.equal(entry.app, undefined, 'only the default system browser handler should be allowed');
+		return entry.url as string;
+	});
+	const denyPatterns = (openUrlPerm.deny ?? [])
+		.filter((entry): entry is { url: string } => typeof entry.url === 'string')
+		.map((entry) => entry.url);
+
+	const isUrlAllowed = (url: string): boolean =>
+		!denyPatterns.some((pattern) => globPatternMatches(pattern, url)) &&
+		allowPatterns.some((pattern) => globPatternMatches(pattern, url));
+
+	// Real generated invite URL must be allowed.
+	const realInviteUrl = inviteUrl();
+	assert.equal(
+		isUrlAllowed(realInviteUrl),
+		true,
+		`expected configured opener scope to allow generated invite URL: ${realInviteUrl}`
+	);
+
+	// Unrelated schemes, hosts, paths, wildcard-`?` bypasses, and file paths must be rejected.
+	for (const rejected of [
+		'http://bsky.app/intent/compose?text=hello',
+		'https://evil.example/intent/compose?text=hello',
+		'https://bsky.app.evil.example/intent/compose?text=hello',
+		'https://public.api.bsky.app/intent/compose?text=hello',
+		'https://bsky.app/',
+		'https://bsky.app/profile/alice.bsky.social',
+		'https://bsky.app/intent/compose',
+		'https://bsky.app/intent/compose/text=hello',
+		'https://bsky.app/intent/composeXtext=hello',
+		'file:///etc/passwd',
+		'mailto:alice@example.com',
+		'tel:+15551234567',
+		'javascript:alert(1)',
+		'catmos://callback',
+		'/etc/passwd'
+	]) {
+		assert.equal(
+			isUrlAllowed(rejected),
+			false,
+			`expected configured opener scope to reject ${rejected}`
+		);
+	}
 });
 
 test('loadFollowsOnChat reports unknown presence and keeps page 1 when page 2 fails', async () => {
