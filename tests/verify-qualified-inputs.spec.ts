@@ -275,6 +275,86 @@ function runVerifyArtifacts(
 	);
 }
 
+describe('scripts/verify-qualified-inputs.py Cargo metadata', () => {
+	const native = {
+		catbird_mls: 'catbird-mls/Cargo.toml',
+		'petrel-spaces': 'Petrel/rust/petrel-spaces/Cargo.toml',
+		labyrinth: 'labyrinth/Cargo.toml',
+		'labyrinth-protocol': 'labyrinth/labyrinth-protocol/Cargo.toml',
+		petrel: 'Petrel/rust/petrel/Cargo.toml',
+		'petrel-core': 'Petrel/rust/petrel-core/Cargo.toml',
+		'petrel-api': 'Petrel/rust/petrel-api/Cargo.toml',
+		'petrel-catbird': 'PetrelCatbird/rust/petrel-catbird/Cargo.toml'
+	};
+	const browser = { ...native, 'atproto-spaces': 'catbird-atproto/atproto-spaces/Cargo.toml' };
+
+	function verifyGraphs(
+		desktop: string[][] = Object.entries(native),
+		wasm: string[][] = Object.entries(browser)
+	) {
+		const pyCode = [
+			'import importlib.util, json, sys',
+			'from pathlib import Path',
+			'spec = importlib.util.spec_from_file_location("verify_qualified_inputs", sys.argv[1])',
+			'mod = importlib.util.module_from_spec(spec)',
+			'spec.loader.exec_module(mod)',
+			'root = Path(sys.argv[1]).resolve().parents[1]',
+			'desktop, wasm = json.loads(sys.argv[2])',
+			'expected = {root / "src-tauri": (desktop, ()),',
+			'            root.parent / "catbird-mls-web": (wasm, ("--filter-platform", "wasm32-unknown-unknown"))}',
+			'def run(repo, *args):',
+			'    graph, flags = expected.pop(repo)',
+			'    assert args == ("cargo", "metadata", "--locked", "--format-version", "1", *flags)',
+			'    return json.dumps({"packages": [{"name": name, "manifest_path": str(root.parent / path)} for name, path in graph]})',
+			'mod.run = run',
+			'mod.check_cargo_metadata(root)',
+			'assert not expected'
+		].join('\n');
+		execFileSync('python3', ['-B', '-c', pyCode, VERIFY_SCRIPT, JSON.stringify([desktop, wasm])], {
+			stdio: ['ignore', 'pipe', 'pipe']
+		});
+	}
+
+	it('requires atproto-spaces in the browser graph even when absent from Tauri', () => {
+		verifyGraphs();
+		assert.throws(
+			() => verifyGraphs(Object.entries(browser), Object.entries(native)),
+			/catbird-mls-web: Cargo selected an unexpected source for atproto-spaces/
+		);
+		assert.throws(
+			() => verifyGraphs(Object.entries({ ...native, 'atproto-spaces': 'unqualified/Cargo.toml' })),
+			/src-tauri: Cargo selected an unexpected source for atproto-spaces/
+		);
+	});
+
+	for (const graph of ['src-tauri', 'catbird-mls-web']) {
+		it(`rejects missing, substituted, duplicate and retired packages in ${graph}`, () => {
+			const entries = Object.entries(graph === 'src-tauri' ? native : browser);
+			const check = (packages: string[][]) =>
+				graph === 'src-tauri' ? verifyGraphs(packages) : verifyGraphs(undefined, packages);
+			assert.throws(
+				() => check(entries.filter(([name]) => name !== 'petrel-spaces')),
+				/unexpected source for petrel-spaces/
+			);
+			assert.throws(
+				() =>
+					check(
+						entries.map(([name, path]) => [name, name === 'labyrinth' ? 'other/Cargo.toml' : path])
+					),
+				/unexpected source for labyrinth/
+			);
+			assert.throws(
+				() => check([...entries, ['catbird_mls', native.catbird_mls]]),
+				/unexpected source for catbird_mls/
+			);
+			assert.throws(
+				() => check([...entries, ['jacquard-common', 'retired/Cargo.toml']]),
+				/retired dependency: jacquard-common/
+			);
+		});
+	}
+});
+
 describe('scripts/verify-qualified-inputs.py artifact verification modes', () => {
 	it('enforces exact SHA-256 digests for every release file in default strict mode', () => {
 		const { tmpRoot, catmosDir, pkgDir, pins } = createFixtureWorkspace();
