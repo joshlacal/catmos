@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod chat_payload;
 pub mod events;
+mod history_catch_up;
 pub mod media;
 pub mod media_gif;
 pub mod media_voice;

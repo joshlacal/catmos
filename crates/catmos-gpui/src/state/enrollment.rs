@@ -55,6 +55,16 @@ impl ChatEnrollment {
         )
     }
 
+    /// Chat works here, but this device cannot open the backup that holds earlier messages.
+    pub fn history_locked(&self) -> bool {
+        self.is_usable()
+            && !self.first_device
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|st| st.backup_enabled && !st.archive_established)
+    }
+
     pub fn is_blocked(&self) -> bool {
         matches!(
             self.state,
@@ -473,6 +483,19 @@ pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_can_chat_still_reports_locked_history() {
+        let classify = |established, devices| {
+            let status = sample_status(established, false);
+            classify_labyrinth_status("did:plc:test", status, false, devices, true, false)
+        };
+        let locked = classify(false, 2);
+        assert!(locked.is_usable());
+        assert!(locked.history_locked());
+        assert!(!classify(true, 2).history_locked());
+        assert!(!classify(false, 1).history_locked());
+    }
 
     fn sample_status(archive_established: bool, has_recovery_code: bool) -> LabyrinthBackupStatus {
         LabyrinthBackupStatus {

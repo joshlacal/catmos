@@ -29,7 +29,7 @@ use crate::platform::clipboard;
 use crate::runtime;
 use crate::state::messages::DEFAULT_MESSAGE_PAGE_SIZE;
 use crate::state::profiles::fetch_profiles_if_missing;
-use crate::state::{AppStores, ToastKind};
+use crate::state::{ActiveModal, AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
     CachedChatImage, ChatImageCache, bgra_frame_to_render_image, format_date_separator_iso,
@@ -1902,6 +1902,12 @@ impl Render for MessageListView {
                 .get(cid)
                 .cloned()
         });
+        let history_locked = active_cid.is_some()
+            && AppStores::global(cx)
+                .enrollment
+                .read(cx)
+                .current
+                .history_locked();
         let typing_text = self.typing_indicator_text(cx);
         let anim_phase = self.typing_anim_phase as usize;
 
@@ -1936,7 +1942,11 @@ impl Render for MessageListView {
                 .p(theme.space_6())
                 .text_size(theme.font_size_body())
                 .text_color(c.text_secondary)
-                .child("No messages yet. Say hello — everything here is end-to-end encrypted.")
+                .child(if history_locked {
+                    "New messages will appear here."
+                } else {
+                    "No messages yet. Say hello — everything here is end-to-end encrypted."
+                })
                 .into_any_element()
         } else {
             list(
@@ -2027,6 +2037,49 @@ impl Render for MessageListView {
                         .text_color(c.danger)
                         .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                         .child(div().flex_1().child(err)),
+                )
+            })
+            .when(history_locked, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "history-locked-notice".to_string())
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_3())
+                        .px(theme.space_4())
+                        .bg(c.bg_container_high)
+                        .border_b_1()
+                        .border_color(hairline)
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .child("Earlier messages are locked on this computer."),
+                        )
+                        .child(
+                            div()
+                                .id("history-unlock")
+                                .role(gpui::Role::Button)
+                                .aria_label("Unlock earlier messages")
+                                .flex()
+                                .items_center()
+                                .min_h(min_h)
+                                .px(theme.space_3())
+                                .rounded_full()
+                                .text_color(c.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover_bg))
+                                .child("Unlock")
+                                .on_click(|_, _, cx| {
+                                    AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                        ui.open_modal(ActiveModal::BackupSettings, cx)
+                                    });
+                                }),
+                        ),
                 )
             })
             .child(body)

@@ -425,7 +425,7 @@ impl DesktopEngine {
         if let Some(handle) = guard.take() {
             handle.abort();
         }
-        *guard = Some(spawn_unified_kp_monitor(self.mls_manager.clone(), did));
+        *guard = Some(spawn_archive_monitor(self.mls_manager.clone(), did));
     }
 
     async fn start_sync_loop(&self, did: String) {
@@ -1916,8 +1916,13 @@ impl DesktopEngine {
     ) -> DesktopResult<Option<catbird_mls::client::LabyrinthBackupStatus>> {
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
+            let first_error;
             match mgr.restore_archived_conversations(&did) {
                 Ok(summary) => {
+                    first_error = summary.errors.first().cloned();
+                    for error in &summary.errors {
+                        log_catmos!("labyrinth_sync_backfill error: {error}");
+                    }
                     log_catmos!(
                         "labyrinth_sync_backfill: discovered={}, restored_convos={}, restored_msgs={}, errors={}",
                         summary.conversations_discovered,
@@ -1928,12 +1933,13 @@ impl DesktopEngine {
                 }
                 Err(e) => {
                     log_catmos!("labyrinth_sync_backfill archive restore warning: {e}");
+                    first_error = Some(e);
                 }
             }
             if let Err(e) = mgr.flush_labyrinth_queue(&did) {
                 log_catmos!("labyrinth_sync_backfill flush warning: {e}");
             }
-            mgr.status(&did)
+            backfill_outcome(mgr.status(&did)?, first_error)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
@@ -4072,22 +4078,73 @@ fn ct_eq_code(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn spawn_unified_kp_monitor(
-    mgr: Arc<DesktopMlsManager>,
-    did: String,
-) -> tokio::task::JoinHandle<()> {
+/// A backfill that read nothing because the backup is locked, or that stopped partway, must not
+/// be reported as a finished sync.
+fn backfill_outcome(
+    status: Option<catbird_mls::client::LabyrinthBackupStatus>,
+    first_error: Option<String>,
+) -> DesktopResult<Option<catbird_mls::client::LabyrinthBackupStatus>> {
+    if status
+        .as_ref()
+        .is_some_and(|st| st.backup_enabled && !st.archive_established)
+    {
+        return Err(crate::history_catch_up::HISTORY_LOCKED_MESSAGE.to_string());
+    }
+    match first_error {
+        Some(error) => Err(format!("Some messages could not be loaded: {error}")),
+        None => Ok(status),
+    }
+}
+
+/// Uploads queued backup records and loads history that is still missing. Key packages are not
+/// topped up here: every sync already does that when the server runs low.
+fn spawn_archive_monitor(mgr: Arc<DesktopMlsManager>, did: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(5);
+        let catch_up = Arc::new(std::sync::Mutex::new(
+            crate::history_catch_up::HistoryCatchUp::default(),
+        ));
+        let mut last_problem = None;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(wait).await;
+            wait = std::time::Duration::from_secs(60);
             let mgr_tick = mgr.clone();
             let did_tick = did.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = mgr_tick.replenish_key_packages(&did_tick, 10) {
-                    log_catmos!("Unified key package replenishment warning: {}", e);
+            let catch_up = Arc::clone(&catch_up);
+            let problem = tokio::task::spawn_blocking(move || {
+                let flushed = mgr_tick.flush_labyrinth_queue(&did_tick);
+                let mut state = catch_up
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match mgr_tick.catch_up_history(&did_tick, &mut state) {
+                    Ok(pass) => {
+                        if !pass.loaded.is_empty() {
+                            log_catmos!(
+                                "Loaded history for {} conversations ({} messages)",
+                                pass.loaded.len(),
+                                pass.messages
+                            );
+                        }
+                        for error in &pass.errors {
+                            log_catmos!("Could not load history: {error}");
+                        }
+                        flushed.err()
+                    }
+                    Err(error) => Some(match flushed {
+                        Err(flush_error) => format!("{error} ({flush_error})"),
+                        Ok(_) => error,
+                    }),
                 }
-                let _ = mgr_tick.flush_labyrinth_queue(&did_tick);
             })
-            .await;
+            .await
+            .unwrap_or(None);
+            // The same problem comes back every minute until it is solved; log it once.
+            if problem != last_problem {
+                if let Some(problem) = &problem {
+                    log_catmos!("Encrypted backup: {problem}");
+                }
+                last_problem = problem;
+            }
         }
     })
 }
@@ -5102,6 +5159,32 @@ mod tests {
                 .get("reaction")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_backfill_that_loaded_nothing_is_not_reported_as_synced() {
+        let status = |archive_established: bool| {
+            serde_json::from_value::<catbird_mls::client::LabyrinthBackupStatus>(
+                serde_json::json!({
+                    "backup_enabled": true,
+                    "archive_established": archive_established,
+                    "mailbox_space_uri": "",
+                    "has_recovery_code": false,
+                    "has_passkey_prf": false,
+                    "epoch_seq": 0,
+                    "active_device_ids": [],
+                }),
+            )
+            .expect("status")
+        };
+        let locked = super::backfill_outcome(Some(status(false)), None);
+        assert_eq!(
+            locked.unwrap_err(),
+            crate::history_catch_up::HISTORY_LOCKED_MESSAGE
+        );
+        let partial = super::backfill_outcome(Some(status(true)), Some("offline".into()));
+        assert!(partial.unwrap_err().contains("offline"));
+        assert!(super::backfill_outcome(Some(status(true)), None).is_ok());
     }
 
     #[test]

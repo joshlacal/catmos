@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 
 use crate::events::DesktopEvent;
+use crate::history_catch_up::{HISTORY_LOCKED_MESSAGE, HistoryCatchUp, HistoryPass};
 use crate::sync_gate::SyncGate;
 use crate::types::{
     JoinWorkspaceInput, JoinWorkspaceResult, WorkspaceDiscoverySnapshot, WorkspaceHostIssue,
@@ -1408,6 +1409,9 @@ fn collect_archive_candidate_conversation_ids(
     ids.into_iter().collect()
 }
 
+/// Conversations whose earlier messages were loaded from the backup on this device.
+const HISTORY_LOADED_META_KEY: &str = "catmos_history_loaded";
+
 /// Shown when a recovery code is requested before this device has a chat identity.
 const UNREADABLE_DB_DIR: &str = "unreadable-chat-databases";
 const UNREADABLE_DB_MESSAGE: &str = "This computer cannot open its saved chat database. Sign out and sign in again to set up chat here. The old database will be kept on this computer.";
@@ -2601,6 +2605,66 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    fn history_loaded(client: &CatbirdMlsClient) -> Result<BTreeSet<String>, String> {
+        let raw = client
+            .db()
+            .read_tx(|tx| tx.get_account_meta(HISTORY_LOADED_META_KEY))
+            .map_err(|e| e.to_string())?;
+        Ok(raw
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default())
+    }
+
+    fn record_history_loaded(client: &CatbirdMlsClient, loaded: &[String]) -> Result<(), String> {
+        if loaded.is_empty() {
+            return Ok(());
+        }
+        let mut done = Self::history_loaded(client)?;
+        done.extend(loaded.iter().cloned());
+        let json = serde_json::to_string(&done).map_err(|e| e.to_string())?;
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    HISTORY_LOADED_META_KEY,
+                    &json,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Loads earlier messages for a few joined conversations that never had them loaded.
+    /// Fails with [`HISTORY_LOCKED_MESSAGE`] while this device cannot open the backup.
+    pub(crate) fn catch_up_history(
+        &self,
+        did: &str,
+        state: &mut HistoryCatchUp,
+    ) -> Result<HistoryPass, String> {
+        let client = self.open_or_get_client(did)?;
+        let status = client.labyrinth_status().map_err(|e| e.to_string())?;
+        if !status.backup_enabled {
+            return Ok(HistoryPass::default());
+        }
+        if !status.archive_established {
+            return Err(HISTORY_LOCKED_MESSAGE.to_string());
+        }
+        let joined: Vec<String> = client
+            .list_conversations(None, 500)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|row| row.conversation_id)
+            .collect();
+        let done = Self::history_loaded(&client)?;
+        let pass = state.run(std::time::Instant::now(), &joined, &done, |cid| {
+            client
+                .restore_conversation_from_owner_mailbox(cid)
+                .map_err(|e| e.to_string())
+        });
+        Self::record_history_loaded(&client, &pass.loaded)?;
+        Ok(pass)
+    }
+
     /// Discovers existing conversations across live DS inventory (`sync()` -> `conversation_kind:*`),
     /// local conversations, and personal `OwnerMailbox` read states, then pulls & decrypts their
     /// archived Labyrinth message batches into the local SQLite database.
@@ -2658,9 +2722,11 @@ impl DesktopMlsManager {
         summary.conversations_discovered = candidates.len() as u32;
 
         // Step 3: Pull & decrypt Labyrinth archive history for each discovered conversation.
+        let mut loaded = Vec::new();
         for cid in candidates {
             match client.restore_conversation_from_owner_mailbox(&cid) {
                 Ok(restored) => {
+                    loaded.push(cid);
                     if restored > 0 {
                         summary.conversations_restored =
                             summary.conversations_restored.saturating_add(1);
@@ -2669,9 +2735,16 @@ impl DesktopMlsManager {
                     }
                 }
                 Err(err) => {
+                    let err = err.to_string();
                     summary.errors.push(format!("{cid}: {err}"));
+                    if crate::realtime::is_rate_limited_error(&err) {
+                        break;
+                    }
                 }
             }
+        }
+        if let Err(err) = Self::record_history_loaded(&client, &loaded) {
+            summary.errors.push(format!("record loaded history: {err}"));
         }
 
         Ok(summary)
@@ -3036,13 +3109,6 @@ impl DesktopMlsManager {
             }
         }
         Ok(records)
-    }
-
-    pub fn replenish_key_packages(&self, did: &str, count: u32) -> Result<u32, String> {
-        let client = self.open_or_get_client(did)?;
-        client
-            .replenish_key_packages(count)
-            .map_err(|e| e.to_string())
     }
 
     pub fn flush_labyrinth_queue(&self, did: &str) -> Result<u32, String> {
@@ -6034,6 +6100,62 @@ mod tests {
         assert_eq!(live_tx.state.lock().unwrap().inventory_reads, 1);
         let paused = mgr.sync(did).expect_err("still cooling down");
         assert!(paused.contains("sync paused"), "{paused}");
+    }
+
+    #[test]
+    fn history_waits_for_the_backup_and_is_loaded_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmoshistoryaaaaaaaaaa";
+        let mgr = DesktopMlsManager::new_for_testing(tmp.path().to_path_buf(), true);
+        mgr.enable_and_enroll_for_test(did, Some(true), None)
+            .expect("enroll");
+        let client = mgr.open_or_get_client(did).expect("client");
+        let cid = "01900000-0000-4000-8000-0000000000aa";
+        let set_established = |established: bool| {
+            let mut status = client.labyrinth_status().expect("status");
+            status.archive_established = established;
+            client
+                .db()
+                .write_tx(|tx| {
+                    tx.put_labyrinth_state(
+                        "status_json",
+                        &serde_json::to_vec(&status).expect("status json"),
+                        1_700_000_000_000,
+                    )
+                })
+                .expect("store status");
+        };
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: cid.to_string(),
+                    group_id: cid.as_bytes().to_vec(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    space_uri: None,
+                    title: None,
+                    epoch: 1,
+                    generation: 0,
+                    last_seq: 0,
+                    unread_count: 0,
+                    updated_at_ms: 1_700_000_000_000,
+                })
+            })
+            .expect("seed conversation");
+
+        let mut state = HistoryCatchUp::default();
+        set_established(false);
+        for _ in 0..4 {
+            let locked = mgr.catch_up_history(did, &mut state);
+            assert_eq!(locked, Err(HISTORY_LOCKED_MESSAGE.to_string()));
+        }
+        set_established(true);
+        let pass = mgr.catch_up_history(did, &mut state).expect("unlocked");
+        assert_eq!(pass.loaded, vec![cid.to_string()], "{:?}", pass.errors);
+        let again = mgr
+            .catch_up_history(did, &mut HistoryCatchUp::default())
+            .expect("after a restart");
+        assert_eq!(again, HistoryPass::default());
     }
 
     #[test]

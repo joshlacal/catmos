@@ -356,16 +356,19 @@ impl DemoConfig {
                 Some(WelcomeStep::Restore) => ChatEnrollmentState::NeedsRestore,
                 _ => ChatEnrollmentState::Active,
             };
+            // Shows the notice a linked device gets before its backup is unlocked.
+            let history_locked = std::env::var_os("CATMOS_GPUI_DEMO_HISTORY_LOCKED").is_some();
+            let mut backup_status = Self::sample_backup_status();
+            backup_status.archive_established = !history_locked;
             enrollment.set(
                 ChatEnrollment {
                     did: own_did.clone(),
                     state,
                     message: None,
                     missing_scopes: Vec::new(),
-                    first_device: state != ChatEnrollmentState::NeedsRestore,
+                    first_device: state != ChatEnrollmentState::NeedsRestore && !history_locked,
                     protected: self.welcome_step != Some(WelcomeStep::Protect),
-                    status: (state != ChatEnrollmentState::NeedsRestore)
-                        .then(Self::sample_backup_status),
+                    status: (state != ChatEnrollmentState::NeedsRestore).then_some(backup_status),
                 },
                 cx,
             );
