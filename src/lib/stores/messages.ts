@@ -13,6 +13,7 @@ import { mediaCache } from '#lib/media-cache.ts';
 import {
 	computeMessageWindowLimit,
 	DEFAULT_MESSAGE_PAGE_SIZE,
+	MAX_MESSAGE_PAGE_READS,
 	extractRawPageCursor,
 	hasCursorAdvanced,
 	isControlMutationRow,
@@ -32,6 +33,7 @@ export interface MessagesStore {
 	typingByConversation: Map<string, string[]>;
 	hasMoreByConversation: Map<string, boolean>;
 	loadingOlderByConversation: Map<string, boolean>;
+	failedOlderByConversation: Set<string>;
 	errorByConversation: Map<string, string | null>;
 	scrollbackSourceByConversation: Map<string, ChannelScrollbackSource>;
 	scrollbackFallbackByConversation: Map<string, string | null>;
@@ -266,6 +268,7 @@ function createInitialState(): MessagesStore {
 		typingByConversation: new Map(),
 		hasMoreByConversation: new Map(),
 		loadingOlderByConversation: new Map(),
+		failedOlderByConversation: new Set(),
 		errorByConversation: new Map(),
 		scrollbackSourceByConversation: new Map(),
 		scrollbackFallbackByConversation: new Map(),
@@ -704,19 +707,28 @@ function createMessagesStore() {
 		isRoomDirty(cid: string): boolean {
 			return dirtyRooms.has(cid);
 		},
-		async loadOlder(conversationId: string): Promise<number> {
+		async loadOlder(conversationId: string, signal?: AbortSignal): Promise<number> {
 			const current = get(store);
-			if (current.loadingOlderByConversation.get(conversationId)) return 0;
+			if (signal?.aborted || current.loadingOlderByConversation.get(conversationId)) return 0;
 			const existing = current.byConversation.get(conversationId) ?? [];
 			let cursor = resolveBeforeCursor(conversationId, existing);
 			if (!cursor) return 0;
 
 			const owner = session;
-			update((s) => {
-				const next = new Map(s.loadingOlderByConversation);
-				next.set(conversationId, true);
-				return { ...s, loadingOlderByConversation: next };
-			});
+			const setLoading = (loading: boolean, failed = false) => {
+				if (owner !== session) return;
+				update((s) => {
+					const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
+					loadingOlderByConversation.set(conversationId, loading);
+					const failedOlderByConversation = new Set(s.failedOlderByConversation);
+					if (failed) failedOlderByConversation.add(conversationId);
+					else failedOlderByConversation.delete(conversationId);
+					return { ...s, loadingOlderByConversation, failedOlderByConversation };
+				});
+			};
+			const cancel = () => setLoading(false);
+			signal?.addEventListener('abort', cancel, { once: true });
+			setLoading(true);
 
 			try {
 				const isChannel =
@@ -732,7 +744,7 @@ function createMessagesStore() {
 							limit: DEFAULT_PAGE_SIZE
 						})
 						.catch(() => null);
-					if (owner !== session) return 0;
+					if (owner !== session || signal?.aborted) return 0;
 					if (page) {
 						const olderFromArchive = [...page.messages]
 							.sort((a, b) => a.seq - b.seq)
@@ -771,60 +783,46 @@ function createMessagesStore() {
 
 				const seenCursors = new Set<string>();
 				const fetchedPages: Message[] = [];
-				const fetchedById = new Map<string, Message>();
-				const existingConfirmed: Message[] = [];
+				const fetchedIds = new Set<string>();
 				const existingVisibleIds = new Set<string>();
 				for (let i = 0; i < existing.length; i += 1) {
 					const row = existing[i];
 					if (row.id.startsWith('temp-')) continue;
-					existingConfirmed.push(row);
 					existingVisibleIds.add(row.id);
 				}
 
+				// Include a channel archive attempt in the per-action read budget.
+				const pageBudget = MAX_MESSAGE_PAGE_READS - (isChannel ? 1 : 0);
 				let hasMore = false;
-				while (cursor) {
-					if (seenCursors.has(cursor.cursor)) {
-						hasMore = false;
-						break;
-					}
+				while (cursor && seenCursors.size < pageBudget) {
 					seenCursors.add(cursor.cursor);
 					const older = await api.getMessages(conversationId, cursor.cursor, false);
-					if (owner !== session) return 0;
-					recordRoomControls(conversationId, older);
-					if (older.length === 0) {
-						hasMore = false;
-						break;
-					}
+					if (owner !== session || signal?.aborted) return 0;
+					if (older.length === 0) break;
 					for (let i = 0; i < older.length; i += 1) {
 						const row = older[i];
-						if (!fetchedById.has(row.id)) {
-							fetchedById.set(row.id, row);
+						if (!fetchedIds.has(row.id)) {
+							fetchedIds.add(row.id);
 							fetchedPages.push(row);
 						}
 					}
-					const foldedPreview = reconcileMessages(
-						existing,
-						withRetainedRoomControls(conversationId, [...existingConfirmed, ...fetchedPages])
-					);
-					const hasNewVisible = foldedPreview.some(
-						(row) => !row.id.startsWith('temp-') && !existingVisibleIds.has(row.id)
-					);
-					if (older.length < DEFAULT_PAGE_SIZE) {
-						hasMore = false;
-						break;
-					}
+					if (older.length < DEFAULT_PAGE_SIZE) break;
 					const nextCursor = extractRawPageCursor(older);
-					if (!hasCursorAdvanced(cursor, nextCursor, seenCursors)) {
-						hasMore = false;
-						break;
-					}
-					if (hasNewVisible) {
+					if (!hasCursorAdvanced(cursor, nextCursor, seenCursors)) break;
+					const hasNewVisible = older.some(
+						(row) =>
+							!isHiddenRow(row) && !row.id.startsWith('temp-') && !existingVisibleIds.has(row.id)
+					);
+					if (hasNewVisible || seenCursors.size === pageBudget) {
 						hasMore = true;
 						break;
 					}
 					cursor = nextCursor;
 				}
 
+				// Only advance the saved cursor after the entire read succeeds. Retry starts at
+				// the same boundary after cancellation or a failed intermediate page.
+				recordRoomControls(conversationId, fetchedPages);
 				let addedVisibleCount = 0;
 				update((s) => {
 					const byConversation = new Map(s.byConversation);
@@ -863,13 +861,12 @@ function createMessagesStore() {
 				});
 				return addedVisibleCount;
 			} catch (err) {
+				if (owner !== session || signal?.aborted) return 0;
 				console.warn('[catmos] loadOlder failed:', err);
-				update((s) => {
-					const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
-					loadingOlderByConversation.set(conversationId, false);
-					return { ...s, loadingOlderByConversation };
-				});
+				setLoading(false, true);
 				return 0;
+			} finally {
+				signal?.removeEventListener('abort', cancel);
 			}
 		},
 		async refreshCached(active?: string) {

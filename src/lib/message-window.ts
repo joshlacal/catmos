@@ -6,6 +6,10 @@ type ReadPage = (before: string, limit?: number) => Promise<Message[]>;
 
 export const DEFAULT_MESSAGE_PAGE_SIZE = 50;
 export const MAX_MESSAGE_WINDOW_LIMIT = 500;
+// Count reads as well as distinct rows. Overlapping control pages can advance by only one row.
+export const MAX_MESSAGE_PAGE_READS = Math.ceil(
+	MAX_MESSAGE_WINDOW_LIMIT / DEFAULT_MESSAGE_PAGE_SIZE
+);
 
 const timestampMsCache = new Map<string, number>();
 
@@ -150,7 +154,7 @@ export function hasCursorAdvanced(
 ): next is RawPageCursor {
 	if (!next) return false;
 	if (seenCursors.has(next.cursor)) return false;
-	if (prev !== null && prev.seq !== null && next.seq !== null && next.seq >= prev.seq) {
+	if (prev !== null && prev.seq !== null && (next.seq === null || next.seq >= prev.seq)) {
 		return false;
 	}
 	return true;
@@ -177,7 +181,8 @@ export async function readMessageWindowWithMeta(
 	let hasVisible = false;
 	let paged = false;
 	let cursorStalled = false;
-	let exhausted = first.length < DEFAULT_MESSAGE_PAGE_SIZE;
+	let pageSize = DEFAULT_MESSAGE_PAGE_SIZE;
+	let exhausted = first.length < pageSize;
 	let prevCursor: RawPageCursor | null = null;
 	const seenCursors = new Set<string>();
 
@@ -190,7 +195,7 @@ export async function readMessageWindowWithMeta(
 				hasVisible = true;
 			}
 		}
-		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE) {
+		if (page.length < pageSize) {
 			exhausted = true;
 			break;
 		}
@@ -203,7 +208,7 @@ export async function readMessageWindowWithMeta(
 		if (hasVisible && reachedFloor) {
 			break;
 		}
-		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) {
+		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT || seenCursors.size + 1 >= MAX_MESSAGE_PAGE_READS) {
 			break;
 		}
 		seenCursors.add(cursor.cursor);
@@ -215,6 +220,8 @@ export async function readMessageWindowWithMeta(
 				: DEFAULT_MESSAGE_PAGE_SIZE;
 		const nextLimit = Math.max(1, Math.min(remainingBudget, neededSpan));
 		paged = true;
+		// A full final request smaller than 50 is a window boundary, not the end of history.
+		pageSize = Math.min(DEFAULT_MESSAGE_PAGE_SIZE, nextLimit);
 		page = await readOlder(cursor.cursor, nextLimit);
 		if (page.length === 0) {
 			lastPage = page;

@@ -173,6 +173,84 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	for (const width of [1280, 375]) {
+		test(`load earlier messages survives a window of edits and a failed page at ${width}px`, async ({
+			page
+		}, testInfo) => {
+			await page.setViewportSize({ width, height: 812 });
+			const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+			await expect(page.locator('.chat-header .chat-title')).toHaveText('Core Engineering');
+			await page.evaluate(async () => {
+				const load = (path: string) => import(/* @vite-ignore */ `/src/lib/${path}`);
+				const api = (await load('wasm.ts')) as typeof import('../../src/lib/wasm.ts');
+				const { messages } = (await load(
+					'stores/messages.ts'
+				)) as typeof import('../../src/lib/stores/messages.ts');
+				const fixtures = (await load(
+					'dev/fixtures.ts'
+				)) as typeof import('../../src/lib/dev/fixtures.ts');
+				const dataset = fixtures.createDemoDataset();
+				const cid = fixtures.DEMO_CONVO_IDS.eng;
+				const original = {
+					...dataset.messagesByConvo.get(cid)![0],
+					id: 'history-1',
+					sequenceNumber: 1,
+					content: 'Original text'
+				};
+				const rows = [
+					original,
+					...Array.from({ length: 1000 }, (_, i) => ({
+						...original,
+						id: 'history-' + (i + 2),
+						sequenceNumber: i + 2,
+						content: '',
+						messageType: 'edit',
+						edit: {
+							messageId: original.id,
+							targetSeq: 1,
+							replacementText: 'Edited version ' + (i + 1)
+						}
+					}))
+				];
+				const demo = fixtures.createDemoWorkerFactory(dataset)();
+				const read = demo.worker.getMessages;
+				let failed = false;
+				Object.assign(demo.worker, {
+					getMessages: async (room: string, before?: string, mark?: boolean, limit = 50) => {
+						if (room !== cid) return read(room, before, mark, limit);
+						if (before === '452' && !failed) {
+							failed = true;
+							throw new Error('temporary fixture failure');
+						}
+						return rows
+							.filter((row) => !before || row.sequenceNumber < Number(before))
+							.slice(-limit);
+					}
+				});
+				messages.reset();
+				api.__setWorkerFactoryForTests(() => demo);
+				await messages.load(cid);
+			});
+			const thread = page.locator('#main-thread');
+			const earlier = thread.getByRole('button', { name: 'Load earlier messages' });
+			await expect(earlier).toBeInViewport();
+			await earlier.click();
+			await expect(thread.getByRole('alert')).toContainText('Couldn’t load earlier messages.');
+			const retry = thread.getByRole('button', { name: 'Retry', exact: true });
+			await expect(retry).toBeInViewport();
+			await page.screenshot({ path: testInfo.outputPath('retry.png'), animations: 'disabled' });
+			await retry.click();
+			await expect(earlier).toBeInViewport();
+			await earlier.click();
+			await expect(thread).toContainText('Edited version 1000');
+			await expect(thread).not.toContainText('Original text');
+			await expect(earlier).toHaveCount(0);
+			await page.screenshot({ path: testInfo.outputPath('recovered.png'), animations: 'disabled' });
+			expect(pageErrors).toEqual([]);
+			expect(consoleErrors).toEqual([]);
+		});
+	}
+
 	test('preserves pasted edit and tombstone JSON examples as literal text in bubbles, preview, edit field, and reload', async ({
 		page
 	}) => {

@@ -61,6 +61,7 @@
 	let scrollContainer: HTMLDivElement | undefined = $state();
 	let messagesWindowEl: HTMLDivElement | undefined = $state();
 	let loadOlderEl: HTMLDivElement | undefined = $state();
+	let olderRead: AbortController | null = null;
 	let bottomSentinelEl: HTMLDivElement | undefined = $state();
 	let jumpBtnEl: HTMLButtonElement | undefined = $state();
 	let activePopoverEl: HTMLDivElement | undefined = $state();
@@ -110,6 +111,7 @@
 	);
 	let hasMore = $derived($messages.hasMoreByConversation.get(conversation.id) ?? false);
 	let loadingOlder = $derived($messages.loadingOlderByConversation.get(conversation.id) ?? false);
+	let olderFailed = $derived($messages.failedOlderByConversation.has(conversation.id));
 	let scrollbackSource = $derived(
 		$messages.scrollbackSourceByConversation.get(conversation.id) ?? null
 	);
@@ -692,6 +694,9 @@
 		const convoId = conversation.id;
 		const initialUnread = conversation.unreadCount;
 		if (convoId !== prevConvoId) {
+			olderRead?.abort();
+			olderRead = null;
+			isPrepending = false;
 			prevConvoId = convoId;
 			prevTailId = null;
 			prevCount = 0;
@@ -838,12 +843,15 @@
 			? prevAnchorEl.getBoundingClientRect().top - scrollContainer.getBoundingClientRect().top
 			: null;
 
+		const request = new AbortController();
+		olderRead = request;
 		pinnedToBottom = false;
 		isPrepending = true;
 		try {
-			const added = await messages.loadOlder(conversation.id);
+			const added = await messages.loadOlder(conversation.id, request.signal);
 			if (added > 0) {
 				await tick();
+				if (request.signal.aborted) return;
 				if (scrollContainer && anchorId) {
 					const nextIdx = renderedRows.findIndex((r) => r.message.id === anchorId);
 					const nextAnchorOffset = nextIdx >= 0 ? layout.offsets[nextIdx] : prevAnchorOffset;
@@ -860,6 +868,7 @@
 
 					if (prevAnchorViewportTop !== null && escapedAnchorId) {
 						await tick();
+						if (request.signal.aborted) return;
 						if (messagesWindowEl) {
 							let synced = false;
 							for (const child of messagesWindowEl.children) {
@@ -873,6 +882,7 @@
 							if (synced) {
 								layoutVersion += 1;
 								await tick();
+								if (request.signal.aborted) return;
 							}
 						}
 						if (scrollContainer) {
@@ -896,7 +906,10 @@
 				}
 			}
 		} finally {
-			isPrepending = false;
+			if (olderRead === request) {
+				olderRead = null;
+				isPrepending = false;
+			}
 		}
 	}
 
@@ -905,6 +918,7 @@
 	}
 
 	onDestroy(() => {
+		olderRead?.abort();
 		if (highlightTimer !== null) {
 			clearTimeout(highlightTimer);
 			highlightTimer = null;
@@ -948,7 +962,7 @@
 				<progress class="catmos-progress" aria-label="Loading messages"></progress>
 				<span class="loading-label">Loading messages</span>
 			</div>
-		{:else if list.length === 0 && !errorMsg}
+		{:else if list.length === 0 && !hasMore && !errorMsg}
 			<div class="empty-thread">
 				<Avatar
 					src={conversationAvatar}
@@ -963,10 +977,13 @@
 					<span>End-to-end encrypted with MLS. Only members here can read these messages.</span>
 				</p>
 			</div>
-		{:else if list.length > 0}
+		{:else if list.length > 0 || hasMore}
 			<div class="messages-inner">
 				{#if hasMore}
 					<div bind:this={loadOlderEl} class="load-older-row">
+						{#if olderFailed}
+							<span role="alert">Couldn’t load earlier messages.</span>
+						{/if}
 						<button
 							type="button"
 							class="load-older-btn"
@@ -979,6 +996,8 @@
 									aria-label="Loading earlier messages"
 								></progress>
 								<span>Loading earlier messages</span>
+							{:else if olderFailed}
+								<span>Retry</span>
 							{:else}
 								<span>Load earlier messages</span>
 							{/if}
@@ -1353,7 +1372,9 @@
 
 	.load-older-row {
 		display: flex;
-		justify-content: center;
+		flex-direction: column;
+		align-items: center;
+		gap: var(--space-2);
 		padding-block: var(--space-2);
 		margin-block-end: var(--space-2);
 	}
