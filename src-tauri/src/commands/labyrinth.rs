@@ -572,6 +572,22 @@ pub async fn sign_sibling_leaf_approval(
     .await
 }
 
+#[tauri::command]
+pub async fn issued_sibling_leaf_approval(
+    state: State<'_, AppState>,
+    did: String,
+    target_device_id: String,
+) -> Result<Option<String>, String> {
+    let (_auth, session_did) = require_session(&state)?;
+    if !session_did.eq_ignore_ascii_case(did.trim()) {
+        return Err("Signed-in account does not match approval DID".to_string());
+    }
+    with_mls(&state, move |mgr| {
+        mgr.issued_sibling_leaf_approval(&did, &target_device_id)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::classify_pds_spaces_probe_response;
