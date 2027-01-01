@@ -15,6 +15,7 @@ import {
 	DEFAULT_MESSAGE_PAGE_SIZE,
 	MAX_MESSAGE_PAGE_READS,
 	extractRawPageCursor,
+	foldMessageMutations,
 	hasCursorAdvanced,
 	isControlMutationRow,
 	isHiddenRow,
@@ -750,15 +751,33 @@ function createMessagesStore() {
 							.sort((a, b) => a.seq - b.seq)
 							.map((item) => verifiedArchiveMessageToMessage(item, accountDid));
 						if (olderFromArchive.length > 0 || !page.hasMore) {
+							const hasMore =
+								page.hasMore &&
+								hasCursorAdvanced(
+									cursor,
+									extractRawPageCursor(olderFromArchive),
+									new Set([cursor.cursor])
+								);
 							recordRoomControls(conversationId, olderFromArchive);
+							let added = 0;
 							update((s) => {
 								const byConversation = new Map(s.byConversation);
 								const cur = byConversation.get(conversationId) ?? [];
 								const seen = new Set(cur.map((m) => m.id));
-								const uniqueOlder = olderFromArchive.filter((m) => !seen.has(m.id));
-								byConversation.set(conversationId, [...uniqueOlder, ...cur]);
+								const uniqueOlder = olderFromArchive.filter((m) => {
+									if (seen.has(m.id)) return false;
+									seen.add(m.id);
+									return true;
+								});
+								// Newer edits and deletions may have arrived before the original.
+								// Fold only the verified page, leaving live and pending rows intact.
+								const visible = foldMessageMutations(
+									withRetainedRoomControls(conversationId, uniqueOlder)
+								);
+								added = visible.length;
+								byConversation.set(conversationId, [...visible, ...cur]);
 								const hasMoreByConversation = new Map(s.hasMoreByConversation);
-								hasMoreByConversation.set(conversationId, page.hasMore);
+								hasMoreByConversation.set(conversationId, hasMore);
 								const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
 								loadingOlderByConversation.set(conversationId, false);
 								const scrollbackSourceByConversation = new Map(s.scrollbackSourceByConversation);
@@ -776,7 +795,7 @@ function createMessagesStore() {
 									scrollbackFallbackByConversation
 								};
 							});
-							return olderFromArchive.length;
+							return added;
 						}
 					}
 				}
