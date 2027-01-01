@@ -567,7 +567,9 @@ describe('Unified Backup and Devices in SettingsDialog', () => {
 		const loadBackupFn =
 			backupTab.match(/async function loadAccountLabyrinthState\([\s\S]*?\n\t\}/)?.[0] ?? '';
 		assert.ok(
-			loadBackupFn.includes('await refreshDeviceIdentityAndStatus(did, prefetchedStatus);'),
+			loadBackupFn.includes(
+				'await refreshDeviceIdentityAndStatus(did, prefetchedStatus, deviceList);'
+			),
 			'loadAccountLabyrinthState must reuse prefetched Tauri status'
 		);
 

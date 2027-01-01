@@ -8,7 +8,7 @@
 	import { announce } from '#lib/utils/announcer.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { conversations } from '#lib/stores/conversations.ts';
-	import { chatEnrollment } from '#lib/stores/enrollment.ts';
+	import { chatEnrollment, getChatEnrollment } from '#lib/stores/enrollment.ts';
 	import { securityAlerts } from '#lib/stores/security-alerts.ts';
 	import { normalizeAccountDid, tryNormalizeAccountDid } from '#lib/did.ts';
 	import {
@@ -34,6 +34,7 @@
 		isTauri,
 		listRegisteredLabyrinthDevices,
 		onDeviceRecordSaved,
+		prefetchOpenLabyrinthDevices,
 		probePdsSpacesSupport,
 		refreshChatEnrollment,
 		registerLabyrinthPasskeyPrf,
@@ -48,6 +49,7 @@
 		syncLabyrinthBackfill,
 		verifyAndReindexLabyrinthHistory,
 		type LabyrinthBackupStatusView,
+		type LabyrinthDeviceMetadataView,
 		type WitnessCrossCheckReportView
 	} from '#lib/wasm.ts';
 	import {
@@ -171,7 +173,8 @@
 
 	async function refreshDeviceIdentityAndStatus(
 		did: string,
-		prefetchedStatus?: LabyrinthBackupStatusView | null
+		prefetchedStatus?: LabyrinthBackupStatusView | null,
+		deviceList?: Promise<LabyrinthDeviceMetadataView[] | null>
 	) {
 		const session = accountSession;
 		const [nextDeviceId, nextStatus, pendingApproval, liveDevices, passkeyMatch, witness] =
@@ -181,7 +184,7 @@
 					? Promise.resolve(prefetchedStatus)
 					: getLabyrinthStatus(did),
 				isLabyrinthDevicePendingApproval(did).catch(() => false),
-				listRegisteredLabyrinthDevices(did).catch(() => null),
+				deviceList ?? listRegisteredLabyrinthDevices(did).catch(() => null),
 				!isTauri
 					? checkMatchingPasskeyBundlesForRestore(did).catch(() => ({
 							hasMatchingPasskey: false,
@@ -219,6 +222,18 @@
 	async function loadAccountLabyrinthState(did: string) {
 		probingPds = true;
 		const session = accountSession;
+		// This browser already has an active, enrolled client. Its device directory
+		// read is independent of the fresh Spaces probe. Keep first-time enrollment
+		// and recovery on the probe-first path, and never reuse a list across visits.
+		const enrollment = getChatEnrollment();
+		const deviceList =
+			!isTauri &&
+			enrollment.did === did &&
+			enrollment.state === 'active' &&
+			spacesGate.missingScopes.length === 0 &&
+			isMlsOptedInForDid(did)
+				? prefetchOpenLabyrinthDevices(did)
+				: undefined;
 		try {
 			const supported = await probePdsSpacesSupport();
 			if (activeDid !== did || session !== accountSession) return;
@@ -247,7 +262,8 @@
 		}
 		if (optedIn) {
 			try {
-				await refreshDeviceIdentityAndStatus(did, prefetchedStatus);
+				await refreshDeviceIdentityAndStatus(did, prefetchedStatus, deviceList);
+				if (activeDid !== did || session !== accountSession) return;
 				if (!isTauri && (await isLabyrinthDeviceRecordPending(did))) {
 					if (activeDid === did && session === accountSession) {
 						errorBanner = DEVICE_RECORD_PENDING_MESSAGE;
