@@ -13,6 +13,8 @@
 	import { messages, typingFor } from '#lib/stores/messages.ts';
 	import { preferences } from '#lib/stores/preferences.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import { workspaceConversationIds } from '#lib/stores/workspaces.ts';
+	import { channelScrollbackSourceLabel } from '#lib/workspaces.ts';
 	import { computeRenderedRows, type RenderedMessageRow } from '#lib/message-layout.ts';
 	import {
 		computeVariableWindow,
@@ -100,11 +102,20 @@
 
 	let list = $derived($messages.byConversation.get(conversation.id) ?? EMPTY_MESSAGES);
 	let roomTypingStore = $derived(typingFor(conversation.id));
+	let isChannelConversation = $derived(
+		conversation.conversationKind === 'channel' || $workspaceConversationIds.has(conversation.id)
+	);
 	let typingUsers = $derived(
 		dedupeAccountDids($roomTypingStore.filter((did) => !isSameAccountDid(did, $auth.user?.did)))
 	);
 	let hasMore = $derived($messages.hasMoreByConversation.get(conversation.id) ?? false);
 	let loadingOlder = $derived($messages.loadingOlderByConversation.get(conversation.id) ?? false);
+	let scrollbackSource = $derived(
+		$messages.scrollbackSourceByConversation.get(conversation.id) ?? null
+	);
+	let scrollbackFallback = $derived(
+		$messages.scrollbackFallbackByConversation.get(conversation.id) ?? null
+	);
 	let errorMsg = $derived($messages.errorByConversation.get(conversation.id) ?? null);
 	let isInitialLoading = $derived($messages.loading && list.length === 0);
 
@@ -975,6 +986,17 @@
 					</div>
 				{/if}
 
+				{#if isChannelConversation && scrollbackSource}
+					<div
+						class="scrollback-source-row"
+						title={scrollbackFallback ?? undefined}
+						data-testid="channel-scrollback-source-pill"
+					>
+						<Icon name="shield-filled" size={11} />
+						<span>{channelScrollbackSourceLabel(scrollbackSource)}</span>
+					</div>
+				{/if}
+
 				<div
 					bind:this={messagesWindowEl}
 					class="messages-window"
@@ -1013,6 +1035,7 @@
 									message={row.message}
 									clusterPosition={row.clusterPosition}
 									isGroup={conversation.isGroup}
+									isChannel={isChannelConversation}
 									highlighted={activeHighlightId === row.message.id}
 									popoverOpen={activePopover?.request.message.id === row.message.id}
 									activePopoverKind={activePopover?.request.message.id === row.message.id
@@ -1187,6 +1210,20 @@
 		min-inline-size: 0;
 		display: flex;
 		flex-direction: column;
+	}
+
+	.scrollback-source-row {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		align-self: center;
+		margin-block: var(--space-1);
+		padding: 2px 8px;
+		border-radius: var(--radius-full);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+		font-size: 0.6875rem;
 	}
 
 	.message-list {

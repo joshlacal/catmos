@@ -70,6 +70,10 @@ const RETRYABLE_CODES = new Set([
 	'RelationshipPolicyUnavailable',
 	'CapacityUnavailable',
 	'RateLimited',
+	'RateLimitExceeded',
+	'ChannelAuthRateLimited',
+	'ChannelAuthorizationRequired',
+	'DelegationTokenRejected',
 	'ServiceUnavailable',
 	'Timeout',
 	'EpochMismatch',
@@ -170,6 +174,19 @@ const CODE_CATALOG: Record<string, string> = {
 	RecipientNotReady: "This person isn't on Catbird Chat yet.",
 	ConversationAlreadyExists: 'This conversation already exists. Reload to see it.',
 
+	// Workspace channels
+	SpacesUnsupportedByPds:
+		'Your account server does not support workspace channels yet. Ask its host to add support, or use a server that has it.',
+	ChannelAuthorizationRequired:
+		'This channel needs to check your membership again. Try again in a moment.',
+	DelegationTokenRejected:
+		'Your access to this channel could not be verified. Refresh your session and try again.',
+	ChannelAccessDenied: 'You do not have access to this channel.',
+	PublicReadSpaceForbidden:
+		'This channel cannot be used because its workspace is readable by anyone. Ask a workspace admin to fix its permissions.',
+	ChannelAuthRateLimited: 'Too many requests in a short time. Wait a moment, then try again.',
+	RateLimitExceeded: 'Too many requests in a short time. Wait a moment, then try again.',
+
 	// Invite links
 	NotAllowedByInviteLink:
 		'This invite link is restricted to specific accounts and cannot be used with your signed-in account.',
@@ -193,7 +210,12 @@ const CONTEXT_CODE_OVERRIDES: Partial<Record<ErrorContext, Record<string, string
 			'You were previously removed from this group and cannot rejoin using this invite link. Ask an admin to send a new link.',
 		DevicePendingApproval:
 			'Approve this device from another device or unlock your encrypted backup before joining.',
-		DirectParticipantMutationForbidden: 'Invite links are only available for group conversations.'
+		DirectParticipantMutationForbidden: 'Invite links are only available for group conversations.',
+		ChannelAuthorizationRequired:
+			'This channel needs to check your membership before you can join. Try again in a moment.',
+		ChannelAccessDenied: 'You do not have permission to join this channel.',
+		PublicReadSpaceForbidden:
+			'This channel cannot be joined because its workspace is readable by anyone.'
 	},
 	'create-direct': {
 		RelationshipPolicyUnavailable:
@@ -253,6 +275,14 @@ const CATEGORY_FALLBACKS: Record<WasmErrorCategory, string> = {
 };
 
 const KNOWN_PROTOCOL_CODES = [
+	// Channel codes come first: matching is by substring, and some contain a general code.
+	'SpacesUnsupportedByPds',
+	'ChannelAuthorizationRequired',
+	'DelegationTokenRejected',
+	'ChannelAccessDenied',
+	'PublicReadSpaceForbidden',
+	'ChannelAuthRateLimited',
+	'RateLimitExceeded',
 	'NotAllowedByInviteLink',
 	'BlockedRelationship',
 	'RemovedFromConversation',

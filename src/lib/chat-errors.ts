@@ -22,6 +22,14 @@ export interface ChatErrorDescription {
 }
 
 const KNOWN_DIRECT_CODES = [
+	// Channel codes come first: matching is by substring, and some contain a general code.
+	'SpacesUnsupportedByPds',
+	'ChannelAuthorizationRequired',
+	'DelegationTokenRejected',
+	'ChannelAccessDenied',
+	'PublicReadSpaceForbidden',
+	'ChannelAuthRateLimited',
+	'RateLimitExceeded',
 	'NotAllowedByInviteLink',
 	'BlockedRelationship',
 	'RemovedFromConversation',
@@ -175,6 +183,13 @@ export function describeCreateConversationError(
 }
 
 const INSPECTOR_CODES = new Set([
+	'SpacesUnsupportedByPds',
+	'ChannelAuthorizationRequired',
+	'DelegationTokenRejected',
+	'ChannelAccessDenied',
+	'PublicReadSpaceForbidden',
+	'ChannelAuthRateLimited',
+	'RateLimitExceeded',
 	'LastAdminCannotLeave',
 	'LastAdminRequired',
 	'PendingParticipantRoleChangeForbidden',
