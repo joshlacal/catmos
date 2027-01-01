@@ -45,6 +45,10 @@ enum KeyStoreBackend {
     OsKeyring,
     #[cfg(test)]
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
+    /// Reads and writes work, but the OS refuses deletes, as macOS can for an entry that a
+    /// differently signed build created.
+    #[cfg(test)]
+    SimulatedDeleteRefused(Mutex<HashMap<String, Vec<u8>>>),
     #[cfg(test)]
     SimulatedUnavailable(&'static str),
     #[cfg(test)]
@@ -119,7 +123,7 @@ impl DesktopKeyStore {
                 }
             }
             #[cfg(test)]
-            KeyStoreBackend::InMemory(map) => {
+            KeyStoreBackend::InMemory(map) | KeyStoreBackend::SimulatedDeleteRefused(map) => {
                 let guard = map
                     .lock()
                     .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
@@ -155,7 +159,7 @@ impl DesktopKeyStore {
                 })
             }
             #[cfg(test)]
-            KeyStoreBackend::InMemory(map) => {
+            KeyStoreBackend::InMemory(map) | KeyStoreBackend::SimulatedDeleteRefused(map) => {
                 let mut guard = map
                     .lock()
                     .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
@@ -196,6 +200,10 @@ impl DesktopKeyStore {
                 Ok(())
             }
             #[cfg(test)]
+            KeyStoreBackend::SimulatedDeleteRefused(_) => Err(MLSError::Internal(format!(
+                "OS keyring delete failed for `{label}`: refused"
+            ))),
+            #[cfg(test)]
             KeyStoreBackend::SimulatedUnavailable(reason)
             | KeyStoreBackend::SimulatedWriteUnavailable { reason, .. } => Err(MLSError::Internal(
                 format!("OS keyring delete failed for `{label}`: {reason}"),
@@ -203,7 +211,7 @@ impl DesktopKeyStore {
         }
     }
 
-    /// Atomically replaces `db-key:<did_hash>` and deletes `sig:mls-signer:<did_hash>`
+    /// Replaces `db-key:<did_hash>` and tries to delete `sig:mls-signer:<did_hash>`
     /// for a one-time v1→v3 clean-slate reset. Fails closed before any files are
     /// deleted if the OS keyring is locked or unwritable, and never touches OAuth
     /// keyring entries under service `"catmos"`.
@@ -215,7 +223,11 @@ impl DesktopKeyStore {
         getrandom::fill(&mut fresh)
             .map_err(|e| MLSError::Internal(format!("generate 32-byte DB key: {e}")))?;
         self.write_secret(&format!("db-key:{account_did_hash}"), &fresh)?;
-        self.delete_secret(&format!("sig:mls-signer:{account_did_hash}"))?;
+        // The DB key has changed, so the caller must go on to remove the old database even if the
+        // OS refuses this delete. Enrolling again overwrites the leftover signer entry.
+        if let Err(err) = self.delete_secret(&format!("sig:mls-signer:{account_did_hash}")) {
+            tracing::warn!("Could not delete the old chat signer entry: {err}");
+        }
         if let Ok(mut dpop) = self.dpop_tokens.lock() {
             dpop.remove(account_did_hash);
         }
@@ -1376,6 +1388,8 @@ fn collect_archive_candidate_conversation_ids(
 }
 
 /// Shown when a recovery code is requested before this device has a chat identity.
+const UNREADABLE_DB_DIR: &str = "unreadable-chat-databases";
+const UNREADABLE_DB_MESSAGE: &str = "This computer cannot open its saved chat database. Sign out and sign in again to set up chat here. The old database will be kept on this computer.";
 pub const DEVICE_NOT_ENROLLED_MESSAGE: &str =
     "This computer is not set up for encrypted chat yet. Try setting up chat again.";
 /// Shown when a recovery code is requested while another device still has to approve this one.
@@ -1778,6 +1792,40 @@ impl DesktopMlsManager {
         Ok(())
     }
 
+    /// Rename a database the stored key cannot open, and forget the device ID bound to it.
+    fn set_aside_unreadable_db(&self, did_hash: &str) -> Result<(), String> {
+        let db_dir = self.data_dir.join("catbird-mls");
+        // catbird-mls deletes unfamiliar files from its own folder whenever it opens.
+        let kept_dir = self
+            .data_dir
+            .join(UNREADABLE_DB_DIR)
+            .join(chrono::Utc::now().timestamp_millis().to_string());
+        std::fs::create_dir_all(&kept_dir).map_err(|e| e.to_string())?;
+        let moves = ["-wal", "-shm", ""].map(|suffix| {
+            (
+                db_dir.join(format!("{did_hash}.db{suffix}")),
+                kept_dir.join(format!("{did_hash}.db{suffix}")),
+            )
+        });
+        for (from, to) in moves {
+            if let Err(err) = std::fs::rename(&from, &to)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("Could not set aside {}: {err}", from.display()));
+            }
+        }
+        let device = self
+            .data_dir
+            .join("mls-opt-in")
+            .join(format!("{did_hash}.device"));
+        if let Err(err) = std::fs::remove_file(&device)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("Could not remove {}: {err}", device.display()));
+        }
+        Ok(())
+    }
+
     pub fn open_or_get_client(&self, did: &str) -> Result<Arc<CatbirdMlsClient>, String> {
         let normalized = normalize_account_did(did).map_err(|e| e.to_string())?;
         let did_hash = account_did_hash_hex(&normalized).map_err(|e| e.to_string())?;
@@ -1816,6 +1864,25 @@ impl DesktopMlsManager {
                     "Local MLS database format is unsupported; performing one-time clean-slate reset while preserving OAuth and opt-in"
                 );
                 self.perform_clean_slate_local_reset(&did_hash)?;
+                let fresh_device_id = self.load_or_create_device_id(&did_hash)?;
+                self.open_client_once(
+                    &normalized,
+                    &fresh_device_id,
+                    &home_ds_did,
+                    &home_ds_endpoint,
+                    &pds_endpoint,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            Err(err) if err.to_string().contains("SQLITE_NOTADB") => {
+                // The stored key does not open this file, so nothing here can read it. Start
+                // over only when chat is not enabled on this computer, and keep the old file.
+                if self.is_opted_in(did) {
+                    tracing::warn!("The local MLS database cannot be opened: {err}");
+                    return Err(UNREADABLE_DB_MESSAGE.to_string());
+                }
+                tracing::warn!("Setting aside a local MLS database that cannot be opened: {err}");
+                self.set_aside_unreadable_db(&did_hash)?;
                 let fresh_device_id = self.load_or_create_device_id(&did_hash)?;
                 self.open_client_once(
                     &normalized,
@@ -4685,6 +4752,76 @@ mod tests {
         mgr.enable_and_enroll(did, None).expect("enroll");
         assert!(mgr.is_opted_in(did));
         assert_ne!(mgr.current_device_id(did).unwrap().unwrap(), old_device);
+    }
+
+    #[test]
+    fn signer_replacement_survives_a_refused_keychain_delete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosrefuseddeleteaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let (mut mgr, old_device) = lose_local_db_after_enrolling(tmp.path(), did, &live_tx);
+        let did_hash = account_did_hash_hex(did).unwrap();
+        let old_signer = HashMap::from([(format!("sig:mls-signer:{did_hash}"), vec![0x77; 64])]);
+        mgr.keystore = Arc::new(DesktopKeyStore {
+            backend: KeyStoreBackend::SimulatedDeleteRefused(Mutex::new(old_signer)),
+            dpop_tokens: Mutex::new(HashMap::new()),
+        });
+
+        mgr.enable_and_enroll(did, None)
+            .expect("a leftover signer entry must not stop the reset halfway");
+        assert!(mgr.status(did).unwrap().is_some());
+        assert_ne!(mgr.current_device_id(did).unwrap().unwrap(), old_device);
+    }
+
+    /// Leaves a database on disk that the stored key no longer opens.
+    fn replace_db_key_after_enrolling(
+        data_dir: &Path,
+        did: &str,
+        live_tx: &Arc<FaultableLiveTransport>,
+    ) -> (DesktopMlsManager, PathBuf, Vec<u8>) {
+        let mgr = live_manager(data_dir, live_tx);
+        mgr.enable_and_enroll(did, None).expect("first enroll");
+        let did_hash = account_did_hash_hex(did).unwrap();
+        let client = mgr.clients.lock().unwrap().remove(&did_hash).unwrap();
+        client.prepare_for_background().unwrap();
+        drop(client);
+        mgr.keystore
+            .write_secret(&format!("db-key:{did_hash}"), &[0x5a; 32])
+            .unwrap();
+        let db_path = data_dir.join("catbird-mls").join(format!("{did_hash}.db"));
+        let bytes = std::fs::read(&db_path).unwrap();
+        (mgr, db_path, bytes)
+    }
+
+    #[test]
+    fn unreadable_db_is_set_aside_when_chat_is_not_enabled_here() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosunreadableaaaaaaaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let (mgr, db_path, old_bytes) = replace_db_key_after_enrolling(tmp.path(), did, &live_tx);
+        mgr.set_opted_in(did, false).unwrap();
+
+        mgr.enable_and_enroll(did, None)
+            .expect("enroll with a new database");
+        assert!(mgr.status(did).unwrap().is_some());
+        let kept: Vec<PathBuf> = std::fs::read_dir(tmp.path().join(UNREADABLE_DB_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join(db_path.file_name().unwrap()))
+            .collect();
+        assert_eq!(kept.len(), 1, "the old database is kept, not deleted");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), old_bytes);
+    }
+
+    #[test]
+    fn unreadable_db_is_left_alone_while_chat_is_enabled_here() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:catmosunreadableenabledaa";
+        let live_tx = FaultableLiveTransport::new(did);
+        let (mgr, db_path, old_bytes) = replace_db_key_after_enrolling(tmp.path(), did, &live_tx);
+
+        let err = mgr.enable_and_enroll(did, None).expect_err("wrong key");
+        assert_eq!(err, UNREADABLE_DB_MESSAGE);
+        assert_eq!(std::fs::read(&db_path).unwrap(), old_bytes);
     }
 
     #[test]
