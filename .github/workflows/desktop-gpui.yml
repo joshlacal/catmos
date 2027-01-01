@@ -49,6 +49,12 @@ jobs:
       run:
         shell: bash
 
+    # Cargo's workspace formatting check also visits the pinned path dependencies.
+    # Preserve their committed LF endings on Windows throughout checkout.
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

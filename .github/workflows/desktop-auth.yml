@@ -114,10 +114,14 @@ jobs:
           path: labyrinth
           persist-credentials: false
       - name: Build the Swift test servers
+        # SwiftPM may update Package.resolved when resolving for Linux. Build a
+        # separate copy so the Rust job can still verify every sibling file.
         run: |
-          swift build --package-path Petrel/Server --product petrel-oauth-server-example
-          swift build --package-path Petrel/Server --product petrel-cab-server
-          bin_dir=$(swift build --package-path Petrel/Server --show-bin-path)
+          server_root=$(mktemp -d)
+          cp -R Petrel "$server_root/Petrel"
+          swift build --package-path "$server_root/Petrel/Server" --product petrel-oauth-server-example
+          swift build --package-path "$server_root/Petrel/Server" --product petrel-cab-server
+          bin_dir=$(swift build --package-path "$server_root/Petrel/Server" --show-bin-path)
           printf 'PETREL_E2E_SERVER_BIN_DIR=%s\n' "$bin_dir" >> "$GITHUB_ENV"
       - name: Install checksum-pinned rustup
         run: bash Petrel/rust/petrel-e2e/ci/install-rustup.sh
@@ -150,16 +154,16 @@ jobs:
         run: cargo fmt --check
       - name: Check clippy lints
         working-directory: catmos
-        run: cargo clippy $CARGO_LOCKED -p catmos-desktop-core --all-targets -- -D warnings
+        run: cargo clippy ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p catmos-desktop-core --all-targets -- -D warnings
       - name: Run the backend tests, including desktop sign-in
         working-directory: catmos
-        run: cargo test $CARGO_LOCKED -p catmos-desktop-core --all-targets
+        run: cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p catmos-desktop-core --all-targets
       - name: Confirm the sign-in test ran
         # The test reports "skipped" instead of failing when the servers are
         # missing; PETREL_E2E_REQUIRED turns that into a failure, and this
         # step checks the test name ran at all.
         working-directory: catmos
         run: |
-          cargo test $CARGO_LOCKED -p catmos-desktop-core --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
+          cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p catmos-desktop-core --lib desktop_sign_in_through_a_client_assertion_backend -- --nocapture 2>&1 | tee sign-in.log
           grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' sign-in.log
           ! grep -q '^skipped' sign-in.log
