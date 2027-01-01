@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, it } from 'node:test';
 import { get } from 'svelte/store';
 import { wasmPkgEntry } from '../scripts/wasm-package.ts';
+import type { Message } from '../src/lib/tauri.ts';
 import type { WorkerApi } from '../src/lib/mls-worker.ts';
 import { describeChatError, describeInviteLinkError } from '../src/lib/chat-errors.ts';
 import { conversations } from '../src/lib/stores/conversations.ts';
@@ -417,6 +418,111 @@ describe('Atmosphere Groups Wave 3 (Partridge v2) + Wave 4 (OD-1C) (catmos web)'
 				);
 				assert.equal(rows[0].content, 'Recovered via witness shard #101');
 				assert.equal(env.calls.filter((c) => c.method === 'fetchChannelScrollbackPage').length, 2);
+			} finally {
+				env.cleanup();
+			}
+		});
+
+		it('folds retained edits and deletions over older verified messages using the original sender', async () => {
+			const ws = makeWorkspace();
+			const cid = ws.channels[0].conversationId;
+			const author = 'did:example:author';
+			const witness = 'did:example:witness';
+			const id = (seq: number) => '00000000-0000-4000-8000-' + String(seq).padStart(12, '0');
+			const recent: Message[] = Array.from({ length: 50 }, (_, i) => ({
+				id: id(i + 5),
+				conversationId: cid,
+				sequenceNumber: i + 5,
+				senderDid: author,
+				senderHandle: 'author',
+				timestamp: new Date(1700000000000 + (i + 5) * 1000).toISOString(),
+				status: 'delivered',
+				messageType: 'text',
+				content: 'live'
+			}));
+			function edit(index: number, target: number, replacementText: string) {
+				recent[index] = {
+					...recent[index],
+					content: '',
+					messageType: 'edit',
+					edit: { messageId: id(target), targetSeq: target, replacementText }
+				};
+			}
+			edit(0, 1, 'old edit');
+			edit(1, 1, 'current edit');
+			edit(2, 2, 'before deletion');
+			recent[3] = {
+				...recent[3],
+				content: '',
+				messageType: 'tombstone',
+				tombstone: { messageId: id(2), targetSeq: 2 }
+			};
+			edit(4, 2, 'after deletion');
+			edit(5, 3, 'different author');
+			recent[5].senderDid = witness;
+			edit(6, 4, 'wrong sequence');
+			recent[6].edit!.targetSeq = 3;
+			const page: ChannelScrollbackPage = {
+				conversationId: cid,
+				generation: 1,
+				messages: [4, 3, 2, 1].map((seq) => ({
+					messageId: id(seq),
+					conversationId: cid,
+					generation: 1,
+					eraId: 0,
+					epoch: 1,
+					seq,
+					timestampMs: 1700000000000 + seq * 1000,
+					senderDid: author,
+					senderDeviceId: 'device',
+					writerDid: witness,
+					isWitness: true,
+					plaintextJson: JSON.stringify({
+						version: 1,
+						messageType: 'text',
+						text: 'original ' + seq
+					})
+				})),
+				source: 'indexerWithShardFallback',
+				nextBeforeSeq: 1,
+				hasMore: true,
+				fallbackReason: 'fixture fallback',
+				rejectedItemCount: 1,
+				recoveredEraLinks: 1,
+				witnessRecoveredCount: 4
+			};
+			const untouched = structuredClone(page);
+			const env = installTestWorker({
+				getMessages: async () => recent,
+				fetchChannelScrollbackPage: async () => page
+			});
+			try {
+				workspaces.seedState({ workspaces: [ws] });
+				messages.setAccount('did:example:reader');
+				await messages.load(cid);
+				assert.equal(await messages.loadOlder(cid), 4);
+				const state = get(messages);
+				const rows = state.byConversation.get(cid)!;
+				assert.equal(rows.length, 47);
+				assert.deepEqual(
+					rows.slice(0, 4).map((r) => r.content),
+					['current edit', '', 'original 3', 'original 4']
+				);
+				assert.equal(rows[0].edited, true);
+				assert.equal(rows[1].deleted, true);
+				assert.equal(rows[0].senderDid, author);
+				assert.equal(state.scrollbackSourceByConversation.get(cid), page.source);
+				assert.equal(state.scrollbackFallbackByConversation.get(cid), page.fallbackReason);
+				assert.equal(state.hasMoreByConversation.get(cid), true);
+				assert.equal(env.calls.filter((c) => c.method === 'getMessages').length, 1);
+				assert.deepEqual(
+					env.calls.filter((c) => c.method === 'fetchChannelScrollbackPage').map((c) => c.args),
+					[[cid, 5, null, null, 50]]
+				);
+				assert.equal(await messages.loadOlder(cid), 0, 'repeated rows add no duplicates');
+				assert.deepEqual(get(messages).byConversation.get(cid), rows);
+				assert.equal(get(messages).hasMoreByConversation.get(cid), false);
+				assert.deepEqual(page, untouched);
 			} finally {
 				env.cleanup();
 			}
