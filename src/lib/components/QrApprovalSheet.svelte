@@ -11,15 +11,21 @@
 	 * - A check-code mismatch aborts immediately and deletes the rendezvous relay channel.
 	 */
 	import {
-		buildQrPartridgeHandoff,
 		getLabyrinthStatus,
 		isLabyrinthDevicePendingApproval,
+		listRegisteredLabyrinthDevices,
 		qrRendezvousAbortResponder,
 		qrRendezvousConfirmHandoff,
+		type LabyrinthDeviceMetadataView,
+		type QrApprovalTargetDevice,
 		type QrRendezvousConfirmView,
 		type QrRendezvousScannedView
 	} from '#lib/wasm.ts';
-	import { isBackupUnlockedForHandoff } from '#lib/qr-handoff.ts';
+	import {
+		doesDeviceMatchRequestedJkt,
+		findMatchingPendingDeviceForOffer,
+		isBackupUnlockedForHandoff
+	} from '#lib/qr-handoff.ts';
 	import FieldError from './FieldError.svelte';
 	import Icon from './Icon.svelte';
 
@@ -27,12 +33,14 @@
 		did,
 		scanned,
 		backupUnlocked = null,
+		targetDevice = null,
 		onApproved,
 		onCancel
 	}: {
 		did: string;
 		scanned: QrRendezvousScannedView;
 		backupUnlocked?: boolean | null;
+		targetDevice?: QrApprovalTargetDevice | null;
 		onApproved: (result: QrRendezvousConfirmView) => void;
 		onCancel: () => void;
 	} = $props();
@@ -42,28 +50,64 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let probedBackupUnlocked = $state<boolean | null>(null);
+	let matchedTargetDevice = $state<QrApprovalTargetDevice | null>(null);
 
-	const backupReady = $derived(backupUnlocked !== null ? backupUnlocked : probedBackupUnlocked);
+	const backupReady = $derived(
+		probedBackupUnlocked !== null ? probedBackupUnlocked : backupUnlocked
+	);
+
+	const boundTargetDevice = $derived.by((): QrApprovalTargetDevice | null => {
+		if (backupReady !== true) return null;
+		return matchedTargetDevice;
+	});
 
 	$effect(() => {
-		if (backupUnlocked !== null) {
-			probedBackupUnlocked = backupUnlocked;
-			return;
-		}
 		let cancelled = false;
+		const currentDid = did;
+		const requestedJkt = scanned.requestedJkt;
+		const explicitTarget = targetDevice;
 		probedBackupUnlocked = null;
+		matchedTargetDevice = null;
 		void (async () => {
 			try {
-				const [status, pendingApproval] = await Promise.all([
-					getLabyrinthStatus(did).catch(() => null),
-					isLabyrinthDevicePendingApproval(did).catch(() => false)
+				const [status, pendingApproval, registered] = await Promise.all([
+					getLabyrinthStatus(currentDid).catch(() => null),
+					isLabyrinthDevicePendingApproval(currentDid).catch(() => true),
+					listRegisteredLabyrinthDevices(currentDid).catch(
+						() => [] as LabyrinthDeviceMetadataView[]
+					)
 				]);
+				const freshReady =
+					isBackupUnlockedForHandoff(status, pendingApproval) &&
+					Boolean(status?.mailbox_space_uri?.trim());
+				let resolvedTarget: QrApprovalTargetDevice | null = null;
+				if (freshReady) {
+					if (explicitTarget) {
+						const explicitMatches = await doesDeviceMatchRequestedJkt(
+							{ signature_public_key: explicitTarget.signaturePublicKey },
+							requestedJkt
+						);
+						if (explicitMatches) {
+							const liveMatch = await findMatchingPendingDeviceForOffer(registered, requestedJkt);
+							if (
+								liveMatch &&
+								liveMatch.deviceId.toLowerCase() === explicitTarget.deviceId.trim().toLowerCase()
+							) {
+								resolvedTarget = liveMatch;
+							}
+						}
+					} else {
+						resolvedTarget = await findMatchingPendingDeviceForOffer(registered, requestedJkt);
+					}
+				}
 				if (!cancelled) {
-					probedBackupUnlocked = isBackupUnlockedForHandoff(status, pendingApproval);
+					probedBackupUnlocked = freshReady;
+					matchedTargetDevice = resolvedTarget;
 				}
 			} catch {
 				if (!cancelled) {
 					probedBackupUnlocked = false;
+					matchedTargetDevice = null;
 				}
 			}
 		})();
@@ -87,11 +131,13 @@
 		busy = true;
 		error = null;
 		try {
-			const handoff =
-				backupReady === false
-					? null
-					: await buildQrPartridgeHandoff(did, scanned.requestedJkt).catch(() => null);
-			const res = await qrRendezvousConfirmHandoff(did, cleaned, handoff ?? undefined);
+			// Verify the 2-digit check code FIRST inside qrRendezvousConfirmHandoff before any
+			// status check, device approval, or signing occurs.
+			const res = await qrRendezvousConfirmHandoff(
+				did,
+				cleaned,
+				boundTargetDevice ? { targetDevice: boundTargetDevice } : undefined
+			);
 			onApproved(res);
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
@@ -123,10 +169,22 @@
 		<h3 id="qr-approval-heading" class="approval-title">
 			Approve {scanned.deviceLabel || 'new device'}?
 		</h3>
-		{#if backupReady === true}
+		{#if backupReady === true && boundTargetDevice}
 			<div class="readiness-pill readiness-pill--ready" data-testid="qr-backup-ready-pill">
 				<Icon name="shield-filled" size={15} />
 				<span>Encrypted backup ready to hand off after Bluesky sign-in.</span>
+			</div>
+		{:else if backupReady === true}
+			<div
+				class="readiness-pill readiness-pill--checking"
+				role="status"
+				data-testid="qr-signin-only-pill"
+			>
+				<Icon name="shield" size={15} />
+				<span>
+					Confirming will approve Bluesky sign-in only. Approve the device or restore backup after
+					enrollment.
+				</span>
 			</div>
 		{:else if backupReady === false}
 			<div

@@ -251,6 +251,7 @@ pub fn run() {
             commands::labyrinth::cross_check_witness,
             commands::labyrinth::store_own_admission_proof,
             commands::labyrinth::sign_sibling_leaf_approval,
+            commands::labyrinth::issued_sibling_leaf_approval,
             commands::labyrinth::labyrinth_verify_and_reindex_history,
             commands::labyrinth::labyrinth_get_read_state,
             commands::labyrinth::labyrinth_advance_read_state,

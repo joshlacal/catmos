@@ -52,12 +52,16 @@ export type {
 import { createReplenishGate } from './key-package-replenish.ts';
 import {
 	buildPartridgeEpochRoot,
+	bytesEqual,
 	clearPendingQrHandoff,
 	consumePendingQrHandoffForDid,
-	deriveProvisionalDeviceIdentity,
-	extractApprovalSignature,
+	doesDeviceMatchRequestedJkt,
 	isBackupUnlockedForHandoff,
-	isCompletePartridgeAppHandoff
+	isCompletePartridgeAppHandoff,
+	isPendingApprovalDevice,
+	normalizePublicKeyBytes,
+	verifyIssuedSiblingLeafApprovalCert,
+	type QrApprovalTargetDevice
 } from './qr-handoff.ts';
 
 import type {
@@ -3046,6 +3050,9 @@ export async function confirmManualReset(conversationId: string): Promise<void> 
 export interface LabyrinthDeviceMetadataView {
 	device_id: string;
 	device_name?: string;
+	signature_public_key?: number[] | Uint8Array;
+	key_id?: string;
+	auth_generation?: number;
 	status?: 'active' | 'pending_approval' | 'dormant' | 'pds_only' | 'ds_unavailable' | 'revoked';
 	pending_approval?: boolean;
 	is_current?: boolean;
@@ -4175,6 +4182,22 @@ export async function approveLabyrinthSiblingDevice(
 	})) as LabyrinthBackupStatusView;
 }
 
+export async function approveLabyrinthSiblingDeviceWithKey(
+	did: string,
+	targetDeviceId: string,
+	targetSignaturePublicKey: Uint8Array,
+	targetAuthGeneration: number
+): Promise<LabyrinthBackupStatusView> {
+	if (isTauri) {
+		return tauriInvoke('labyrinth_approve_device', { did, targetDeviceId });
+	}
+	return (await callWorker(
+		(w) =>
+			w.approveSiblingDeviceWithKey(targetDeviceId, targetSignaturePublicKey, targetAuthGeneration),
+		{ did }
+	)) as LabyrinthBackupStatusView;
+}
+
 export const supportsLabyrinthArchiveRestore = isTauri;
 
 export async function flushLabyrinthQueue(did: string): Promise<number> {
@@ -4478,40 +4501,151 @@ export async function signSiblingLeafApproval(
 	);
 }
 
+export async function issuedSiblingLeafApproval(
+	did: string,
+	targetDeviceId: string
+): Promise<string | null> {
+	if (isTauri) {
+		return tauriInvoke<string | null>('issued_sibling_leaf_approval', {
+			did,
+			targetDeviceId
+		});
+	}
+	return callWorker((w) => w.issuedSiblingLeafApproval(targetDeviceId), { did });
+}
+
+export type { QrApprovalTargetDevice };
+
 /**
- * Constructs a complete `PartridgeAppHandoff` bound to the new device's QR rendezvous
- * provisional key (`requestedJkt`) when this approving device has an active, unlocked backup.
- * Returns `null` if backup is locked, pending approval, or unavailable.
+ * Approves a confirmed live pending device on the delivery service (cross-verifying against PDS
+ * via `approveLabyrinthSiblingDevice`), reads back the persisted `#siblingLeafApproval`
+ * certificate, verifies its target fields and Ed25519 signature, and builds a
+ * `PartridgeAppHandoffView`.
+ *
+ * Fails closed if backup is locked, if the live device key or `auth_generation` changed since
+ * confirmation, if PDS verification or `approveDevice` fails, or if no valid issued certificate
+ * was persisted. Never derives a trusted sibling identity from unverified `requestedJkt` values.
  */
 export async function buildQrPartridgeHandoff(
 	did: string,
-	requestedJkt: string
-): Promise<PartridgeAppHandoffView | null> {
+	target: QrApprovalTargetDevice,
+	requestedJkt = ''
+): Promise<PartridgeAppHandoffView> {
 	const accountDid = normalizeAccountDid(did);
-	const status = await getLabyrinthStatus(accountDid).catch(() => null);
-	const pendingApproval = await isLabyrinthDevicePendingApproval(accountDid).catch(() => false);
-	if (!isBackupUnlockedForHandoff(status, pendingApproval) || !status) {
-		return null;
+	const canonicalTarget = target.deviceId.trim();
+	if (!canonicalTarget) {
+		throw new Error('Target device ID is required to approve a sibling device.');
 	}
-	const { deviceId, signaturePublicKey } = await deriveProvisionalDeviceIdentity(requestedJkt);
-	const authGeneration = Math.max(1, Number(status.epoch_seq ?? 1));
-	const siblingLeafCertJson = await signSiblingLeafApproval(
-		accountDid,
-		deviceId,
-		signaturePublicKey,
-		authGeneration
+	const expectedPk = normalizePublicKeyBytes(target.signaturePublicKey);
+	if (!expectedPk) {
+		throw new Error('Target device signaturePublicKey must be a 32-byte Ed25519 key.');
+	}
+	if (!Number.isInteger(target.authGeneration) || target.authGeneration < 1) {
+		throw new Error('Target device authGeneration must be >= 1.');
+	}
+	const canonicalRequestedJkt = requestedJkt.trim();
+	if (!canonicalRequestedJkt) {
+		throw new Error('QR offer requestedJkt is required to bind sibling device approval.');
+	}
+
+	const preStatus = await getLabyrinthStatus(accountDid);
+	if (!preStatus) {
+		throw new Error('Backup status is unavailable on this device.');
+	}
+	const prePendingApproval = await isLabyrinthDevicePendingApproval(accountDid);
+	if (
+		!isBackupUnlockedForHandoff(preStatus, prePendingApproval) ||
+		!preStatus.mailbox_space_uri?.trim()
+	) {
+		throw new Error('Encrypted backup is not unlocked on this device.');
+	}
+
+	// Re-verify live DS device identity, key, generation, pending status, and cryptographic
+	// binding to the scanned QR offer's requestedJkt BEFORE submitting approveDevice.
+	const liveDevices = await listRegisteredLabyrinthDevices(accountDid);
+	const liveTarget = liveDevices.find(
+		(d) => d.device_id.trim().toLowerCase() === canonicalTarget.toLowerCase()
 	);
-	if (!siblingLeafCertJson?.trim()) {
-		return null;
+	if (!liveTarget) {
+		throw new Error(`Target device ${canonicalTarget} is no longer present in the device list.`);
 	}
-	const siblingApproveSig = await extractApprovalSignature(siblingLeafCertJson);
-	const partridgeEpochRoot = buildPartridgeEpochRoot(status, requestedJkt);
+	if (liveTarget.is_current || liveTarget.is_current_device) {
+		throw new Error(`Target device ${canonicalTarget} cannot be the current approving device.`);
+	}
+	if (!isPendingApprovalDevice(liveTarget)) {
+		throw new Error(`Target device ${canonicalTarget} is not pending approval.`);
+	}
+	const livePk = normalizePublicKeyBytes(liveTarget.signature_public_key);
+	if (!livePk || !bytesEqual(livePk, expectedPk)) {
+		throw new Error(
+			`Live target device ${canonicalTarget} signing public key changed since confirmation.`
+		);
+	}
+	const liveAuthGen = liveTarget.auth_generation;
+	if (typeof liveAuthGen !== 'number' || liveAuthGen !== target.authGeneration) {
+		throw new Error(
+			`Live target device ${canonicalTarget} authGeneration ${String(liveAuthGen)} changed from confirmed ${target.authGeneration}.`
+		);
+	}
+	const matchesOffer = await doesDeviceMatchRequestedJkt(liveTarget, canonicalRequestedJkt);
+	if (!matchesOffer) {
+		throw new Error(
+			`Target device ${canonicalTarget} does not match the QR offer's requesting device (requestedJkt).`
+		);
+	}
+
+	await approveLabyrinthSiblingDeviceWithKey(
+		accountDid,
+		canonicalTarget,
+		expectedPk,
+		target.authGeneration
+	);
+
+	// Re-fetch fresh post-approval backup status so partridge_epoch_root never uses stale state.
+	const freshStatus = await getLabyrinthStatus(accountDid);
+	if (!freshStatus) {
+		throw new Error('Backup status is unavailable after approving the device.');
+	}
+	const postPendingApproval = await isLabyrinthDevicePendingApproval(accountDid);
+	if (
+		!isBackupUnlockedForHandoff(freshStatus, postPendingApproval) ||
+		!freshStatus.mailbox_space_uri?.trim()
+	) {
+		throw new Error('Encrypted backup is not ready after approving the device.');
+	}
+	if (Number(freshStatus.epoch_seq ?? 0) < Number(preStatus.epoch_seq ?? 0)) {
+		throw new Error('Backup status is stale (epoch regressed after approval).');
+	}
+	if (freshStatus.mailbox_space_uri.trim() !== preStatus.mailbox_space_uri.trim()) {
+		throw new Error('Backup mailbox space changed unexpectedly during approval.');
+	}
+
+	const siblingLeafCertJson = await issuedSiblingLeafApproval(accountDid, canonicalTarget);
+	if (!siblingLeafCertJson?.trim()) {
+		throw new Error(
+			`Device ${canonicalTarget} was approved but no issued siblingLeafApproval certificate was persisted.`
+		);
+	}
+	const verified = await verifyIssuedSiblingLeafApprovalCert(siblingLeafCertJson, {
+		accountDid,
+		deviceId: canonicalTarget,
+		signaturePublicKey: expectedPk,
+		authGeneration: target.authGeneration
+	});
+	const partridgeEpochRoot = buildPartridgeEpochRoot(
+		freshStatus,
+		canonicalRequestedJkt,
+		verified.approverDeviceId
+	);
 	const handoff: PartridgeAppHandoffView = {
 		partridge_epoch_root: partridgeEpochRoot,
-		sibling_approve_sig: siblingApproveSig,
-		sibling_leaf_cert_json: siblingLeafCertJson.trim()
+		sibling_approve_sig: verified.signatureBase64Url,
+		sibling_leaf_cert_json: verified.canonicalCertJson
 	};
-	return isCompletePartridgeAppHandoff(handoff) ? handoff : null;
+	if (!isCompletePartridgeAppHandoff(handoff)) {
+		throw new Error('Constructed PartridgeAppHandoff is incomplete.');
+	}
+	return handoff;
 }
 
 export type ApplyPendingQrHandoffOutcome =
@@ -4794,6 +4928,15 @@ async function fetchQrRelay(url: string, init: RequestInit): Promise<Response> {
 	return resp;
 }
 
+function deleteQrRelayChannelBestEffort(rawChannelUrl: string): void {
+	try {
+		const channelUrl = validateQrChannelUrl(rawChannelUrl);
+		void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
+	} catch {
+		// Never send DELETE to an invalid or non-allowlisted channel URL.
+	}
+}
+
 export async function qrRendezvousStartLogin(
 	relayUrl?: string,
 	deviceLabel?: string
@@ -4900,7 +5043,7 @@ export async function qrRendezvousPollLogin(): Promise<QrRendezvousPollView> {
 		return { stage: 'check_code', checkCode: code };
 	}
 	_webQrInitiator = null;
-	void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
+	deleteQrRelayChannelBestEffort(channelUrl);
 	const bundle = (await callWorker((w) => w.qrRendezvousFinishHandoff(body), { mode: 'raw' })) as {
 		did: string;
 		app_handoff?: PartridgeAppHandoffView | null;
@@ -4936,12 +5079,7 @@ export async function qrRendezvousCancelLogin(): Promise<void> {
 	const prev = _webQrInitiator;
 	_webQrInitiator = null;
 	if (prev) {
-		try {
-			const channelUrl = validateQrChannelUrl(prev.channelUrl);
-			void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
-		} catch {
-			// Never send DELETE to an invalid channel URL.
-		}
+		deleteQrRelayChannelBestEffort(prev.channelUrl);
 	}
 	if (_worker) {
 		await _worker.qrRendezvousCancelInitiator().catch(() => {});
@@ -4997,24 +5135,29 @@ export async function qrRendezvousScanOffer(qrJson: string): Promise<QrRendezvou
 	};
 }
 
+export interface QrRendezvousConfirmOptions {
+	/**
+	 * Confirmed live enrolled target device to approve on the delivery service AFTER the 2-digit
+	 * check code matches. Must cryptographically match the scanned offer's `requestedJkt`. Omit for
+	 * pre-OAuth QR offers (delivers Bluesky sign-in only without persisting any provisional sibling
+	 * trust).
+	 */
+	targetDevice?: QrApprovalTargetDevice | null;
+}
+
 export async function qrRendezvousConfirmHandoff(
 	did: string,
 	enteredCheckCode: string,
-	handoff?: Partial<PartridgeAppHandoffView>
+	options?: QrRendezvousConfirmOptions | null
 ): Promise<QrRendezvousConfirmView> {
-	const completeHandoff = isCompletePartridgeAppHandoff(handoff)
-		? {
-				partridge_epoch_root: handoff.partridge_epoch_root.trim(),
-				sibling_approve_sig: handoff.sibling_approve_sig.trim(),
-				sibling_leaf_cert_json: handoff.sibling_leaf_cert_json.trim()
-			}
-		: null;
+	const targetDevice = options?.targetDevice ?? null;
 	if (isTauri) {
+		const targetPk = targetDevice ? normalizePublicKeyBytes(targetDevice.signaturePublicKey) : null;
 		return tauriInvoke('qr_rendezvous_confirm_handoff', {
 			enteredCheckCode,
-			partridgeEpochRoot: completeHandoff?.partridge_epoch_root ?? null,
-			siblingApproveSig: completeHandoff?.sibling_approve_sig ?? null,
-			siblingLeafCertJson: completeHandoff?.sibling_leaf_cert_json ?? null
+			targetDeviceId: targetDevice?.deviceId ?? null,
+			expectedSignaturePublicKey: targetPk ? Array.from(targetPk) : null,
+			expectedAuthGeneration: targetDevice?.authGeneration ?? null
 		});
 	}
 	const active = _webQrResponder;
@@ -5023,13 +5166,27 @@ export async function qrRendezvousConfirmHandoff(
 		throw new Error('No pending QR approval session.');
 	}
 	const channelUrl = validateQrChannelUrl(active.channelUrl);
+	// Verify the 2-digit check code in constant time BEFORE any status check, device list,
+	// PDS/DS approval, or signing runs. On mismatch, immediately destroy the relay channel.
 	if (!ctEqCheckCode(enteredCheckCode, active.checkCode)) {
-		void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(channelUrl);
 		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error(
 			'The 2-digit security check code did not match. Approval aborted for your safety.'
 		);
 	}
+
+	let completeHandoff: PartridgeAppHandoffView | null = null;
+	if (targetDevice) {
+		try {
+			completeHandoff = await buildQrPartridgeHandoff(did, targetDevice, active.requestedJkt);
+		} catch (err) {
+			deleteQrRelayChannelBestEffort(channelUrl);
+			if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
+			throw err;
+		}
+	}
+
 	const bundle = {
 		v: 1,
 		did: normalizeAccountDid(did),
@@ -5045,18 +5202,28 @@ export async function qrRendezvousConfirmHandoff(
 			mode: 'raw'
 		});
 	} catch (err) {
-		void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw err;
 	}
-	const putResp = await fetchQrRelay(channelUrl, {
-		method: 'PUT',
-		headers: {
-			'Content-Type': 'application/octet-stream',
-			'If-Match': '"2"'
-		},
-		body: new Uint8Array(sealed)
-	});
+	let putResp: Response;
+	try {
+		putResp = await fetchQrRelay(channelUrl, {
+			method: 'PUT',
+			headers: {
+				'Content-Type': 'application/octet-stream',
+				'If-Match': '"2"'
+			},
+			body: new Uint8Array(sealed)
+		});
+	} catch (err) {
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
+		throw err;
+	}
 	if (!putResp.ok) {
+		deleteQrRelayChannelBestEffort(channelUrl);
+		if (_worker) await _worker.qrRendezvousCancelResponder().catch(() => {});
 		throw new Error(`Could not deliver encrypted QR handoff (HTTP ${putResp.status}).`);
 	}
 	return {
@@ -5073,12 +5240,7 @@ export async function qrRendezvousAbortResponder(): Promise<void> {
 	const prev = _webQrResponder;
 	_webQrResponder = null;
 	if (prev) {
-		try {
-			const channelUrl = validateQrChannelUrl(prev.channelUrl);
-			void fetchQrRelay(channelUrl, { method: 'DELETE' }).catch(() => {});
-		} catch {
-			// Never send DELETE to an invalid channel URL.
-		}
+		deleteQrRelayChannelBestEffort(prev.channelUrl);
 	}
 	if (_worker) {
 		await _worker.qrRendezvousCancelResponder().catch(() => {});
