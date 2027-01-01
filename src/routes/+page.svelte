@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
 	import AuthScreen from '#lib/components/AuthScreen.svelte';
+	import ChannelSidebar from '#lib/components/ChannelSidebar.svelte';
 	import ChatHeader from '#lib/components/ChatHeader.svelte';
 	import CommandPalette from '#lib/components/CommandPalette.svelte';
 	import Composer from '#lib/components/Composer.svelte';
@@ -15,8 +16,11 @@
 	import MessageList from '#lib/components/MessageList.svelte';
 	import NewConversationDialog from '#lib/components/NewConversationDialog.svelte';
 	import QuarantineBanner from '#lib/components/QuarantineBanner.svelte';
+	import RosterDriftBanner from '#lib/components/RosterDriftBanner.svelte';
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import Sidebar from '#lib/components/Sidebar.svelte';
+	import WorkspaceCreateModal from '#lib/components/WorkspaceCreateModal.svelte';
+	import WorkspaceRail from '#lib/components/WorkspaceRail.svelte';
 	import { isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import {
 		createRequestConsentGate,
@@ -55,9 +59,11 @@
 		closeCommandPalette,
 		closeNewConversation,
 		closeSettings,
+		closeWorkspaceModal,
 		openCommandPalette,
 		openNewConversation,
 		openSettings,
+		openWorkspaceModal,
 		resetUi,
 		setHighlightMessageId,
 		setShowInspector,
@@ -65,6 +71,13 @@
 		toggleSidebar,
 		ui
 	} from '#lib/stores/ui.ts';
+	import {
+		activeChannelContext,
+		activeWorkspace,
+		workspaces,
+		type ActiveGroupSession
+	} from '#lib/stores/workspaces.ts';
+	import type { ChannelRecordDto } from '#lib/workspaces.ts';
 	import type {
 		Conversation,
 		GroupResetEvent,
@@ -151,6 +164,51 @@
 	const currentMessages = $derived(
 		currentConversation ? ($messages.byConversation.get(currentConversation.id) ?? []) : []
 	);
+	const channelCtx = $derived($activeChannelContext);
+	const blockedByUnauthenticatedGroupMember = $derived(
+		Boolean($workspaces.activeGroupSession && !$workspaces.activeGroupSession.memberAuthenticated)
+	);
+	const channelPostDisabled = $derived(Boolean(channelCtx && !channelCtx.postPermission.allowed));
+	const composerDisabledReason = $derived(
+		awaitingWelcome
+			? 'You can send messages after encryption setup finishes.'
+			: currentQuarantine
+				? 'This conversation is paused until its encryption session is reset.'
+				: channelCtx && !channelCtx.postPermission.allowed
+					? channelCtx.postPermission.reason
+					: null
+	);
+
+	function handleSelectDms() {
+		workspaces.selectDms();
+	}
+
+	function handleSelectWorkspace(groupDid: string) {
+		const ws = workspaces.selectWorkspace(groupDid);
+		if (ws && ws.channels.length > 0) {
+			const defaultCh =
+				ws.channels.find((c) => c.conversationId === ws.config.defaultChannelId) ?? ws.channels[0];
+			if (defaultCh) {
+				void handleSelectWorkspaceChannel(ws.groupDid, defaultCh);
+			}
+		}
+	}
+
+	async function handleSelectWorkspaceChannel(groupDid: string, channel: ChannelRecordDto) {
+		try {
+			await workspaces.selectChannel(groupDid, channel, { skipDriftCheck: isDemoActive() });
+		} catch (err) {
+			showToast({
+				message: err instanceof Error ? err.message : 'Could not open channel.',
+				tone: 'error'
+			});
+		}
+	}
+
+	function handleSignInAsApprovingMember(session: ActiveGroupSession) {
+		const targetIdentifier = session.memberHandle?.replace(/^@/, '') || session.memberDid;
+		void auth.startLogin(targetIdentifier);
+	}
 
 	function isDemoActive(): boolean {
 		return (
@@ -800,6 +858,10 @@
 				});
 			}
 		});
+		// ctl #2: only discover workspaces on login if the user already opted into Workspaces.
+		if (get(workspaces).optedIn) {
+			void workspaces.refresh();
+		}
 	});
 
 	// First run, or a state that needs the user (no Spaces, missing scopes, restore): welcome flow.
@@ -973,26 +1035,73 @@
 		class:sidebar-collapsed={$ui.sidebarCollapsed}
 		class:mobile-chat-view={Boolean(currentConversation)}
 	>
-		<div class="sidebar-pane">
-			<Sidebar
-				onSelectConversation={handleSelectConvo}
-				onOpenNewConversation={openNewConversation}
-				onOpenCommandPalette={openCommandPalette}
-				onOpenSettings={openSettings}
-				onOpenInspector={(id: string) => {
-					handleSelectConvo(id);
-					setShowInspector(true);
-				}}
-				onToggleCollapse={toggleSidebar}
-				onRequestSignOut={() => signOutDialog?.showModal()}
+		<div class="rail-pane">
+			<WorkspaceRail
+				onSelectDms={handleSelectDms}
+				onSelectWorkspace={handleSelectWorkspace}
+				onOpenCreateModal={() => openWorkspaceModal('create')}
 			/>
+		</div>
+
+		<div class="sidebar-pane">
+			{#if $workspaces.selectedWorkspaceDid !== null}
+				<ChannelSidebar
+					workspace={$activeWorkspace}
+					onSelectChannel={handleSelectWorkspaceChannel}
+					onOpenWorkspaceModal={openWorkspaceModal}
+					onOpenSettings={openSettings}
+					onToggleCollapse={toggleSidebar}
+					onRequestSignOut={() => signOutDialog?.showModal()}
+				/>
+			{:else}
+				<Sidebar
+					onSelectConversation={handleSelectConvo}
+					onOpenNewConversation={openNewConversation}
+					onOpenCommandPalette={openCommandPalette}
+					onOpenSettings={openSettings}
+					onOpenInspector={(id: string) => {
+						handleSelectConvo(id);
+						setShowInspector(true);
+					}}
+					onToggleCollapse={toggleSidebar}
+					onRequestSignOut={() => signOutDialog?.showModal()}
+				/>
+			{/if}
 		</div>
 
 		<main id="main-thread" tabindex="-1" class="main-content">
 			<ConnectionStatus />
 			<DeviceSecurityBanner />
 
-			{#if currentConversation}
+			{#if blockedByUnauthenticatedGroupMember && $workspaces.activeGroupSession}
+				{@const gs = $workspaces.activeGroupSession}
+				<section
+					class="member-signin-gate"
+					aria-labelledby="member-signin-gate-title"
+					data-testid="unauthenticated-member-prompt"
+				>
+					<span class="member-gate-icon" aria-hidden="true">
+						<Icon name="shield-alert" size={28} />
+					</span>
+					<h1 id="member-signin-gate-title" class="member-gate-title">
+						Sign in as @{(gs.memberHandle ?? gs.memberDid).replace(/^@/, '')} to open Chat
+					</h1>
+					<p class="member-gate-copy">
+						You are currently acting as @{gs.groupHandle.replace(/^@/, '')} via @{(
+							gs.memberHandle ?? gs.memberDid
+						).replace(/^@/, '')}. Atmosphere Group accounts never hold MLS encryption keys; sign in
+						with your personal account to read or send encrypted messages.
+					</p>
+					<button
+						type="button"
+						class="catmos-btn-primary"
+						data-testid="member-gate-signin-btn"
+						onclick={() => handleSignInAsApprovingMember(gs)}
+					>
+						Sign in as @{(gs.memberHandle ?? gs.memberDid).replace(/^@/, '')}
+					</button>
+				</section>
+			{:else if currentConversation}
 				<div class="thread-workspace">
 					<div class="thread-column">
 						<ChatHeader
@@ -1004,6 +1113,8 @@
 							onOpenSearch={openCommandPalette}
 							onToggleInspector={toggleInspector}
 						/>
+
+						<RosterDriftBanner onSignInAsMember={handleSignInAsApprovingMember} />
 
 						<GroupThreadBanners
 							conversation={currentConversation}
@@ -1064,13 +1175,9 @@
 							<Composer
 								conversationId={currentConversation.id}
 								replyTo={replyingTo}
-								disabled={awaitingWelcome || Boolean(currentQuarantine)}
+								disabled={awaitingWelcome || Boolean(currentQuarantine) || channelPostDisabled}
 								offline={$connection.state === 'offline'}
-								disabledReason={awaitingWelcome
-									? 'You can send messages after encryption setup finishes.'
-									: currentQuarantine
-										? 'This conversation is paused until its encryption session is reset.'
-										: null}
+								disabledReason={composerDisabledReason}
 								onCancelReply={() => {
 									replyingTo = null;
 								}}
@@ -1108,6 +1215,7 @@
 							</button>
 						</div>
 					{/if}
+					<RosterDriftBanner onSignInAsMember={handleSignInAsApprovingMember} />
 					<EmptyWorkspace
 						onOpenNewConversation={openNewConversation}
 						onOpenCommandPalette={openCommandPalette}
@@ -1116,6 +1224,12 @@
 			{/if}
 		</main>
 	</div>
+
+	<WorkspaceCreateModal
+		open={$ui.showWorkspaceModal}
+		initialTab={$ui.workspaceModalTab}
+		onClose={closeWorkspaceModal}
+	/>
 
 	<NewConversationDialog
 		open={$ui.showNewConversation}
@@ -1131,7 +1245,16 @@
 		open={$ui.showCommandPalette}
 		onClose={closeCommandPalette}
 		onSelectConversation={(id: string) => {
+			workspaces.selectDms();
 			handleSelectConvo(id);
+			closeCommandPalette();
+		}}
+		onSelectWorkspace={(groupDid: string) => {
+			handleSelectWorkspace(groupDid);
+			closeCommandPalette();
+		}}
+		onSelectWorkspaceChannel={(groupDid: string, channel: ChannelRecordDto) => {
+			void handleSelectWorkspaceChannel(groupDid, channel);
 			closeCommandPalette();
 		}}
 		onJumpToMessage={(convoId: string, msgId: string) => {
@@ -1142,6 +1265,10 @@
 		onOpenNewConversation={() => {
 			closeCommandPalette();
 			openNewConversation();
+		}}
+		onOpenWorkspaceModal={() => {
+			closeCommandPalette();
+			openWorkspaceModal('create');
 		}}
 		onOpenSettings={() => {
 			closeCommandPalette();
@@ -1221,12 +1348,58 @@
 		background: var(--bg-app);
 	}
 
+	.rail-pane {
+		display: flex;
+		flex-shrink: 0;
+		block-size: 100%;
+	}
+
 	.sidebar-pane {
 		display: flex;
 		flex-shrink: 0;
 		inline-size: var(--sidebar-width);
 		block-size: 100%;
 		min-inline-size: 0;
+	}
+
+	.member-signin-gate {
+		margin: auto;
+		max-inline-size: 28rem;
+		padding: var(--space-8) var(--space-6);
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
+		gap: var(--space-3);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-xl);
+		box-shadow: var(--shadow-md);
+	}
+
+	.member-gate-icon {
+		inline-size: 3.5rem;
+		block-size: 3.5rem;
+		border-radius: var(--radius-lg);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		background: var(--warning-bg);
+		color: var(--warning-text);
+	}
+
+	.member-gate-title {
+		font-size: var(--text-heading);
+		font-weight: 650;
+		color: var(--text-primary);
+		margin: 0;
+	}
+
+	.member-gate-copy {
+		font-size: var(--text-sm);
+		line-height: 1.5;
+		color: var(--text-secondary);
+		margin: 0;
 	}
 
 	.app-shell.sidebar-collapsed .sidebar-pane {
@@ -1323,13 +1496,15 @@
 	/* Mobile drill-down (< 768px) */
 	@media (max-width: 767px) {
 		.sidebar-pane {
-			inline-size: 100%;
+			flex: 1;
+			inline-size: auto;
 		}
 
 		.app-shell.sidebar-collapsed .sidebar-pane {
 			display: flex;
 		}
 
+		.app-shell.mobile-chat-view .rail-pane,
 		.app-shell.mobile-chat-view .sidebar-pane {
 			display: none;
 		}

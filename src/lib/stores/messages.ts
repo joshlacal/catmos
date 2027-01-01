@@ -18,7 +18,9 @@ import {
 	reconcileCommittedSend,
 	reconcileMessages
 } from '../message-window.ts';
+import { verifiedArchiveMessageToMessage, type ChannelScrollbackSource } from '#lib/workspaces.ts';
 import { conversations } from './conversations.ts';
+import { workspaceConversationIds, workspaces } from './workspaces.ts';
 import * as api from '#lib/wasm.ts';
 
 export interface MessagesStore {
@@ -27,6 +29,8 @@ export interface MessagesStore {
 	hasMoreByConversation: Map<string, boolean>;
 	loadingOlderByConversation: Map<string, boolean>;
 	errorByConversation: Map<string, string | null>;
+	scrollbackSourceByConversation: Map<string, ChannelScrollbackSource>;
+	scrollbackFallbackByConversation: Map<string, string | null>;
 	loading: boolean;
 }
 
@@ -259,6 +263,8 @@ function createInitialState(): MessagesStore {
 		hasMoreByConversation: new Map(),
 		loadingOlderByConversation: new Map(),
 		errorByConversation: new Map(),
+		scrollbackSourceByConversation: new Map(),
+		scrollbackFallbackByConversation: new Map(),
 		loading: false
 	};
 }
@@ -537,6 +543,7 @@ function createMessagesStore() {
 			if (inFlightLocal.has(cid)) {
 				void refresh(cid, 'local');
 			}
+			refreshChannelOutageAfterSend(cid);
 			return;
 		}
 
@@ -545,6 +552,16 @@ function createMessagesStore() {
 		settled.add(optimistic.id);
 		settledByRoom.set(cid, settled);
 		await refresh(cid, 'local', true);
+		refreshChannelOutageAfterSend(cid);
+	}
+
+	function refreshChannelOutageAfterSend(cid: string) {
+		const isChannel =
+			get(workspaceConversationIds).has(cid) ||
+			get(conversations).items.find((c) => c.id === cid)?.conversationKind === 'channel';
+		if (isChannel) {
+			void workspaces.refreshChannelAuthOutageState(cid);
+		}
 	}
 
 	return {
@@ -611,10 +628,56 @@ function createMessagesStore() {
 			});
 
 			try {
-				const beforeCursor =
-					oldest.sequenceNumber && oldest.sequenceNumber > 0
-						? String(oldest.sequenceNumber)
-						: oldest.id;
+				const isChannel =
+					get(workspaceConversationIds).has(conversationId) ||
+					get(conversations).items.find((c) => c.id === conversationId)?.conversationKind ===
+						'channel';
+				const beforeSeqNum =
+					oldest.sequenceNumber && oldest.sequenceNumber > 0 ? oldest.sequenceNumber : null;
+
+				if (isChannel) {
+					const page = await api
+						.fetchChannelScrollbackPage(conversationId, {
+							beforeSeq: beforeSeqNum,
+							limit: DEFAULT_PAGE_SIZE
+						})
+						.catch(() => null);
+					if (page) {
+						const olderFromArchive = [...page.messages]
+							.sort((a, b) => a.seq - b.seq)
+							.map((item) => verifiedArchiveMessageToMessage(item, accountDid));
+						if (olderFromArchive.length > 0 || !page.hasMore) {
+							update((s) => {
+								const byConversation = new Map(s.byConversation);
+								const cur = byConversation.get(conversationId) ?? [];
+								const seen = new Set(cur.map((m) => m.id));
+								const uniqueOlder = olderFromArchive.filter((m) => !seen.has(m.id));
+								byConversation.set(conversationId, [...uniqueOlder, ...cur]);
+								const hasMoreByConversation = new Map(s.hasMoreByConversation);
+								hasMoreByConversation.set(conversationId, page.hasMore);
+								const loadingOlderByConversation = new Map(s.loadingOlderByConversation);
+								loadingOlderByConversation.set(conversationId, false);
+								const scrollbackSourceByConversation = new Map(s.scrollbackSourceByConversation);
+								scrollbackSourceByConversation.set(conversationId, page.source);
+								const scrollbackFallbackByConversation = new Map(
+									s.scrollbackFallbackByConversation
+								);
+								scrollbackFallbackByConversation.set(conversationId, page.fallbackReason ?? null);
+								return {
+									...s,
+									byConversation,
+									hasMoreByConversation,
+									loadingOlderByConversation,
+									scrollbackSourceByConversation,
+									scrollbackFallbackByConversation
+								};
+							});
+							return olderFromArchive.length;
+						}
+					}
+				}
+
+				const beforeCursor = beforeSeqNum !== null ? String(beforeSeqNum) : oldest.id;
 				const older = await api.getMessages(conversationId, beforeCursor, false);
 				const hasMore = older.length >= DEFAULT_PAGE_SIZE;
 				update((s) => {
