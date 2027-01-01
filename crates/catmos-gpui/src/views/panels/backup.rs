@@ -29,6 +29,7 @@ use crate::runtime;
 use crate::state::conversations::refresh_conversations;
 use crate::state::enrollment::refresh_chat_enrollment;
 use crate::state::ui::{ActiveModal, SettingsTab, ToastKind};
+use crate::state::workspaces::effective_mls_did;
 use crate::state::{AppStores, reset_account_stores};
 use crate::theme::CatbirdTheme;
 use crate::views::panels::{
@@ -171,24 +172,13 @@ impl BackupSettingsView {
             cx.new(|cx| InputState::new(window, cx).placeholder("6-digit code"));
 
         let stores = AppStores::global(cx).clone();
-        let initial_did = stores.auth.read(cx).current_did().map(ToOwned::to_owned);
+        let initial_did = effective_mls_did(cx);
         if let Some(selected_cid) = stores.conversations.read(cx).selected_id.clone() {
             reindex_convo_input.update(cx, |s, cx| s.set_value(&selected_cid, window, cx));
         }
 
-        let auth_sub = cx.observe(&stores.auth, |this, auth, cx| {
-            let next_did = auth.read(cx).current_did().map(ToOwned::to_owned);
-            if this.active_did != next_did {
-                this.active_did = next_did;
-                this.generated_recovery_code = None;
-                this.started_otc = None;
-                this.pending_confirm = None;
-                if this.auto_load && !crate::demo::DemoMode::is_active(cx) {
-                    this.refresh_state(cx);
-                }
-            }
-            cx.notify();
-        });
+        let auth_sub = cx.observe(&stores.auth, |this, _, cx| this.sync_chat_actor(cx));
+        let workspace_sub = cx.observe(&stores.workspaces, |this, _, cx| this.sync_chat_actor(cx));
         let enrollment_sub = cx.observe(&stores.enrollment, |_, _, cx| cx.notify());
         let restore_sub = cx.subscribe_in(
             &restore_code_input,
@@ -222,7 +212,15 @@ impl BackupSettingsView {
             auto_load,
             focus_handle: cx.focus_handle(),
             active_did: initial_did.clone(),
-            status: stores.enrollment.read(cx).current.status.clone(),
+            status: stores
+                .enrollment
+                .read(cx)
+                .current
+                .status
+                .clone()
+                .filter(|_| {
+                    initial_did.as_deref() == Some(stores.enrollment.read(cx).current.did.as_str())
+                }),
             current_device_id: None,
             devices: Vec::new(),
             device_pending_approval: false,
@@ -242,6 +240,7 @@ impl BackupSettingsView {
             pending_confirm: None,
             _subscriptions: vec![
                 auth_sub,
+                workspace_sub,
                 enrollment_sub,
                 restore_sub,
                 reindex_sub,
@@ -253,6 +252,31 @@ impl BackupSettingsView {
             view.refresh_state(cx);
         }
         view
+    }
+
+    fn sync_chat_actor(&mut self, cx: &mut Context<Self>) {
+        let next = effective_mls_did(cx);
+        if self.active_did == next {
+            return;
+        }
+        self.active_did = next;
+        self.generated_recovery_code = None;
+        self.started_otc = None;
+        self.pending_confirm = None;
+        self.status = None;
+        self.current_device_id = None;
+        self.devices.clear();
+        self.device_pending_approval = false;
+        self.loading = false;
+        self.busy = false;
+        self.busy_label = None;
+        self.status_banner = None;
+        self.error_banner = None;
+        self.recovery_action_status = None;
+        if self.auto_load && !crate::demo::DemoMode::is_active(cx) {
+            self.refresh_state(cx);
+        }
+        cx.notify();
     }
 
     pub fn status(&self) -> Option<&LabyrinthBackupStatus> {
@@ -404,9 +428,13 @@ impl BackupSettingsView {
             engine.labyrinth_sync_backfill(did_for_task).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -462,9 +490,13 @@ impl BackupSettingsView {
                 .await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -540,9 +572,13 @@ impl BackupSettingsView {
             engine.labyrinth_setup_recovery_code(did_for_task).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 view.pending_confirm = None;
@@ -607,6 +643,7 @@ impl BackupSettingsView {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let status = match rx.await {
                 Ok(Ok(Some(path))) => match std::fs::write(&path, content.as_bytes()) {
@@ -618,6 +655,9 @@ impl BackupSettingsView {
                 Err(_) => "Save dialog closed.".to_string(),
             };
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.recovery_action_status = Some(status);
                 cx.notify();
             });
@@ -652,9 +692,13 @@ impl BackupSettingsView {
                 .await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -718,9 +762,11 @@ impl BackupSettingsView {
             }
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor { return; }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -780,9 +826,13 @@ impl BackupSettingsView {
             engine.labyrinth_complete_otc(did_for_task, code).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -848,9 +898,13 @@ impl BackupSettingsView {
                 .await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -892,9 +946,13 @@ impl BackupSettingsView {
             engine.labyrinth_approve_device(did, device_id).await
         });
 
+        let actor = self.active_did.clone();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.active_did != actor {
+                    return;
+                }
                 view.busy = false;
                 view.busy_label = None;
                 match outcome {
@@ -951,7 +1009,25 @@ impl BackupSettingsView {
         true
     }
 
+    fn can_delete_for_current_account(&mut self, cx: &mut Context<Self>) -> bool {
+        let user = AppStores::global(cx).auth.read(cx).user.as_ref();
+        if user.is_some_and(|u| {
+            u.approving_member_did.is_none() && Some(u.did.as_str()) == self.active_did.as_deref()
+        }) {
+            return true;
+        }
+        self.pending_confirm = None;
+        self.error_banner = Some(
+            "Sign in directly to your personal account to delete its encrypted data.".to_string(),
+        );
+        cx.notify();
+        false
+    }
+
     pub fn request_delete_encrypted_data(&mut self, cx: &mut Context<Self>) {
+        if !self.can_delete_for_current_account(cx) {
+            return;
+        }
         self.error_banner = None;
         self.pending_confirm = Some(BackupConfirm::DeleteEncryptedData);
         cx.notify();
@@ -1008,9 +1084,11 @@ impl BackupSettingsView {
                         .await
                 });
 
+                let actor = self.active_did.clone();
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update(cx, |view, cx| {
+                        if view.active_did != actor { return; }
                         view.busy = false;
                         view.busy_label = None;
                         view.pending_confirm = None;
@@ -1046,6 +1124,9 @@ impl BackupSettingsView {
                 .detach();
             }
             BackupConfirm::DeleteEncryptedData => {
+                if !self.can_delete_for_current_account(cx) {
+                    return;
+                }
                 let did = self.active_did.clone();
                 self.busy = true;
                 self.busy_label = Some("Deleting encrypted account data…".to_string());
@@ -1055,9 +1136,13 @@ impl BackupSettingsView {
                 let engine = AppStores::global(cx).engine.clone();
                 let task = runtime::spawn(cx, async move { engine.delete_account_data(did).await });
 
+                let actor = self.active_did.clone();
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update(cx, |view, cx| {
+                        if view.active_did != actor {
+                            return;
+                        }
                         view.busy = false;
                         view.busy_label = None;
                         match outcome {
@@ -2504,6 +2589,63 @@ mod tests {
             predates_this_device: false,
             admitted_this_device: false,
         }
+    }
+
+    #[gpui::test]
+    async fn backup_follows_only_the_verified_personal_session(cx: &mut TestAppContext) {
+        use crate::state::GroupSessionChatState;
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = DesktopEngine::new(tmp.path().to_owned(), Arc::new(NoopBrowser));
+        let group = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let member = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.auth.update(cx, |auth, cx| {
+                auth.set_user(
+                    AuthResponse {
+                        did: group.into(),
+                        handle: "group.test".into(),
+                        display_name: None,
+                        avatar: None,
+                        granted_scopes: vec![],
+                        approving_member_did: Some(member.into()),
+                    },
+                    cx,
+                )
+            });
+            stores
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            BackupSettingsView::new_with_auto_load(window, cx, false)
+        });
+        assert!(view.read_with(cx, |v, _| v.active_did.is_none()));
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_active_group_session(Some((group.into(), member.into())), cx);
+            ws.set_group_session_chat_state(GroupSessionChatState::CheckingMemberSession, cx);
+        });
+        assert!(view.read_with(cx, |v, _| v.active_did.is_none()));
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_group_session_chat_state(GroupSessionChatState::Ready, cx)
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.active_did.clone()).as_deref(),
+            Some(member)
+        );
+        view.update(cx, |v, cx| {
+            v.request_delete_encrypted_data(cx);
+            assert!(v.pending_confirm.is_none());
+            assert!(v.error_banner().is_some());
+            v.set_generated_recovery_code_for_test("fixture".into(), cx);
+        });
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.set_group_session_chat_state(GroupSessionChatState::CheckingMemberSession, cx)
+        });
+        assert!(view.read_with(cx, |v, _| v.active_did.is_none()
+            && v.generated_recovery_code().is_none()));
     }
 
     #[gpui::test]

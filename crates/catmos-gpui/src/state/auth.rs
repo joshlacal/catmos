@@ -548,14 +548,9 @@ pub fn cancel_login_flow(cx: &mut App) {
 
 /// Re-authorizes the current account by DID to grant any missing Spaces/Labyrinth scopes.
 pub fn upgrade_scopes_flow(cx: &mut App) -> Result<(), String> {
-    let did = AppStores::global(cx)
-        .auth
-        .read(cx)
-        .current_did()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            "Cannot upgrade OAuth scopes without an authenticated session.".to_string()
-        })?;
+    let did = super::workspaces::effective_mls_did(cx).ok_or_else(|| {
+        "Cannot upgrade OAuth scopes without an authenticated session.".to_string()
+    })?;
     start_login_flow(did, cx);
     Ok(())
 }

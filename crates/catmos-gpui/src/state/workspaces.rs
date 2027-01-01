@@ -1199,7 +1199,14 @@ pub fn effective_mls_did(cx: &App) -> Option<String> {
         }
         return Some(member_did.clone());
     }
-    stores.auth.read(cx).current_did().map(ToOwned::to_owned)
+    // The group can already be visible while its personal routing check is starting.
+    stores
+        .auth
+        .read(cx)
+        .user
+        .as_ref()
+        .filter(|user| user.approving_member_did.is_none())
+        .map(|user| user.did.clone())
 }
 
 /// Discovery asks every joined group's host several questions, so change events, which can arrive
