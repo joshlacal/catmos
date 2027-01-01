@@ -235,7 +235,8 @@ test.describe('Interactive chat workspace flows', () => {
 			const earlier = thread.getByRole('button', { name: 'Load earlier messages' });
 			await expect(earlier).toBeInViewport();
 			await earlier.click();
-			await expect(thread.getByRole('alert')).toContainText('Couldn’t load earlier messages.');
+			const failure = thread.locator('.load-older-row').getByRole('alert');
+			await expect(failure).toHaveText('Couldn’t load earlier messages.');
 			const retry = thread.getByRole('button', { name: 'Retry', exact: true });
 			await expect(retry).toBeInViewport();
 			await page.screenshot({ path: testInfo.outputPath('retry.png'), animations: 'disabled' });
