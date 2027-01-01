@@ -1626,12 +1626,12 @@
 		flex-shrink: 0;
 	}
 
-	/* Floating scroll-to-latest pill */
+	/* Keep the control outside the scrolling area, even when the composer grows. */
 	.jump-latest-btn {
-		position: absolute;
-		inset-block-end: var(--space-4);
-		inset-inline-end: var(--space-5);
-		z-index: 4;
+		flex: none;
+		align-self: flex-end;
+		margin-block: var(--space-1) var(--space-2);
+		margin-inline-end: var(--space-5);
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -1683,7 +1683,7 @@
 		}
 
 		.jump-latest-btn {
-			inset-inline-end: var(--space-3);
+			margin-inline-end: var(--space-3);
 		}
 	}
 </style>
