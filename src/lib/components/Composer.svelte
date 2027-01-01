@@ -3,9 +3,10 @@
 	import type { AudioAttachment, Message, PreparedImageUpload } from '#lib/wasm.ts';
 	import * as api from '#lib/wasm.ts';
 	import { stripDidFragment } from '#lib/did.ts';
+	import { MAX_EDIT_REPLACEMENT_BYTES, utf8ByteLength } from '#lib/chat-payload.ts';
 	import { mediaCache } from '#lib/media-cache.ts';
 	import { auth } from '#lib/stores/auth.ts';
-	import { conversations, extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { conversations, extractProjectedMessageText } from '#lib/stores/conversations.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { drafts } from '#lib/stores/drafts.ts';
 	import { profiles } from '#lib/stores/profiles.ts';
@@ -21,6 +22,7 @@
 		type MentionCandidate
 	} from '#lib/utils/mentions.ts';
 	import Avatar from './Avatar.svelte';
+	import EditPreview from './EditPreview.svelte';
 	import Icon from './Icon.svelte';
 	import ReplyPreview from './ReplyPreview.svelte';
 	import VoicePlayer from './VoicePlayer.svelte';
@@ -51,17 +53,21 @@
 	let {
 		conversationId,
 		replyTo = null,
+		editingMessage = null,
 		disabled = false,
 		offline = false,
 		disabledReason = null,
-		onCancelReply
+		onCancelReply,
+		onCancelEdit
 	}: {
 		conversationId: string;
 		replyTo?: Message | null;
+		editingMessage?: Message | null;
 		disabled?: boolean;
 		offline?: boolean;
 		disabledReason?: string | null;
 		onCancelReply: () => void;
+		onCancelEdit?: () => void;
 	} = $props();
 
 	let text = $state('');
@@ -93,6 +99,8 @@
 	let imageAttempt: symbol | null = null;
 	let composerSession = Symbol();
 	let prevReplyId: string | null = null;
+	let prevEditId: string | null = null;
+	let stashedDraft: string | null = null;
 	let lastMentionQueryKey = '';
 	const ownedObjectUrls = new Set<string>();
 
@@ -102,10 +110,13 @@
 		return `composer-mention-option-${index}`;
 	}
 
+	const isEditing = $derived(Boolean(editingMessage));
+	const editByteLength = $derived(isEditing ? utf8ByteLength(text.trim()) : 0);
+	const editTooLong = $derived(isEditing && editByteLength > MAX_EDIT_REPLACEMENT_BYTES);
 	// Older browser WASM builds only accept a plain caption on image messages.
 	// Gate combined photo + reply sends on `capabilities.imageReplies`.
 	const needsChoice = $derived(
-		Boolean(replyTo && pendingImage && !api.getRuntimeCapabilities().imageReplies)
+		!isEditing && Boolean(replyTo && pendingImage && !api.getRuntimeCapabilities().imageReplies)
 	);
 	const choiceHint = $derived(needsChoice ? 'composer-photo-choice' : undefined);
 	const offlineHint = $derived(offline && !disabled ? 'composer-offline-hint' : undefined);
@@ -118,7 +129,9 @@
 		!sendBlocked &&
 			!sending &&
 			!needsChoice &&
-			(text.trim().length > 0 || pendingImage !== null || pendingVoice !== null)
+			(isEditing
+				? text.trim().length > 0 && !editTooLong
+				: text.trim().length > 0 || pendingImage !== null || pendingVoice !== null)
 	);
 
 	// Strictly local mention candidates from the active encrypted group roster (zero network calls)
@@ -241,6 +254,15 @@
 		inputEl?.focus();
 	}
 
+	function cancelEdit() {
+		uploadError = null;
+		onCancelEdit?.();
+		void tick().then(() => {
+			syncTextareaHeight();
+			inputEl?.focus();
+		});
+	}
+
 	function syncTextareaHeight() {
 		if (!inputEl) return;
 		if (
@@ -291,12 +313,15 @@
 				prevAccount = account;
 			} else if (prevConvoId) {
 				emitTyping(prevConvoId, false);
-				if (text.trim()) {
-					drafts.setDraft(prevConvoId, text);
+				const draftToSave = prevEditId !== null ? (stashedDraft ?? '') : text;
+				if (draftToSave.trim()) {
+					drafts.setDraft(prevConvoId, draftToSave);
 				} else {
 					drafts.clearDraft(prevConvoId);
 				}
 			}
+			stashedDraft = null;
+			prevEditId = null;
 			resetComposerSession();
 			uploadError = null;
 			text = nextConvoId ? drafts.getDraft(nextConvoId) : '';
@@ -367,6 +392,48 @@
 		prevReplyId = nextReplyId;
 	});
 
+	// Enter/exit inline edit mode while preserving any unsent draft
+	$effect(() => {
+		const target = editingMessage;
+		const nextEditId = target?.id ?? null;
+		if (nextEditId === prevEditId) return;
+
+		if (nextEditId && target) {
+			if (prevEditId === null) {
+				stashedDraft = text;
+			}
+			clearPendingImage();
+			clearPendingVoice();
+			isRecordingVoice = false;
+			uploadError = null;
+			const plain = extractProjectedMessageText(target.content);
+			text = plain;
+			cursorPos = plain.length;
+			hasRangeSelection = false;
+			dismissedMentionStart = null;
+			const session = composerSession;
+			void tick().then(() => {
+				if (session !== composerSession || disabled || editingMessage?.id !== nextEditId) return;
+				syncTextareaHeight();
+				if (inputEl) {
+					inputEl.focus();
+					inputEl.setSelectionRange(plain.length, plain.length);
+				}
+			});
+		} else if (!nextEditId && prevEditId !== null) {
+			const restored = stashedDraft ?? (conversationId ? drafts.getDraft(conversationId) : '');
+			stashedDraft = null;
+			uploadError = null;
+			text = restored;
+			cursorPos = restored.length;
+			hasRangeSelection = false;
+			dismissedMentionStart = null;
+			void tick().then(() => syncTextareaHeight());
+		}
+
+		prevEditId = nextEditId;
+	});
+
 	function syncCursorState() {
 		if (!inputEl) return;
 		const start = inputEl.selectionStart ?? text.length;
@@ -433,6 +500,10 @@
 		syncCursorState();
 		syncTextareaHeight();
 		if (disabled) return;
+		if (isEditing) {
+			uploadError = editTooLong ? 'Edited message exceeds the 16 KB limit.' : null;
+			return;
+		}
 		if (conversationId) {
 			drafts.setDraft(conversationId, text);
 		}
@@ -477,6 +548,13 @@
 				}
 				return;
 			}
+		}
+
+		if (event.key === 'Escape' && editingMessage && !event.isComposing) {
+			event.preventDefault();
+			event.stopPropagation();
+			cancelEdit();
+			return;
 		}
 
 		if (event.key === 'Escape' && replyTo && !event.isComposing) {
@@ -610,7 +688,7 @@
 	}
 
 	function stageImageFile(file: File) {
-		if (sendBlocked) return;
+		if (sendBlocked || isEditing) return;
 		if (!file.type.startsWith('image/')) {
 			uploadError = 'Please choose an image file.';
 			return;
@@ -639,7 +717,7 @@
 	}
 
 	function handlePaste(event: ClipboardEvent) {
-		if (sendBlocked) return;
+		if (sendBlocked || isEditing) return;
 		const dt = event.clipboardData;
 		if (!dt) return;
 
@@ -677,7 +755,7 @@
 	}
 
 	function handleDragEnter(event: DragEvent) {
-		if (sendBlocked) return;
+		if (sendBlocked || isEditing) return;
 		event.preventDefault();
 		dragCounter += 1;
 		if (hasImageTransfer(event.dataTransfer)) {
@@ -719,7 +797,7 @@
 
 	function buildReplyReference(target: Message) {
 		const replyPreview =
-			extractMessagePreview(target.content) ||
+			extractProjectedMessageText(target.content) ||
 			(target.image
 				? 'Photo'
 				: (target.audio ?? target.audioAttachment)
@@ -748,6 +826,45 @@
 		uploadError = null;
 		clearIdleTimer();
 		emitTyping(conversationId, false);
+
+		if (editingMessage) {
+			if (!trimmed) {
+				uploadError = 'Edited message cannot be empty.';
+				return;
+			}
+			if (utf8ByteLength(trimmed) > MAX_EDIT_REPLACEMENT_BYTES) {
+				uploadError = 'Edited message exceeds the 16 KB limit.';
+				return;
+			}
+			const originalPlain = extractProjectedMessageText(editingMessage.content).trim();
+			if (trimmed === originalPlain) {
+				cancelEdit();
+				return;
+			}
+			const session = composerSession;
+			const target = editingMessage;
+			sending = true;
+			try {
+				await messages.editMessage(conversationId, target.id, trimmed, target.sequenceNumber);
+				if (session === composerSession) {
+					announce('Message edited');
+					onCancelEdit?.();
+					void tick().then(() => {
+						syncTextareaHeight();
+						inputEl?.focus();
+					});
+				}
+			} catch (err) {
+				if (session === composerSession) {
+					const msg = err instanceof Error ? err.message : 'Could not edit message.';
+					uploadError = msg;
+					showToast({ message: msg, tone: 'error' });
+				}
+			} finally {
+				if (session === composerSession) sending = false;
+			}
+			return;
+		}
 
 		if (staged) {
 			const room = conversationId;
@@ -852,7 +969,7 @@
 	}
 
 	function handleStartVoice() {
-		if (sendBlocked || sending || pendingVoice) return;
+		if (sendBlocked || sending || pendingVoice || isEditing) return;
 		uploadError = null;
 		clearPendingImage();
 		isRecordingVoice = true;
@@ -1023,6 +1140,7 @@
 			<div
 				class="composer-dock"
 				class:has-top-strip={Boolean(
+					editingMessage ||
 					replyTo ||
 					pendingImage ||
 					pendingVoice ||
@@ -1049,7 +1167,9 @@
 					</div>
 				{/if}
 
-				{#if replyTo}
+				{#if editingMessage}
+					<EditPreview message={editingMessage} onCancel={cancelEdit} />
+				{:else if replyTo}
 					<ReplyPreview message={replyTo} onCancel={needsChoice ? undefined : removeReply} />
 				{/if}
 
@@ -1151,7 +1271,7 @@
 						onclick={() => fileInputEl?.click()}
 						aria-label="Attach image"
 						title={offline ? 'Attaching images is unavailable while offline' : 'Attach image'}
-						disabled={sendBlocked || sending || Boolean(pendingVoice)}
+						disabled={sendBlocked || sending || Boolean(pendingVoice) || isEditing}
 					>
 						<Icon name="paperclip" size={18} />
 					</button>
@@ -1165,12 +1285,18 @@
 						title={offline
 							? 'Voice recording is unavailable while offline'
 							: 'Record voice message'}
-						disabled={sendBlocked || sending || Boolean(pendingImage) || Boolean(pendingVoice)}
+						disabled={sendBlocked ||
+							sending ||
+							Boolean(pendingImage) ||
+							Boolean(pendingVoice) ||
+							isEditing}
 					>
 						<Icon name="mic" size={18} />
 					</button>
 
-					<label for="composer-input" class="visually-hidden">Message</label>
+					<label for="composer-input" class="visually-hidden">
+						{isEditing ? 'Edit message' : 'Message'}
+					</label>
 					<textarea
 						id="composer-input"
 						bind:this={inputEl}
@@ -1185,11 +1311,13 @@
 						onpaste={handlePaste}
 						placeholder={disabled
 							? (disabledReason ?? 'Sending is disabled in this conversation.')
-							: offline
-								? 'Write a draft (saved locally)...'
-								: pendingImage
-									? 'Add a caption (optional)...'
-									: 'Message...'}
+							: isEditing
+								? 'Edit message...'
+								: offline
+									? 'Write a draft (saved locally)...'
+									: pendingImage
+										? 'Add a caption (optional)...'
+										: 'Message...'}
 						rows="1"
 						{disabled}
 						aria-disabled={disabled}
@@ -1201,16 +1329,29 @@
 						aria-controls={mentionOpen ? MENTION_LISTBOX_ID : undefined}
 						aria-activedescendant={activeMentionOptionId}></textarea>
 
-					<button
-						type="submit"
-						class="composer-btn send-btn"
-						disabled={!canSend}
-						aria-label="Send message"
-						aria-describedby={inputDescribedBy}
-						title={offline ? 'Sending is paused while offline' : 'Send message'}
-					>
-						<Icon name="send" size={17} />
-					</button>
+					{#if isEditing}
+						<button
+							type="submit"
+							class="composer-btn save-btn"
+							disabled={!canSend}
+							aria-label="Save edited message"
+							aria-describedby={inputDescribedBy}
+							title="Save changes"
+						>
+							Save
+						</button>
+					{:else}
+						<button
+							type="submit"
+							class="composer-btn send-btn"
+							disabled={!canSend}
+							aria-label="Send message"
+							aria-describedby={inputDescribedBy}
+							title={offline ? 'Sending is paused while offline' : 'Send message'}
+						>
+							<Icon name="send" size={17} />
+						</button>
+					{/if}
 				</form>
 			</div>
 		{/if}
@@ -1353,6 +1494,31 @@
 	}
 
 	.send-btn:disabled {
+		background: var(--bg-hover);
+		color: var(--text-muted);
+		cursor: not-allowed;
+	}
+
+	.save-btn {
+		inline-size: auto;
+		min-inline-size: 3.75rem;
+		padding-inline: var(--space-3);
+		border-radius: var(--radius-full);
+		background: var(--accent-fill);
+		color: var(--text-on-accent);
+		font-size: var(--text-sm);
+		font-weight: 600;
+	}
+
+	.save-btn:hover:not(:disabled) {
+		background: var(--accent-fill-hover);
+	}
+
+	.save-btn:active:not(:disabled) {
+		transform: scale(0.97);
+	}
+
+	.save-btn:disabled {
 		background: var(--bg-hover);
 		color: var(--text-muted);
 		cursor: not-allowed;

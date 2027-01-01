@@ -8,6 +8,7 @@
 	import CommandPalette from '#lib/components/CommandPalette.svelte';
 	import Composer from '#lib/components/Composer.svelte';
 	import ConnectionStatus from '#lib/components/ConnectionStatus.svelte';
+	import DeleteMessageDialog from '#lib/components/DeleteMessageDialog.svelte';
 	import DeviceSecurityBanner from '#lib/components/DeviceSecurityBanner.svelte';
 	import ConversationInspector from '#lib/components/ConversationInspector.svelte';
 	import EmptyWorkspace from '#lib/components/EmptyWorkspace.svelte';
@@ -98,9 +99,12 @@
 		useDialogSafeAutofocus
 	} from '#lib/utils/dialog.ts';
 	import * as api from '#lib/wasm.ts';
-	import { isTauri, listenForEvent } from '#lib/wasm.ts';
+	import { isTauri, listenForEvent, runtimeCapabilities } from '#lib/wasm.ts';
 
 	let replyingTo = $state<Message | null>(null);
+	let editingMessage = $state<Message | null>(null);
+	let deletingMessage = $state<Message | null>(null);
+	let deletingBusy = $state(false);
 	let signOutDialog = $state<HTMLDialogElement | null>(null);
 	let signingOut = $state(false);
 	let checkingWelcome = $state(false);
@@ -369,7 +373,8 @@
 				timestamp: msg.timestamp,
 				isOwn: isSameAccountDid(msg.senderDid, currentUserDid),
 				isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
-				isSilent: silent
+				isSilent: silent,
+				isProjected: true
 			});
 			if (silent) continue;
 			messages.clearTyping(convoId, msg.senderDid);
@@ -377,7 +382,8 @@
 			notifyIncomingMessage(senderLabel, msg.content, convoId, {
 				senderDid: msg.senderDid,
 				currentUserDid,
-				onSelectConversation: handleSelectConvo
+				onSelectConversation: handleSelectConvo,
+				isProjected: true
 			});
 		}
 	}
@@ -422,7 +428,8 @@
 						timestamp: incoming.timestamp,
 						isOwn: isSameAccountDid(incoming.senderDid, currentUserDid),
 						isSelected: get(conversations).selectedId === convoId && isWindowActiveForRead(),
-						isSilent: silent
+						isSilent: silent,
+						isProjected: true
 					});
 					const senderLabel = resolveProfileName(
 						get(profiles).cache,
@@ -435,7 +442,8 @@
 						notifyIncomingMessage(senderLabel, incoming.content, convoId, {
 							senderDid: incoming.senderDid,
 							currentUserDid,
-							onSelectConversation: handleSelectConvo
+							onSelectConversation: handleSelectConvo,
+							isProjected: true
 						});
 					}
 				},
@@ -686,7 +694,8 @@
 				isOwn: isSameAccountDid(payload.senderDid, currentUserDid),
 				isSelected:
 					get(conversations).selectedId === payload.conversationId && isWindowActiveForRead(),
-				isSilent: silent
+				isSilent: silent,
+				isProjected: true
 			});
 			const senderLabel = resolveProfileName(
 				get(profiles).cache,
@@ -700,7 +709,8 @@
 			notifyIncomingMessage(senderLabel, payload.content, payload.conversationId, {
 				senderDid: payload.senderDid,
 				currentUserDid,
-				onSelectConversation: handleSelectConvo
+				onSelectConversation: handleSelectConvo,
+				isProjected: true
 			});
 		}).then((unlisten) => {
 			if (!mounted) {
@@ -893,18 +903,71 @@
 		void updateAppBadge(unread);
 	});
 
-	// Drop stale reply context if the target message leaves the visible window
+	// Drop stale reply/edit/delete context if the target message leaves the visible window or is deleted
 	$effect(() => {
-		if (replyingTo && !currentMessages.some((message) => message.id === replyingTo?.id)) {
+		if (
+			replyingTo &&
+			!currentMessages.some((message) => message.id === replyingTo?.id && !message.deleted)
+		) {
 			replyingTo = null;
 		}
+		if (
+			editingMessage &&
+			!currentMessages.some((message) => message.id === editingMessage?.id && !message.deleted)
+		) {
+			editingMessage = null;
+		}
+		if (deletingMessage && !currentMessages.some((message) => message.id === deletingMessage?.id)) {
+			deletingMessage = null;
+		}
 	});
+
+	async function handleDeleteForEveryone(target: Message) {
+		if (deletingBusy) return;
+		deletingBusy = true;
+		try {
+			await messages.deleteMessageForEveryone(
+				target.conversationId,
+				target.id,
+				target.sequenceNumber
+			);
+			if (editingMessage?.id === target.id) editingMessage = null;
+			if (replyingTo?.id === target.id) replyingTo = null;
+			deletingMessage = null;
+			announce('Message deleted for everyone');
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Could not delete message.';
+			showToast({ message: msg, tone: 'error' });
+		} finally {
+			deletingBusy = false;
+		}
+	}
+
+	async function handleDeleteForMe(target: Message) {
+		if (deletingBusy) return;
+		deletingBusy = true;
+		try {
+			await messages.deleteMessageLocally(target.conversationId, target.id);
+			void conversations.load(false);
+			if (editingMessage?.id === target.id) editingMessage = null;
+			if (replyingTo?.id === target.id) replyingTo = null;
+			deletingMessage = null;
+			announce('Message removed from this device');
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Could not remove message.';
+			showToast({ message: msg, tone: 'error' });
+		} finally {
+			deletingBusy = false;
+		}
+	}
 
 	// Track ONLY selectedId + account DID with stale-switch cancellation & cleanup
 	$effect(() => {
 		const selectedId = $selectedConversationId;
 		const activeDid = signedInDid;
 		replyingTo = null;
+		editingMessage = null;
+		deletingMessage = null;
 
 		if (!activeDid || !selectedId || awaitingWelcome) {
 			activeSwitchToken += 1;
@@ -1168,18 +1231,30 @@
 								conversation={currentConversation}
 								highlightMessageId={$ui.highlightMessageId}
 								onReply={(msg) => {
+									editingMessage = null;
 									replyingTo = msg;
+								}}
+								onEdit={(msg) => {
+									replyingTo = null;
+									editingMessage = msg;
+								}}
+								onDelete={(msg) => {
+									deletingMessage = msg;
 								}}
 							/>
 
 							<Composer
 								conversationId={currentConversation.id}
 								replyTo={replyingTo}
+								{editingMessage}
 								disabled={awaitingWelcome || Boolean(currentQuarantine) || channelPostDisabled}
 								offline={$connection.state === 'offline'}
 								disabledReason={composerDisabledReason}
 								onCancelReply={() => {
 									replyingTo = null;
+								}}
+								onCancelEdit={() => {
+									editingMessage = null;
 								}}
 							/>
 						{/if}
@@ -1224,6 +1299,22 @@
 			{/if}
 		</main>
 	</div>
+
+	<DeleteMessageDialog
+		message={deletingMessage}
+		isOwn={Boolean(
+			deletingMessage &&
+			(deletingMessage.isOwn || isSameAccountDid(deletingMessage.senderDid, $auth.user?.did))
+		)}
+		allowDeleteForEveryone={$runtimeCapabilities.deleteForEveryone}
+		canDeleteForMe={$runtimeCapabilities.localDelete}
+		busy={deletingBusy}
+		onDeleteForEveryone={handleDeleteForEveryone}
+		onDeleteForMe={handleDeleteForMe}
+		onClose={() => {
+			if (!deletingBusy) deletingMessage = null;
+		}}
+	/>
 
 	<WorkspaceCreateModal
 		open={$ui.showWorkspaceModal}

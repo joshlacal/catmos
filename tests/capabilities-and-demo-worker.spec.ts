@@ -26,6 +26,9 @@ describe('runtime capability manifest', () => {
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			imageReplies: true,
+			messageEdit: true,
+			deleteForEveryone: true,
+			localDelete: true,
 			recoveryAttentionAcknowledgement: false
 		});
 	});
@@ -38,6 +41,9 @@ describe('runtime capability manifest', () => {
 			manualQuarantineReset: false,
 			inviteLinks: true,
 			imageReplies: false,
+			messageEdit: false,
+			deleteForEveryone: false,
+			localDelete: false,
 			recoveryAttentionAcknowledgement: false
 		});
 
@@ -48,6 +54,9 @@ describe('runtime capability manifest', () => {
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
 				demoteMember: async () => {},
+				editMessage: async () => {},
+				deleteMessageForEveryone: async () => {},
+				deleteMessageLocally: async () => {},
 				acknowledgeRecoveryAttention: async () => ({})
 			}
 		});
@@ -56,6 +65,21 @@ describe('runtime capability manifest', () => {
 			wrapperOnlyWeb.roleManagement,
 			false,
 			'worker wrapper methods alone must not enable roleManagement without underlying WASM support'
+		);
+		assert.equal(
+			wrapperOnlyWeb.messageEdit,
+			false,
+			'worker wrapper method alone must not enable messageEdit without underlying WASM sendEdit'
+		);
+		assert.equal(
+			wrapperOnlyWeb.deleteForEveryone,
+			false,
+			'worker wrapper method alone must not enable deleteForEveryone without underlying WASM sendTombstone'
+		);
+		assert.equal(
+			wrapperOnlyWeb.localDelete,
+			false,
+			'worker wrapper method alone must not enable localDelete without underlying WASM deleteLocalMessage'
 		);
 		assert.equal(
 			wrapperOnlyWeb.recoveryAttentionAcknowledgement,
@@ -67,10 +91,16 @@ describe('runtime capability manifest', () => {
 			isTauri: false,
 			worker: { ping: () => 'pong' },
 			hasRoleManagementExport: true,
+			hasMessageEditSupport: true,
+			hasDeleteForEveryoneSupport: true,
+			hasLocalDeleteSupport: true,
 			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(missingInvitesAndRoles.inviteLinks, false);
 		assert.equal(missingInvitesAndRoles.roleManagement, false);
+		assert.equal(missingInvitesAndRoles.messageEdit, false);
+		assert.equal(missingInvitesAndRoles.deleteForEveryone, false);
+		assert.equal(missingInvitesAndRoles.localDelete, false);
 		assert.equal(missingInvitesAndRoles.recoveryAttentionAcknowledgement, false);
 
 		const withWasmExports = resolveRuntimeCapabilities({
@@ -80,15 +110,24 @@ describe('runtime capability manifest', () => {
 				listJoinRequests: async () => [],
 				promoteMember: async () => {},
 				demoteMember: async () => {},
+				editMessage: async () => {},
+				deleteMessageForEveryone: async () => {},
+				deleteMessageLocally: async () => {},
 				acknowledgeRecoveryAttention: async () => ({})
 			},
 			hasRoleManagementExport: true,
 			hasImageRepliesSupport: true,
+			hasMessageEditSupport: true,
+			hasDeleteForEveryoneSupport: true,
+			hasLocalDeleteSupport: true,
 			hasRecoveryAttentionAcknowledgementSupport: true
 		});
 		assert.equal(withWasmExports.inviteLinks, true);
 		assert.equal(withWasmExports.roleManagement, true);
 		assert.equal(withWasmExports.imageReplies, true);
+		assert.equal(withWasmExports.messageEdit, true);
+		assert.equal(withWasmExports.deleteForEveryone, true);
+		assert.equal(withWasmExports.localDelete, true);
 		assert.equal(withWasmExports.recoveryAttentionAcknowledgement, true);
 	});
 
@@ -169,6 +208,9 @@ describe('runtime capability manifest', () => {
 				openUnifiedClient: async (...args: Parameters<typeof origOpen>) => ({
 					...(await origOpen(...args)),
 					roleManagementSupported,
+					messageEditSupported: roleManagementSupported,
+					deleteForEveryoneSupported: roleManagementSupported,
+					localDeleteSupported: roleManagementSupported,
 					supportsRecoveryAttentionAcknowledgement: roleManagementSupported
 				})
 			});
@@ -246,15 +288,24 @@ describe('demo fixture worker invite links & capabilities', () => {
 			dbKeyHex: '00'.repeat(32)
 		});
 		assert.equal(openResult.roleManagementSupported, true);
+		assert.equal(openResult.messageEditSupported, true);
+		assert.equal(openResult.deleteForEveryoneSupported, true);
+		assert.equal(openResult.localDeleteSupported, true);
 		assert.equal(openResult.supportsRecoveryAttentionAcknowledgement, true);
 		const afterOpenCaps = resolveRuntimeCapabilities({
 			isTauri: false,
 			worker,
 			hasRoleManagementExport: openResult.roleManagementSupported,
+			hasMessageEditSupport: openResult.messageEditSupported,
+			hasDeleteForEveryoneSupport: openResult.deleteForEveryoneSupported,
+			hasLocalDeleteSupport: openResult.localDeleteSupported,
 			hasRecoveryAttentionAcknowledgementSupport:
 				openResult.supportsRecoveryAttentionAcknowledgement
 		});
 		assert.equal(afterOpenCaps.roleManagement, true);
+		assert.equal(afterOpenCaps.messageEdit, true);
+		assert.equal(afterOpenCaps.deleteForEveryone, true);
+		assert.equal(afterOpenCaps.localDelete, true);
 		assert.equal(afterOpenCaps.recoveryAttentionAcknowledgement, true);
 
 		const group = dataset.conversations.find((c) => c.isGroup);

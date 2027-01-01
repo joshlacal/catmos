@@ -1,5 +1,6 @@
 import type { Message } from './tauri.ts';
-import { applyReactionToMap, foldReactionsByAccount } from './did.ts';
+import { MAX_SAFE_TARGET_SEQ, unwrapStrictReplyEnvelope } from './chat-payload.ts';
+import { applyReactionToMap, foldReactionsByAccount, isSameAccountDid } from './did.ts';
 
 type ReadPage = (before: string, limit?: number) => Promise<Message[]>;
 
@@ -68,6 +69,9 @@ function isMessageEquivalent(
 		prev.senderHandle === next.senderHandle &&
 		prev.isOwn === next.isOwn &&
 		prev.messageType === next.messageType &&
+		Boolean(prev.edited) === Boolean(next.edited) &&
+		prev.editedAt === next.editedAt &&
+		Boolean(prev.deleted) === Boolean(next.deleted) &&
 		shallowAttachmentEqual(prev.image, next.image) &&
 		shallowAttachmentEqual(prev.audio, next.audio) &&
 		shallowAttachmentEqual(prev.embed, next.embed) &&
@@ -102,12 +106,66 @@ export function computeMessageWindowLimit(previous: Message[]): number {
 	return Math.max(DEFAULT_MESSAGE_PAGE_SIZE, Math.min(MAX_MESSAGE_WINDOW_LIMIT, target));
 }
 
-/** Reload the full range already visible, including rows beyond the most recent page. */
-export async function readMessageWindow(
+export interface RawPageCursor {
+	cursor: string;
+	seq: number | null;
+}
+
+export interface ReadMessageWindowResult {
+	rows: Message[];
+	lastPage: Message[];
+	paged: boolean;
+	cursorStalled: boolean;
+	exhausted: boolean;
+}
+
+/** Extract the oldest raw sequence (or non-temp row id) cursor from a fetched page. */
+export function extractRawPageCursor(rows: Message[]): RawPageCursor | null {
+	let minSeq = Infinity;
+	let fallbackId: string | null = null;
+	for (let i = 0; i < rows.length; i += 1) {
+		const row = rows[i];
+		const seq = row.sequenceNumber;
+		if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0 && seq < minSeq) {
+			minSeq = seq;
+		}
+		if (fallbackId === null && row.id && !row.id.startsWith('temp-')) {
+			fallbackId = row.id;
+		}
+	}
+	if (Number.isFinite(minSeq)) {
+		return { cursor: String(minSeq), seq: minSeq };
+	}
+	if (fallbackId !== null) {
+		return { cursor: fallbackId, seq: null };
+	}
+	return null;
+}
+
+/** Verify that a newly extracted raw page cursor strictly advances and has not been seen before. */
+export function hasCursorAdvanced(
+	prev: RawPageCursor | null,
+	next: RawPageCursor | null,
+	seenCursors: Set<string>
+): next is RawPageCursor {
+	if (!next) return false;
+	if (seenCursors.has(next.cursor)) return false;
+	if (prev !== null && prev.seq !== null && next.seq !== null && next.seq >= prev.seq) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Reload the full range already visible, and keep paging past all-hidden/control pages using
+ * the last raw sequence cursor until at least one visible row is found or a terminal response
+ * (short/empty page, repeated/non-advancing cursor, or window cap) is reached.
+ */
+export async function readMessageWindowWithMeta(
 	previous: Message[],
 	first: Message[],
 	readOlder: ReadPage
-) {
+): Promise<ReadMessageWindowResult> {
 	let floor = Infinity;
 	for (let i = 0; i < previous.length; i += 1) {
 		const seq = previous[i].sequenceNumber;
@@ -115,32 +173,92 @@ export async function readMessageWindow(
 	}
 	const rows = new Map<string, Message>();
 	let page = first;
-	let before = Infinity;
+	let lastPage = first;
+	let hasVisible = false;
+	let paged = false;
+	let cursorStalled = false;
+	let exhausted = first.length < DEFAULT_MESSAGE_PAGE_SIZE;
+	let prevCursor: RawPageCursor | null = null;
+	const seenCursors = new Set<string>();
+
 	while (page.length) {
+		lastPage = page;
 		for (let i = 0; i < page.length; i += 1) {
-			rows.set(page[i].id, page[i]);
+			const row = page[i];
+			rows.set(row.id, row);
+			if (!hasVisible && !isHiddenRow(row)) {
+				hasVisible = true;
+			}
 		}
-		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) break;
-		let oldest = Infinity;
-		for (let i = 0; i < page.length; i += 1) {
-			const seq = page[i].sequenceNumber || Infinity;
-			if (seq < oldest) oldest = seq;
+		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE) {
+			exhausted = true;
+			break;
 		}
-		if (page.length < DEFAULT_MESSAGE_PAGE_SIZE || oldest <= floor || oldest >= before) break;
-		before = oldest;
+		const cursor = extractRawPageCursor(page);
+		if (!hasCursorAdvanced(prevCursor, cursor, seenCursors)) {
+			cursorStalled = true;
+			break;
+		}
+		const reachedFloor = !Number.isFinite(floor) || (cursor.seq !== null && cursor.seq <= floor);
+		if (hasVisible && reachedFloor) {
+			break;
+		}
+		if (rows.size >= MAX_MESSAGE_WINDOW_LIMIT) {
+			break;
+		}
+		seenCursors.add(cursor.cursor);
+		prevCursor = cursor;
 		const remainingBudget = MAX_MESSAGE_WINDOW_LIMIT - rows.size;
-		const neededSpan = Number.isFinite(floor)
-			? Math.max(DEFAULT_MESSAGE_PAGE_SIZE, oldest - floor)
-			: DEFAULT_MESSAGE_PAGE_SIZE;
+		const neededSpan =
+			Number.isFinite(floor) && cursor.seq !== null
+				? Math.max(DEFAULT_MESSAGE_PAGE_SIZE, cursor.seq - floor)
+				: DEFAULT_MESSAGE_PAGE_SIZE;
 		const nextLimit = Math.max(1, Math.min(remainingBudget, neededSpan));
-		page = await readOlder(String(before), nextLimit);
+		paged = true;
+		page = await readOlder(cursor.cursor, nextLimit);
+		if (page.length === 0) {
+			lastPage = page;
+			exhausted = true;
+			break;
+		}
 	}
-	return Array.from(rows.values());
+	return {
+		rows: Array.from(rows.values()),
+		lastPage,
+		paged,
+		cursorStalled,
+		exhausted
+	};
+}
+
+/** Reload the full range already visible, including rows beyond the most recent page. */
+export async function readMessageWindow(
+	previous: Message[],
+	first: Message[],
+	readOlder: ReadPage
+) {
+	const result = await readMessageWindowWithMeta(previous, first, readOlder);
+	return result.rows;
+}
+
+/** A control mutation row that folds onto another message across pages and reloads. */
+export function isControlMutationRow(row: Message): boolean {
+	return (
+		row.messageType === 'edit' || row.messageType === 'tombstone' || row.messageType === 'reaction'
+	);
 }
 
 /** A row that carries nothing a person can read or see: control payloads and empty text. */
 export function isHiddenRow(row: Message): boolean {
-	if (row.messageType === 'reaction' || row.messageType === 'control') return true;
+	if (
+		row.messageType === 'reaction' ||
+		row.messageType === 'control' ||
+		row.messageType === 'edit' ||
+		row.messageType === 'tombstone'
+	) {
+		return true;
+	}
+	if (row.deleted) return false;
 	return (
 		(row.messageType === undefined || row.messageType === 'text') &&
 		!row.content.trim() &&
@@ -152,37 +270,138 @@ export function isHiddenRow(row: Message): boolean {
 	);
 }
 
+function isValidSafeSeq(seq: number | undefined): seq is number {
+	return (
+		typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1 && seq <= MAX_SAFE_TARGET_SEQ
+	);
+}
+
+function isSameConversation(a: string | undefined, b: string | undefined): boolean {
+	const left = a?.trim().toLowerCase() ?? '';
+	const right = b?.trim().toLowerCase() ?? '';
+	if (!left || !right) return true;
+	return left === right;
+}
+
+function matchesMutationTarget(mutationRow: Message, target: Message, targetSeq?: number): boolean {
+	if (!isSameConversation(mutationRow.conversationId, target.conversationId)) return false;
+	if (!isSameAccountDid(mutationRow.senderDid, target.senderDid)) return false;
+	if (
+		!isValidSafeSeq(targetSeq) ||
+		!isValidSafeSeq(target.sequenceNumber) ||
+		!isValidSafeSeq(mutationRow.sequenceNumber)
+	) {
+		return false;
+	}
+	if (targetSeq !== target.sequenceNumber || target.sequenceNumber >= mutationRow.sequenceNumber) {
+		return false;
+	}
+	return true;
+}
+
 /**
- * Apply reaction rows to the messages they target and drop every hidden row.
+ * Apply tombstone, edit, and reaction rows to the messages they target and drop every hidden row.
  *
- * Reactions apply in sequence order, per sender and emoji (add/remove). A reaction whose target
- * is not in `rows` is ignored here and never rendered; it folds in on a later read once the
- * target is loaded.
+ * - Incoming edits and tombstones must match both the target identifier and its positive safe
+ *   `sequenceNumber` (`1..=9007199254740991`), and the target must strictly predate the mutation.
+ * - Tombstones permanently dominate both earlier and later edits and reactions (author bare-DID only).
+ * - Edits are author-only (bare DID), greatest conversation `sequenceNumber` wins, and never alter
+ *   binary attachments.
+ * - Reactions apply in sequence order, per sender and emoji (add/remove), skipping tombstoned targets.
  */
 export function foldReactionRows(rows: Message[]): Message[] {
+	const tombstoneRows = rows.filter((r) => r.messageType === 'tombstone' && r.tombstone);
+	const editRows = rows.filter((r) => r.messageType === 'edit' && r.edit);
 	const reactionRows = rows.filter((r) => r.messageType === 'reaction' && r.reaction);
 	const visible = rows.filter((r) => !isHiddenRow(r));
-	if (reactionRows.length === 0) return visible.length === rows.length ? rows : visible;
+	if (tombstoneRows.length === 0 && editRows.length === 0 && reactionRows.length === 0) {
+		return visible.length === rows.length ? rows : visible;
+	}
+
+	const byId = new Map<string, Message>();
+	for (const row of visible) byId.set(row.id.toLowerCase(), row);
+
+	// Pass 1: Tombstones (permanent dominance regardless of arrival order)
+	const tombstonedIds = new Set<string>();
+	for (const row of visible) {
+		if (row.deleted) tombstonedIds.add(row.id);
+	}
+	for (const t of tombstoneRows) {
+		const target = byId.get(t.tombstone!.messageId.toLowerCase());
+		if (!target) continue;
+		if (!matchesMutationTarget(t, target, t.tombstone!.targetSeq)) continue;
+		tombstonedIds.add(target.id);
+	}
+
+	// Pass 2: Edits (author-only, greatest conversation seq wins, skipped if tombstoned)
+	const winningEdits = new Map<string, Message>();
+	for (const e of editRows) {
+		const target = byId.get(e.edit!.messageId.toLowerCase());
+		if (!target || tombstonedIds.has(target.id)) continue;
+		if (!matchesMutationTarget(e, target, e.edit!.targetSeq)) continue;
+		const prevEdit = winningEdits.get(target.id);
+		const eSeq = e.sequenceNumber ?? 0;
+		const prevSeq = prevEdit?.sequenceNumber ?? -1;
+		if (!prevEdit || eSeq > prevSeq || (eSeq === prevSeq && e.id.localeCompare(prevEdit.id) > 0)) {
+			winningEdits.set(target.id, e);
+		}
+	}
+
+	// Pass 3: Reactions (in sequence order, skipped if tombstoned)
 	reactionRows.sort(
 		(a, b) => (a.sequenceNumber ?? 0) - (b.sequenceNumber ?? 0) || a.id.localeCompare(b.id)
 	);
-	const byId = new Map<string, Message>();
-	for (const row of visible) byId.set(row.id.toLowerCase(), row);
 	const folded = new Map<string, Record<string, string[]>>();
 	for (const r of reactionRows) {
 		const target = byId.get(r.reaction!.messageId.toLowerCase());
-		if (!target) continue;
+		if (!target || tombstonedIds.has(target.id)) continue;
+		if (!isSameConversation(r.conversationId, target.conversationId)) continue;
 		const base = folded.get(target.id) ?? foldReactionsByAccount(target.reactions);
 		folded.set(
 			target.id,
 			applyReactionToMap(base, r.senderDid, r.reaction!.emoji, r.reaction!.action)
 		);
 	}
+
 	return visible.map((row) => {
+		if (tombstonedIds.has(row.id)) {
+			return {
+				...row,
+				content: '',
+				deleted: true,
+				edited: false,
+				editedAt: undefined,
+				image: undefined,
+				audio: undefined,
+				audioAttachment: undefined,
+				embed: undefined,
+				reply: undefined,
+				reactions: undefined
+			};
+		}
+		const edit = winningEdits.get(row.id);
 		const reactions = folded.get(row.id);
-		return reactions ? { ...row, reactions } : row;
+		if (!edit && !reactions) return row;
+		const next: Message = { ...row };
+		if (edit?.edit) {
+			if (!next.reply) {
+				const envelope = unwrapStrictReplyEnvelope(row.content);
+				if (envelope?.reply) {
+					next.reply = envelope.reply;
+				}
+			}
+			next.content = edit.edit.replacementText;
+			next.edited = true;
+			next.editedAt = edit.timestamp;
+		}
+		if (reactions) {
+			next.reactions = reactions;
+		}
+		return next;
 	});
 }
+
+export const foldMessageMutations = foldReactionRows;
 
 function compareMessages(a: Message, b: Message): number {
 	const aHasSeq = !a.id.startsWith('temp-') && (a.sequenceNumber ?? 0) > 0;
@@ -284,7 +503,7 @@ export function reconcileMessages(current: Message[], storedRows: Message[]): Me
 	for (let i = 0; i < stored.length; i += 1) {
 		const row = stored[i];
 		const prev = previous.get(row.id);
-		const rawReactions = row.reactions ?? prev?.reactions;
+		const rawReactions = row.deleted ? undefined : (row.reactions ?? prev?.reactions);
 		const folded = rawReactions ? foldReactionsByAccount(rawReactions) : undefined;
 		if (prev && isMessageEquivalent(prev, row, folded)) {
 			result[i] = prev;

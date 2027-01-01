@@ -1,7 +1,7 @@
 import { writable, derived, get } from 'svelte/store';
 import type { Conversation } from '#lib/tauri.ts';
 import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
-import { controlPayloadPreview } from '#lib/chat-payload.ts';
+import { controlPayloadPreview, unwrapStrictReplyEnvelope } from '#lib/chat-payload.ts';
 import * as api from '#lib/wasm.ts';
 import { createBlock, deleteBlock, listOwnBlocks } from '#lib/wasm.ts';
 import { getBlockCacheActiveDid, getBlockCacheSessionGeneration } from '#lib/block-cache.ts';
@@ -22,6 +22,24 @@ export interface MessageActivityUpdate {
 	isOwn: boolean;
 	isSelected?: boolean;
 	isSilent?: boolean;
+	/** True when `text` has already been projected from a wire payload (e.g. `Message.content`). */
+	isProjected?: boolean;
+}
+
+/**
+ * Format an ALREADY-PROJECTED message body (such as `Message.content` or `Conversation.lastMessage`)
+ * for display in previews, edit fields, and search hits without reinterpreting pasted JSON examples
+ * as control payloads. Only an explicit Composer reply envelope (`{ text, reply }`) is unwrapped.
+ */
+export function extractProjectedMessageText(content: string | undefined | null): string {
+	if (!content) return '';
+	const trimmed = content.trim();
+	if (!trimmed) return '';
+	const replyEnvelope = unwrapStrictReplyEnvelope(trimmed);
+	if (replyEnvelope) {
+		return replyEnvelope.text.trim();
+	}
+	return trimmed;
 }
 
 /**
@@ -145,7 +163,7 @@ function createConversationsStore() {
 			})
 			.map((c) => ({
 				...c,
-				lastMessage: c.lastMessage ? extractMessagePreview(c.lastMessage) : c.lastMessage
+				lastMessage: c.lastMessage ? extractProjectedMessageText(c.lastMessage) : c.lastMessage
 			}));
 		const awaitingMap = get(inviteLinksUi).awaitingWelcome;
 		for (const item of items) {
@@ -295,8 +313,12 @@ function createConversationsStore() {
 			});
 		},
 		applyMessageActivity(conversationId: string, activity: MessageActivityUpdate) {
-			const preview = extractMessagePreview(activity.text);
-			const isSilent = activity.isSilent === true || controlPayloadPreview(activity.text) === null;
+			const preview = activity.isProjected
+				? extractProjectedMessageText(activity.text)
+				: extractMessagePreview(activity.text);
+			const isSilent = activity.isProjected
+				? activity.isSilent === true
+				: activity.isSilent === true || controlPayloadPreview(activity.text) === null;
 			update((s) => {
 				const idx = s.items.findIndex((c) => c.id === conversationId);
 				if (idx < 0) return s;

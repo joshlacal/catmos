@@ -8,7 +8,7 @@
  */
 import { isSameAccountDid } from '#lib/did.ts';
 import { controlPayloadPreview } from '#lib/chat-payload.ts';
-import { extractMessagePreview } from '#lib/stores/conversations.ts';
+import { extractMessagePreview, extractProjectedMessageText } from '#lib/stores/conversations.ts';
 import { getNotificationPrefs, isMuted } from '#lib/stores/preferences.ts';
 
 export const NOTIFICATION_CLICK_MESSAGE_TYPE = 'catmos:notification-click';
@@ -457,6 +457,8 @@ export interface NotifyOptions {
 	senderDid?: string;
 	currentUserDid?: string;
 	onSelectConversation?: (convoId: string) => void;
+	/** True when `preview` has already been projected from a wire payload (e.g. `Message.content`). */
+	isProjected?: boolean;
 }
 
 export async function notifyIncomingMessage(
@@ -474,7 +476,7 @@ export async function notifyIncomingMessage(
 	}
 	if (isMuted(convoId)) return;
 	// Raw control payloads (removed reaction, edit, receipt, unknown type) are never announced.
-	if (controlPayloadPreview(preview) === null) return;
+	if (!options?.isProjected && controlPayloadPreview(preview) === null) return;
 
 	const prefs = getNotificationPrefs();
 	if (!prefs.enabled) return;
@@ -485,7 +487,11 @@ export async function notifyIncomingMessage(
 	if (!allowed) return;
 
 	const title = sender || 'Catbird Chat';
-	const cleanPreview = prefs.showPreview ? extractMessagePreview(preview) : '';
+	const cleanPreview = prefs.showPreview
+		? options?.isProjected
+			? extractProjectedMessageText(preview)
+			: extractMessagePreview(preview)
+		: '';
 	const body = prefs.showPreview
 		? cleanPreview.length > 100
 			? `${cleanPreview.slice(0, 97)}...`

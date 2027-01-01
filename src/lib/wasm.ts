@@ -252,6 +252,9 @@ export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERN
 
 let _workerRoleManagementSupported = false;
 let _workerImageRepliesSupported = false;
+let _workerMessageEditSupported = false;
+let _workerDeleteForEveryoneSupported = false;
+let _workerLocalDeleteSupported = false;
 let _workerRecoveryAttentionAcknowledgementSupported = false;
 
 function computeRuntimeCapabilities(): RuntimeCapabilities {
@@ -260,6 +263,9 @@ function computeRuntimeCapabilities(): RuntimeCapabilities {
 		worker: _worker,
 		hasRoleManagementExport: _workerRoleManagementSupported,
 		hasImageRepliesSupport: _workerImageRepliesSupported,
+		hasMessageEditSupport: _workerMessageEditSupported,
+		hasDeleteForEveryoneSupport: _workerDeleteForEveryoneSupported,
+		hasLocalDeleteSupport: _workerLocalDeleteSupported,
 		hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 	});
 }
@@ -271,6 +277,9 @@ function runtimeCapabilitiesEqual(a: RuntimeCapabilities, b: RuntimeCapabilities
 		a.manualQuarantineReset === b.manualQuarantineReset &&
 		a.inviteLinks === b.inviteLinks &&
 		a.imageReplies === b.imageReplies &&
+		a.messageEdit === b.messageEdit &&
+		a.deleteForEveryone === b.deleteForEveryone &&
+		a.localDelete === b.localDelete &&
 		a.recoveryAttentionAcknowledgement === b.recoveryAttentionAcknowledgement
 	);
 }
@@ -280,6 +289,9 @@ let _runtimeCapabilitiesSnapshot: RuntimeCapabilities = resolveRuntimeCapabiliti
 	worker: null,
 	hasRoleManagementExport: _workerRoleManagementSupported,
 	hasImageRepliesSupport: _workerImageRepliesSupported,
+	hasMessageEditSupport: _workerMessageEditSupported,
+	hasDeleteForEveryoneSupport: _workerDeleteForEveryoneSupported,
+	hasLocalDeleteSupport: _workerLocalDeleteSupported,
 	hasRecoveryAttentionAcknowledgementSupport: _workerRecoveryAttentionAcknowledgementSupported
 });
 const _runtimeCapabilitiesStore = writable<RuntimeCapabilities>(_runtimeCapabilitiesSnapshot);
@@ -405,6 +417,9 @@ function terminateWorkerInstance(): void {
 	_wasmReady = null;
 	_workerRoleManagementSupported = false;
 	_workerImageRepliesSupported = false;
+	_workerMessageEditSupported = false;
+	_workerDeleteForEveryoneSupported = false;
+	_workerLocalDeleteSupported = false;
 	_workerRecoveryAttentionAcknowledgementSupported = false;
 	syncRuntimeCapabilities();
 	cancelDeviceRecordRetry();
@@ -2445,6 +2460,56 @@ export async function sendReaction(
 	) as Promise<void>;
 }
 
+export async function editMessage(
+	conversationId: string,
+	targetMessageId: string,
+	replacementText: string,
+	targetSeq?: number
+): Promise<void> {
+	_lastWarmSendAuthMs = 0;
+	if (isTauri) {
+		return tauriInvoke('edit_message', {
+			conversationId,
+			targetMessageId,
+			replacementText,
+			targetSeq
+		});
+	}
+	return callWorker((w) =>
+		w.editMessage(conversationId, targetMessageId, replacementText, targetSeq)
+	) as Promise<void>;
+}
+
+export async function deleteMessageForEveryone(
+	conversationId: string,
+	targetMessageId: string,
+	targetSeq?: number
+): Promise<void> {
+	_lastWarmSendAuthMs = 0;
+	if (isTauri) {
+		return tauriInvoke('delete_message_for_everyone', {
+			conversationId,
+			targetMessageId,
+			targetSeq
+		});
+	}
+	return callWorker((w) =>
+		w.deleteMessageForEveryone(conversationId, targetMessageId, targetSeq)
+	) as Promise<void>;
+}
+
+export async function deleteMessageLocally(
+	conversationId: string,
+	messageId: string
+): Promise<void> {
+	if (isTauri) {
+		return tauriInvoke('delete_message_locally', { conversationId, messageId });
+	}
+	return callWorker((w) =>
+		requireWorkerMethod(w, 'deleteMessageLocally')(conversationId, messageId)
+	) as Promise<void>;
+}
+
 export async function sendTyping(conversationId: string, isTyping: boolean): Promise<void> {
 	if (isTauri) {
 		return tauriInvoke('send_typing', { conversationId, isTyping });
@@ -3273,6 +3338,18 @@ async function ensureUnifiedBrowserClientOpen(did: string): Promise<Remote<Worke
 				_workerImageRepliesSupported = Boolean(
 					(openResult as { supportsImageReplies?: boolean } | null | undefined)
 						?.supportsImageReplies
+				);
+				_workerMessageEditSupported = Boolean(
+					(openResult as { messageEditSupported?: boolean } | null | undefined)
+						?.messageEditSupported
+				);
+				_workerDeleteForEveryoneSupported = Boolean(
+					(openResult as { deleteForEveryoneSupported?: boolean } | null | undefined)
+						?.deleteForEveryoneSupported
+				);
+				_workerLocalDeleteSupported = Boolean(
+					(openResult as { localDeleteSupported?: boolean } | null | undefined)
+						?.localDeleteSupported
 				);
 				_workerRecoveryAttentionAcknowledgementSupported = Boolean(
 					(openResult as { supportsRecoveryAttentionAcknowledgement?: boolean } | null | undefined)

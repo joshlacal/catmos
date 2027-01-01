@@ -88,6 +88,178 @@ test.describe('Interactive chat workspace flows', () => {
 		expect(consoleErrors).toEqual([]);
 	});
 
+	test('edits a sent message, preserves unsent draft on cancel, deletes for everyone, and deletes for me', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const composerRegion = page.getByRole('region', { name: 'Message composer' });
+		const input = composerRegion.locator('textarea');
+		const sendButton = composerRegion.getByRole('button', { name: 'Send message' });
+
+		// Send two own messages so we can exercise edit, delete for everyone, and delete for me
+		const originalText = 'Original message before editing';
+		await input.fill(originalText);
+		await sendButton.click();
+		await expect(page.locator('#main-thread')).toContainText(originalText);
+
+		const secondText = 'Second message for local delete';
+		await input.fill(secondText);
+		await sendButton.click();
+		await expect(page.locator('#main-thread')).toContainText(secondText);
+
+		// Type an unsent draft before entering edit mode
+		const unsentDraft = 'My unsent draft text';
+		await input.fill(unsentDraft);
+
+		// Open More actions on the first sent message and click Edit
+		const messageActionsMenu = page.getByRole('menu', { name: 'Message actions' });
+		const firstRow = page.locator('article.message-row', { hasText: originalText }).first();
+		await firstRow.hover();
+		await firstRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
+
+		// Editing banner appears and composer is pre-filled with original text
+		const editBanner = composerRegion.getByRole('region', { name: 'Editing message' });
+		await expect(editBanner).toBeVisible();
+		await expect(input).toHaveValue(originalText);
+
+		// Pressing Escape cancels editing and restores the unsent draft
+		await input.press('Escape');
+		await expect(editBanner).toHaveCount(0);
+		await expect(input).toHaveValue(unsentDraft);
+
+		// Re-enter edit mode, save updated text, verify (edited) indicator and draft restoration
+		await firstRow.hover();
+		await firstRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
+		await expect(editBanner).toBeVisible();
+
+		const editedText = 'Updated message after editing';
+		await input.fill(editedText);
+		await composerRegion.getByRole('button', { name: 'Save edited message' }).click();
+
+		await expect(editBanner).toHaveCount(0);
+		await expect(input).toHaveValue(unsentDraft);
+		const editedRow = page.locator('article.message-row', { hasText: editedText }).first();
+		await expect(editedRow).toBeVisible();
+		await expect(editedRow).toContainText('(edited)');
+
+		// Delete for everyone via confirmation dialog -> replaced with deleted placeholder
+		await editedRow.hover();
+		await editedRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Delete' }).click();
+
+		const deleteDialog = page.locator(
+			'dialog[open][aria-labelledby="delete-message-dialog-title"]'
+		);
+		await expect(deleteDialog).toBeVisible();
+		await deleteDialog.getByRole('button', { name: 'Delete for everyone' }).click();
+		await expect(deleteDialog).toHaveCount(0);
+		await expect(page.locator('#main-thread')).toContainText('This message was deleted');
+		await expect(page.locator('#main-thread')).not.toContainText(editedText);
+
+		// Delete for me on the second message -> removed from timeline
+		const secondRow = page.locator('article.message-row', { hasText: secondText }).first();
+		await secondRow.hover();
+		await secondRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Delete' }).click();
+		await expect(deleteDialog).toBeVisible();
+		await deleteDialog.getByRole('button', { name: 'Delete for me' }).click();
+		await expect(deleteDialog).toHaveCount(0);
+		await expect(page.locator('#main-thread')).not.toContainText(secondText);
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
+	test('preserves pasted edit and tombstone JSON examples as literal text in bubbles, preview, edit field, and reload', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+
+		const composerRegion = page.getByRole('region', { name: 'Message composer' });
+		const input = composerRegion.locator('textarea');
+		const sendButton = composerRegion.getByRole('button', { name: 'Send message' });
+
+		const editExample = JSON.stringify({
+			version: 1,
+			messageType: 'edit',
+			edit: {
+				$type: 'blue.catbird.chat.defs#editFrameBody',
+				target: {
+					targetSeq: 42,
+					targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+				},
+				replacementText: 'Fixed typo'
+			}
+		});
+		const tombstoneExample = JSON.stringify({
+			version: 1,
+			messageType: 'tombstone',
+			tombstone: {
+				$type: 'blue.catbird.chat.defs#tombstoneFrameBody',
+				target: {
+					targetSeq: 42,
+					targetMessageId: { $bytes: 'Ayq/dBERQiKDM0REVVVmZg==' }
+				}
+			}
+		});
+
+		// Paste & send edit JSON example: appears literally in thread and active sidebar preview
+		await input.fill(editExample);
+		await sendButton.click();
+		const editBubbleRow = page.locator('article.message-row', { hasText: editExample }).first();
+		await expect(editBubbleRow).toBeVisible();
+		const activeConvoRow = page.locator('.convo-row.selected').first();
+		await expect(activeConvoRow).toContainText('"messageType":"edit"');
+
+		// Open inline Edit on the pasted edit JSON message: both EditPreview and textarea keep the literal JSON
+		const messageActionsMenu = page.getByRole('menu', { name: 'Message actions' });
+		await editBubbleRow.hover();
+		await editBubbleRow.getByRole('button', { name: 'More message actions' }).click();
+		await messageActionsMenu.getByRole('menuitem', { name: 'Edit' }).click();
+
+		const editBanner = composerRegion.getByRole('region', { name: 'Editing message' });
+		await expect(editBanner).toBeVisible();
+		await expect(editBanner).toContainText('"messageType":"edit"');
+		await expect(input).toHaveValue(editExample);
+		await input.press('Escape');
+		await expect(editBanner).toHaveCount(0);
+
+		// Paste & send tombstone JSON example: appears literally in thread and active sidebar preview
+		await input.fill(tombstoneExample);
+		await sendButton.click();
+		const tombstoneBubbleRow = page
+			.locator('article.message-row', { hasText: tombstoneExample })
+			.first();
+		await expect(tombstoneBubbleRow).toBeVisible();
+		await expect(activeConvoRow).toContainText('"messageType":"tombstone"');
+
+		// Trigger a local store reload (refreshLocal) and verify both pasted JSON bubbles & preview survive
+		await page.evaluate(async () => {
+			const load = (p: string) => import(/* @vite-ignore */ `/src/lib/${p}`);
+			const msgStore = (await load(
+				'stores/messages.ts'
+			)) as typeof import('../../src/lib/stores/messages.ts');
+			const convoStore = (await load(
+				'stores/conversations.ts'
+			)) as typeof import('../../src/lib/stores/conversations.ts');
+			await msgStore.messages.refreshLocal('convo-eng');
+			await convoStore.conversations.load();
+		});
+		await expect(
+			page.locator('article.message-row', { hasText: editExample }).first()
+		).toBeVisible();
+		await expect(
+			page.locator('article.message-row', { hasText: tombstoneExample }).first()
+		).toBeVisible();
+		await expect(activeConvoRow).toContainText('"messageType":"tombstone"');
+
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
 	test('toggles the conversation inspector panel open and closed', async ({ page }) => {
 		const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
 

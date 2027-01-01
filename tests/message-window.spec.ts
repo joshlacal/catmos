@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { get } from 'svelte/store';
-import { readMessageWindow } from '../src/lib/message-window.ts';
+import { readMessageWindow, readMessageWindowWithMeta } from '../src/lib/message-window.ts';
 import { messages } from '../src/lib/stores/messages.ts';
 import { __setWorkerFactoryForTests, searchMessages } from '../src/lib/wasm.ts';
 import type { Message } from '../src/lib/tauri.ts';
@@ -137,4 +137,79 @@ test('a newer local read replaces the optimistic row after a fallback send refre
 			?.map((m) => m.id),
 		[committed.id]
 	);
+});
+
+test('readMessageWindowWithMeta stops on 49 controls, pages past 50 and 100 controls, and guards repeated cursors', async () => {
+	const makeEdit = (seq: number, targetSeq: number): Message => ({
+		...row(seq),
+		content: '',
+		messageType: 'edit',
+		edit: {
+			messageId: String(targetSeq),
+			targetSeq,
+			replacementText: `edited-${targetSeq}-at-${seq}`
+		}
+	});
+
+	// 49 recent controls + 50 visible rows: first page has 1 visible row (seq 50) so no extra fetch.
+	const rows49 = [
+		...Array.from({ length: 50 }, (_, i) => row(i + 1)),
+		...Array.from({ length: 49 }, (_, i) => makeEdit(51 + i, i + 1))
+	];
+	const page49 = (before: number) => rows49.filter((m) => m.sequenceNumber! < before).slice(-50);
+	const reads49: string[] = [];
+	const res49 = await readMessageWindowWithMeta([], page49(Infinity), async (before) => {
+		reads49.push(before);
+		return page49(Number(before));
+	});
+	assert.deepEqual(reads49, []);
+	assert.equal(res49.paged, false);
+	assert.equal(res49.cursorStalled, false);
+	assert.equal(res49.exhausted, false);
+	assert.equal(res49.rows.length, 50);
+
+	// 50 recent controls targeting 50 distinct visible messages: first page is all controls,
+	// so readMessageWindowWithMeta fetches the next page with raw cursor '51'.
+	const rows50 = [
+		...Array.from({ length: 50 }, (_, i) => row(i + 1)),
+		...Array.from({ length: 50 }, (_, i) => makeEdit(51 + i, i + 1))
+	];
+	const page50 = (before: number) => rows50.filter((m) => m.sequenceNumber! < before).slice(-50);
+	const reads50: string[] = [];
+	const res50 = await readMessageWindowWithMeta([], page50(Infinity), async (before) => {
+		reads50.push(before);
+		return page50(Number(before));
+	});
+	assert.deepEqual(reads50, ['51']);
+	assert.equal(res50.paged, true);
+	assert.equal(res50.cursorStalled, false);
+	assert.equal(res50.exhausted, false);
+	assert.equal(res50.rows.length, 100);
+
+	// 100 recent controls across two full control pages before 50 visible messages.
+	const rows100 = [
+		...Array.from({ length: 50 }, (_, i) => row(i + 1)),
+		...Array.from({ length: 100 }, (_, i) => makeEdit(51 + i, (i % 50) + 1))
+	];
+	const page100 = (before: number) => rows100.filter((m) => m.sequenceNumber! < before).slice(-50);
+	const reads100: string[] = [];
+	const res100 = await readMessageWindowWithMeta([], page100(Infinity), async (before) => {
+		reads100.push(before);
+		return page100(Number(before));
+	});
+	assert.deepEqual(reads100, ['101', '51']);
+	assert.equal(res100.paged, true);
+	assert.equal(res100.cursorStalled, false);
+	assert.equal(res100.rows.length, 150);
+
+	// Repeated-cursor guard: buggy backend repeats the same 50 control rows regardless of `before`.
+	const stalledPage = Array.from({ length: 50 }, (_, i) => makeEdit(51 + i, i + 1));
+	const stalledReads: string[] = [];
+	const resStalled = await readMessageWindowWithMeta([], stalledPage, async (before) => {
+		stalledReads.push(before);
+		return stalledPage;
+	});
+	assert.deepEqual(stalledReads, ['51']);
+	assert.equal(resStalled.cursorStalled, true);
+	assert.equal(resStalled.rows.length, 50);
 });

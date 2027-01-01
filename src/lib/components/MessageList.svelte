@@ -47,11 +47,15 @@
 	let {
 		conversation,
 		highlightMessageId = null,
-		onReply
+		onReply,
+		onEdit,
+		onDelete
 	}: {
 		conversation: Conversation;
 		highlightMessageId?: string | null;
 		onReply: (message: Message) => void;
+		onEdit?: (message: Message) => void;
+		onDelete?: (message: Message) => void;
 	} = $props();
 
 	let scrollContainer: HTMLDivElement | undefined = $state();
@@ -598,7 +602,7 @@
 
 	async function handlePopoverQuickReaction(emoji: string) {
 		const target = activePopover?.request.message;
-		if (!target) return;
+		if (!target || target.deleted) return;
 		const myDid = stripDidFragment($auth.user?.did);
 		if (!myDid) return;
 		const action: 'add' | 'remove' = hasActivePopoverReacted(emoji) ? 'remove' : 'add';
@@ -632,6 +636,18 @@
 		const target = activePopover?.request.message;
 		closeActivePopover(false);
 		if (target) onReply(target);
+	}
+
+	function handlePopoverEdit() {
+		const target = activePopover?.request.message;
+		closeActivePopover(false);
+		if (target) onEdit?.(target);
+	}
+
+	function handlePopoverDelete() {
+		const target = activePopover?.request.message;
+		closeActivePopover(false);
+		if (target) onDelete?.(target);
 	}
 
 	async function handlePopoverCopyText() {
@@ -1026,6 +1042,8 @@
 										? activePopover.kind
 										: null}
 									{onReply}
+									{onEdit}
+									{onDelete}
 									onJumpToMessage={(id) => void scrollToMessageById(id)}
 									onOpenReactMenu={(req) => void openMessagePopover('react', req)}
 									onOpenMoreMenu={(req) => void openMessagePopover('more', req)}
@@ -1111,43 +1129,61 @@
 					horizontalGroupSelector: '.more-quick-react'
 				}}
 			>
-				<div
-					class="more-quick-react"
-					role="group"
-					aria-label="Quick reactions"
-					data-roving-orientation="horizontal"
-				>
-					{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
-						{@const reacted = hasActivePopoverReacted(emoji)}
-						<button
-							type="button"
-							role="menuitemcheckbox"
-							class="more-emoji-btn"
-							aria-checked={reacted}
-							onclick={() => handlePopoverQuickReaction(emoji)}
-							aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
-						>
-							{emoji}
-						</button>
-					{/each}
-				</div>
+				{#if !activePopover.request.isDeleted}
+					<div
+						class="more-quick-react"
+						role="group"
+						aria-label="Quick reactions"
+						data-roving-orientation="horizontal"
+					>
+						{#each QUICK_REACTION_EMOJIS as emoji (emoji)}
+							{@const reacted = hasActivePopoverReacted(emoji)}
+							<button
+								type="button"
+								role="menuitemcheckbox"
+								class="more-emoji-btn"
+								aria-checked={reacted}
+								onclick={() => handlePopoverQuickReaction(emoji)}
+								aria-label={reacted ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+							>
+								{emoji}
+							</button>
+						{/each}
+					</div>
+				{/if}
 
-				<button type="button" class="popover-menu-btn" onclick={handlePopoverReply}>
-					<Icon name="reply" size={15} />
-					<span>Reply</span>
-				</button>
+				{#if !activePopover.request.isDeleted}
+					<button type="button" class="popover-menu-btn" onclick={handlePopoverReply}>
+						<Icon name="reply" size={15} />
+						<span>Reply</span>
+					</button>
+				{/if}
 
-				{#if activePopover.request.copyableText}
+				{#if activePopover.request.canEdit}
+					<button type="button" class="popover-menu-btn" onclick={handlePopoverEdit}>
+						<Icon name="edit" size={15} />
+						<span>Edit</span>
+					</button>
+				{/if}
+
+				{#if activePopover.request.copyableText && !activePopover.request.isDeleted}
 					<button type="button" class="popover-menu-btn" onclick={handlePopoverCopyText}>
 						<Icon name="copy" size={15} />
 						<span>Copy text</span>
 					</button>
 				{/if}
 
-				{#if activePopover.request.replyRef}
+				{#if activePopover.request.replyRef && !activePopover.request.isDeleted}
 					<button type="button" class="popover-menu-btn" onclick={handlePopoverJumpQuoted}>
 						<Icon name="arrow-down" size={15} />
 						<span>Jump to quoted message</span>
+					</button>
+				{/if}
+
+				{#if activePopover.request.canDelete}
+					<button type="button" class="popover-menu-btn danger" onclick={handlePopoverDelete}>
+						<Icon name="trash" size={15} />
+						<span>Delete</span>
 					</button>
 				{/if}
 

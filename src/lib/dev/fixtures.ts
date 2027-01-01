@@ -959,10 +959,19 @@ export function createDemoDataset(options?: {
 function extractPlainText(raw: string): string {
 	if (!raw) return '';
 	const trimmed = raw.trim();
-	if (trimmed.startsWith('{')) {
+	if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
 		try {
-			const parsed = JSON.parse(trimmed) as { text?: unknown };
-			if (typeof parsed.text === 'string') return parsed.text;
+			const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+			const keys = Object.keys(parsed);
+			if (
+				keys.length === 2 &&
+				keys.every((k) => k === 'text' || k === 'reply') &&
+				typeof parsed.text === 'string' &&
+				parsed.reply &&
+				typeof parsed.reply === 'object'
+			) {
+				return parsed.text;
+			}
 		} catch {
 			// Plain text
 		}
@@ -1123,6 +1132,9 @@ export function createDemoWorkerFactory(
 			accountDid: params.accountDid,
 			accountDidHash: 'demo-did-hash',
 			roleManagementSupported: true,
+			messageEditSupported: true,
+			deleteForEveryoneSupported: true,
+			localDeleteSupported: true,
 			supportsRecoveryAttentionAcknowledgement: true
 		}),
 		closeUnifiedClient: async () => {},
@@ -1491,13 +1503,97 @@ export function createDemoWorkerFactory(
 			const list = dataset.messagesByConvo.get(conversationId) ?? [];
 			const normalizedAction: 'add' | 'remove' = action === 'remove' ? 'remove' : 'add';
 			for (const msg of list) {
-				if (msg.id !== messageId) continue;
+				if (msg.id !== messageId || msg.deleted) continue;
 				msg.reactions = applyReactionToMap(
 					msg.reactions,
 					dataset.user.did,
 					emoji,
 					normalizedAction
 				);
+			}
+		},
+
+		editMessage: async (
+			conversationId: string,
+			targetMessageId: string,
+			replacementText: string,
+			targetSeq?: number
+		) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const resolvedTargetSeq =
+				targetSeq ??
+				list.find((row) => row.id.toLowerCase() === targetMessageId.toLowerCase())?.sequenceNumber;
+			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
+			const nowIso = new Date().toISOString();
+			list.push({
+				id: `demo-edit-${crypto.randomUUID().slice(0, 8)}`,
+				conversationId,
+				senderDid: dataset.user.did,
+				senderHandle: dataset.user.handle,
+				content: '',
+				timestamp: nowIso,
+				sequenceNumber: maxSeq + 1,
+				status: 'sent',
+				isOwn: true,
+				messageType: 'edit',
+				edit: {
+					messageId: targetMessageId,
+					replacementText,
+					...(resolvedTargetSeq !== undefined ? { targetSeq: resolvedTargetSeq } : {})
+				}
+			});
+			dataset.messagesByConvo.set(conversationId, list);
+		},
+
+		deleteMessageForEveryone: async (
+			conversationId: string,
+			targetMessageId: string,
+			targetSeq?: number
+		) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const resolvedTargetSeq =
+				targetSeq ??
+				list.find((row) => row.id.toLowerCase() === targetMessageId.toLowerCase())?.sequenceNumber;
+			const maxSeq = list.reduce((m, row) => Math.max(m, row.sequenceNumber ?? 0), 0);
+			const nowIso = new Date().toISOString();
+			list.push({
+				id: `demo-tombstone-${crypto.randomUUID().slice(0, 8)}`,
+				conversationId,
+				senderDid: dataset.user.did,
+				senderHandle: dataset.user.handle,
+				content: '',
+				timestamp: nowIso,
+				sequenceNumber: maxSeq + 1,
+				status: 'sent',
+				isOwn: true,
+				messageType: 'tombstone',
+				tombstone: {
+					messageId: targetMessageId,
+					...(resolvedTargetSeq !== undefined ? { targetSeq: resolvedTargetSeq } : {})
+				}
+			});
+			dataset.messagesByConvo.set(conversationId, list);
+		},
+
+		deleteMessageLocally: async (conversationId: string, messageId: string) => {
+			const list = dataset.messagesByConvo.get(conversationId) ?? [];
+			const remaining = list.filter((m) => m.id !== messageId);
+			dataset.messagesByConvo.set(conversationId, remaining);
+			const convo = dataset.conversations.find((c) => c.id === conversationId);
+			if (convo) {
+				const lastVisible = [...remaining]
+					.reverse()
+					.find(
+						(m) =>
+							m.messageType !== 'reaction' &&
+							m.messageType !== 'edit' &&
+							m.messageType !== 'tombstone' &&
+							m.messageType !== 'control'
+					);
+				convo.lastMessage = lastVisible?.deleted
+					? 'This message was deleted'
+					: lastVisible?.content || undefined;
+				convo.lastMessageAt = lastVisible?.timestamp;
 			}
 		},
 

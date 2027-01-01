@@ -26,6 +26,7 @@ import {
 	type RoomSnapshot
 } from './worker-room-snapshot.ts';
 import { isSameAccountDid } from './did.ts';
+import { encodeUserTextPayloadJson } from './chat-payload.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
@@ -590,9 +591,8 @@ function decodeSha256Bytes(sha256: string): Uint8Array | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapMessageRowToUi(rawRow: any, alreadyNormalized = false, collapsedByLocalBlock = false) {
 	const row = alreadyNormalized ? rawRow : plain(rawRow);
-	const { messageType, content, image, audio, embed, reaction, reply } = extractMessageDetails(
-		String(row.plaintext_json ?? '')
-	);
+	const { messageType, content, image, audio, embed, reaction, reply, edit, tombstone } =
+		extractMessageDetails(String(row.plaintext_json ?? ''));
 	const createdMs = Number(row.created_at_ms ?? Date.now());
 	const isOwn = Boolean(row.is_own);
 	return {
@@ -607,6 +607,8 @@ function mapMessageRowToUi(rawRow: any, alreadyNormalized = false, collapsedByLo
 		isOwn,
 		messageType,
 		...(reaction ? { reaction } : {}),
+		...(edit ? { edit } : {}),
+		...(tombstone ? { tombstone } : {}),
 		...(reply ? { reply } : {}),
 		...(image ? { image } : {}),
 		...(audio ? { audio, audioAttachment: audio } : {}),
@@ -788,10 +790,36 @@ type TypingClient = wasm.WasmMlsClient & {
 	sendTyping?: (conversationId: string, isTyping: boolean) => Promise<void>;
 };
 
+export const EDIT_MESSAGE_UNSUPPORTED_ERROR =
+	'Editing messages is not supported in this browser runtime.';
+
+export const DELETE_FOR_EVERYONE_UNSUPPORTED_ERROR =
+	'Deleting messages for everyone is not supported in this browser runtime.';
+
+export const LOCAL_DELETE_UNSUPPORTED_ERROR =
+	'Deleting messages from this device is not supported in this browser runtime.';
+
 function hasWasmRoleManagementSupport(client: wasm.WasmMlsClient | null): boolean {
 	const target = (client ?? wasm.WasmMlsClient?.prototype) as
 		{ promoteMember?: unknown; demoteMember?: unknown } | undefined;
 	return typeof target?.promoteMember === 'function' && typeof target?.demoteMember === 'function';
+}
+
+export function hasWasmMessageEditSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as { sendEdit?: unknown } | undefined;
+	return typeof target?.sendEdit === 'function';
+}
+
+export function hasWasmDeleteForEveryoneSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ sendTombstone?: unknown } | undefined;
+	return typeof target?.sendTombstone === 'function';
+}
+
+export function hasWasmLocalDeleteSupport(client: wasm.WasmMlsClient | null): boolean {
+	const target = (client ?? wasm.WasmMlsClient?.prototype) as
+		{ deleteLocalMessage?: unknown } | undefined;
+	return typeof target?.deleteLocalMessage === 'function';
 }
 
 function hasWasmRecoveryAttentionAcknowledgementSupport(
@@ -1262,7 +1290,8 @@ const api = {
 		await wasmReady;
 		const client = requireUnified();
 		const msgId = crypto.randomUUID().toLowerCase();
-		const row = await client.sendMessage(convoId, msgId, content);
+		const encodedContent = encodeUserTextPayloadJson(content);
+		const row = await client.sendMessage(convoId, msgId, encodedContent);
 		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
 			.warmSendServiceAuth?.()
 			.catch(() => {});
@@ -1427,6 +1456,85 @@ const api = {
 			.warmSendServiceAuth?.()
 			.catch(() => {});
 		client.flushLabyrinthQueue().catch(() => {});
+	},
+	editMessage: async (
+		convoId: string,
+		targetMessageId: string,
+		replacementText: string,
+		targetSeq?: number
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		const editMsgId = crypto.randomUUID().toLowerCase();
+		const typedClient = client as unknown as {
+			sendEdit?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				replacementText: string,
+				targetSeq?: bigint | null
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendEdit !== 'function') {
+			throw new Error(EDIT_MESSAGE_UNSUPPORTED_ERROR);
+		}
+		if (targetSeq !== undefined) {
+			if (!Number.isSafeInteger(targetSeq) || targetSeq < 1) {
+				throw new Error(
+					`targetSeq ${targetSeq} is out of range (expected 1..=${Number.MAX_SAFE_INTEGER})`
+				);
+			}
+		}
+		const seqBigInt = targetSeq !== undefined ? BigInt(targetSeq) : null;
+		await typedClient.sendEdit(convoId, editMsgId, targetMessageId, replacementText, seqBigInt);
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
+		client.flushLabyrinthQueue().catch(() => {});
+	},
+	deleteMessageForEveryone: async (
+		convoId: string,
+		targetMessageId: string,
+		targetSeq?: number
+	) => {
+		await wasmReady;
+		const client = requireUnified();
+		const tombstoneMsgId = crypto.randomUUID().toLowerCase();
+		const typedClient = client as unknown as {
+			sendTombstone?: (
+				convoId: string,
+				messageId: string,
+				targetMessageId: string,
+				targetSeq?: bigint | null
+			) => Promise<unknown>;
+		};
+		if (typeof typedClient.sendTombstone !== 'function') {
+			throw new Error(DELETE_FOR_EVERYONE_UNSUPPORTED_ERROR);
+		}
+		if (targetSeq !== undefined) {
+			if (!Number.isSafeInteger(targetSeq) || targetSeq < 1) {
+				throw new Error(
+					`targetSeq ${targetSeq} is out of range (expected 1..=${Number.MAX_SAFE_INTEGER})`
+				);
+			}
+		}
+		const seqBigInt = targetSeq !== undefined ? BigInt(targetSeq) : null;
+		await typedClient.sendTombstone(convoId, tombstoneMsgId, targetMessageId, seqBigInt);
+		(client as unknown as { warmSendServiceAuth?: () => Promise<boolean> })
+			.warmSendServiceAuth?.()
+			.catch(() => {});
+		client.flushLabyrinthQueue().catch(() => {});
+	},
+	deleteMessageLocally: async (convoId: string, messageId: string) => {
+		await wasmReady;
+		const client = requireUnified();
+		const typedClient = client as unknown as {
+			deleteLocalMessage?: (convoId: string, messageId: string) => Promise<void> | void;
+		};
+		if (typeof typedClient.deleteLocalMessage !== 'function') {
+			throw new Error(LOCAL_DELETE_UNSUPPORTED_ERROR);
+		}
+		await typedClient.deleteLocalMessage(convoId, messageId);
 	},
 	updateCursor: async (convoId: string, cursor: string) => {
 		await wasmReady;
@@ -2184,6 +2292,9 @@ const api = {
 		localStateWasReset?: boolean;
 		roleManagementSupported?: boolean;
 		supportsImageReplies?: boolean;
+		messageEditSupported?: boolean;
+		deleteForEveryoneSupported?: boolean;
+		localDeleteSupported?: boolean;
 		supportsRecoveryAttentionAcknowledgement?: boolean;
 	}> =>
 		clientLifecycle(async () => {
@@ -2228,6 +2339,9 @@ const api = {
 					localStateWasReset: false,
 					roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 					supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+					messageEditSupported: hasWasmMessageEditSupport(unifiedClient),
+					deleteForEveryoneSupported: hasWasmDeleteForEveryoneSupport(unifiedClient),
+					localDeleteSupported: hasWasmLocalDeleteSupport(unifiedClient),
 					supportsRecoveryAttentionAcknowledgement:
 						hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 				};
@@ -2295,6 +2409,9 @@ const api = {
 				localStateWasReset,
 				roleManagementSupported: hasWasmRoleManagementSupport(unifiedClient),
 				supportsImageReplies: wasmClientSupportsImageReplies(unifiedClient),
+				messageEditSupported: hasWasmMessageEditSupport(unifiedClient),
+				deleteForEveryoneSupported: hasWasmDeleteForEveryoneSupport(unifiedClient),
+				localDeleteSupported: hasWasmLocalDeleteSupport(unifiedClient),
 				supportsRecoveryAttentionAcknowledgement:
 					hasWasmRecoveryAttentionAcknowledgementSupport(unifiedClient)
 			};

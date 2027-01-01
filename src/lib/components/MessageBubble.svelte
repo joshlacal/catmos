@@ -10,6 +10,9 @@
 	export interface MessagePopoverRequest {
 		message: Message;
 		isOwn: boolean;
+		isDeleted: boolean;
+		canEdit: boolean;
+		canDelete: boolean;
 		copyableText: string;
 		replyRef: ReplyReference | null;
 		triggerEl: HTMLElement | null;
@@ -45,12 +48,13 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import type { Message } from '#lib/wasm.ts';
+	import { runtimeCapabilities, type Message } from '#lib/wasm.ts';
 	import { foldReactionsByAccount, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { messages } from '#lib/stores/messages.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
-	import { extractMessagePreview } from '#lib/stores/conversations.ts';
+	import { extractProjectedMessageText } from '#lib/stores/conversations.ts';
+	import { unwrapStrictReplyEnvelope } from '#lib/chat-payload.ts';
 	import {
 		localBlockedDidSet,
 		revealedBlockedMessageIdSet,
@@ -84,6 +88,8 @@
 		popoverOpen = false,
 		activePopoverKind = null,
 		onReply,
+		onEdit,
+		onDelete,
 		onJumpToMessage,
 		onOpenReactMenu,
 		onOpenMoreMenu
@@ -96,6 +102,8 @@
 		popoverOpen?: boolean;
 		activePopoverKind?: 'react' | 'more' | null;
 		onReply?: (message: Message) => void;
+		onEdit?: (message: Message) => void;
+		onDelete?: (message: Message) => void;
 		onJumpToMessage?: (messageId: string) => void;
 		onOpenReactMenu?: (req: MessagePopoverRequest) => void;
 		onOpenMoreMenu?: (req: MessagePopoverRequest) => void;
@@ -240,6 +248,8 @@
 
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
+	let isDeleted = $derived(Boolean(message.deleted));
+	let isEdited = $derived(!isDeleted && Boolean(message.edited));
 	let isOwn = $derived(
 		Boolean(message.isOwn) ||
 			isSameAccountDid(message.senderDid, $auth.user?.approvingMemberDid || $auth.user?.did)
@@ -281,30 +291,7 @@
 
 	let parsedEnvelope = $derived.by(() => {
 		if (!message.content) return null;
-		const trimmed = message.content.trim();
-		if (!trimmed.startsWith('{')) return null;
-		try {
-			const obj = JSON.parse(trimmed) as {
-				text?: unknown;
-				reply?: { messageId?: unknown; senderDid?: unknown; preview?: unknown };
-			};
-			if (obj && typeof obj === 'object' && typeof obj.text === 'string') {
-				const reply: ReplyReference | undefined =
-					obj.reply &&
-					typeof obj.reply.messageId === 'string' &&
-					typeof obj.reply.senderDid === 'string'
-						? {
-								messageId: obj.reply.messageId,
-								senderDid: obj.reply.senderDid,
-								preview: typeof obj.reply.preview === 'string' ? obj.reply.preview : ''
-							}
-						: undefined;
-				return { text: obj.text, reply };
-			}
-		} catch {
-			// Plain text starting with '{'
-		}
-		return null;
+		return unwrapStrictReplyEnvelope(message.content);
 	});
 
 	let rawContent = $derived(parsedEnvelope ? parsedEnvelope.text : message.content);
@@ -323,7 +310,7 @@
 		return resolveProfileName($profiles.cache, replyAccountDid || replyRef.senderDid);
 	});
 
-	let replyPreviewText = $derived(replyRef ? extractMessagePreview(replyRef.preview) : '');
+	let replyPreviewText = $derived(replyRef ? extractProjectedMessageText(replyRef.preview) : '');
 
 	// Structured post, link, and GIF embeds hydrated from MLS payload
 	let embed = $derived(message.embed ?? null);
@@ -418,7 +405,34 @@
 	let hasReactions = $derived(Object.keys(foldedReactions).length > 0);
 
 	let copyableText = $derived(
-		(rawContent || voiceAudio?.transcript || linkEmbed?.url || '').trim()
+		isDeleted ? '' : (rawContent || voiceAudio?.transcript || linkEmbed?.url || '').trim()
+	);
+
+	let canEdit = $derived(
+		Boolean(onEdit) &&
+			$runtimeCapabilities.messageEdit &&
+			isOwn &&
+			!isDeleted &&
+			message.status !== 'sending' &&
+			message.status !== 'failed' &&
+			!message.image &&
+			!voiceAudio &&
+			Boolean(rawContent.trim())
+	);
+
+	let canDeleteForEveryone = $derived(
+		$runtimeCapabilities.deleteForEveryone &&
+			isOwn &&
+			!isDeleted &&
+			message.status !== 'sending' &&
+			message.status !== 'failed'
+	);
+
+	let canDelete = $derived(
+		Boolean(onDelete) &&
+			message.status !== 'sending' &&
+			message.status !== 'failed' &&
+			(canDeleteForEveryone || $runtimeCapabilities.localDelete)
 	);
 
 	function buildPopoverRequest(
@@ -429,6 +443,9 @@
 		return {
 			message,
 			isOwn,
+			isDeleted,
+			canEdit,
+			canDelete,
 			copyableText,
 			replyRef,
 			triggerEl,
@@ -566,129 +583,152 @@
 				<div
 					class="bubble"
 					class:own={isOwn}
-					class:has-image={Boolean(message.image)}
+					class:deleted={isDeleted}
+					class:has-image={!isDeleted && Boolean(message.image)}
 					class:failed={message.status === 'failed'}
 					data-cluster={clusterPosition}
 					role="presentation"
 					oncontextmenu={handleBubbleContextMenu}
 				>
-					{#if replyRef}
-						<button
-							type="button"
-							class="reply-quote"
-							onclick={() => jumpToMessage(replyRef.messageId)}
-						>
-							<span class="reply-quote-sender">{replySenderName}</span>
-							<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
-							<span class="visually-hidden"> — Jump to quoted message</span>
-						</button>
-					{/if}
-
-					{#if message.image}
-						<MessageImage image={message.image} fallbackAlt={rawContent || undefined} />
-					{/if}
-
-					{#if voiceAudio}
-						<VoicePlayer audio={voiceAudio} isOwnMessage={isOwn} />
-					{/if}
-
-					{#if textSegments.length > 0}
-						<div class="bubble-text">
-							{#each textSegments as seg, idx (idx)}
-								{#if seg.kind === 'link'}
-									<a href={seg.href} target="_blank" rel="noopener noreferrer" class="bubble-link">
-										{seg.label}
-									</a>
-								{:else}
-									{seg.value}
-								{/if}
-							{/each}
+					{#if isDeleted}
+						<div class="deleted-placeholder">
+							<Icon name="ban" size={14} />
+							<span>This message was deleted</span>
 						</div>
-					{/if}
+					{:else}
+						{#if replyRef}
+							<button
+								type="button"
+								class="reply-quote"
+								onclick={() => jumpToMessage(replyRef.messageId)}
+							>
+								<span class="reply-quote-sender">{replySenderName}</span>
+								<span class="reply-quote-text">{replyPreviewText || 'Quoted message'}</span>
+								<span class="visually-hidden"> — Jump to quoted message</span>
+							</button>
+						{/if}
 
-					{#if blueskyUrl}
-						<BlueskyEmbed url={blueskyUrl} inOwnBubble={isOwn} />
-					{/if}
+						{#if message.image}
+							<MessageImage image={message.image} fallbackAlt={rawContent || undefined} />
+						{/if}
 
-					{#if linkEmbed}
-						<a class="link-card" href={linkEmbed.url} target="_blank" rel="noopener noreferrer">
-							{#if linkEmbed.title}
-								<span class="link-card-title">{linkEmbed.title}</span>
-							{/if}
-							{#if linkEmbed.description}
-								<span class="link-card-desc">{linkEmbed.description}</span>
-							{/if}
-							<span class="link-card-footer">
-								<span class="link-card-domain">{linkEmbed.domain}</span>
-								<Icon name="external-link" size={14} />
-							</span>
-						</a>
-					{/if}
+						{#if voiceAudio}
+							<VoicePlayer audio={voiceAudio} isOwnMessage={isOwn} />
+						{/if}
 
-					{#if gifEmbed}
-						<div class="gif-embed-wrap">
-							{#if gifResolvedSrc && !gifError}
-								<video
-									bind:this={gifVideoEl}
-									class="gif-embed"
-									src={gifResolvedSrc}
-									title={gifEmbed.title}
-									aria-label={gifEmbed.title}
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-									autoplay={!prefersReducedMotion}
-									controls={prefersReducedMotion}
-									loop
-									muted
-									playsinline
-									onplay={() => {
-										gifPaused = false;
-									}}
-									onpause={() => {
-										gifPaused = true;
-									}}
-									onerror={handleGifError}
-								></video>
-								<button
-									type="button"
-									class="gif-toggle"
-									aria-pressed={gifPaused}
-									aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
-									title={gifPaused ? 'Play GIF' : 'Pause GIF'}
-									onclick={toggleGifPlayback}
-								>
-									<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
-								</button>
-							{:else if gifLoading}
-								<div
-									class="gif-placeholder"
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-								>
-									<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
-									></progress>
-								</div>
-							{:else}
-								<div
-									class="gif-fallback"
-									role="group"
-									aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
-									style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
-								>
-									<Icon name="alert-triangle" size={20} />
-									<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
-									{#if gifEmbed.title !== 'GIF'}
-										<span class="gif-fallback-title">{gifEmbed.title}</span>
+						{#if textSegments.length > 0}
+							<div class="bubble-text">
+								{#each textSegments as seg, idx (idx)}
+									{#if seg.kind === 'link'}
+										<a
+											href={seg.href}
+											target="_blank"
+											rel="noopener noreferrer"
+											class="bubble-link"
+										>
+											{seg.label}
+										</a>
+									{:else}
+										{seg.value}
 									{/if}
-								</div>
-							{/if}
-						</div>
+								{/each}
+							</div>
+						{/if}
+
+						{#if blueskyUrl}
+							<BlueskyEmbed url={blueskyUrl} inOwnBubble={isOwn} />
+						{/if}
+
+						{#if linkEmbed}
+							<a class="link-card" href={linkEmbed.url} target="_blank" rel="noopener noreferrer">
+								{#if linkEmbed.title}
+									<span class="link-card-title">{linkEmbed.title}</span>
+								{/if}
+								{#if linkEmbed.description}
+									<span class="link-card-desc">{linkEmbed.description}</span>
+								{/if}
+								<span class="link-card-footer">
+									<span class="link-card-domain">{linkEmbed.domain}</span>
+									<Icon name="external-link" size={14} />
+								</span>
+							</a>
+						{/if}
+
+						{#if gifEmbed}
+							<div class="gif-embed-wrap">
+								{#if gifResolvedSrc && !gifError}
+									<video
+										bind:this={gifVideoEl}
+										class="gif-embed"
+										src={gifResolvedSrc}
+										title={gifEmbed.title}
+										aria-label={gifEmbed.title}
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+										autoplay={!prefersReducedMotion}
+										controls={prefersReducedMotion}
+										loop
+										muted
+										playsinline
+										onplay={() => {
+											gifPaused = false;
+										}}
+										onpause={() => {
+											gifPaused = true;
+										}}
+										onerror={handleGifError}
+									></video>
+									<button
+										type="button"
+										class="gif-toggle"
+										aria-pressed={gifPaused}
+										aria-label={gifPaused ? `Play ${gifEmbed.title}` : `Pause ${gifEmbed.title}`}
+										title={gifPaused ? 'Play GIF' : 'Pause GIF'}
+										onclick={toggleGifPlayback}
+									>
+										<Icon name={gifPaused ? 'play' : 'pause'} size={14} />
+									</button>
+								{:else if gifLoading}
+									<div
+										class="gif-placeholder"
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									>
+										<progress class="catmos-progress" aria-label={`Loading ${gifEmbed.title}`}
+										></progress>
+									</div>
+								{:else}
+									<div
+										class="gif-fallback"
+										role="group"
+										aria-label={`${gifEmbed.title}: ${gifError ?? 'GIF unavailable'}`}
+										style={`aspect-ratio: ${gifEmbed.width} / ${gifEmbed.height};`}
+									>
+										<Icon name="alert-triangle" size={20} />
+										<span class="gif-fallback-status">{gifError ?? 'GIF unavailable'}</span>
+										{#if gifEmbed.title !== 'GIF'}
+											<span class="gif-fallback-title">{gifEmbed.title}</span>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
 					{/if}
 
 					<div class="bubble-meta">
+						{#if isEdited}
+							<span
+								class="bubble-edited"
+								title={message.editedAt
+									? `Edited at ${formatClockTime(message.editedAt)}`
+									: 'Edited'}
+							>
+								(edited)
+							</span>
+						{/if}
 						<time class="bubble-time tabular-nums" datetime={message.timestamp}>
 							{formatClockTime(message.timestamp)}
 						</time>
 
-						{#if isOwn}
+						{#if isOwn && !isDeleted}
 							{#if message.status === 'sending'}
 								<span class="delivery-sending">
 									<span class="sending-dot" aria-hidden="true"></span>
@@ -712,7 +752,7 @@
 				</div>
 
 				<div class="message-actions" role="group" aria-label="Message actions">
-					{#if onReply}
+					{#if onReply && !isDeleted}
 						<button
 							type="button"
 							class="action-btn action-btn--secondary"
@@ -724,18 +764,20 @@
 						</button>
 					{/if}
 
-					<button
-						bind:this={reactTriggerEl}
-						type="button"
-						class="action-btn action-btn--secondary"
-						aria-haspopup="true"
-						aria-expanded={activePopoverKind === 'react' ? 'true' : 'false'}
-						onclick={handleReactButtonClick}
-						aria-label="Add reaction"
-						title="Add reaction"
-					>
-						<Icon name="smile" size={15} />
-					</button>
+					{#if !isDeleted}
+						<button
+							bind:this={reactTriggerEl}
+							type="button"
+							class="action-btn action-btn--secondary"
+							aria-haspopup="true"
+							aria-expanded={activePopoverKind === 'react' ? 'true' : 'false'}
+							onclick={handleReactButtonClick}
+							aria-label="Add reaction"
+							title="Add reaction"
+						>
+							<Icon name="smile" size={15} />
+						</button>
+					{/if}
 
 					<button
 						bind:this={moreTriggerEl}
@@ -765,7 +807,7 @@
 				</div>
 			{/if}
 
-			{#if hasReactions}
+			{#if hasReactions && !isDeleted}
 				<Reactions
 					reactions={foldedReactions}
 					conversationId={message.conversationId}
@@ -920,6 +962,36 @@
 
 	.bubble.failed {
 		opacity: 0.84;
+	}
+
+	.bubble.deleted,
+	.bubble.own.deleted {
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-muted);
+		box-shadow: none;
+	}
+
+	.bubble.deleted .bubble-time,
+	.bubble.own.deleted .bubble-time {
+		color: var(--text-muted);
+	}
+
+	.deleted-placeholder {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		font-size: var(--text-sm);
+		font-style: italic;
+		color: var(--text-muted);
+		line-height: 1.4;
+	}
+
+	.bubble-edited {
+		font-size: 0.6875rem;
+		line-height: 1;
+		color: inherit;
+		opacity: 0.85;
 	}
 
 	:global(html[data-contrast='more']) .bubble.failed {

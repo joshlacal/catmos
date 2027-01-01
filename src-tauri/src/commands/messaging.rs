@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::State;
 
-use crate::chat_payload::{parse_chat_payload, ParsedChatPayload, ReactionRef};
+use crate::chat_payload::{
+    canonical_edit_payload_json, canonical_tombstone_payload_json, encode_user_text_payload_json,
+    parse_chat_payload, EditRef, ParsedChatPayload, ReactionRef, TombstoneRef,
+};
 use crate::commands::blocking::{with_mls, with_mls_actionable};
 use crate::commands::{
     log_catmos, require_authenticated_did, rfc3339_from_ms, trigger_background_sync,
@@ -90,6 +93,12 @@ pub struct Message {
     /// Set on `messageType: "reaction"` rows; folded onto the target message, never rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionRef>,
+    /// Set on `messageType: "edit"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditRef>,
+    /// Set on `messageType: "tombstone"` rows; folded onto the target message, never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone: Option<TombstoneRef>,
     /// Optional top-level reply reference (used by image replies and other rich envelopes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ReplyReference>,
@@ -242,6 +251,8 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
         audio_attachment: None,
         embed: None,
         reaction: None,
+        edit: None,
+        tombstone: None,
         reply: None,
     }
 }
@@ -249,12 +260,14 @@ fn ui_message_shell(row: catbird_mls::storage::MessageRow) -> Message {
 pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Message {
     let val = match parse_chat_payload(&row.plaintext_json) {
         ParsedChatPayload::Control(control) => {
-            // Reactions, receipts, settings changes: never a bubble. The Svelte side folds
-            // `reaction` onto its target and hides the row (`foldReactionRows`).
+            // Reactions, receipts, settings changes, edits, tombstones: never a bubble. The Svelte
+            // side folds mutations onto their target and hides the row (`foldReactionRows`).
             return Message {
                 content: control.content,
                 message_type: control.message_type.to_string(),
                 reaction: control.reaction,
+                edit: control.edit,
+                tombstone: control.tombstone,
                 ..ui_message_shell(row)
             };
         }
@@ -345,6 +358,8 @@ pub(crate) fn ui_message_from_row(row: catbird_mls::storage::MessageRow) -> Mess
         audio_attachment,
         embed: display_embed,
         reaction: None,
+        edit: None,
+        tombstone: None,
         reply,
     }
 }
@@ -358,8 +373,9 @@ pub async fn send_message(
     let did = require_authenticated_did(&state)?;
     log_catmos!(" send_message invoked");
 
+    let encoded_content = encode_user_text_payload_json(&content);
     let row = with_mls(&state, move |mgr| {
-        mgr.send_message(&did, &conversation_id, &content)
+        mgr.send_message(&did, &conversation_id, &encoded_content)
             .map_err(|e| {
                 log_catmos!(" send_message error: {}", e);
                 actionable_error(e)
@@ -643,6 +659,76 @@ pub async fn send_reaction(
     with_mls_actionable(&state, move |mgr| {
         mgr.send_message(&did, &conversation_id, &payload_json)
             .map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn edit_message(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_message_id: String,
+    replacement_text: String,
+    target_seq: Option<u64>,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before editing messages",
+        ));
+    }
+    with_mls_actionable(&state, move |mgr| {
+        let (resolved_target_id, resolved_seq) =
+            mgr.resolve_mutation_target(&did, &conversation_id, &target_message_id, target_seq)?;
+        let payload_json = canonical_edit_payload_json(
+            &resolved_target_id,
+            Some(resolved_seq),
+            &replacement_text,
+        )?;
+        mgr.send_message(&did, &conversation_id, &payload_json)
+            .map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_message_for_everyone(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_message_id: String,
+    target_seq: Option<u64>,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before deleting messages",
+        ));
+    }
+    with_mls_actionable(&state, move |mgr| {
+        let (resolved_target_id, resolved_seq) =
+            mgr.resolve_mutation_target(&did, &conversation_id, &target_message_id, target_seq)?;
+        let payload_json =
+            canonical_tombstone_payload_json(&resolved_target_id, Some(resolved_seq))?;
+        mgr.send_message(&did, &conversation_id, &payload_json)
+            .map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_message_locally(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let did = require_authenticated_did(&state)?;
+    if !state.mls_manager.is_opted_in(&did) {
+        return Err(actionable_error(
+            "Enable encrypted chat before removing local messages",
+        ));
+    }
+    with_mls_actionable(&state, move |mgr| {
+        mgr.delete_local_message(&did, &conversation_id, &message_id)
     })
     .await
 }

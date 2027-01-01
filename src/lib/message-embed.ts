@@ -8,7 +8,13 @@
  * camelCase embed, so every field read falls back to that shape too.
  */
 
-import { classifyPayload, controlPayloadPreview, type ReactionPayload } from './chat-payload.ts';
+import {
+	classifyPayload,
+	controlPayloadPreview,
+	type EditPayload,
+	type ReactionPayload,
+	type TombstonePayload
+} from './chat-payload.ts';
 
 export interface ImagePayload {
 	blobId: string;
@@ -54,6 +60,10 @@ export interface MessageDetails {
 	content: string;
 	/** Present on `messageType: 'reaction'` rows; folded into the target message, never rendered. */
 	reaction?: ReactionPayload;
+	/** Present on `messageType: 'edit'` rows; folded into the target message, never rendered. */
+	edit?: EditPayload;
+	/** Present on `messageType: 'tombstone'` rows; folded into the target message, never rendered. */
+	tombstone?: TombstonePayload;
 	/** Optional top-level reply reference carried on structured image/media/text envelopes. */
 	reply?: ReplyReference;
 	image?: ImagePayload;
@@ -460,6 +470,9 @@ export function parseReplyReference(raw: unknown): ReplyReference | undefined {
 /**
  * Recover historical double-wrapped reaction strings that older web builds sent through
  * `client.sendMessage` (`{"text":"{\"messageType\":\"reaction\",\"reaction\":{...}}"}`).
+ *
+ * Edit and tombstone mutations are NEVER recovered from ordinary message text so pasted
+ * control JSON stays visible as literal text and only explicit typed events mutate history.
  */
 function extractDoubleWrappedReaction(text: string): MessageDetails | null {
 	const trimmed = text.trim();
@@ -499,6 +512,20 @@ export function extractMessageDetails(plaintextJson: string): MessageDetails {
 				messageType: 'reaction',
 				content: preview ?? '',
 				...(kind.reaction ? { reaction: kind.reaction } : {})
+			};
+		}
+		if (kind.kind === 'edit') {
+			return {
+				messageType: 'edit',
+				content: '',
+				...(kind.edit ? { edit: kind.edit } : {})
+			};
+		}
+		if (kind.kind === 'tombstone') {
+			return {
+				messageType: 'tombstone',
+				content: '',
+				...(kind.tombstone ? { tombstone: kind.tombstone } : {})
 			};
 		}
 		if (kind.kind === 'control') return { messageType: 'control', content: '' };
