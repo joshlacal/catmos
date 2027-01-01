@@ -213,8 +213,18 @@ impl ConversationStore {
     }
 }
 
-/// Fetches the conversation list from `DesktopEngine` and updates `ConversationStore`.
+/// Syncs with the servers and updates `ConversationStore`. For something the user did; react to
+/// a change event with [`reload_conversations`] instead.
 pub fn refresh_conversations(cx: &mut App) {
+    load_conversations(true, cx);
+}
+
+/// Updates `ConversationStore` from the conversations already on this Mac.
+pub fn reload_conversations(cx: &mut App) {
+    load_conversations(false, cx);
+}
+
+fn load_conversations(sync_first: bool, cx: &mut App) {
     let stores = AppStores::global(cx).clone();
     stores
         .conversations
@@ -222,7 +232,13 @@ pub fn refresh_conversations(cx: &mut App) {
 
     let engine = stores.engine.clone();
     let conversations_entity = stores.conversations.clone();
-    let task = runtime::spawn(cx, async move { engine.get_conversations().await });
+    let task = runtime::spawn(cx, async move {
+        if sync_first {
+            engine.get_conversations().await
+        } else {
+            engine.get_local_conversations().await
+        }
+    });
 
     cx.spawn(async move |cx| match task.await {
         Ok(Ok(items)) => {

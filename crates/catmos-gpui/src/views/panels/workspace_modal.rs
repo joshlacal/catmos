@@ -357,6 +357,7 @@ impl WorkspaceModalView {
                                 .update(cx, |ws, cx| ws.select_workspace(group_did, cx));
                         }
                         refresh_conversations(cx);
+                        refresh_workspaces(cx);
                         stores.ui.update(cx, |u, cx| {
                             u.close_modal(cx);
                             u.push_toast(
@@ -500,6 +501,7 @@ impl WorkspaceModalView {
                                 .update(cx, |ws, cx| ws.select_workspace(gdid, cx));
                         }
                         refresh_conversations(cx);
+                        refresh_workspaces(cx);
                         stores.ui.update(cx, |u, cx| {
                             u.close_modal(cx);
                             u.push_toast(
@@ -1711,6 +1713,7 @@ impl CreateChannelModalView {
                             .update(cx, |w, cx| w.upsert_channel(&group_did, ch, cx));
                         select_channel_and_load(group_did, cid, cx);
                         refresh_conversations(cx);
+                        refresh_workspaces(cx);
                         stores.ui.update(cx, |u, cx| {
                             u.close_modal(cx);
                             u.push_toast(format!("Created #{clean_name}"), ToastKind::Success, cx);

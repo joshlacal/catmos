@@ -275,7 +275,7 @@ async fn classify_from_engine(
     let mut has_local_conversations = false;
     if active_count > 1 && !status.archive_established && !pending_approval {
         has_local_conversations = engine
-            .get_conversations()
+            .get_local_conversations()
             .await
             .map(|convos| !convos.is_empty())
             .unwrap_or(false);

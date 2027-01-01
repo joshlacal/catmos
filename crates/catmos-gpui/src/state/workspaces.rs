@@ -6,6 +6,7 @@
 //! Bluesky block cache for channel message collapsing, and `Alt+Up`/`Alt+Down` channel walking.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use catmos_desktop_core::{
     CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE, CategoryRecordDto, ChannelArchiveFlushReport,
@@ -337,6 +338,8 @@ pub struct WorkspaceStore {
     pub channel_binding_overrides: HashMap<String, WorkspaceBindingStatus>,
     pub channel_mentions: HashMap<String, u32>,
     pub local_blocked_dids: HashSet<String>,
+    last_discovery: Option<Instant>,
+    discovery_scheduled: bool,
     /// Per-channel non-blocking `D-1` background key verification progress (`Spec §6.4 #4`).
     pub channel_verification_progress: HashMap<String, ChannelVerificationProgress>,
     /// Per-channel `O12` quarantined message counts (`list_channel_d1_quarantined_entries`).
@@ -404,6 +407,8 @@ impl WorkspaceStore {
             channel_binding_overrides: HashMap::new(),
             channel_mentions: HashMap::new(),
             local_blocked_dids: HashSet::new(),
+            last_discovery: None,
+            discovery_scheduled: false,
             channel_verification_progress: HashMap::new(),
             channel_d1_quarantined_counts: HashMap::new(),
             channel_notification_modes: HashMap::new(),
@@ -1152,6 +1157,7 @@ impl WorkspaceStore {
         self.channel_binding_overrides.clear();
         self.channel_mentions.clear();
         self.local_blocked_dids.clear();
+        self.last_discovery = None;
         self.channel_verification_progress.clear();
         self.channel_d1_quarantined_counts.clear();
         self.channel_notification_modes.clear();
@@ -1196,11 +1202,62 @@ pub fn effective_mls_did(cx: &App) -> Option<String> {
     stores.auth.read(cx).current_did().map(ToOwned::to_owned)
 }
 
+/// Discovery asks every joined group's host several questions, so change events, which can arrive
+/// in bursts, share one discovery per interval.
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryTurn {
+    Now,
+    After(Duration),
+    AlreadyScheduled,
+}
+
+impl WorkspaceStore {
+    fn take_discovery_turn(&mut self, now: Instant) -> DiscoveryTurn {
+        if self.discovery_scheduled {
+            return DiscoveryTurn::AlreadyScheduled;
+        }
+        let left = self.last_discovery.map_or(Duration::ZERO, |last| {
+            DISCOVERY_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+        });
+        if left.is_zero() {
+            return DiscoveryTurn::Now;
+        }
+        self.discovery_scheduled = true;
+        DiscoveryTurn::After(left)
+    }
+}
+
+/// Re-runs discovery for a change event: at once after a quiet interval, otherwise once at the
+/// end of it. Use [`refresh_workspaces`] for something the user did.
+pub fn refresh_workspaces_after_change(cx: &mut App) {
+    let workspaces = AppStores::global(cx).workspaces.clone();
+    let turn = workspaces.update(cx, |store, _| store.take_discovery_turn(Instant::now()));
+    match turn {
+        DiscoveryTurn::Now => refresh_workspaces(cx),
+        DiscoveryTurn::AlreadyScheduled => {}
+        DiscoveryTurn::After(wait) => cx
+            .spawn(async move |cx| {
+                cx.background_executor().timer(wait).await;
+                cx.update(|cx| {
+                    workspaces.update(cx, |store, _| store.discovery_scheduled = false);
+                    refresh_workspaces(cx);
+                });
+            })
+            .detach(),
+    }
+}
+
 /// Discovers chat-enabled Atmosphere Group workspaces & joined groups without channels.
 ///
 /// Preserves the `ctl #2` default-off gate: never hits PDS/group-host before MLS opt-in or in
 /// offline `--demo` mode.
 pub fn refresh_workspaces(cx: &mut App) {
+    AppStores::global(cx)
+        .workspaces
+        .clone()
+        .update(cx, |store, _| store.last_discovery = Some(Instant::now()));
     if DemoMode::is_active(cx) {
         return;
     }
@@ -2689,5 +2746,30 @@ mod tests {
         let (expired_headline, _) =
             format_channel_auth_outage_banner(&active_outage, 2_000_000).expect("expired banner");
         assert!(expired_headline.contains("grace window expiring"));
+    }
+
+    #[test]
+    fn change_events_share_one_discovery_per_interval() {
+        let mut store = WorkspaceStore::new();
+        let start = Instant::now();
+        assert_eq!(store.take_discovery_turn(start), DiscoveryTurn::Now);
+        store.last_discovery = Some(start);
+
+        let soon = start + Duration::from_secs(10);
+        assert_eq!(
+            store.take_discovery_turn(soon),
+            DiscoveryTurn::After(Duration::from_secs(50))
+        );
+        for _ in 0..100 {
+            assert_eq!(
+                store.take_discovery_turn(soon),
+                DiscoveryTurn::AlreadyScheduled
+            );
+        }
+        store.discovery_scheduled = false;
+        assert_eq!(
+            store.take_discovery_turn(start + DISCOVERY_INTERVAL),
+            DiscoveryTurn::Now
+        );
     }
 }

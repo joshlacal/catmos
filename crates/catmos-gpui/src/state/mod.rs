@@ -222,7 +222,7 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             }
         }
         DesktopEvent::RefreshGroup { conversation_id } => {
-            conversations::refresh_conversations(cx);
+            conversations::reload_conversations(cx);
             if stores.conversations.read(cx).selected_id.as_deref()
                 == Some(conversation_id.as_str())
             {
@@ -235,11 +235,11 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             | PlatformChangeEvent::GroupMetadataUpdated { .. }
             | PlatformChangeEvent::InviteLinksUpdated { .. }
             | PlatformChangeEvent::JoinRequestsUpdated { .. } => {
-                conversations::refresh_conversations(cx);
-                workspaces::refresh_workspaces(cx);
+                conversations::reload_conversations(cx);
+                workspaces::refresh_workspaces_after_change(cx);
             }
             PlatformChangeEvent::MessagesUpdated { conversation_id } => {
-                conversations::refresh_conversations(cx);
+                conversations::reload_conversations(cx);
                 if stores.conversations.read(cx).selected_id.as_deref()
                     == Some(conversation_id.as_str())
                 {
@@ -279,7 +279,7 @@ pub fn dispatch_desktop_event(event: DesktopEvent, cx: &mut App) {
             stores.quarantine.update(cx, |q, cx| {
                 q.clear_quarantine(&reset.conversation_id, cx);
             });
-            conversations::refresh_conversations(cx);
+            conversations::reload_conversations(cx);
             if stores.conversations.read(cx).selected_id.as_deref()
                 == Some(reset.conversation_id.as_str())
             {
@@ -327,7 +327,7 @@ pub fn spawn_event_pump(cx: &mut App) -> Task<()> {
                 Some(EventStreamItem::ResyncRequired { lagged_count }) => {
                     tracing::warn!("DesktopEvent pump lagged by {lagged_count} events; resyncing");
                     cx.update(|cx| {
-                        conversations::refresh_conversations(cx);
+                        conversations::reload_conversations(cx);
                         if let Some(cid) = AppStores::global(cx)
                             .conversations
                             .read(cx)
