@@ -30,7 +30,9 @@ import {
 	qrRendezvousAbortResponder,
 	qrRendezvousCancelLogin,
 	qrRendezvousConfirmHandoff,
-	qrRendezvousScanOffer
+	qrRendezvousPollLogin,
+	qrRendezvousScanOffer,
+	qrRendezvousStartLogin
 } from '../src/lib/wasm.ts';
 import {
 	inspectQrHandoffEnvelope,
@@ -1035,6 +1037,239 @@ describe('Web WASM QR backup handoff flow (responder + post-OAuth initiator)', (
 			assert.equal(del.credentials, 'omit', 'every cleanup DELETE must enforce credentials: omit');
 		}
 		assert.equal(signSiblingCalls, 0);
+	});
+
+	it('combined two-device pairing flow enforces both relay checks and device approval end-to-end', async () => {
+		const session = createTrackingStorage();
+		const local = createTrackingStorage();
+		Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+		Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+
+		const alice = 'did:plc:alice0000000000000000001';
+		const approverDeviceId = '11111111-1111-4111-8111-111111111111';
+		const targetDeviceId = '22222222-2222-4222-8222-222222222222';
+		const approverPk = new Uint8Array(32).fill(0x11);
+		const targetPk = new Uint8Array(32).fill(0x5a);
+		const targetKeyId = await computeDeviceKeyId(targetPk);
+		const targetAuthGen = 3;
+		setMlsOptedInForDid(alice, true);
+
+		const validCert = await makeSignedSiblingCert({
+			accountDid: alice,
+			approverDeviceId,
+			requesterDeviceId: targetDeviceId,
+			requesterSigningPublicKey: targetPk,
+			requesterAuthGeneration: targetAuthGen
+		});
+
+		const status = (epochSeq: number) => ({
+			backup_enabled: true,
+			archive_established: true,
+			mailbox_space_uri: `at:space://${alice}/blue.catbird.partridge.mailbox/self`,
+			has_recovery_code: true,
+			has_passkey_prf: false,
+			recovery_needs_attention: false,
+			recovery_generation: 1,
+			epoch_seq: epochSeq,
+			active_device_ids: [approverDeviceId],
+			recovery_method_stale: false,
+			rotation_exclusions: [],
+			pending_directory_epoch: null,
+			directory_publication_stalled: false,
+			directory_publication_retry_count: 0,
+			directory_publication_error: null
+		});
+
+		// Simulated stateless relay storing frame bytes + ETag.
+		let relayFrame: Uint8Array | null = null;
+		let relayEtag = '"1"';
+		let sealedBundlePayload: Record<string, unknown> | null = null;
+		const relayCalls: Array<{
+			method: string;
+			url: string;
+			redirect: RequestRedirect | undefined;
+			credentials: RequestCredentials | undefined;
+		}> = [];
+		const approvedTuples: Array<{
+			deviceId: string;
+			signaturePublicKey: number[];
+			authGeneration: number;
+		}> = [];
+		let legacyApproveCalls = 0;
+
+		__setWorkerFactoryForTests(() => ({
+			worker: {
+				openUnifiedClient: async () => ({ accountDid: alice, accountDidHash: 'hash-alice' }),
+				currentDeviceId: async () => approverDeviceId,
+				labyrinthStatus: async () => status(approvedTuples.length > 0 ? 11 : 10),
+				isDevicePendingApproval: async () => false,
+				listRegisteredDevices: async () => [
+					{
+						device_id: approverDeviceId,
+						signature_public_key: Array.from(approverPk),
+						auth_generation: 1,
+						status: 'active',
+						pending_approval: false,
+						is_current: true
+					},
+					{
+						device_id: targetDeviceId,
+						key_id: targetKeyId,
+						signature_public_key: Array.from(targetPk),
+						auth_generation: targetAuthGen,
+						status: 'pending_approval',
+						pending_approval: true,
+						is_current: false
+					}
+				],
+				approveSiblingDevice: async () => {
+					legacyApproveCalls += 1;
+					return status(11);
+				},
+				approveSiblingDeviceWithKey: async (id: string, pk: Uint8Array, gen: number) => {
+					approvedTuples.push({
+						deviceId: id,
+						signaturePublicKey: Array.from(pk),
+						authGeneration: gen
+					});
+					return status(11);
+				},
+				issuedSiblingLeafApproval: async () => validCert,
+				qrRendezvousStart: async () => new Uint8Array([1, 2, 3, 4]),
+				qrRendezvousQrPayloadJson: async (channelUrl: string) =>
+					JSON.stringify({
+						v: 1,
+						r: channelUrl,
+						k: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+					}),
+				qrRendezvousAcceptKemReply: async () => '63',
+				qrRendezvousFinishHandoff: async () => sealedBundlePayload,
+				qrRendezvousCancelInitiator: async () => {},
+				parseQrRendezvousPayload: async (raw: string) => JSON.parse(raw),
+				qrRendezvousScanOffer: async () => ({
+					kemAcceptBytes: new Uint8Array([5, 6, 7]),
+					checkCode: '63',
+					requestedJkt: targetKeyId,
+					deviceLabel: 'Second Browser'
+				}),
+				qrRendezvousSealHandoff: async (_code: string, bundle: Record<string, unknown>) => {
+					sealedBundlePayload = bundle;
+					return new Uint8Array([8, 9, 10]);
+				},
+				qrRendezvousCancelResponder: async () => {}
+			} as never,
+			rawWorker: { terminate() {} }
+		}));
+
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = (init?.method ?? 'GET').toUpperCase();
+			relayCalls.push({
+				method,
+				url,
+				redirect: init?.redirect,
+				credentials: init?.credentials
+			});
+
+			if (method === 'POST' && url === 'https://chat.catbird.blue/rendezvous') {
+				relayFrame = new Uint8Array(init?.body as Uint8Array);
+				relayEtag = '"1"';
+				return new Response(
+					JSON.stringify({
+						id: 'pair_chan_1',
+						url: 'https://chat.catbird.blue/rendezvous/pair_chan_1',
+						expires_in: 180,
+						etag: relayEtag
+					}),
+					{ status: 201, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === 'https://chat.catbird.blue/rendezvous/pair_chan_1') {
+				if (method === 'GET') {
+					const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.[
+						'If-None-Match'
+					];
+					if (ifNoneMatch && ifNoneMatch === relayEtag) {
+						return new Response(null, { status: 304, headers: { etag: relayEtag } });
+					}
+					return new Response(relayFrame ? new Uint8Array(relayFrame) : new Uint8Array(), {
+						status: 200,
+						headers: { etag: relayEtag }
+					});
+				}
+				if (method === 'PUT') {
+					const ifMatch = (init?.headers as Record<string, string> | undefined)?.['If-Match'];
+					relayFrame = new Uint8Array(init?.body as Uint8Array);
+					relayEtag = ifMatch === '"1"' ? '"2"' : '"3"';
+					return new Response(null, { status: 200, headers: { etag: relayEtag } });
+				}
+				if (method === 'DELETE') {
+					relayFrame = null;
+					return new Response(null, { status: 200 });
+				}
+			}
+			throw new Error(`Unexpected relay request: ${method} ${url}`);
+		}) as typeof fetch;
+
+		// 1. Device A (initiator) opens an allowlisted relay channel and polls waiting (304).
+		const started = await qrRendezvousStartLogin();
+		assert.equal(started.channelUrl, 'https://chat.catbird.blue/rendezvous/pair_chan_1');
+		const waiting = await qrRendezvousPollLogin();
+		assert.equal(waiting.stage, 'waiting');
+
+		// 2. Device B (responder) scans the QR offer over the allowlisted channel.
+		const scanned = await qrRendezvousScanOffer(started.qrJson);
+		assert.equal(scanned.checkCode, '63');
+		assert.equal(scanned.requestedJkt, targetKeyId);
+
+		// 3. Device A polls and derives the matching 2-digit check code.
+		const checkStage = await qrRendezvousPollLogin();
+		assert.equal(checkStage.stage, 'check_code');
+		assert.equal(checkStage.checkCode, '63');
+
+		// 4. Device B confirms with the matching check code and confirmed target device tuple.
+		const confirmed = await qrRendezvousConfirmHandoff(alice, '63', {
+			targetDevice: {
+				deviceId: targetDeviceId,
+				signaturePublicKey: Array.from(targetPk),
+				authGeneration: targetAuthGen
+			}
+		});
+		assert.equal(confirmed.channelUrl, 'https://chat.catbird.blue/rendezvous/pair_chan_1');
+		assert.equal(confirmed.handoffSent, true);
+		assert.equal(legacyApproveCalls, 0);
+		assert.deepEqual(approvedTuples, [
+			{
+				deviceId: targetDeviceId,
+				signaturePublicKey: Array.from(targetPk),
+				authGeneration: targetAuthGen
+			}
+		]);
+
+		// 5. Device A polls the sealed handoff, receives verified Partridge handoff, and cleans up.
+		const completed = await qrRendezvousPollLogin();
+		assert.equal(completed.stage, 'oauth_required');
+		assert.equal(completed.did, alice);
+		assert.ok(completed.appHandoff);
+		assert.equal(completed.appHandoff.sibling_leaf_cert_json, validCert);
+		const decodedRoot = JSON.parse(
+			Buffer.from(completed.appHandoff.partridge_epoch_root, 'base64url').toString('utf8')
+		) as Record<string, unknown>;
+		assert.equal(decodedRoot.approverDeviceId, approverDeviceId);
+		assert.equal(decodedRoot.requestedJkt, targetKeyId);
+		assert.equal(decodedRoot.epochSeq, 11);
+
+		// 6. Every single relay call (POST, GET, PUT, DELETE) enforced isolated no-redirect transport.
+		assert.ok(relayCalls.length >= 7);
+		assert.ok(relayCalls.some((c) => c.method === 'DELETE'));
+		for (const call of relayCalls) {
+			assert.equal(call.redirect, 'error', `${call.method} ${call.url} must set redirect: error`);
+			assert.equal(
+				call.credentials,
+				'omit',
+				`${call.method} ${call.url} must set credentials: omit`
+			);
+		}
 	});
 
 	it('regression: covers cancellation, account mismatch, and successful handoff without plaintext browser persistence', async () => {

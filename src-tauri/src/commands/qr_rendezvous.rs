@@ -1791,6 +1791,109 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn qr_relay_validator_accepts_allowlisted_https_relay_and_channel_urls() {
+        let allowlist = super::allowed_qr_relay_origins_from_urls(&[
+            "https://chat.catbird.blue",
+            "https://relay.selfhosted.example:8443",
+        ]);
+
+        let (base, origin) =
+            super::validate_qr_relay_base_url("https://chat.catbird.blue/", &allowlist)
+                .expect("default allowlisted relay");
+        assert_eq!(base, "https://chat.catbird.blue");
+
+        let channel = super::validate_qr_channel_url(
+            "https://chat.catbird.blue/rendezvous/0123456789abcdef_ABC-123",
+            &allowlist,
+            Some(&origin),
+        )
+        .expect("matching allowlisted channel url");
+        assert_eq!(
+            channel,
+            "https://chat.catbird.blue/rendezvous/0123456789abcdef_ABC-123"
+        );
+
+        // Custom self-hosted HTTPS relay origin (non-default port) is accepted when allowlisted.
+        let (custom_base, custom_origin) =
+            super::validate_qr_relay_base_url("https://relay.selfhosted.example:8443", &allowlist)
+                .expect("custom allowlisted relay");
+        assert_eq!(custom_base, "https://relay.selfhosted.example:8443");
+        assert!(super::validate_qr_channel_url(
+            "https://relay.selfhosted.example:8443/rendezvous/chan_99",
+            &allowlist,
+            Some(&custom_origin),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn qr_relay_validator_rejects_http_non_allowlisted_xrpc_userinfo_traversal_and_origin_mismatch()
+    {
+        let allowlist = super::allowed_qr_relay_origins_from_urls(&[
+            "https://chat.catbird.blue",
+            "https://relay.alt.example",
+            // Insecure HTTP entry must never be added to the allowlist.
+            "http://chat.catbird.blue",
+        ]);
+        assert_eq!(allowlist.len(), 2);
+
+        // Relay base URL rejections.
+        for bad_base in [
+            "http://chat.catbird.blue",
+            "http://127.0.0.1:8080",
+            "https://evil.example.com",
+            "https://user:pass@chat.catbird.blue",
+            "https://@chat.catbird.blue",
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.sendMessage",
+            "https://chat.catbird.blue/rendezvous/abc",
+            "https://chat.catbird.blue?foo=1",
+            "https://chat.catbird.blue#frag",
+        ] {
+            assert!(
+                super::validate_qr_relay_base_url(bad_base, &allowlist).is_err(),
+                "expected relay base `{bad_base}` to be rejected"
+            );
+        }
+
+        let (_, expected_origin) =
+            super::validate_qr_relay_base_url("https://chat.catbird.blue", &allowlist)
+                .expect("valid base");
+
+        // Channel URL rejections.
+        for bad_channel in [
+            "http://chat.catbird.blue/rendezvous/abc123",
+            "http://127.0.0.1:8080/rendezvous/abc123",
+            "https://evil.example.com/rendezvous/abc123",
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.getMessages",
+            "https://chat.catbird.blue/xrpc/com.atproto.server.getServiceAuth",
+            "https://user:pass@chat.catbird.blue/rendezvous/abc123",
+            "https://@chat.catbird.blue/rendezvous/abc123",
+            "https://chat.catbird.blue/rendezvous/",
+            "https://chat.catbird.blue/rendezvous/..",
+            "https://chat.catbird.blue/rendezvous/abc/../xrpc/foo",
+            "https://chat.catbird.blue/foo/../rendezvous/abc123",
+            "https://chat.catbird.blue/rendezvous/%2e%2e/xrpc/foo",
+            "https://chat.catbird.blue/rendezvous/abc/extra",
+            "https://chat.catbird.blue/rendezvous/abc123?redirect=https://evil.example",
+            "https://chat.catbird.blue/rendezvous/abc123#frag",
+        ] {
+            assert!(
+                super::validate_qr_channel_url(bad_channel, &allowlist, Some(&expected_origin))
+                    .is_err(),
+                "expected channel URL `{bad_channel}` to be rejected"
+            );
+        }
+
+        // Mismatched created.url origin must be rejected even when both origins are allowlisted.
+        assert!(super::validate_qr_channel_url(
+            "https://relay.alt.example/rendezvous/abc123",
+            &allowlist,
+            Some(&expected_origin),
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1887,5 +1990,168 @@ mod qr_relay_transport_tests {
         assert!(raw_req.starts_with("delete /rendezvous/cleanup-1 "));
         assert!(!raw_req.contains("authorization:"));
         assert!(!raw_req.contains("dpop:"));
+    }
+
+    #[tokio::test]
+    async fn qr_relay_transport_rejects_302_redirect_without_following_and_sends_no_auth_headers() {
+        // Second listener representing a redirect target that must never be contacted.
+        let target_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        // Mock relay returning 302 Found pointing at the target listener.
+        let relay_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        let captured_request = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured_request);
+        let relay_task = tokio::spawn(async move {
+            let (mut stream, _) = relay_listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut stream).await;
+            *captured_bg.lock().await = req;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/xrpc/stolen\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let transport = crate::mls::QrRendezvousTransport::new();
+        let url = format!("http://127.0.0.1:{relay_port}/rendezvous/test123");
+        let result = tokio::task::spawn_blocking(move || {
+            transport.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url,
+                // Even if a caller somehow included Authorization or DPoP, the isolated
+                // transport must strip them and never attach credentials.
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "Authorization".to_string(),
+                        value: "Bearer secret-should-never-be-sent".to_string(),
+                    },
+                    PlatformHttpHeader {
+                        name: "DPoP".to_string(),
+                        value: "dpop-proof-should-never-be-sent".to_string(),
+                    },
+                ],
+                body: None,
+            })
+        })
+        .await
+        .unwrap();
+
+        relay_task.await.unwrap();
+        target_task.abort();
+
+        let err = result.expect_err("302 redirect must fail cleanly");
+        assert!(
+            err.to_string().contains("302")
+                || err.to_string().to_ascii_lowercase().contains("redirect"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+
+        let raw_req = captured_request.lock().await.to_ascii_lowercase();
+        assert!(
+            !raw_req.contains("authorization:"),
+            "Authorization header must never be sent: {raw_req}"
+        );
+        assert!(
+            !raw_req.contains("dpop:"),
+            "DPoP header must never be sent: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qr_relay_transport_allows_304_not_modified_and_rejects_oversized_responses() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            // Request 1: 304 Not Modified (normal QR poll response).
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_request(&mut stream).await;
+                stream
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = stream.shutdown().await;
+            }
+            // Request 2: Chunked body exceeding the transport's max_response_bytes (64 bytes).
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_request(&mut stream).await;
+                let oversized = "A".repeat(128);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{oversized}\r\n0\r\n\r\n",
+                    oversized.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let transport = Arc::new(crate::mls::QrRendezvousTransport::with_max_response_bytes(
+            64,
+        ));
+
+        // 1) 304 Not Modified must succeed cleanly.
+        let tx1 = Arc::clone(&transport);
+        let url1 = format!("http://127.0.0.1:{port}/rendezvous/chan1");
+        let resp_304 = tokio::task::spawn_blocking(move || {
+            tx1.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url: url1,
+                headers: vec![PlatformHttpHeader {
+                    name: "If-None-Match".to_string(),
+                    value: "\"1\"".to_string(),
+                }],
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .expect("304 poll must succeed");
+        assert_eq!(resp_304.status, 304);
+        assert_eq!(resp_304.header("etag"), Some("\"1\""));
+
+        // 2) Oversized chunked response must be rejected cleanly.
+        let tx2 = Arc::clone(&transport);
+        let url2 = format!("http://127.0.0.1:{port}/rendezvous/chan1");
+        let oversized_err = tokio::task::spawn_blocking(move || {
+            tx2.execute_http(PlatformHttpRequest {
+                method: "GET".to_string(),
+                url: url2,
+                headers: Vec::new(),
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .expect_err("oversized body must be rejected");
+        assert!(
+            oversized_err.to_string().contains("limit"),
+            "expected size limit error, got: {oversized_err}"
+        );
+
+        server_task.await.unwrap();
     }
 }
