@@ -380,12 +380,26 @@ export const totalUnreadCount = derived(
 
 export function affectedConversationsFor(did: string): Conversation[] {
 	const state = get(conversations);
-	return state.items.filter((c) => c.members.some((memberDid) => isSameAccountDid(memberDid, did)));
+	return state.items.filter(
+		(c) =>
+			c.conversationKind !== 'channel' &&
+			c.members.some((memberDid) => isSameAccountDid(memberDid, did))
+	);
 }
 
 export async function blockAndLeave(targetDid: string): Promise<string[]> {
 	const affected = affectedConversationsFor(targetDid);
 	await createBlock(targetDid);
+
+	// Sync local Bluesky block list into workspace channels (collapse locally; never leave channel).
+	try {
+		const updatedBlocks = await listOwnBlocks();
+		updatedBlocks.add(stripDidFragment(targetDid) || targetDid.trim());
+		const { workspaces } = await import('./workspaces.ts');
+		await workspaces.syncLocalBlockedDids(updatedBlocks);
+	} catch {
+		// Best-effort local block refresh
+	}
 
 	const leftIds: string[] = [];
 	for (const convo of affected) {
@@ -404,7 +418,15 @@ export async function unblockUser(targetDid: string): Promise<number> {
 	if (!bare) {
 		throw new Error('Invalid target DID');
 	}
-	return deleteBlock(bare);
+	const deleted = await deleteBlock(bare);
+	try {
+		const updatedBlocks = await listOwnBlocks();
+		const { workspaces } = await import('./workspaces.ts');
+		await workspaces.syncLocalBlockedDids(updatedBlocks);
+	} catch {
+		// Best-effort local block refresh
+	}
+	return deleted;
 }
 
 let reconcileGeneration = 0;
@@ -424,11 +446,29 @@ async function leaveConversationsContainingBlocked(
 	blocked: Set<string>,
 	isSameSession: () => boolean
 ): Promise<number> {
+	if (!isSameSession()) return 0;
+
+	let channelIds = new Set<string>();
+	try {
+		const { workspaces, workspaceConversationIds } = await import('./workspaces.ts');
+		if (!isSameSession()) return 0;
+		channelIds = get(workspaceConversationIds);
+		// An empty list still has to reach the channel store so an unblocked sender reappears.
+		await workspaces.syncLocalBlockedDids(blocked);
+	} catch {
+		// Best-effort local block sync
+	}
+
 	if (blocked.size === 0 || !isSameSession()) return 0;
 
 	const state = get(conversations);
-	const toLeave = state.items.filter((c) =>
-		c.members.some((did) => blocked.has(stripDidFragment(did)))
+	// Spec §6.1: personal blocks auto-leave direct/group chats ONLY; workspace channels
+	// collapse blocked senders' messages locally without leaving or calling getRelationships.
+	const toLeave = state.items.filter(
+		(c) =>
+			c.conversationKind !== 'channel' &&
+			!channelIds.has(c.id) &&
+			c.members.some((did) => blocked.has(stripDidFragment(did)))
 	);
 
 	let leftCount = 0;
