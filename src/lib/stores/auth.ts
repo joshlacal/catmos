@@ -22,6 +22,7 @@ import { setActiveDid as setPreferencesActiveDid } from './preferences.ts';
 import { resetChatEnrollment } from './enrollment.ts';
 import { inviteLinksUi } from './invite-links.ts';
 import { securityAlerts } from './security-alerts.ts';
+import { workspaces } from './workspaces.ts';
 
 export interface AuthStore {
 	user: AuthState | null;
@@ -210,6 +211,16 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 				(scope): scope is string => typeof scope === 'string'
 			);
 		}
+		// Losing these across the redirect would turn a group session into a personal one.
+		if (typeof user.approvingMemberDid === 'string') {
+			snapshot.approvingMemberDid = user.approvingMemberDid;
+		}
+		if (typeof user.approvingMemberHandle === 'string') {
+			snapshot.approvingMemberHandle = user.approvingMemberHandle;
+		}
+		if (typeof user.approvingMemberAuthenticated === 'boolean') {
+			snapshot.approvingMemberAuthenticated = user.approvingMemberAuthenticated;
+		}
 		return snapshot;
 	}
 
@@ -264,8 +275,12 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 	}
 
 	function syncScope(user: AuthState | null) {
-		const prevDid = stripDidFragment(get({ subscribe }).user?.did) || null;
-		const accountDid = stripDidFragment(user?.did) || null;
+		// Chat state belongs to the account that holds the MLS device: a group session's approving
+		// member, or the signed-in account itself.
+		const chatAccountDid = (state: AuthState | null | undefined) =>
+			stripDidFragment(state?.approvingMemberDid || state?.did) || null;
+		const prevDid = chatAccountDid(get({ subscribe }).user);
+		const accountDid = chatAccountDid(user);
 		if (prevDid && (!accountDid || !isSameAccountDid(prevDid, accountDid))) {
 			conversations.reset();
 			securityAlerts.reset();
@@ -277,9 +292,16 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		runtimeDrafts.setActiveDid(accountDid);
 		setPreferencesActiveDid(accountDid);
 		setBlockCacheActiveDid(accountDid);
+		workspaces.setAccount(user);
 	}
 
 	function enrollChat(user: AuthState) {
+		// Spec §9.2: a group account never enrolls in MLS; its approving member does.
+		if (user.approvingMemberDid) {
+			if (user.approvingMemberAuthenticated === false) return;
+			void runtimeEnsureChatEnrolled(user.approvingMemberDid, user.grantedScopes ?? []);
+			return;
+		}
 		void runtimeEnsureChatEnrolled(user.did, user.grantedScopes ?? []);
 	}
 
@@ -294,6 +316,7 @@ export function createAuthStore(deps: AuthStoreDependencies = {}) {
 		runtimeConnection.reset();
 		inviteLinksUi.reset();
 		securityAlerts.reset();
+		workspaces.reset();
 		setPreferencesActiveDid(null);
 		void clearAppBadge();
 		if (typeof document !== 'undefined') {

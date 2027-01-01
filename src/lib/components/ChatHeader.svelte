@@ -3,6 +3,13 @@
 	import { dedupeAccountDids, isSameAccountDid, stripDidFragment } from '#lib/did.ts';
 	import { auth } from '#lib/stores/auth.ts';
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
+	import { activeChannelContext } from '#lib/stores/workspaces.ts';
+	import {
+		formatChannelAuthOutageBanner,
+		formatVerificationProgressLabel,
+		isChannelAnnouncement,
+		isChannelRoleGated
+	} from '#lib/workspaces.ts';
 	import { useRovingMenu } from '#lib/utils/popover.ts';
 	import { formatShortcut } from '#lib/utils/shortcuts.ts';
 	import Avatar from './Avatar.svelte';
@@ -76,94 +83,169 @@
 		return clean === title ? null : clean;
 	});
 
+	let channelCtx = $derived(
+		$activeChannelContext?.channel.conversationId === conversation.id ? $activeChannelContext : null
+	);
+	let d1Badge = $derived(
+		channelCtx?.verificationProgress
+			? formatVerificationProgressLabel(channelCtx.verificationProgress)
+			: null
+	);
+	let outageBanner = $derived(formatChannelAuthOutageBanner(channelCtx?.outageState));
+
 	let memberCountText = $derived.by(() => {
 		const count = dedupeAccountDids(conversation.members).length || conversation.members.length;
 		return count === 1 ? '1 member' : `${count} members`;
 	});
 </script>
 
-<header class="chat-header">
-	<div class="chat-header-left">
-		<button
-			type="button"
-			class="header-nav-btn mobile-back-btn"
-			onclick={onBack}
-			aria-label="Back to conversations"
-			title="Back to conversations"
-		>
-			<Icon name="chevron-left" size={20} />
-		</button>
-
-		{#if sidebarCollapsed}
+<header class="chat-header" class:has-outage-banner={outageBanner.visible}>
+	<div class="chat-header-row">
+		<div class="chat-header-left">
 			<button
 				type="button"
-				class="header-nav-btn desktop-expand-btn"
-				onclick={onExpandSidebar}
-				aria-label="Show conversations sidebar"
-				title={`Show sidebar (${formatShortcut('B')})`}
+				class="header-nav-btn mobile-back-btn"
+				onclick={onBack}
+				aria-label="Back to conversations"
+				title="Back to conversations"
 			>
-				<Icon name="sidebar" size={18} />
+				<Icon name="chevron-left" size={20} />
 			</button>
-		{/if}
 
-		<Avatar
-			src={avatarSrc}
-			name={title}
-			id={otherDid ?? conversation.id}
-			size={34}
-			shape={conversation.isGroup ? 'squircle' : 'circle'}
-		/>
+			{#if sidebarCollapsed}
+				<button
+					type="button"
+					class="header-nav-btn desktop-expand-btn"
+					onclick={onExpandSidebar}
+					aria-label="Show conversations sidebar"
+					title={`Show sidebar (${formatShortcut('B')})`}
+				>
+					<Icon name="sidebar" size={18} />
+				</button>
+			{/if}
 
-		<div class="chat-header-info">
-			<h1 class="chat-title">{title}</h1>
-			<p class="chat-meta">
-				<span class="encryption-status">
-					<Icon name="shield-filled" size={12} class="encryption-shield" />
-					<span>Encrypted</span>
+			{#if channelCtx}
+				<span class="channel-header-badge" aria-hidden="true">
+					<Icon
+						name={isChannelRoleGated(channelCtx.channel)
+							? 'lock'
+							: isChannelAnnouncement(channelCtx.channel)
+								? 'megaphone'
+								: 'hash'}
+						size={17}
+					/>
 				</span>
+			{:else}
+				<Avatar
+					src={avatarSrc}
+					name={title}
+					id={otherDid ?? conversation.id}
+					size={34}
+					shape={conversation.isGroup ? 'squircle' : 'circle'}
+				/>
+			{/if}
 
-				{#if conversation.isGroup}
-					<span class="meta-dot" aria-hidden="true">&middot;</span>
-					<span class="meta-detail tabular-nums">{memberCountText}</span>
-					{#if conversation.description}
-						<span class="meta-dot meta-description-sep" aria-hidden="true">&middot;</span>
-						<span class="meta-description">{conversation.description}</span>
+			<div class="chat-header-info">
+				<div class="chat-title-row">
+					<h1 class="chat-title">
+						{channelCtx ? `#${channelCtx.channel.name}` : title}
+					</h1>
+					{#if channelCtx?.channel.archived}
+						<span class="header-policy-pill" data-testid="header-archived-pill">Archived</span>
+					{:else if channelCtx?.channel.postPolicy === 'adminsOnly'}
+						<span class="header-policy-pill" data-testid="header-post-policy-pill">
+							Admins only
+						</span>
+					{:else if channelCtx?.channel.postPolicy === 'moderatorsAndAdmins'}
+						<span class="header-policy-pill" data-testid="header-post-policy-pill">
+							Mods & admins
+						</span>
 					{/if}
-				{:else if dmHandle}
-					<span class="meta-dot" aria-hidden="true">&middot;</span>
-					<span class="meta-detail">{dmHandle}</span>
-				{/if}
-			</p>
+					{#if d1Badge && d1Badge.tone !== 'verified'}
+						<button
+							type="button"
+							class="header-verify-pill"
+							class:is-warning={d1Badge.tone === 'warning'}
+							title={d1Badge.detail}
+							data-testid="header-d1-verification-pill"
+							onclick={onToggleInspector}
+						>
+							<Icon name={d1Badge.tone === 'warning' ? 'shield-alert' : 'shield'} size={11} />
+							<span>{d1Badge.label}</span>
+						</button>
+					{/if}
+				</div>
+				<p class="chat-meta">
+					<span class="encryption-status">
+						<Icon name="shield-filled" size={12} class="encryption-shield" />
+						<span>Encrypted</span>
+					</span>
+
+					{#if channelCtx}
+						<span class="meta-dot" aria-hidden="true">&middot;</span>
+						<span class="meta-detail">{channelCtx.workspace.displayName}</span>
+						{#if channelCtx.channel.topic}
+							<span class="meta-dot meta-description-sep" aria-hidden="true">&middot;</span>
+							<span class="meta-description">{channelCtx.channel.topic}</span>
+						{/if}
+					{:else if conversation.isGroup}
+						<span class="meta-dot" aria-hidden="true">&middot;</span>
+						<span class="meta-detail tabular-nums">{memberCountText}</span>
+						{#if conversation.description}
+							<span class="meta-dot meta-description-sep" aria-hidden="true">&middot;</span>
+							<span class="meta-description">{conversation.description}</span>
+						{/if}
+					{:else if dmHandle}
+						<span class="meta-dot" aria-hidden="true">&middot;</span>
+						<span class="meta-detail">{dmHandle}</span>
+					{/if}
+				</p>
+			</div>
+		</div>
+
+		<div
+			class="chat-header-actions"
+			role="toolbar"
+			aria-label="Conversation actions"
+			use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
+		>
+			<button
+				type="button"
+				class="toolbar-btn"
+				onclick={onOpenSearch}
+				aria-label="Search messages"
+				title={`Search messages (${formatShortcut('K')})`}
+			>
+				<Icon name="search" size={18} />
+			</button>
+
+			<button
+				type="button"
+				class="toolbar-btn"
+				aria-pressed={showInspector}
+				onclick={onToggleInspector}
+				aria-label="Conversation details"
+				title={`Conversation details (${formatShortcut('I')})`}
+			>
+				<Icon name="info" size={18} />
+			</button>
 		</div>
 	</div>
 
-	<div
-		class="chat-header-actions"
-		role="toolbar"
-		aria-label="Conversation actions"
-		use:useRovingMenu={{ role: 'toolbar', orientation: 'horizontal' }}
-	>
-		<button
-			type="button"
-			class="toolbar-btn"
-			onclick={onOpenSearch}
-			aria-label="Search messages"
-			title={`Search messages (${formatShortcut('K')})`}
+	{#if outageBanner.visible}
+		<div
+			class="channel-outage-banner"
+			role="status"
+			aria-live="polite"
+			data-testid="channel-auth-outage-banner"
 		>
-			<Icon name="search" size={18} />
-		</button>
-
-		<button
-			type="button"
-			class="toolbar-btn"
-			aria-pressed={showInspector}
-			onclick={onToggleInspector}
-			aria-label="Conversation details"
-			title={`Conversation details (${formatShortcut('I')})`}
-		>
-			<Icon name="info" size={18} />
-		</button>
-	</div>
+			<Icon name="alert-triangle" size={14} class="channel-outage-icon" />
+			<div class="channel-outage-copy">
+				<strong class="channel-outage-headline">{outageBanner.headline}</strong>
+				<span class="channel-outage-detail">{outageBanner.detail}</span>
+			</div>
+		</div>
+	{/if}
 </header>
 
 <style>
@@ -172,15 +254,59 @@
 		padding-inline: var(--space-4);
 		padding-block: var(--space-2);
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-3);
+		flex-direction: column;
+		justify-content: center;
+		gap: var(--space-2);
 		border-block-end: 1px solid var(--border);
 		background: var(--bg-sidebar);
 		flex-shrink: 0;
 		position: sticky;
 		inset-block-start: 0;
 		z-index: 5;
+	}
+
+	.chat-header-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+		min-inline-size: 0;
+		inline-size: 100%;
+	}
+
+	.channel-outage-banner {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		line-height: 1.35;
+	}
+
+	.channel-outage-banner :global(.channel-outage-icon) {
+		color: var(--danger-text);
+		flex-shrink: 0;
+		margin-block-start: 2px;
+	}
+
+	.channel-outage-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-inline-size: 0;
+	}
+
+	.channel-outage-headline {
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.channel-outage-detail {
+		color: var(--text-secondary);
 	}
 
 	@supports (backdrop-filter: blur(1px)) {
@@ -248,6 +374,58 @@
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
+	}
+
+	.channel-header-badge {
+		inline-size: 34px;
+		block-size: 34px;
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		color: var(--text-link);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex-shrink: 0;
+	}
+
+	.chat-title-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-inline-size: 0;
+	}
+
+	.header-policy-pill {
+		padding: 1px 7px;
+		border-radius: var(--radius-full);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		color: var(--text-secondary);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		flex-shrink: 0;
+	}
+
+	.header-verify-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		padding: 1px 7px;
+		border-radius: var(--radius-full);
+		background: var(--badge-accent-bg);
+		border: 1px solid var(--border);
+		color: var(--text-link);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		flex-shrink: 0;
+		cursor: pointer;
+	}
+
+	.header-verify-pill.is-warning {
+		background: var(--danger-bg);
+		border-color: var(--danger-text);
+		color: var(--danger-text);
 	}
 
 	.chat-title {

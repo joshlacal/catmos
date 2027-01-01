@@ -169,6 +169,53 @@ describe('In-place OAuth re-authentication', () => {
 		assert.equal(drafts.getDraft('convo-1'), 'unsent message before reauth');
 	});
 
+	it('group session keeps its approving member across the browser re-authentication redirect', async () => {
+		const quietDrafts = {
+			...drafts,
+			setActiveDid: () => {},
+			flushPending: async () => {},
+			purgeAccount: () => {}
+		} as unknown as typeof drafts;
+		const initialStore = createAuthStore({
+			isTauri: false,
+			startLogin: async () => {},
+			drafts: quietDrafts
+		});
+		initialStore.setUser({
+			did: BOB_DID,
+			handle: 'team.example.com',
+			approvingMemberDid: ALICE_DID,
+			approvingMemberHandle: 'alice.bsky.social',
+			approvingMemberAuthenticated: true
+		});
+		await initialStore.reauthenticate('/');
+
+		const enrolled: string[] = [];
+		const reloadedStore = createAuthStore({
+			isTauri: false,
+			completeOAuthRedirect: async () => {
+				throw new Error(IN_PLACE_REAUTH_ACCOUNT_MISMATCH_ERROR);
+			},
+			ensureChatEnrolled: async (did: string) => {
+				enrolled.push(did);
+				return { did, state: 'active' };
+			},
+			drafts: quietDrafts
+		});
+		await assert.rejects(() =>
+			reloadedStore.completeOAuthCallbackUrl(
+				'https://chat.catbird.blue/auth/callback?code=abc&state=xyz&iss=https://bsky.social'
+			)
+		);
+
+		const user = get(reloadedStore).user;
+		assert.equal(user?.did, BOB_DID);
+		assert.equal(user?.approvingMemberDid, ALICE_DID);
+		assert.equal(user?.approvingMemberHandle, 'alice.bsky.social');
+		assert.equal(user?.approvingMemberAuthenticated, true);
+		assert.equal(enrolled.includes(BOB_DID), false, 'a group account must never enroll in MLS');
+	});
+
 	it('browser completeOAuthCallbackUrl rejects mismatched account across redirect before switching any state', async () => {
 		persistBrowserAuth(ALICE_DID, 'petrel-oauth', {
 			handle: 'alice.bsky.social',

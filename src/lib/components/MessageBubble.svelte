@@ -52,6 +52,11 @@
 	import { profiles, resolveProfileName } from '#lib/stores/profiles.ts';
 	import { extractMessagePreview } from '#lib/stores/conversations.ts';
 	import {
+		localBlockedDidSet,
+		revealedBlockedMessageIdSet,
+		workspaces
+	} from '#lib/stores/workspaces.ts';
+	import {
 		isAllowedGifMediaMime,
 		MAX_GIF_EMBED_BYTES,
 		normalizeGifEmbed,
@@ -74,6 +79,7 @@
 		message,
 		clusterPosition = 'single',
 		isGroup = false,
+		isChannel = false,
 		highlighted = false,
 		popoverOpen = false,
 		activePopoverKind = null,
@@ -85,6 +91,7 @@
 		message: Message;
 		clusterPosition?: ClusterPosition;
 		isGroup?: boolean;
+		isChannel?: boolean;
 		highlighted?: boolean;
 		popoverOpen?: boolean;
 		activePopoverKind?: 'react' | 'more' | null;
@@ -234,8 +241,17 @@
 	let senderAccountDid = $derived(stripDidFragment(message.senderDid));
 	let isEvent = $derived(message.messageType === 'event');
 	let isOwn = $derived(
-		Boolean(message.isOwn) || isSameAccountDid(message.senderDid, $auth.user?.did)
+		Boolean(message.isOwn) ||
+			isSameAccountDid(message.senderDid, $auth.user?.approvingMemberDid || $auth.user?.did)
 	);
+	let isBlockedInChannel = $derived(
+		!isOwn &&
+			!isEvent &&
+			(Boolean(message.collapsedByLocalBlock) ||
+				(isChannel && Boolean(senderAccountDid) && $localBlockedDidSet.has(senderAccountDid)))
+	);
+	let isBlockedRevealed = $derived($revealedBlockedMessageIdSet.has(message.id));
+	let isCollapsedByBlock = $derived(isBlockedInChannel && !isBlockedRevealed);
 	let voiceAudio = $derived(message.audio ?? message.audioAttachment ?? null);
 	let showSenderName = $derived(
 		!isOwn && isGroup && (clusterPosition === 'single' || clusterPosition === 'first')
@@ -483,6 +499,26 @@
 		<span class="event-content">{isOwn ? 'You' : displayName}: {message.content}</span>
 		<div class="event-line" aria-hidden="true"></div>
 	</div>
+{:else if isCollapsedByBlock}
+	<article
+		class="blocked-message-row"
+		data-message-id={message.id}
+		data-testid="collapsed-blocked-message"
+		aria-label="Message from blocked account hidden"
+	>
+		<span class="blocked-message-icon" aria-hidden="true">
+			<Icon name="eye-off" size={14} />
+		</span>
+		<span class="blocked-message-copy">Message from blocked user hidden</span>
+		<button
+			type="button"
+			class="blocked-reveal-btn"
+			data-testid="show-hidden-message-btn"
+			onclick={() => workspaces.toggleRevealBlockedMessage(message.id)}
+		>
+			Show hidden message
+		</button>
+	</article>
 {:else}
 	<article
 		class="message-row"
@@ -509,6 +545,19 @@
 		{/if}
 
 		<div class="bubble-column">
+			{#if isBlockedInChannel && isBlockedRevealed}
+				<div class="blocked-revealed-bar" data-testid="revealed-blocked-message-bar">
+					<span>Blocked user</span>
+					<button
+						type="button"
+						class="blocked-reveal-btn"
+						data-testid="hide-blocked-message-btn"
+						onclick={() => workspaces.toggleRevealBlockedMessage(message.id)}
+					>
+						Hide message
+					</button>
+				</div>
+			{/if}
 			{#if showSenderName}
 				<span class="sender-name">{displayName}</span>
 			{/if}
@@ -1299,6 +1348,53 @@
 
 	.failed-action.remove:hover {
 		background: var(--danger-bg);
+	}
+
+	.blocked-message-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		margin-inline-start: 40px;
+		max-inline-size: 32rem;
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px dashed var(--border-strong);
+		color: var(--text-muted);
+		font-size: var(--text-xs);
+	}
+
+	.blocked-message-icon {
+		display: inline-flex;
+		color: var(--text-muted);
+		flex-shrink: 0;
+	}
+
+	.blocked-message-copy {
+		flex: 1;
+		min-inline-size: 0;
+	}
+
+	.blocked-revealed-bar {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+		margin-block-end: 2px;
+	}
+
+	.blocked-reveal-btn {
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--text-link);
+		padding: 2px 6px;
+		border-radius: var(--radius-xs);
+	}
+
+	.blocked-reveal-btn:hover {
+		background: var(--bg-hover);
+		text-decoration: underline;
 	}
 
 	@media (max-width: 767px) {

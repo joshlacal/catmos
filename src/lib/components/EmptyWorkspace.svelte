@@ -26,9 +26,12 @@
 	async function retryEnrollment() {
 		const user = $auth.user;
 		if (!user?.did || retrying) return;
+		// Spec §9.2: never enroll a Group DID in MLS (`Session.member != nil`).
+		if (user.approvingMemberDid && user.approvingMemberAuthenticated === false) return;
+		const effectiveDid = user.approvingMemberDid || user.did;
 		retrying = true;
 		try {
-			await api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+			await api.ensureChatEnrolled(effectiveDid, user.grantedScopes ?? []);
 		} finally {
 			retrying = false;
 		}
