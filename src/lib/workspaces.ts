@@ -355,14 +355,19 @@ export interface RequestAtgrpJoinParams {
 // Option 5A Admission Target & Client (`Spec §5.1`, `OQ-5A`)
 // ---------------------------------------------------------------------------
 
-function readAdmissionEnv(viteKey: string, nodeKey: string): string | undefined {
-	const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-	const fromVite = metaEnv?.[viteKey];
+function readAdmissionEnv(
+	nodeKey: 'CATMOS_ADMISSION_ENDPOINT' | 'CATMOS_ADMISSION_DID'
+): string | undefined {
+	// A dynamic lookup makes Vite serialize every public build variable into this chunk.
+	const fromVite =
+		nodeKey === 'CATMOS_ADMISSION_ENDPOINT'
+			? import.meta.env?.VITE_CATMOS_ADMISSION_ENDPOINT
+			: import.meta.env?.VITE_CATMOS_ADMISSION_DID;
 	if (typeof fromVite === 'string' && fromVite.trim().length > 0) {
 		return fromVite.trim();
 	}
 	if (typeof process !== 'undefined' && process.env) {
-		const fromNode = process.env[nodeKey] ?? process.env[viteKey];
+		const fromNode = process.env[nodeKey] ?? process.env[`VITE_${nodeKey}`];
 		if (typeof fromNode === 'string' && fromNode.trim().length > 0) {
 			return fromNode.trim();
 		}
@@ -384,7 +389,7 @@ export function resolveWorkspaceAdmissionTarget(overrides?: {
 }): WorkspaceAdmissionTarget {
 	const rawEndpoint =
 		overrides?.endpoint?.trim() ||
-		readAdmissionEnv('VITE_CATMOS_ADMISSION_ENDPOINT', 'CATMOS_ADMISSION_ENDPOINT') ||
+		readAdmissionEnv('CATMOS_ADMISSION_ENDPOINT') ||
 		DEFAULT_WORKSPACE_ADMISSION_ENDPOINT;
 
 	let parsed: URL;
@@ -400,7 +405,7 @@ export function resolveWorkspaceAdmissionTarget(overrides?: {
 
 	const rawDid =
 		overrides?.did?.trim() ||
-		readAdmissionEnv('VITE_CATMOS_ADMISSION_DID', 'CATMOS_ADMISSION_DID') ||
+		readAdmissionEnv('CATMOS_ADMISSION_DID') ||
 		DEFAULT_WORKSPACE_ADMISSION_DID;
 
 	let serviceDid: string;
