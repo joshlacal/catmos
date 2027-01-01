@@ -202,9 +202,11 @@ jobs:
             '.catmosHead == $head and .catbirdMlsWebRev and .wasmBgSha256 == $wasm and .wasmJsSha256' \
             catmos/build/deploy-provenance.json > /dev/null
 
-          echo "catmos_head=${CATMOS_HEAD}" >> "$GITHUB_OUTPUT"
-          echo "mls_web_rev=${MLS_WEB_REV}" >> "$GITHUB_OUTPUT"
-          echo "wasm_sha256=${WASM_SHA256}" >> "$GITHUB_OUTPUT"
+          {
+            echo "catmos_head=${CATMOS_HEAD}"
+            echo "mls_web_rev=${MLS_WEB_REV}"
+            echo "wasm_sha256=${WASM_SHA256}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload built web bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

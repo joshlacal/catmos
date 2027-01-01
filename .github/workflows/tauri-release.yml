@@ -135,10 +135,12 @@ jobs:
               exit 1
             fi
           fi
-          echo "resolved_sha=${RESOLVED_SHA}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${INPUT_RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "draft_release_id=${DRAFT_RELEASE_ID:-}" >> "$GITHUB_OUTPUT"
-          echo "wasm_manifest=${WASM_MANIFEST:-}" >> "$GITHUB_OUTPUT"
+          {
+            echo "resolved_sha=${RESOLVED_SHA}"
+            echo "release_tag=${INPUT_RELEASE_TAG}"
+            echo "draft_release_id=${DRAFT_RELEASE_ID:-}"
+            echo "wasm_manifest=${WASM_MANIFEST:-}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -857,7 +859,8 @@ jobs:
           OUT_DIR="$RUNNER_TEMP/android-assets"
           mkdir -p "$OUT_DIR"
 
-          for apk in $(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk'); do
+          find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print0 > "$RUNNER_TEMP/apk-files"
+          while IFS= read -r -d '' -u 3 apk; do
             base="$(basename "$apk" .apk)"
             aligned="$RUNNER_TEMP/${base}-aligned.apk"
             signed="$OUT_DIR/${base}-signed.apk"
@@ -870,9 +873,10 @@ jobs:
               --out "$signed" \
               "$aligned"
             "$BUILD_TOOLS_DIR/apksigner" verify "$signed"
-          done
+          done 3< "$RUNNER_TEMP/apk-files"
 
-          for aab in $(find src-tauri/gen/android/app/build/outputs/bundle -type f -name '*.aab'); do
+          find src-tauri/gen/android/app/build/outputs/bundle -type f -name '*.aab' -print0 > "$RUNNER_TEMP/aab-files"
+          while IFS= read -r -d '' -u 3 aab; do
             base="$(basename "$aab" .aab)"
             signed="$OUT_DIR/${base}-signed.aab"
             cp "$aab" "$signed"
@@ -882,7 +886,7 @@ jobs:
               -keypass:env ANDROID_KEY_PASSWORD \
               "$signed" "$ANDROID_KEY_ALIAS" > /dev/null
             jarsigner -verify "$signed"
-          done
+          done 3< "$RUNNER_TEMP/aab-files"
 
       - name: Upload Android release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
