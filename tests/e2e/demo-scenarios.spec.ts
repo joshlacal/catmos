@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 /**
- * All 24 offline `?demo=` scenarios documented in `src/lib/dev/demo-harness.ts`.
+ * All 31 offline `?demo=` scenarios documented in `src/lib/dev/demo-harness.ts`.
  */
 const DEMO_SCENARIOS = [
 	'inbox',
@@ -27,7 +27,14 @@ const DEMO_SCENARIOS = [
 	'welcome-blocked',
 	'welcome-scopes',
 	'welcome-protect',
-	'welcome-done'
+	'welcome-done',
+	'workspaces',
+	'workspaces-create',
+	'workspaces-enable',
+	'workspaces-announcements',
+	'workspaces-group-session',
+	'workspaces-unverified',
+	'workspaces-switcher'
 ] as const;
 
 const WELCOME_SCENARIOS = new Set<string>([
@@ -57,9 +64,9 @@ async function blockExternalRequests(page: Page): Promise<string[]> {
 	return blockedUrls;
 }
 
-test.describe('Demo harness scenarios (24 offline scenarios)', () => {
-	test('scenario list covers all 24 documented scenarios', () => {
-		expect(DEMO_SCENARIOS).toHaveLength(24);
+test.describe('Demo harness scenarios (31 offline scenarios)', () => {
+	test('scenario list covers all 31 documented scenarios', () => {
+		expect(DEMO_SCENARIOS).toHaveLength(31);
 	});
 
 	for (const scenario of DEMO_SCENARIOS) {
@@ -116,6 +123,14 @@ test.describe('Demo harness scenarios (24 offline scenarios)', () => {
 				).toBeVisible();
 			} else if (scenario === 'tab-blocked') {
 				await expect(page.locator('#main-thread')).toContainText(/another tab|open/i);
+			} else if (scenario.startsWith('workspaces')) {
+				await expect(page.getByTestId('channel-sidebar')).toBeVisible();
+				if (scenario === 'workspaces') {
+					await expect(page.locator('aside.inspector')).toBeVisible();
+				}
+				// A store/effect feedback loop starves timers without throwing, so prove the page
+				// still turns its event loop after the channel state has loaded.
+				await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 250)));
 			}
 
 			expect(blockedExternalUrls, `Unexpected external network calls in ?demo=${scenario}`).toEqual(

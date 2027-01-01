@@ -12,6 +12,7 @@
 	import { quarantine } from '#lib/stores/quarantine.ts';
 	import { preferences, togglePin, toggleMute } from '#lib/stores/preferences.ts';
 	import { computeFixedWindow } from '#lib/virtual-window.ts';
+	import { workspaceConversationIds } from '#lib/stores/workspaces.ts';
 	import {
 		useDialogLightDismiss,
 		closeWithReset,
@@ -115,9 +116,12 @@
 	async function retryEnrollment() {
 		const user = $auth.user;
 		if (!user?.did || retryingEnroll) return;
+		// Spec §9.2: never enroll a Group DID in MLS (`Session.member != nil`).
+		if (user.approvingMemberDid && user.approvingMemberAuthenticated === false) return;
+		const effectiveDid = user.approvingMemberDid || user.did;
 		retryingEnroll = true;
 		try {
-			await api.ensureChatEnrolled(user.did, user.grantedScopes ?? []);
+			await api.ensureChatEnrolled(effectiveDid, user.grantedScopes ?? []);
 		} finally {
 			retryingEnroll = false;
 		}
@@ -188,7 +192,11 @@
 	// conversations.items is maintained pre-sorted by recency in conversations.ts;
 	// partition pinned-first in O(N) without duplicate Date.parse sorting.
 	const sortedConversations = $derived.by(() => {
-		const items = $conversations.items;
+		// Workspace channels live in the workspace rail, never in the direct/group list.
+		const channelIds = $workspaceConversationIds;
+		const items = $conversations.items.filter(
+			(c) => c.conversationKind !== 'channel' && !channelIds.has(c.id)
+		);
 		const pinned = pinnedSet;
 		if (pinned.size === 0) return items;
 		const pinnedItems: Conversation[] = [];
