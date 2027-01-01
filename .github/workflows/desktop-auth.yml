@@ -279,7 +279,7 @@ jobs:
         run: cargo fmt --check
       - name: Check clippy lints
         working-directory: catmos/src-tauri
-        run: cargo clippy $CARGO_LOCKED --all-targets -- -D warnings
+        run: cargo clippy ${CARGO_LOCKED:+"$CARGO_LOCKED"} --all-targets -- -D warnings
       - name: Run the backend tests, including desktop sign-in
         # The sign-in test reports "skipped" instead of failing when the servers
         # are missing; PETREL_E2E_REQUIRED turns that into a failure, and the
@@ -287,7 +287,7 @@ jobs:
         working-directory: catmos/src-tauri
         run: |
           set -o pipefail
-          cargo test $CARGO_LOCKED --all-targets -- --nocapture 2>&1 | tee backend-tests.log
+          cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} --all-targets -- --nocapture 2>&1 | tee backend-tests.log
           grep -q 'test auth::e2e_tests::desktop_sign_in_through_a_client_assertion_backend ... ok' backend-tests.log
           ! grep -q '^skipped' backend-tests.log
 
