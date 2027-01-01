@@ -19,7 +19,12 @@ import {
 	validateCatmosDeepLinkCallback,
 	validateWebOAuthCallbackUrl
 } from '../src/lib/oauth-callback.ts';
-import { CATMOS_SVELTEKIT_CSP_DIRECTIVES, CATMOS_WEB_CONNECT_ORIGINS } from '../src/lib/csp.ts';
+import {
+	CATMOS_SVELTEKIT_CSP_DIRECTIVES,
+	CATMOS_TAURI_CONNECT_ORIGINS,
+	CATMOS_WEB_CONNECT_ORIGINS
+} from '../src/lib/csp.ts';
+import { ALLOWED_GIF_CDN_ORIGINS } from '../src/lib/message-embed.ts';
 import {
 	accountDidHashHex,
 	inspectWrappingCryptoKey,
@@ -463,11 +468,22 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['script-src'], ['self', 'wasm-unsafe-eval']);
 		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['object-src'], ['none']);
 		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['frame-ancestors'], ['none']);
+		assert.deepEqual(CATMOS_SVELTEKIT_CSP_DIRECTIVES['media-src'], ['self', 'blob:', 'data:']);
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('https:'));
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('https://api.catbird.blue'));
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('https://cloudflare-dns.com'));
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('https://chat.catbird.blue'));
 		assert.ok(CATMOS_WEB_CONNECT_ORIGINS.includes('wss://chat.catbird.blue'));
+		assert.ok(
+			!(CATMOS_TAURI_CONNECT_ORIGINS as readonly string[]).includes('https:'),
+			'desktop connect-src must not include wildcard https:'
+		);
+		for (const gifOrigin of ALLOWED_GIF_CDN_ORIGINS) {
+			assert.ok(
+				!(CATMOS_TAURI_CONNECT_ORIGINS as readonly string[]).includes(gifOrigin),
+				`CATMOS_TAURI_CONNECT_ORIGINS must not broaden desktop permissions with ${gifOrigin}`
+			);
+		}
 
 		const appHtml = fs.readFileSync(path.join(CATMOS_ROOT, 'src/app.html'), 'utf8');
 		assert.ok(!appHtml.includes('rsms.me'), 'src/app.html must not load third-party rsms.me CSS');
@@ -481,8 +497,15 @@ describe('Multi-device DID fragment normalization, reaction folding, logout/dele
 		) as { app?: { security?: { csp?: string } } };
 		const tauriCsp = tauriConf.app?.security?.csp ?? '';
 		assert.ok(tauriCsp.includes("'wasm-unsafe-eval'"));
+		assert.ok(tauriCsp.includes("media-src 'self' blob: data:"));
 		assert.ok(tauriCsp.includes('https://chat.catbird.blue'));
 		assert.ok(tauriCsp.includes('wss://chat.catbird.blue'));
+		for (const gifOrigin of ALLOWED_GIF_CDN_ORIGINS) {
+			assert.ok(
+				!tauriCsp.includes(gifOrigin),
+				`tauri.conf.json CSP connect-src must not broaden desktop permissions with ${gifOrigin}`
+			);
+		}
 		assert.ok(tauriCsp.includes("object-src 'none'"));
 		assert.ok(tauriCsp.includes("frame-ancestors 'none'"));
 		assert.ok(!tauriCsp.includes("'unsafe-eval'"));

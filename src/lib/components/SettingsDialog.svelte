@@ -15,6 +15,7 @@
 		setDensity,
 		setNotificationsEnabled,
 		setNotificationPreviews,
+		setRequireClickToLoadGifs,
 		getSystemSchemeLabel,
 		resolveEffectiveScheme,
 		type ThemeScheme,
@@ -495,6 +496,24 @@
 						{/each}
 					</div>
 				</fieldset>
+
+				<div class="setting-row">
+					<label for="settings-gif-click-to-load" class="setting-row-text">
+						<span class="setting-title">Require click to load external GIFs</span>
+						<span class="setting-desc">
+							Show a placeholder with the host name before fetching any remote GIF, including
+							trusted GIF providers.
+						</span>
+					</label>
+					<input
+						id="settings-gif-click-to-load"
+						type="checkbox"
+						role="switch"
+						class="catmos-switch"
+						checked={$preferences.requireClickToLoadGifs}
+						onchange={(e) => setRequireClickToLoadGifs(e.currentTarget.checked)}
+					/>
+				</div>
 			</div>
 		</div>
 

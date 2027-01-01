@@ -9,6 +9,7 @@
  */
 
 import { classifyPayload, controlPayloadPreview, type ReactionPayload } from './chat-payload.ts';
+import { CATMOS_TAURI_CONNECT_ORIGINS } from './csp.ts';
 
 export interface ImagePayload {
 	blobId: string;
@@ -69,28 +70,201 @@ export const MAX_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 export const MAX_GIF_EMBED_BYTES = 25 * 1024 * 1024;
 
 const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const ALLOWED_GIF_VIDEO_MIMES = new Set(['video/mp4', 'video/webm']);
 const DATA_VIDEO_URL_RE = /^data:video\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*(?:;base64)?,/i;
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const NUMERIC_HOST_RE = /^\d+$/;
+
+const PRIVATE_OR_LOCAL_HOST_SUFFIXES = [
+	'.localhost',
+	'.local',
+	'.internal',
+	'.localdomain',
+	'.home.arpa',
+	'.lan',
+	'.corp',
+	'.intranet'
+] as const;
 
 /**
- * Verify a fetched GIF/video response MIME type is safe to wrap in a `blob:` URL
- * for `<video>` playback (rejecting HTML, SVG, JSON, or scriptable responses).
+ * Exact trusted HTTPS GIF media CDN hostnames permitted for automatic viewport-gated
+ * blob fetching on web builds.
+ */
+export const ALLOWED_GIF_CDN_HOSTS = [
+	'media.tenor.com',
+	'c.tenor.com',
+	'media1.tenor.com',
+	't.gifs.bsky.app',
+	'media.giphy.com',
+	'i.giphy.com'
+] as const;
+
+export const ALLOWED_GIF_CDN_ORIGINS = [
+	'https://media.tenor.com',
+	'https://c.tenor.com',
+	'https://media1.tenor.com',
+	'https://t.gifs.bsky.app',
+	'https://media.giphy.com',
+	'https://i.giphy.com'
+] as const;
+
+/**
+ * Exact remote HTTPS origins permitted by the Tauri desktop `connect-src` CSP.
+ * Origins outside this set cannot be contacted by desktop builds and must render
+ * an unavailable state rather than offering a click-to-load download.
+ */
+export const DESKTOP_CONNECT_HTTPS_ORIGINS: ReadonlySet<string> = new Set(
+	CATMOS_TAURI_CONNECT_ORIGINS.filter((origin) => origin.startsWith('https://'))
+);
+
+const ALLOWED_GIF_CDN_HOST_SET = new Set<string>(ALLOWED_GIF_CDN_HOSTS);
+
+/**
+ * Returns `true` when `hostname` is an IP literal (IPv4 or IPv6), loopback host,
+ * single-label host, or local/internal network hostname that must never be fetched
+ * from a remote GIF embed.
+ */
+export function isPrivateOrInvalidGifHostname(hostname: string): boolean {
+	const raw = hostname.trim().toLowerCase();
+	if (!raw) return true;
+	// IPv6 literals appear bracketed in WHATWG URL.hostname (e.g. "[::1]"), or may contain colons
+	if (raw.startsWith('[') || raw.endsWith(']') || raw.includes(':')) {
+		return true;
+	}
+	const bare = raw.replace(/\.+$/, '');
+	if (!bare || bare.includes('..') || bare.startsWith('.')) {
+		return true;
+	}
+	if (IPV4_LITERAL_RE.test(bare) || NUMERIC_HOST_RE.test(bare)) {
+		return true;
+	}
+	// Single-label hostnames (e.g. "localhost", "intranet", "metadata") are never public domains
+	if (!bare.includes('.')) {
+		return true;
+	}
+	if (bare === 'localhost') {
+		return true;
+	}
+	return PRIVATE_OR_LOCAL_HOST_SUFFIXES.some((suffix) => bare.endsWith(suffix));
+}
+
+export function isAllowedGifHost(hostname: string): boolean {
+	return ALLOWED_GIF_CDN_HOST_SET.has(hostname.trim().toLowerCase());
+}
+
+/**
+ * Verify a fetched GIF/video response MIME type is an explicit allowed video type
+ * (`video/mp4` or `video/webm`) safe to wrap in a `blob:` URL for `<video>` playback.
+ * Rejects missing headers, `application/octet-stream`, HTML, SVG, JSON, and other non-video types.
  */
 export function isAllowedGifMediaMime(contentType: string | null | undefined): boolean {
 	const normalized = String(contentType ?? '')
 		.split(';')[0]
 		.trim()
 		.toLowerCase();
-	if (!normalized) return true;
-	return normalized.startsWith('video/') || normalized === 'application/octet-stream';
+	if (!normalized) return false;
+	return ALLOWED_GIF_VIDEO_MIMES.has(normalized);
 }
 
-export type GifMediaSourceKind = 'direct' | 'fetch-blob' | 'unsupported';
+/**
+ * Read a `Response` body incrementally while enforcing a hard byte ceiling (`maxBytes`)
+ * on both any declared `Content-Length` header and the actual streamed payload, including
+ * when `Content-Length` is absent or inaccurate. Cancels the stream and invokes `onAbort`
+ * as soon as the limit is exceeded so oversized responses are never fully buffered.
+ */
+export async function readBoundedResponseBlob(
+	response: Response,
+	maxBytes: number = MAX_GIF_EMBED_BYTES,
+	options?: {
+		mimeType?: string;
+		signal?: AbortSignal;
+		onAbort?: () => void;
+	}
+): Promise<Blob> {
+	const contentLengthHeader = response.headers.get('content-length');
+	if (contentLengthHeader !== null && contentLengthHeader.trim() !== '') {
+		const declaredLength = Number(contentLengthHeader);
+		if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+			await response.body?.cancel().catch(() => {});
+			options?.onAbort?.();
+			throw new Error('Media exceeds maximum size');
+		}
+	}
+
+	const mimeType = options?.mimeType ?? response.headers.get('content-type') ?? '';
+	const body = response.body;
+	if (!body) {
+		const blob = await response.blob();
+		if (blob.size === 0) {
+			throw new Error('Invalid media payload size');
+		}
+		if (blob.size > maxBytes) {
+			options?.onAbort?.();
+			throw new Error('Media exceeds maximum size');
+		}
+		return mimeType && !blob.type ? new Blob([blob], { type: mimeType }) : blob;
+	}
+
+	const reader = body.getReader();
+	const chunks: Uint8Array<ArrayBuffer>[] = [];
+	let totalBytes = 0;
+
+	try {
+		while (true) {
+			if (options?.signal?.aborted) {
+				await reader.cancel().catch(() => {});
+				throw new DOMException('The operation was aborted.', 'AbortError');
+			}
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel().catch(() => {});
+				options?.onAbort?.();
+				throw new Error('Media exceeds maximum size');
+			}
+			const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+			copy.set(value);
+			chunks.push(copy);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+
+	if (totalBytes === 0) {
+		throw new Error('Invalid media payload size');
+	}
+
+	return new Blob(chunks, mimeType ? { type: mimeType } : undefined);
+}
+
+export type GifMediaSourceKind = 'direct' | 'fetch-blob' | 'click-to-load' | 'unsupported';
+
+export interface NormalizeGifEmbedOptions {
+	/**
+	 * When `true` (Tauri desktop runtime), remote cross-origin HTTPS GIFs whose origin
+	 * is not permitted by `permittedConnectOrigins` (defaults to `DESKTOP_CONNECT_HTTPS_ORIGINS`)
+	 * classify as `'unsupported'` so the UI renders an unavailable state without offering
+	 * a download the desktop CSP cannot permit.
+	 */
+	desktop?: boolean;
+	/**
+	 * Optional explicit set/list of permitted remote HTTPS origins (`https://host`).
+	 * Defaults to `DESKTOP_CONNECT_HTTPS_ORIGINS` when `desktop` is `true`, and `null`
+	 * (unrestricted public HTTPS subject to allowlist / click-to-load) on web builds.
+	 */
+	permittedConnectOrigins?: Iterable<string> | null;
+}
 
 export interface NormalizedGifEmbed {
 	rawUrl: string;
 	sourceKind: GifMediaSourceKind;
 	/** Approved `media-src` URL (`'self'`, `blob:`, or `data:video/...`) when `sourceKind === 'direct'`. */
 	directSrc: string | null;
+	/** Parsed lowercase destination hostname for remote HTTPS embeds (`'fetch-blob'` or `'click-to-load'`). */
+	hostname?: string;
 	title: string;
 	width: number;
 	height: number;
@@ -98,17 +272,24 @@ export interface NormalizedGifEmbed {
 
 /**
  * Normalize a GIF embed payload and classify its media URL against the strict
- * `media-src 'self' blob: data:` Content Security Policy.
+ * `media-src 'self' blob: data:` Content Security Policy, desktop `connect-src`
+ * origin restrictions, and trusted browser GIF CDN allowlist.
  *
  * - `'direct'`: Same-origin path/URL, `blob:`, or `data:video/...` URLs can be assigned
  *   directly to `<video src>`.
- * - `'fetch-blob'`: Cross-origin `https:` URLs (without embedded credentials) must be
- *   fetched and converted into an owned `blob:` URL so `<video>` never violates `media-src`.
- * - `'unsupported'`: Missing, malformed, or disallowed schemes render the unavailable fallback.
+ * - `'fetch-blob'`: Allowlisted HTTPS GIF CDN origins (default port, without embedded
+ *   credentials, and permitted by the active runtime's `connect-src` policy) may be
+ *   fetched into an owned `blob:` URL once visible in the viewport.
+ * - `'click-to-load'`: Unrecognized public HTTPS hosts permitted by the active runtime's
+ *   `connect-src` policy require explicit user confirmation before issuing any network request.
+ * - `'unsupported'`: Missing, malformed, non-HTTPS, IP-literal, loopback, private/internal
+ *   network URLs, or remote origins outside the desktop `connect-src` policy render the
+ *   unavailable fallback with no network request and no load button.
  */
 export function normalizeGifEmbed(
 	rawData: Record<string, unknown> | null | undefined,
-	currentOrigin?: string | null
+	currentOrigin?: string | null,
+	options?: NormalizeGifEmbedOptions
 ): NormalizedGifEmbed | null {
 	if (!rawData) return null;
 	const rawCandidate = rawData.mp4_url ?? rawData.mp4URL;
@@ -177,10 +358,30 @@ export function normalizeGifEmbed(
 		};
 	}
 
-	if (parsed.protocol === 'https:') {
+	if (parsed.protocol !== 'https:') {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	const normalizedHost = parsed.hostname.toLowerCase();
+	if (isPrivateOrInvalidGifHostname(normalizedHost)) {
+		return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	}
+
+	const isDesktop =
+		options?.desktop ?? (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window);
+	const permittedOrigins =
+		options?.permittedConnectOrigins !== undefined
+			? options.permittedConnectOrigins
+				? new Set(options.permittedConnectOrigins)
+				: null
+			: isDesktop
+				? DESKTOP_CONNECT_HTTPS_ORIGINS
+				: null;
+
+	if (permittedOrigins && !permittedOrigins.has(parsed.origin)) {
 		return {
 			rawUrl: parsed.href,
-			sourceKind: 'fetch-blob',
+			sourceKind: 'unsupported',
 			directSrc: null,
 			title,
 			width,
@@ -188,7 +389,27 @@ export function normalizeGifEmbed(
 		};
 	}
 
-	return { rawUrl, sourceKind: 'unsupported', directSrc: null, title, width, height };
+	if (isAllowedGifHost(normalizedHost) && parsed.port === '') {
+		return {
+			rawUrl: parsed.href,
+			sourceKind: 'fetch-blob',
+			directSrc: null,
+			hostname: normalizedHost,
+			title,
+			width,
+			height
+		};
+	}
+
+	return {
+		rawUrl: parsed.href,
+		sourceKind: 'click-to-load',
+		directSrc: null,
+		hostname: normalizedHost.replace(/\.+$/, ''),
+		title,
+		width,
+		height
+	};
 }
 
 export const ALLOWED_AUDIO_MIMES = new Set([

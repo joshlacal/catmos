@@ -26,6 +26,7 @@ export interface PreferencesState {
 	mutedIds: string[];
 	notificationsEnabled: boolean;
 	notificationPreviews: boolean;
+	requireClickToLoadGifs: boolean;
 }
 
 export interface AccentPaletteOption {
@@ -77,6 +78,7 @@ interface PersistedPreferences {
 	mutedByDid: Record<string, string[]>;
 	notificationsEnabled: boolean;
 	notificationPreviews: boolean;
+	requireClickToLoadGifs: boolean;
 }
 
 function getBucketKey(did: string | null): string {
@@ -122,7 +124,8 @@ function createDefaultState(): PreferencesState {
 		pinnedIds: [],
 		mutedIds: [],
 		notificationsEnabled: true,
-		notificationPreviews: true
+		notificationPreviews: true,
+		requireClickToLoadGifs: false
 	};
 }
 
@@ -165,6 +168,9 @@ function loadFromStorage(): PreferencesState {
 				if (typeof parsed.notificationPreviews === 'boolean') {
 					base.notificationPreviews = parsed.notificationPreviews;
 				}
+				if (typeof parsed.requireClickToLoadGifs === 'boolean') {
+					base.requireClickToLoadGifs = parsed.requireClickToLoadGifs;
+				}
 				return syncDerivedIds(base);
 			}
 		}
@@ -192,7 +198,8 @@ function persistToStorage(state: PreferencesState): void {
 		pinnedByDid: state.pinnedByDid,
 		mutedByDid: state.mutedByDid,
 		notificationsEnabled: state.notificationsEnabled,
-		notificationPreviews: state.notificationPreviews
+		notificationPreviews: state.notificationPreviews,
+		requireClickToLoadGifs: state.requireClickToLoadGifs
 	};
 	try {
 		localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -353,6 +360,10 @@ export function setNotificationsEnabled(enabled: boolean): void {
 
 export function setNotificationPreviews(show: boolean): void {
 	commit((current) => ({ ...current, notificationPreviews: Boolean(show) }));
+}
+
+export function setRequireClickToLoadGifs(enabled: boolean): void {
+	commit((current) => ({ ...current, requireClickToLoadGifs: Boolean(enabled) }));
 }
 
 export function getNotificationPrefs(): NotificationPrefs {

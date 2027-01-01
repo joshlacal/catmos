@@ -468,6 +468,12 @@ export async function maybeBootDemoHarness(): Promise<DemoBootResult> {
 		return { active: false };
 	}
 
+	if (params.get('runtime')?.trim().toLowerCase() === 'desktop') {
+		document.documentElement.dataset.catmosDesktopRuntime = 'true';
+	} else {
+		delete document.documentElement.dataset.catmosDesktopRuntime;
+	}
+
 	demoModeActive = true;
 	const scenario = rawScenario === '1' || rawScenario === 'true' ? 'inbox' : rawScenario;
 	const gifUrl = params.get('gifUrl') ?? undefined;
