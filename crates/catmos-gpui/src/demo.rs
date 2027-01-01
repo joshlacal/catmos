@@ -571,6 +571,7 @@ impl DemoConfig {
                 history_policy,
                 post_policy,
                 predecessor_conversation_id: None,
+                history_rolling_days: None,
             };
 
         let ch_general_id = "ws-core-general".to_string();
@@ -1082,7 +1083,7 @@ impl DemoConfig {
             let mut own_ws_msg = demo_text(
                 &ch_general_id,
                 &own_did,
-                "Shipped the 3-column Workspace Rail, collapsible #channels, and two-way GroupRosterReconciler checks.",
+                "Shipped the 3-column Workspace Rail, collapsible #channels, and member list checks.",
                 iso_at(today_local, 10, 22),
                 4,
             );

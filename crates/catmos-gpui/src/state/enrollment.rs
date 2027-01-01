@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use catbird_mls::client::{
-    LabyrinthBackupStatus, REQUIRED_LABYRINTH_OAUTH_SCOPES, normalize_account_did,
+    LabyrinthBackupStatus, REQUIRED_LABYRINTH_OAUTH_SCOPES, SpacesEligibilityInput,
+    SpacesEligibilityStatus, SpacesUnavailableReason, evaluate_spaces_eligibility,
+    normalize_account_did,
 };
 use gpui::{App, Context};
 
@@ -70,15 +72,27 @@ impl ChatEnrollment {
 /// Returns any required Spaces/Labyrinth OAuth scopes missing from `granted`.
 /// When `granted` is empty (e.g., restored session where token introspection did
 /// not enumerate individual tokens), returns empty and lets the core scope gate decide.
-pub fn missing_required_scopes(granted: &[String]) -> Vec<String> {
+pub fn missing_required_scopes(account_did: &str, granted: &[String]) -> Vec<String> {
     if granted.is_empty() {
         return Vec::new();
     }
-    REQUIRED_LABYRINTH_OAUTH_SCOPES
-        .iter()
-        .filter(|req| !granted.iter().any(|g| g.trim() == **req))
-        .map(|s| (*s).to_string())
-        .collect()
+    // Servers return grants rewritten into a canonical form, so text equality
+    // refuses real sign-ins. Ask the same check `enroll_device` applies.
+    let status = evaluate_granted_scopes(account_did, granted);
+    match status.reason {
+        SpacesUnavailableReason::MissingOAuthScopes { missing_scopes } => missing_scopes,
+        _ => Vec::new(),
+    }
+}
+
+/// The library's verdict on a grant, on a server that supports encrypted chat.
+fn evaluate_granted_scopes(account_did: &str, granted: &[String]) -> SpacesEligibilityStatus {
+    evaluate_spaces_eligibility(&SpacesEligibilityInput {
+        account_did: account_did.to_string(),
+        pds_endpoint: String::new(),
+        pds_supports_spaces: true,
+        granted_oauth_scopes: granted.to_vec(),
+    })
 }
 
 /// Pure enrollment classification matching `classifyEnrollment` in `catmos/src/lib/wasm.ts`.
@@ -133,7 +147,12 @@ pub fn classify_labyrinth_status(
 /// or `Error`.
 pub fn classify_enrollment_error(account_did: &str, err: &str) -> ChatEnrollment {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("re-authentication is required to grant atproto spaces")
+    // Enrollment reports a missing permission only as text, so compare with the
+    // library's own sentence instead of a copy that goes stale when it is reworded.
+    let permission_notice = evaluate_granted_scopes(account_did, &[])
+        .user_message
+        .to_ascii_lowercase();
+    if lower.contains(&permission_notice)
         || lower.contains("missing required oauth scope")
         || lower.contains("insufficient_permissions")
     {
@@ -356,7 +375,7 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
             Err(err) => return Err(err),
         }
 
-        let missing = missing_required_scopes(&scopes_for_task);
+        let missing = missing_required_scopes(&did_for_task, &scopes_for_task);
         if !missing.is_empty() {
             return Ok(ChatEnrollment {
                 did: did_for_task,
@@ -512,11 +531,54 @@ mod tests {
         assert_eq!(pending.state, ChatEnrollmentState::NeedsRestore);
     }
 
+    /// The grant as authorization servers return it: the account's own
+    /// authority spelled out and form-encoded, default actions left out.
+    fn canonical_grant(authority: &str) -> Vec<String> {
+        REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|scope| match scope.split_once('?') {
+                Some((family, query)) if family.starts_with("space:") => {
+                    let mut pairs: Vec<&str> = query
+                        .split('&')
+                        .filter(|pair| !pair.starts_with("action="))
+                        .collect();
+                    if !pairs.iter().any(|pair| pair.starts_with("authority=")) {
+                        pairs.insert(0, authority);
+                    }
+                    format!("{family}?{}", pairs.join("&"))
+                }
+                _ => (*scope).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canonical_grant_from_the_server_is_not_reported_missing() {
+        let granted = canonical_grant("authority=did%3Aplc%3Aalice");
+        assert_eq!(
+            missing_required_scopes("did:plc:alice", &granted),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn grants_that_do_not_cover_chat_are_still_reported_missing() {
+        let other_account = canonical_grant("authority=did%3Aplc%3Abob");
+        assert_eq!(
+            missing_required_scopes("did:plc:alice", &other_account).len(),
+            1
+        );
+        assert!(!missing_required_scopes("did:plc:alice", &["atproto".to_string()]).is_empty());
+    }
+
     #[test]
     fn classify_enrollment_error_detects_missing_spaces_scopes() {
         let err = classify_enrollment_error(
             "did:plc:alice",
-            "Re-authentication is required to grant ATProto Spaces backup permissions",
+            &catbird_mls::MLSError::insufficient_permissions(
+                evaluate_granted_scopes("did:plc:alice", &["atproto".to_string()]).user_message,
+            )
+            .to_string(),
         );
         assert_eq!(err.state, ChatEnrollmentState::BlockedScopes);
         assert!(!err.missing_scopes.is_empty());

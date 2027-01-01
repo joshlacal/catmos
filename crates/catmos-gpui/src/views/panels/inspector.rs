@@ -9,10 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use catmos_desktop_core::{
-    ChannelHistoryVisibilityDto, ChannelNotificationMode, ChannelPostPolicy,
-    ChannelScrollbackSource, Conversation, GroupMember, MemberRole, PaginatedRosterPage,
-    QuarantineStateView, SearchResult, WorkspaceBinding, WorkspaceBindingStatus,
-    is_snapshot_changed_error,
+    ChannelNotificationMode, ChannelPostPolicy, ChannelScrollbackSource, Conversation, GroupMember,
+    MemberRole, PaginatedRosterPage, QuarantineStateView, SearchResult, WorkspaceBinding,
+    WorkspaceBindingStatus, is_snapshot_changed_error,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -36,8 +35,7 @@ use crate::state::workspaces::{
     reconcile_channel_drift, refresh_channel_archive_and_auth_state,
     refresh_channel_notification_mode, refresh_channel_verification_progress,
     register_channel_workspace_binding, restore_channel_keyring, set_od1c_enforcement,
-    strip_channel_invite_secret_action, update_channel_history_visibility,
-    update_channel_notification_mode, workspace_host_label,
+    strip_channel_invite_secret_action, update_channel_notification_mode, workspace_host_label,
 };
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{ChatImageCache, render_avatar_badge as chat_avatar};
@@ -3768,8 +3766,6 @@ impl Render for ConversationInspectorView {
                 ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
             let era_state = ws_store.era_state_for(&convo.id).cloned();
             let history_visibility = ws_store.effective_history_visibility(&convo.id);
-            let history_updating =
-                ws_store.updating_history_visibility_for.as_deref() == Some(convo.id.as_str());
             let scrollback_status = ws_store.scrollback_status_for(&convo.id).cloned();
             let scrollback_loading = ws_store.is_loading_scrollback(&convo.id);
             let archive_flushing = ws_store.is_flushing_archive(&convo.id);
@@ -3784,7 +3780,6 @@ impl Render for ConversationInspectorView {
                 reconciling,
                 era_state,
                 history_visibility,
-                history_updating,
                 scrollback_status,
                 scrollback_loading,
                 archive_flushing,
@@ -3802,7 +3797,6 @@ impl Render for ConversationInspectorView {
                 reconciling,
                 era_state,
                 history_visibility,
-                history_updating,
                 scrollback_status,
                 scrollback_loading,
                 archive_flushing,
@@ -4009,10 +4003,10 @@ impl Render for ConversationInspectorView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.warning)
                                 .child(catmos_icon(CatmosIcon::AlertTriangle, 12.0, c.warning))
-                                .child(format!(
-                                    "Roster drift: {} to remove, {} role updates",
+                                .child(crate::views::chat::chat_header::roster_drift_summary(
                                     report.members_to_remove.len(),
-                                    report.role_updates.len()
+                                    report.role_updates.len(),
+                                    report.invite_link_rotation_needed,
                                 )),
                         )
                         .when(can_reconcile, |el| {
@@ -4047,9 +4041,11 @@ impl Render for ConversationInspectorView {
                                     }))
                                     .child(catmos_icon(CatmosIcon::RefreshCw, 12.0, c.on_accent))
                                     .child(if reconciling {
-                                        "Reconciling…"
+                                        "Updating…"
+                                    } else if report.invite_link_rotation_needed {
+                                        "Update and replace link"
                                     } else {
-                                        "Reconcile & rotate link"
+                                        "Update channel"
                                     }),
                             )
                         }),
@@ -4059,32 +4055,9 @@ impl Render for ConversationInspectorView {
             scroll_body = scroll_body.child(ws_card);
 
             // Wave 3: Partridge v2 Archive Scrollback Source, Era State & History Visibility Settings
-            let cid_hist_shared = convo.id.clone();
-            let cid_hist_rolling = convo.id.clone();
-            let cid_hist_join = convo.id.clone();
             let cid_load_archive = convo.id.clone();
             let cid_flush_archive = convo.id.clone();
             let cid_restore_keyring = convo.id.clone();
-            let hist_options = [
-                (
-                    "inspector-history-shared",
-                    "Shared",
-                    ChannelHistoryVisibilityDto::Shared,
-                    cid_hist_shared,
-                ),
-                (
-                    "inspector-history-rolling-30d",
-                    "30d Rolling",
-                    ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 },
-                    cid_hist_rolling,
-                ),
-                (
-                    "inspector-history-from-join",
-                    "From join",
-                    ChannelHistoryVisibilityDto::FromJoin,
-                    cid_hist_join,
-                ),
-            ];
             let mut archive_card = div()
                 .id("inspector-channel-archive-card")
                 .debug_selector(|| "inspector-channel-archive-card".into())
@@ -4117,76 +4090,20 @@ impl Render for ConversationInspectorView {
                                         .text_color(c.text_primary)
                                         .child("Channel archive & history"),
                                 ),
-                        )
-                        .when(history_updating, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(c.text_secondary)
-                                    .child("Saving…"),
-                            )
-                        }),
+                        ),
                 )
                 .child(
                     div()
-                        .id("inspector-history-visibility-picker")
-                        .debug_selector(|| "inspector-history-visibility-picker".into())
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.0))
-                        .children(hist_options.into_iter().map(|(id, label, vis, cid)| {
-                            let active = matches!(
-                                (history_visibility, vis),
-                                (
-                                    ChannelHistoryVisibilityDto::Shared,
-                                    ChannelHistoryVisibilityDto::Shared
-                                ) | (
-                                    ChannelHistoryVisibilityDto::RollingDays { .. },
-                                    ChannelHistoryVisibilityDto::RollingDays { .. }
-                                ) | (
-                                    ChannelHistoryVisibilityDto::FromJoin,
-                                    ChannelHistoryVisibilityDto::FromJoin
-                                )
-                            );
-                            div()
-                                .id(id)
-                                .debug_selector(move || id.to_string())
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .min_h(px(32.0))
-                                .px(px(6.0))
-                                .rounded(theme.radius_sm())
-                                .border_1()
-                                .border_color(if active {
-                                    with_alpha(c.accent, 0.45)
-                                } else {
-                                    hairline
-                                })
-                                .bg(if active {
-                                    active_glass
-                                } else {
-                                    theme.floating_pill_bg()
-                                })
-                                .text_size(px(11.0))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    c.accent_text
-                                } else {
-                                    c.text_primary
-                                })
-                                .cursor_pointer()
-                                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                                .on_click(move |_ev, _w, cx| {
-                                    update_channel_history_visibility(cid.clone(), vis, cx);
-                                })
-                                .child(label)
-                        })),
+                        .id("inspector-history-visibility")
+                        .debug_selector(|| "inspector-history-visibility".into())
+                        .text_size(px(11.0))
+                        .text_color(c.text_secondary)
+                        // Members decide what to share with later joiners from this
+                        // setting, so it cannot change once the channel exists.
+                        .child(format!(
+                            "History: {}. Set when the channel was created.",
+                            format_history_visibility_label(history_visibility)
+                        )),
                 );
 
             if let Some(ref era) = era_state {
@@ -4390,6 +4307,7 @@ impl Render for ConversationInspectorView {
                     history_policy: ch.history_policy,
                     post_policy: ch.post_policy,
                     predecessor_conversation_id: None,
+                    history_rolling_days: ch.rolling_days,
                 })
             });
             let cid_bind = convo.id.clone();
@@ -5540,7 +5458,8 @@ mod tests {
     ) {
         use crate::state::workspaces::ChannelScrollbackStatus;
         use catmos_desktop_core::{
-            ChannelAuthOutageState, ChannelEraStateDto, ChannelHistoryPolicy, WorkspaceBinding,
+            ChannelAuthOutageState, ChannelEraStateDto, ChannelHistoryPolicy,
+            ChannelHistoryVisibilityDto, WorkspaceBinding,
         };
 
         cx.executor().allow_parking();
@@ -5571,6 +5490,7 @@ mod tests {
                             history_policy: ChannelHistoryPolicy::Shared,
                             post_policy: ChannelPostPolicy::AllMembers,
                             predecessor_conversation_id: None,
+                            history_rolling_days: Some(30),
                         }),
                         post_policy: Some(ChannelPostPolicy::AllMembers),
                     }],
@@ -5641,7 +5561,7 @@ mod tests {
         );
         assert!(
             visual_cx
-                .debug_bounds("inspector-history-visibility-picker")
+                .debug_bounds("inspector-history-visibility")
                 .is_some(),
             "Wave 3 historyVisibility picker must render"
         );

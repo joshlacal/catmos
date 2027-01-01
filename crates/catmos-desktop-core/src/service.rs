@@ -2643,7 +2643,7 @@ impl DesktopEngine {
 
                 // Stage 3: handoff_bundle -> decrypt, delete channel, apply Partridge handoff if
                 // already signed in for `bundle.did`, or prompt standard ATProto OAuth sign-in.
-                let active = {
+                let mut active = {
                     let mut guard = self.qr_initiator.lock().await;
                     guard
                         .take()
@@ -2793,7 +2793,7 @@ impl DesktopEngine {
         sibling_leaf_cert_json: Option<String>,
     ) -> DesktopResult<QrRendezvousConfirmView> {
         let (_auth, did) = self.require_session()?;
-        let active = {
+        let mut active = {
             let mut guard = self.qr_responder.lock().await;
             guard
                 .take()
@@ -3585,36 +3585,6 @@ impl DesktopEngine {
         let mgr = self.mls_manager.clone();
         tokio::task::spawn_blocking(move || {
             mgr.get_channel_history_visibility(&did, &conversation_id)
-        })
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-        .map_err(actionable_error)
-    }
-
-    pub async fn set_channel_history_visibility(
-        &self,
-        conversation_id: String,
-        visibility: catbird_mls::ChannelHistoryVisibilityDto,
-        space_update: Option<(String, String, String, String, String)>,
-    ) -> DesktopResult<catbird_mls::ChannelEraStateDto> {
-        let did = self.require_authenticated_did()?;
-        if !self.mls_manager.is_opted_in(&did) {
-            return Err(actionable_error(
-                "Enable encrypted chat before updating channel history visibility",
-            ));
-        }
-        let mgr = self.mls_manager.clone();
-        tokio::task::spawn_blocking(move || {
-            let borrowed = space_update.as_ref().map(|(g, ho, hd, sp, rk)| {
-                (
-                    g.as_str(),
-                    ho.as_str(),
-                    hd.as_str(),
-                    sp.as_str(),
-                    rk.as_str(),
-                )
-            });
-            mgr.set_channel_history_visibility(&did, &conversation_id, visibility, borrowed)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
@@ -5177,7 +5147,7 @@ mod tests {
             catbird_mls::client::QrRendezvousQrPayload::from_qr_json(&qr_json).expect("parse qr");
         assert_eq!(parsed.r, channel_url);
 
-        let responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
+        let mut responder = catbird_mls::client::QrRendezvousResponder::accept_offer(
             &parsed,
             &initiator.offer_bytes,
         )
@@ -5204,7 +5174,7 @@ mod tests {
         };
 
         // Wrong check code must fail closed before sealing (consumes responder state).
-        let responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
+        let mut responder_bad = catbird_mls::client::QrRendezvousResponder::accept_offer(
             &parsed,
             &initiator.offer_bytes,
         )

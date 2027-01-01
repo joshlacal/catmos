@@ -11,12 +11,13 @@ pins = json.loads((root / "scripts/qualified-inputs.json").read_text(encoding="u
 
 DESKTOP_EXPECTED_MANIFESTS = {
     "catbird_mls": "catbird-mls/Cargo.toml",
-    "atproto-spaces": "catbird-atproto/atproto-spaces/Cargo.toml",
     "petrel-spaces": "Petrel/rust/petrel-spaces/Cargo.toml",
     "labyrinth": "labyrinth/Cargo.toml",
     "labyrinth-protocol": "labyrinth/labyrinth-protocol/Cargo.toml",
     "petrel": "Petrel/rust/petrel/Cargo.toml",
     "petrel-atproto": "Petrel/rust/petrel-atproto/Cargo.toml",
+    "petrel-groups": "Petrel/rust/petrel-groups/Cargo.toml",
+    "petrel-crypto": "Petrel/rust/petrel-crypto/Cargo.toml",
     "petrel-core": "Petrel/rust/petrel-core/Cargo.toml",
     "petrel-api": "Petrel/rust/petrel-api/Cargo.toml",
     "petrel-catbird": "PetrelCatbird/rust/petrel-catbird/Cargo.toml",

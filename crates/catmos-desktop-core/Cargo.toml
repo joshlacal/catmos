@@ -50,13 +50,11 @@ yuv.workspace = true
 # as well as live `CatbirdMlsClient::open` against the Space auth fixture.
 catbird_mls = { path = "../../../catbird-mls", features = ["test-utils"] }
 labyrinth.workspace = true
-# The native archive test transport exercises deployed Spaces credentials.
-atproto-spaces.workspace = true
 multibase.workspace = true
 # Spawns Petrel's Swift OAuth server and client assertion backend for the opt-in sign-in test.
 petrel-e2e.workspace = true
 p256.workspace = true
-p256-spaces.workspace = true
+petrel-crypto.workspace = true
 serde_ipld_dagcbor.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

@@ -1490,7 +1490,7 @@ impl SidebarView {
         let hairline = theme.hairline_subtle();
         let hover_bg = theme.hover_surface();
         let top_left_padding = if cfg!(target_os = "macos") {
-            px(20.0)
+            px(28.0)
         } else {
             theme.space_3()
         };
@@ -2633,7 +2633,7 @@ impl Render for SidebarView {
                 .sidebar
                 >= 248.0;
         let top_left_padding = if cfg!(target_os = "macos") {
-            px(20.0)
+            px(28.0)
         } else {
             theme.space_3()
         };

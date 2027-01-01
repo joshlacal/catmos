@@ -323,6 +323,7 @@ impl WorkspaceModalView {
             default_sequencer_did: DesktopMlsManager::home_ds_did(),
             archive_indexer_did: None,
             default_history_visibility: Some(self.history_policy),
+            default_history_rolling_days: None,
         };
 
         self.busy = true;
@@ -462,6 +463,7 @@ impl WorkspaceModalView {
             default_sequencer_did: DesktopMlsManager::home_ds_did(),
             archive_indexer_did: None,
             default_history_visibility: Some(ChannelHistoryPolicy::Shared),
+            default_history_rolling_days: None,
         };
 
         self.busy = true;

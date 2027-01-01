@@ -360,7 +360,6 @@ pub struct WorkspaceStore {
     /// Latest Partridge v2 flush report per channel.
     pub last_archive_flush_reports: HashMap<String, ChannelArchiveFlushReport>,
     /// Channel conversation ID whose `historyVisibility` update is currently in flight.
-    pub updating_history_visibility_for: Option<String>,
     /// Whether global Wave 4 `OD-1C` delegation-token enforcement is enabled on this client.
     pub od1c_enforcement_enabled: bool,
     /// Per-channel Policy B stale-allow outage banner state (`Wave 4`, non-blocking).
@@ -416,7 +415,6 @@ impl WorkspaceStore {
             loading_scrollback_conversations: HashSet::new(),
             flushing_archive_conversations: HashSet::new(),
             last_archive_flush_reports: HashMap::new(),
-            updating_history_visibility_for: None,
             od1c_enforcement_enabled: false,
             channel_auth_outages: HashMap::new(),
             updating_od1c_for: None,
@@ -1041,15 +1039,6 @@ impl WorkspaceStore {
         ChannelHistoryVisibilityDto::Shared
     }
 
-    pub fn set_updating_history_visibility(
-        &mut self,
-        conversation_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.updating_history_visibility_for = conversation_id;
-        cx.notify();
-    }
-
     pub fn set_channel_scrollback_status(
         &mut self,
         conversation_id: String,
@@ -1174,7 +1163,6 @@ impl WorkspaceStore {
         self.loading_scrollback_conversations.clear();
         self.flushing_archive_conversations.clear();
         self.last_archive_flush_reports.clear();
-        self.updating_history_visibility_for = None;
         self.od1c_enforcement_enabled = false;
         self.channel_auth_outages.clear();
         self.updating_od1c_for = None;
@@ -1850,118 +1838,6 @@ pub fn load_channel_scrollback_page(
                     });
                 }
             }
-        });
-    })
-    .detach();
-}
-
-/// Updates a channel's Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`)
-/// both locally and in its `blue.catbird.chat.channel` Space record when known.
-pub fn update_channel_history_visibility(
-    conversation_id: String,
-    visibility: ChannelHistoryVisibilityDto,
-    cx: &mut App,
-) {
-    let stores = AppStores::global(cx).clone();
-    let prev = stores
-        .workspaces
-        .read(cx)
-        .effective_history_visibility(&conversation_id);
-    let space_update = stores
-        .workspaces
-        .read(cx)
-        .workspace_for_conversation(&conversation_id)
-        .map(|(ws, ch)| {
-            (
-                ws.group_did.clone(),
-                ws.host_origin.clone(),
-                ws.host_did.clone(),
-                ch.space_uri.clone(),
-                ch.rkey.clone(),
-            )
-        });
-
-    stores.workspaces.update(cx, |ws, cx| {
-        ws.set_channel_history_visibility(conversation_id.clone(), visibility, cx);
-    });
-
-    if DemoMode::is_active(cx) {
-        stores.ui.update(cx, |u, cx| {
-            u.push_toast(
-                format!(
-                    "Channel history visibility set to {}.",
-                    format_history_visibility_label(visibility)
-                ),
-                ToastKind::Info,
-                cx,
-            );
-        });
-        return;
-    }
-
-    let Some(did) = effective_mls_did(cx) else {
-        return;
-    };
-    if !stores.engine.mls_manager().is_opted_in(&did) {
-        return;
-    }
-
-    stores.workspaces.update(cx, |ws, cx| {
-        ws.set_updating_history_visibility(Some(conversation_id.clone()), cx);
-    });
-    let engine = stores.engine.clone();
-    let workspaces_entity = stores.workspaces.clone();
-    let ui_entity = stores.ui.clone();
-    let cid_for_task = conversation_id.clone();
-    let task = runtime::spawn(cx, async move {
-        engine
-            .set_channel_history_visibility(cid_for_task, visibility, space_update)
-            .await
-    });
-
-    cx.spawn(async move |cx| {
-        let outcome = task.await;
-        cx.update(|cx| {
-            workspaces_entity.update(cx, |ws, cx| {
-                ws.set_updating_history_visibility(None, cx);
-                match outcome {
-                    Ok(Ok(era_state)) => {
-                        let confirmed = era_state.history_visibility;
-                        ws.set_channel_era_state(conversation_id.clone(), era_state, cx);
-                        ui_entity.update(cx, |u, cx| {
-                            u.push_toast(
-                                format!(
-                                    "History visibility updated: {}.",
-                                    format_history_visibility_label(confirmed)
-                                ),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        });
-                    }
-                    Ok(Err(err)) => {
-                        ws.set_channel_history_visibility(conversation_id.clone(), prev, cx);
-                        let msg = format_channel_error_for_display(&err);
-                        ui_entity.update(cx, |u, cx| {
-                            u.push_toast(
-                                format!("Failed to update history visibility: {msg}"),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    }
-                    Err(join_err) => {
-                        ws.set_channel_history_visibility(conversation_id.clone(), prev, cx);
-                        ui_entity.update(cx, |u, cx| {
-                            u.push_toast(
-                                format!("History visibility update cancelled: {join_err}"),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    }
-                }
-            });
         });
     })
     .detach();

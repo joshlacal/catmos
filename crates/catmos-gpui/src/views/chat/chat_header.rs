@@ -609,6 +609,29 @@ impl Render for QuarantineBanner {
     }
 }
 
+/// Says in plain words how a channel differs from the group it belongs to.
+pub(crate) fn roster_drift_summary(
+    members_to_remove: usize,
+    role_updates: usize,
+    replace_link: bool,
+) -> String {
+    let mut parts = Vec::new();
+    match members_to_remove {
+        0 => {}
+        1 => parts.push("1 person here has left the group".to_string()),
+        n => parts.push(format!("{n} people here have left the group")),
+    }
+    match role_updates {
+        0 => {}
+        1 => parts.push("1 role is out of date".to_string()),
+        n => parts.push(format!("{n} roles are out of date")),
+    }
+    if replace_link {
+        parts.push("the invite link needs replacing".to_string());
+    }
+    parts.join(" · ")
+}
+
 /// Top header bar for the active conversation plus embedded [`QuarantineBanner`].
 pub struct ChatHeaderView {
     media_cache: ChatImageCache,
@@ -1154,17 +1177,12 @@ impl Render for ChatHeaderView {
                 || !report.role_updates.is_empty()
                 || report.invite_link_rotation_needed)
         {
-            let mut parts = Vec::new();
-            if !report.members_to_remove.is_empty() {
-                parts.push(format!("{} to remove", report.members_to_remove.len()));
-            }
-            if !report.role_updates.is_empty() {
-                parts.push(format!("{} role changes", report.role_updates.len()));
-            }
-            if report.invite_link_rotation_needed {
-                parts.push("invite link rotation required".to_string());
-            }
-            let summary = format!("GroupRosterReconciler drift: {}", parts.join(" · "));
+            let summary = roster_drift_summary(
+                report.members_to_remove.len(),
+                report.role_updates.len(),
+                report.invite_link_rotation_needed,
+            );
+            let replaces_link = report.invite_link_rotation_needed;
             let ws_info = ws_channel_pair.as_ref().map(|(ws, ch)| {
                 (
                     ws.group_did.clone(),
@@ -1234,9 +1252,11 @@ impl Render for ChatHeaderView {
                                     );
                                 })
                                 .child(if is_reconciling {
-                                    "Reconciling…"
+                                    "Updating…"
+                                } else if replaces_link {
+                                    "Update and replace link"
                                 } else {
-                                    "Reconcile & rotate link"
+                                    "Update channel"
                                 }),
                         )
                     })
@@ -1625,6 +1645,19 @@ impl Render for ChatHeaderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_drift_summary_uses_plain_words() {
+        assert_eq!(
+            roster_drift_summary(1, 0, true),
+            "1 person here has left the group · the invite link needs replacing"
+        );
+        assert_eq!(
+            roster_drift_summary(2, 3, false),
+            "2 people here have left the group · 3 roles are out of date"
+        );
+    }
+
     use catmos_desktop_core::{
         BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, QuarantineStateView,
     };
