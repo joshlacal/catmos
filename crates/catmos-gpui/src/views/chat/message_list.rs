@@ -27,8 +27,9 @@ use crate::audio::{AudioPlayerController, PlaybackSnapshot};
 use crate::gif::{GifEmbedView, GifPlayerManager};
 use crate::platform::clipboard;
 use crate::runtime;
-use crate::state::messages::DEFAULT_MESSAGE_PAGE_SIZE;
+use crate::state::messages::{DEFAULT_MESSAGE_PAGE_SIZE, is_channel, local_page_has_more};
 use crate::state::profiles::fetch_profiles_if_missing;
+use crate::state::workspaces::{effective_mls_did, load_channel_scrollback_page};
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
@@ -498,24 +499,28 @@ impl MessageListView {
         {
             return;
         }
-        let before_seq_num = msgs_store
+        let channel = is_channel(&convo_id, cx);
+        if channel {
+            if stores.workspaces.read(cx).is_loading_scrollback(&convo_id) {
+                return;
+            }
+            if let Some(cursor) = msgs_store.archive_cursor(&convo_id) {
+                load_channel_scrollback_page(convo_id, Some(cursor), cx);
+                return;
+            }
+        }
+        let Some(before_seq) = msgs_store
             .messages_for(&convo_id)
-            .first()
-            .filter(|m| m.sequence_number > 0)
-            .map(|m| m.sequence_number);
-        let is_channel = stores
-            .conversations
-            .read(cx)
-            .items
             .iter()
-            .find(|c| c.id == convo_id)
-            .is_some_and(|c| stores.workspaces.read(cx).is_channel_conversation(c));
-        let Some(before_cursor) = before_seq_num.map(|seq| seq.to_string()) else {
-            if is_channel {
-                crate::state::workspaces::load_channel_scrollback_page(convo_id, None, cx);
+            .find(|m| m.sequence_number > 0)
+            .map(|m| m.sequence_number)
+        else {
+            if channel {
+                load_channel_scrollback_page(convo_id, None, cx);
             }
             return;
         };
+        let actor = effective_mls_did(cx);
 
         self.loading_older = true;
         cx.notify();
@@ -524,46 +529,38 @@ impl MessageListView {
         let messages_entity = stores.messages.clone();
         let cid_req = convo_id.clone();
         let task = runtime::spawn(cx, async move {
-            let local_older = engine
-                .get_messages(cid_req.clone(), Some(before_cursor), Some(false))
-                .await?;
-            if is_channel && local_older.is_empty() {
-                match engine
-                    .fetch_channel_scrollback_page(cid_req, before_seq_num, None, None, Some(50))
-                    .await
-                {
-                    Ok((archived_msgs, page)) => {
-                        return Ok::<_, String>((archived_msgs, Some(page)));
-                    }
-                    Err(_) => return Ok::<_, String>((local_older, None)),
-                }
-            }
-            Ok::<_, String>((local_older, None))
+            engine
+                .get_messages(cid_req, Some(before_seq.to_string()), Some(false))
+                .await
         });
 
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if actor != effective_mls_did(cx)
+                    || view.active_conversation_id.as_ref() != Some(&convo_id)
+                {
+                    return;
+                }
                 view.loading_older = false;
                 match outcome {
-                    Ok(Ok((older, scrollback_page))) => {
-                        let has_more = scrollback_page
-                            .as_ref()
-                            .map(|p| p.has_more)
-                            .unwrap_or_else(|| older.len() >= DEFAULT_MESSAGE_PAGE_SIZE);
-                        if let Some(page) = scrollback_page {
-                            let status =
-                                crate::state::workspaces::ChannelScrollbackStatus::from_page(&page);
-                            AppStores::global(cx)
-                                .workspaces
-                                .clone()
-                                .update(cx, |ws, cx| {
-                                    ws.set_channel_scrollback_status(convo_id.clone(), status, cx);
-                                });
-                        }
+                    Ok(Ok(older)) => {
+                        let has_more = local_page_has_more(channel, older.len());
+                        let need_archive = channel && older.len() < DEFAULT_MESSAGE_PAGE_SIZE;
+                        let cursor = older
+                            .iter()
+                            .map(|m| m.sequence_number)
+                            .filter(|seq| *seq > 0)
+                            .min()
+                            .unwrap_or(before_seq);
+                        // Render local rows before requesting remote history. A failed
+                        // archive call leaves the pagination control available for retry.
                         messages_entity.update(cx, |store, cx| {
                             store.prepend_older_messages(&convo_id, older, has_more, cx);
                         });
+                        if need_archive {
+                            load_channel_scrollback_page(convo_id, Some(cursor), cx);
+                        }
                     }
                     Ok(Err(err)) => {
                         let friendly = catmos_desktop_core::format_channel_error_for_display(&err);

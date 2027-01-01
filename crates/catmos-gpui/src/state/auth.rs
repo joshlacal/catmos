@@ -319,6 +319,21 @@ pub fn handle_authenticated_user(user: AuthResponse, cx: &mut App) {
                 }
                 match outcome {
                     Ok(Ok(Some(member_auth))) => {
+                        // The UI displays the group. Mentions target its approving member.
+                        AppStores::global(cx)
+                            .profiles
+                            .clone()
+                            .update(cx, |profiles, cx| {
+                                profiles.upsert(
+                                    catmos_desktop_core::ProfileView {
+                                        did: member_auth.did.clone(),
+                                        handle: member_auth.handle,
+                                        display_name: member_auth.display_name,
+                                        avatar: member_auth.avatar,
+                                    },
+                                    cx,
+                                );
+                            });
                         workspaces_entity.update(cx, |ws, cx| {
                             ws.set_group_session_chat_state(GroupSessionChatState::Ready, cx);
                         });
