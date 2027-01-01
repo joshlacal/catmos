@@ -145,18 +145,28 @@ export function foldGroupMembersByAccount<
 		did: string;
 		handle: string;
 		displayName?: string;
-		role: 'admin' | 'member';
+		role: 'admin' | 'moderator' | 'member';
 		status?: 'active' | 'pending';
 	}
 >(members: readonly T[]): T[] {
+	const roleRank = (role: string): number => {
+		const lower = role.toLowerCase();
+		if (lower.includes('admin')) return 2;
+		if (lower.includes('mod')) return 1;
+		return 0;
+	};
+	const normalizeRole = (role: string): 'admin' | 'moderator' | 'member' => {
+		const lower = role.toLowerCase();
+		if (lower.includes('admin')) return 'admin';
+		if (lower.includes('mod')) return 'moderator';
+		return 'member';
+	};
 	const byAccount = new Map<string, T>();
 	for (const member of members) {
 		const accountDid = tryNormalizeAccountDid(member.did);
 		if (!accountDid) continue;
 		const existing = byAccount.get(accountDid);
-		const normalizedRole: 'admin' | 'member' = member.role.toLowerCase().includes('admin')
-			? 'admin'
-			: 'member';
+		const normalizedRole = normalizeRole(member.role);
 		const normalizedStatus: 'active' | 'pending' | undefined =
 			member.status === 'pending' ? 'pending' : member.status === 'active' ? 'active' : undefined;
 		const normalizedHandle =
@@ -168,12 +178,13 @@ export function foldGroupMembersByAccount<
 				...member,
 				did: accountDid,
 				handle: normalizedHandle,
-				role: normalizedRole,
+				role: normalizedRole as T['role'],
 				...(normalizedStatus ? { status: normalizedStatus } : {})
 			});
 		} else {
-			const nextRole =
-				normalizedRole === 'admin' || existing.role === 'admin' ? 'admin' : existing.role;
+			const nextRole = (
+				roleRank(normalizedRole) > roleRank(existing.role) ? normalizedRole : existing.role
+			) as T['role'];
 			const nextStatus =
 				existing.status === 'active' || normalizedStatus === 'active'
 					? 'active'

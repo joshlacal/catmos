@@ -10,12 +10,16 @@ export interface NewConversationInitialConfig {
 	groupName?: string;
 }
 
+export type WorkspaceModalTab = 'create' | 'enable' | 'join';
+
 export interface UiState {
 	sidebarCollapsed: boolean;
 	showInspector: boolean;
 	inspectorFocusSection: 'join-requests' | 'invite-links' | null;
 	showNewConversation: boolean;
 	newConversationInitial: NewConversationInitialConfig | null;
+	showWorkspaceModal: boolean;
+	workspaceModalTab: WorkspaceModalTab;
 	showCommandPalette: boolean;
 	showSettings: boolean;
 	settingsTab: SettingsTab;
@@ -29,6 +33,8 @@ function createInitialUiState(): UiState {
 		inspectorFocusSection: null,
 		showNewConversation: false,
 		newConversationInitial: null,
+		showWorkspaceModal: false,
+		workspaceModalTab: 'create',
 		showCommandPalette: false,
 		showSettings: false,
 		settingsTab: 'appearance',
@@ -87,11 +93,30 @@ export function closeNewConversation(): void {
 	}));
 }
 
+export function openWorkspaceModal(tab: WorkspaceModalTab = 'create'): void {
+	_ui.update((s) => ({
+		...s,
+		showWorkspaceModal: true,
+		workspaceModalTab: tab,
+		showNewConversation: false,
+		showCommandPalette: false,
+		showSettings: false
+	}));
+}
+
+export function closeWorkspaceModal(): void {
+	_ui.update((s) => ({
+		...s,
+		showWorkspaceModal: false
+	}));
+}
+
 export function openCommandPalette(): void {
 	_ui.update((s) => ({
 		...s,
 		showCommandPalette: true,
 		showNewConversation: false,
+		showWorkspaceModal: false,
 		showSettings: false
 	}));
 }
@@ -130,6 +155,8 @@ export interface UiStore extends Writable<UiState> {
 	clearInspectorFocusSection: typeof clearInspectorFocusSection;
 	openNewConversation: typeof openNewConversation;
 	closeNewConversation: typeof closeNewConversation;
+	openWorkspaceModal: typeof openWorkspaceModal;
+	closeWorkspaceModal: typeof closeWorkspaceModal;
 	openCommandPalette: typeof openCommandPalette;
 	closeCommandPalette: typeof closeCommandPalette;
 	openSettings: typeof openSettings;
@@ -149,6 +176,8 @@ export const ui: UiStore = {
 	clearInspectorFocusSection,
 	openNewConversation,
 	closeNewConversation,
+	openWorkspaceModal,
+	closeWorkspaceModal,
 	openCommandPalette,
 	closeCommandPalette,
 	openSettings,
