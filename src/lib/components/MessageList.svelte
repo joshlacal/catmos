@@ -441,13 +441,18 @@
 	$effect(() => {
 		const container = scrollContainer;
 		if (!container || typeof ResizeObserver === 'undefined') return;
+		let hadJumpButton = false;
 		const observer = new ResizeObserver((entries) => {
 			const entry = entries[0];
 			if (!entry) return;
 			const next = Math.round(entry.contentRect.height);
 			if (next > 0 && next !== viewportHeight) {
+				const jumpChanged = hadJumpButton !== showJumpButton;
+				hadJumpButton = showJumpButton;
 				viewportHeight = next;
-				if (pinnedToBottom && !isPrepending && scrollContainer) {
+				// Crossing the near-bottom threshold changes the log height. Keep the
+				// reader's position until they scroll further or explicitly jump.
+				if (!jumpChanged && pinnedToBottom && !isPrepending && scrollContainer) {
 					scrollContainer.scrollTop = scrollContainer.scrollHeight;
 					lastScrollTop = scrollContainer.scrollTop;
 					windowScrollTop = Math.max(0, scrollContainer.scrollHeight - next);
