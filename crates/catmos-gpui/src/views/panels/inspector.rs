@@ -5423,7 +5423,29 @@ mod tests {
             assert!(inspector.roster_pagination().roster_version.is_none());
             assert!(inspector.members().is_empty());
 
-            // Switching channel notification mode updates WorkspaceStore cleanly.
+            // Without an enrolled account there is no server confirmation. Keep the
+            // previous channel mode and the local mute preference in agreement.
+            update_channel_notification_mode(
+                "convo-channel-w2".into(),
+                ChannelNotificationMode::Muted,
+                cx,
+            );
+            assert_eq!(
+                AppStores::global(cx)
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode("convo-channel-w2", 64),
+                ChannelNotificationMode::Mentions
+            );
+            assert!(
+                !AppStores::global(cx)
+                    .prefs
+                    .read(cx)
+                    .is_muted("convo-channel-w2")
+            );
+
+            // The offline demo applies a selection immediately, as a confirmed update does.
+            cx.set_global(crate::demo::DemoMode(true));
             update_channel_notification_mode(
                 "convo-channel-w2".to_string(),
                 ChannelNotificationMode::Muted,

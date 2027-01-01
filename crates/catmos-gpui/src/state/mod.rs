@@ -462,6 +462,7 @@ mod tests {
     #[gpui::test]
     async fn channel_mode_filters_alerts_without_dropping_messages(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
+        cx.update(|cx| crate::platform::install_app_identity(cx));
         let tmp = tempfile::tempdir().unwrap();
         let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
         let stores = cx.update(|cx| {
