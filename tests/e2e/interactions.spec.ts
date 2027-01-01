@@ -174,6 +174,87 @@ test.describe('Interactive chat workspace flows', () => {
 	});
 
 	for (const width of [1280, 375]) {
+		test(`jump to latest stays clear of messages during editing at ${width}px`, async ({
+			page
+		}) => {
+			await page.setViewportSize({ width, height: 812 });
+			const { pageErrors, consoleErrors } = await bootDemo(page, '/?demo=inbox');
+			await page.evaluate(async () => {
+				const load = (path: string) => import(/* @vite-ignore */ `/src/lib/${path}`);
+				const { messages } = (await load(
+					'stores/messages.ts'
+				)) as typeof import('../../src/lib/stores/messages.ts');
+				const { DEMO_CURRENT_USER, DEMO_CONVO_IDS } = (await load(
+					'dev/fixtures.ts'
+				)) as typeof import('../../src/lib/dev/fixtures.ts');
+				const cid = DEMO_CONVO_IDS.eng;
+				messages.setConversationMessages(
+					cid,
+					Array.from({ length: 42 }, (_, i) => ({
+						id: 'history-row-' + i,
+						conversationId: cid,
+						sequenceNumber: i + 1,
+						senderDid: DEMO_CURRENT_USER.did,
+						senderHandle: 'You',
+						isOwn: true,
+						status: 'sent',
+						messageType: 'text',
+						content: 'Check-in ' + (i + 1) + ' at noon',
+						timestamp: new Date(1700000000000 + i * 1000).toISOString()
+					}))
+				);
+			});
+
+			const log = page.getByRole('log', { name: 'Messages' });
+			const jump = page.getByRole('button', { name: 'Jump to latest' });
+			const fromEnd = () => log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+			const checkPlacement = async () => {
+				await expect(jump).toBeInViewport();
+				const [button, viewport] = await Promise.all([jump.boundingBox(), log.boundingBox()]);
+				expect(button!.y).toBeGreaterThanOrEqual(viewport!.y + viewport!.height);
+				expect(await log.evaluate((el) => el.scrollTop)).toBe(0);
+			};
+
+			await expect.poll(fromEnd).toBeLessThanOrEqual(2);
+			await log.evaluate((el) => (el.scrollTop = 0));
+			await checkPlacement();
+			const row = log.locator('[data-message-id="history-row-2"]');
+			const originalTop = (await row.boundingBox())!.y;
+			await row.hover();
+			await row.getByRole('button', { name: 'More message actions' }).click();
+			await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+			const editor = page.getByRole('region', { name: 'Editing message' });
+			await expect(editor).toBeVisible();
+			const input = page.getByRole('region', { name: 'Message composer' }).locator('textarea');
+			await input.fill('Check-in\nstarts\nat\nnoon.');
+			await checkPlacement();
+			await input.press('Escape');
+			await expect(editor).toHaveCount(0);
+			await checkPlacement();
+			expect((await row.boundingBox())!.y).toBeCloseTo(originalTop, 0);
+
+			await jump.press('Enter');
+			await expect(log).toBeFocused();
+			await expect(jump).toHaveCount(0);
+			await expect.poll(fromEnd).toBeLessThanOrEqual(2);
+
+			// Returning the button's space must not pull the remaining messages to the end.
+			await log.evaluate((el) => (el.scrollTop = el.scrollHeight - el.clientHeight - 140));
+			await expect(jump).toBeInViewport();
+			const before = await log.evaluate(
+				(el) => (el.scrollTop = el.scrollHeight - el.clientHeight - 90)
+			);
+			await expect(jump).toHaveCount(0);
+			const after = await log.evaluate(async (el) => {
+				await new Promise(requestAnimationFrame);
+				await new Promise(requestAnimationFrame);
+				return el.scrollTop;
+			});
+			expect(Math.abs(after - before)).toBeLessThanOrEqual(2);
+			expect(pageErrors).toEqual([]);
+			expect(consoleErrors).toEqual([]);
+		});
+
 		test(`load earlier messages survives a window of edits and a failed page at ${width}px`, async ({
 			page
 		}, testInfo) => {
