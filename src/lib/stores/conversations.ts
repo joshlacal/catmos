@@ -262,7 +262,12 @@ function createConversationsStore() {
 				error: null
 			}));
 		},
-		async createGroup(name: string, memberDids: string[], description?: string) {
+		async createGroup(
+			name: string,
+			memberDids: string[],
+			description?: string,
+			{ select = true } = {}
+		) {
 			const isCurrent = currentUntilReset();
 			backgroundSyncRevision += 1;
 			const conversation = await api.createGroup(name, memberDids, description);
@@ -272,7 +277,8 @@ function createConversationsStore() {
 			update((s) => ({
 				...s,
 				items: s.items.some((c) => c.id === conversation.id) ? s.items : [conversation, ...s.items],
-				selectedId: conversation.id,
+				// A dialog that can be hidden owns its navigation separately.
+				selectedId: select ? conversation.id : s.selectedId,
 				error: null
 			}));
 			return conversation;

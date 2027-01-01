@@ -58,6 +58,7 @@
 	let selectedMembers = $state<SearchResult[]>([]);
 	let creating = $state(false);
 	let formGeneration = 0;
+	let destroyed = false;
 	let membersError = $state('');
 	let submitError = $state('');
 
@@ -103,6 +104,7 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		formGeneration += 1;
 		cancelStatusAnnouncement('new-convo-smart-split');
 	});
@@ -200,6 +202,7 @@
 	}
 
 	function handleDialogClose() {
+		if (dialogEl?.open) return;
 		if (dialogEl) {
 			dialogEl.returnValue = '';
 		}
@@ -209,7 +212,10 @@
 	}
 
 	function requestClose() {
-		if (creating) return;
+		if (creating) {
+			closeWithReset(dialogEl, 'hidden');
+			return;
+		}
 		if (handoff) {
 			const convoId = handoff.conversationId;
 			handoff = null;
@@ -288,11 +294,50 @@
 		event.preventDefault();
 		if (creating || (mode === 'group' && splitLoading)) return;
 
-		// A reset can happen during eligibility, creation or link preparation.
-		// A reopened form owns its own busy state, even if the same room is selected.
+		// Hiding leaves the submitted request running. Only its own open form
+		// may navigate, and a sidebar reset invalidates even background results.
 		const submittedForm = formGeneration;
-		const isCurrent = conversations.currentUntilReset();
-		const interrupted = () => submittedForm !== formGeneration || !isCurrent();
+		const sameList = conversations.currentUntilReset();
+		const interrupted = () => destroyed || !sameList();
+		const ownsForm = () => submittedForm === formGeneration && open && dialogEl?.open;
+		function finish(id: string) {
+			if (!ownsForm()) return;
+			creating = false;
+			closeWithReset(dialogEl, 'created');
+			onCreated?.(id);
+		}
+		function inviteUnavailable(id: string, message: string, tone: 'info' | 'error') {
+			if (ownsForm()) {
+				showToast({ message, tone });
+				finish(id);
+			} else {
+				showToast({
+					message: 'Group created, but the invite link is unavailable. Check Group Settings.',
+					tone: 'warning',
+					actionLabel: 'Open group',
+					onAction: () => {
+						if (!interrupted()) onCreated?.(id);
+					}
+				});
+			}
+		}
+		function fail(message: string, kind: CreationMode) {
+			if (ownsForm()) {
+				creating = false;
+				submitError = message;
+			} else {
+				// Toasts are hidden behind other dialogs. Keep the failure available
+				// until dismissed without showing the old form's private details.
+				showToast({
+					message:
+						kind === 'group'
+							? 'Could not confirm group creation. Check your chats before trying again.'
+							: 'Could not confirm the message request. Check your chats before trying again.',
+					tone: 'error',
+					durationMs: 0
+				});
+			}
+		}
 
 		membersError = '';
 		submitError = '';
@@ -321,19 +366,17 @@
 				const created = await conversations.createGroup(
 					'',
 					[recipientDid],
-					introText.trim() || undefined
+					introText.trim() || undefined,
+					{ select: false }
 				);
 				if (interrupted() || !created) return;
-				creating = false;
-				closeWithReset(dialogEl, 'created');
 				showToast({ message: `Sent a message request to ${recipientName}`, tone: 'success' });
-				onCreated?.(created.id);
+				finish(created.id);
 				return;
 			} catch (err) {
 				if (interrupted()) return;
-				creating = false;
 				console.error('[catmos] create direct conversation failed', err);
-				submitError = describeCreateConversationError(err, 'direct').message;
+				fail(describeCreateConversationError(err, 'direct').message, 'direct');
 				return;
 			}
 		}
@@ -355,6 +398,14 @@
 			const scopedCandidates = plan ? plan.scopedLink : [];
 			const scopedDids = scopedCandidates.map((c) => c.did);
 			if (groupMembers.length > 0 && directDids.length === 0 && scopedDids.length === 0) {
+				if (!ownsForm()) {
+					showToast({
+						message: 'Group not created. Review the selected contacts and try again.',
+						tone: 'error',
+						durationMs: 0
+					});
+					return;
+				}
 				membersError =
 					'Select someone who accepts invites, or remove the contacts to create an empty group.';
 				creating = false;
@@ -369,7 +420,9 @@
 				: [];
 			const effectiveTitle = title || generateAutoGroupTitle(eligibleMembers);
 
-			const created = await conversations.createGroup(effectiveTitle, directDids, trimmedDesc);
+			const created = await conversations.createGroup(effectiveTitle, directDids, trimmedDesc, {
+				select: false
+			});
 			if (interrupted() || !created) return;
 
 			// Case 1: Solo creation (0 direct, 0 scoped) -> auto-mint default open invite link + in-thread banner
@@ -384,21 +437,22 @@
 						inviterHandle: inviterHandle ?? null
 					});
 					if (interrupted()) return;
-					inviteLinksUi.setSoloBanner(created.id, effectiveTitle, openLink);
 					linkCreated = Boolean(openLink.inviteUrl);
+					if (linkCreated) inviteLinksUi.setSoloBanner(created.id, effectiveTitle, openLink);
 				} catch (linkErr) {
 					if (interrupted()) return;
 					console.warn('[catmos] auto-mint solo invite link warning:', linkErr);
 				}
-				creating = false;
-				closeWithReset(dialogEl, 'created');
-				showToast({
-					message: linkCreated
-						? `Created "${effectiveTitle}" with an invite link.`
-						: `Created "${effectiveTitle}". Create an invite link from Group Settings.`,
-					tone: linkCreated ? 'success' : 'info'
-				});
-				onCreated?.(created.id);
+				if (!linkCreated) {
+					inviteUnavailable(
+						created.id,
+						`Created "${effectiveTitle}". Create an invite link from Group Settings.`,
+						'info'
+					);
+					return;
+				}
+				showToast({ message: `Created "${effectiveTitle}" with an invite link.`, tone: 'success' });
+				finish(created.id);
 				return;
 			}
 
@@ -418,16 +472,22 @@
 					})
 					.catch(() => null);
 				if (interrupted()) return;
-				creating = false;
 				if (!scopedLink?.inviteUrl) {
-					closeWithReset(dialogEl, 'created');
-					showToast({
-						message: `Created "${effectiveTitle}", but the private invite link could not be shared.`,
-						tone: 'error'
-					});
-					onCreated?.(created.id);
+					inviteUnavailable(
+						created.id,
+						`Created "${effectiveTitle}", but the private invite link could not be shared.`,
+						'error'
+					);
 					return;
 				}
+				if (!ownsForm()) {
+					showToast({
+						message: `Created "${effectiveTitle}". Share the private invite link from Group Settings.`,
+						tone: 'info'
+					});
+					return;
+				}
+				creating = false;
 				handoff = {
 					conversationId: created.id,
 					groupTitle: effectiveTitle,
@@ -441,15 +501,12 @@
 			}
 
 			// Case 3: All eligible contacts in Direct Native Invite
-			creating = false;
-			closeWithReset(dialogEl, 'created');
 			showToast({ message: `Created group "${effectiveTitle}"`, tone: 'success' });
-			onCreated?.(created.id);
+			finish(created.id);
 		} catch (err) {
 			if (interrupted()) return;
-			creating = false;
 			console.error('[catmos] create group failed', err);
-			submitError = describeCreateConversationError(err, 'group').message;
+			fail(describeCreateConversationError(err, 'group').message, 'group');
 		}
 	}
 </script>
@@ -467,15 +524,18 @@
 		<h1 id="new-convo-heading">
 			{handoff ? 'Share private invite link' : 'New conversation'}
 		</h1>
-		<button
-			type="button"
-			class="dialog-close-btn"
-			onclick={requestClose}
-			disabled={creating}
-			aria-label="Close dialog"
-		>
-			<Icon name="x" size={18} />
-		</button>
+		{#if creating}
+			<button type="button" class="catmos-btn-secondary" onclick={requestClose}>Hide</button>
+		{:else}
+			<button
+				type="button"
+				class="dialog-close-btn"
+				onclick={requestClose}
+				aria-label="Close dialog"
+			>
+				<Icon name="x" size={18} />
+			</button>
+		{/if}
 	</header>
 
 	{#if handoff}
@@ -559,7 +619,7 @@
 	{:else}
 		<form class="dialog-form" onsubmit={handleSubmit} novalidate>
 			<div class="dialog-scroll">
-				<fieldset class="catmos-segmented mode-switch">
+				<fieldset class="catmos-segmented mode-switch" disabled={creating}>
 					<legend class="visually-hidden">Conversation type</legend>
 					<label>
 						<input
@@ -591,6 +651,7 @@
 							type="text"
 							class="field-input"
 							bind:value={groupName}
+							disabled={creating}
 							maxlength={100}
 							placeholder={previewAutoTitle}
 						/>
@@ -603,14 +664,15 @@
 							type="text"
 							class="field-input"
 							bind:value={groupDescription}
+							disabled={creating}
 							maxlength={240}
 							placeholder="Topic or purpose for this group"
 						/>
 					</div>
 				{/if}
 
-				<div class="field-group">
-					<label for="new-convo-user-search" class="field-label">
+				<fieldset class="field-group" disabled={creating} aria-labelledby="new-convo-members-label">
+					<label id="new-convo-members-label" for="new-convo-user-search" class="field-label">
 						{mode === 'direct' ? 'Recipient' : 'Members (optional)'}
 					</label>
 					<UserSearch
@@ -626,7 +688,7 @@
 						describedBy={membersError ? 'new-convo-members-error' : undefined}
 					/>
 					<FieldError id="new-convo-members-error" message={membersError} class="field-error" />
-				</div>
+				</fieldset>
 
 				{#if mode === 'direct' && selectedMembers.length > 0 && !conversations.findDirectConversation(selectedMembers[0].did)}
 					<div class="field-group">
@@ -635,6 +697,7 @@
 							class="field-input"
 							id="direct-intro"
 							bind:value={introText}
+							disabled={creating}
 							placeholder="👋"
 							rows="2"></textarea>
 					</div>
@@ -742,7 +805,12 @@
 				{/if}
 
 				{#if submitError}
-					<div class="submit-error" role="alert">
+					<div
+						class="submit-error"
+						role="alert"
+						tabindex="-1"
+						{@attach (node) => useAutoFocus(node).destroy}
+					>
 						<Icon name="alert-triangle" size={16} />
 						<span>{submitError}</span>
 					</div>
@@ -754,7 +822,9 @@
 			</div>
 
 			<footer class="dialog-footer">
-				{#if !creating}
+				{#if creating}
+					<span class="pending-note" role="status">Hiding keeps this request running.</span>
+				{:else}
 					<a class="catmos-btn-ghost invite-link-entry" href="/join">Join with an invite link</a>
 				{/if}
 				<button
@@ -854,6 +924,13 @@
 		overflow-y: auto;
 		min-block-size: 0;
 		flex: 1;
+	}
+
+	fieldset.field-group {
+		min-inline-size: 0;
+		margin: 0;
+		padding: 0;
+		border: 0;
 	}
 
 	.mode-switch {
@@ -1135,6 +1212,13 @@
 
 	.invite-link-entry {
 		margin-inline-end: auto;
+	}
+
+	.pending-note {
+		flex: 1 1 11rem;
+		align-self: center;
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 
 	.btn-progress {
