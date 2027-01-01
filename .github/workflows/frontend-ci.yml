@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '27 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -82,6 +84,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
       - name: Run ESLint
         run: npm run lint
 
@@ -100,13 +105,60 @@ jobs:
   build:
     name: Production frontend bundle
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: catmos
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catmos/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls-web
+          ref: ${{ env.CATBIRD_MLS_WEB_REF }}
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -118,6 +170,21 @@ jobs:
       - uses: ./catmos/.github/actions/build-wasm-pkg
         with:
           github-token: ${{ github.token }}
+          skip-sibling-checkout: 'true'
+
+      - name: Smoke-check Linux WASM build against pinned inputs
+        working-directory: catmos
+        # Non-release Linux CI smoke check (not full artifact qualification):
+        # strictly verifies all 6 pinned sibling revisions, provenance fixture
+        # alignment, Cargo metadata, lockfiles, pkg/package.json, and
+        # src/lib/types/catbird-mls-web.d.ts by exact SHA-256; verifies the
+        # rebuilt .d.ts interface matches the qualified declaration after
+        # normalizing only Cargo crate SVH hashes; and verifies exact
+        # wasm-bindgen JS/WASM import/export binding and public export parity
+        # without accepting arbitrary JavaScript. Production/release workflows
+        # require strict exact SHA-256 digests (or --wasm-manifest with
+        # --wasm-manifest-target).
+        run: python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke
 
       - name: Install checksum-pinned pkl
         env:

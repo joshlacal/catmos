@@ -6,11 +6,16 @@ inputs:
     description: GitHub token used for best-effort compare API calls in sibling-refs.sh
     required: false
     default: ${{ github.token }}
+  skip-sibling-checkout:
+    description: Skip checking out sibling repositories when the caller has already checked them out
+    required: false
+    default: 'false'
 
 runs:
   using: composite
   steps:
-    - name: Load pinned sibling commits
+    - if: inputs.skip-sibling-checkout != 'true'
+      name: Load pinned sibling commits
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -22,7 +27,7 @@ runs:
         path: catbird-mls-web/pkg
         key: catmos-wasm-pkg-${{ env.CATBIRD_MLS_WEB_REF }}-${{ env.CATBIRD_MLS_REF }}-${{ hashFiles('catmos/scripts/qualified-inputs.json') }}
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/catbird-mls-web
@@ -30,7 +35,7 @@ runs:
         path: catbird-mls-web
         persist-credentials: false
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/catbird-mls
@@ -38,7 +43,7 @@ runs:
         path: catbird-mls
         persist-credentials: false
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/catbird-atproto
@@ -46,7 +51,7 @@ runs:
         path: catbird-atproto
         persist-credentials: false
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/labyrinth
@@ -54,7 +59,7 @@ runs:
         path: labyrinth
         persist-credentials: false
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/Petrel
@@ -62,7 +67,7 @@ runs:
         path: Petrel
         persist-credentials: false
 
-    - if: steps.wasm-cache.outputs.cache-hit != 'true'
+    - if: inputs.skip-sibling-checkout != 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/PetrelCatbird

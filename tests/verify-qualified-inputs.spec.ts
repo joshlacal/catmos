@@ -637,6 +637,40 @@ describe('scripts/verify-qualified-inputs.py artifact verification modes', () =>
 			/--wasm-manifest-target must be a non-empty platform identifier/
 		);
 
+		const frontendCi = fs.readFileSync(
+			path.join(CATMOS_ROOT, '.github/workflows/frontend-ci.yml'),
+			'utf8'
+		);
+		assert.ok(
+			frontendCi.includes('python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke')
+		);
+		assert.equal(frontendCi.includes('--allow-rebuilt-wasm'), false);
+		assert.equal(frontendCi.includes('--no-wasm-hashes'), false);
+
+		const desktopAuth = fs.readFileSync(
+			path.join(CATMOS_ROOT, '.github/workflows/desktop-auth.yml'),
+			'utf8'
+		);
+		const desktopAuthLines = desktopAuth.split(/\r?\n/);
+		const extractDesktopAuthJob = (jobId: string): string => {
+			const startIdx = desktopAuthLines.findIndex((line) => line === `  ${jobId}:`);
+			assert.notEqual(startIdx, -1, `Expected job '${jobId}' in desktop-auth.yml`);
+			let endIdx = desktopAuthLines.length;
+			for (let i = startIdx + 1; i < desktopAuthLines.length; i++) {
+				if (/^ {2}[a-zA-Z0-9_-]+:\s*$/.test(desktopAuthLines[i])) {
+					endIdx = i;
+					break;
+				}
+			}
+			return desktopAuthLines.slice(startIdx + 1, endIdx).join('\n');
+		};
+		const auditJob = extractDesktopAuthJob('audit');
+		const rustJob = extractDesktopAuthJob('rust');
+		const rustHeadsJob = extractDesktopAuthJob('rust-heads');
+		assert.match(auditJob, /cargo-audit"? audit --file Cargo\.lock/);
+		assert.match(rustJob, /cargo-audit"? audit --file Cargo\.lock/);
+		assert.doesNotMatch(rustHeadsJob, /cargo-audit"? audit --file Cargo\.lock/);
+
 		const webCd = fs.readFileSync(path.join(CATMOS_ROOT, '.github/workflows/web-cd.yml'), 'utf8');
 		assert.ok(
 			webCd.includes('python3 scripts/verify-qualified-inputs.py --mode linux-build-smoke')
