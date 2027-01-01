@@ -57,6 +57,7 @@
 	let groupDescription = $state('');
 	let selectedMembers = $state<SearchResult[]>([]);
 	let creating = $state(false);
+	let formGeneration = 0;
 	let membersError = $state('');
 	let submitError = $state('');
 
@@ -102,6 +103,7 @@
 	});
 
 	onDestroy(() => {
+		formGeneration += 1;
 		cancelStatusAnnouncement('new-convo-smart-split');
 	});
 
@@ -114,6 +116,7 @@
 	);
 
 	function resetForm() {
+		formGeneration += 1;
 		mode = initialConfig?.mode ?? 'direct';
 		groupName = initialConfig?.groupName ?? '';
 		groupDescription = '';
@@ -139,6 +142,14 @@
 					input?.focus();
 				});
 			}
+			// A cleared conversation list belongs to a new scope. Dismiss the
+			// previous form immediately, even if the worker never replies.
+			const isCurrent = conversations.currentUntilReset();
+			return conversations.subscribe(() => {
+				if (isCurrent() || !dialogEl?.open) return;
+				formGeneration += 1;
+				closeWithReset(dialogEl, 'cancel');
+			});
 		} else if (dialogEl.open) {
 			closeWithReset(dialogEl);
 		}
@@ -277,6 +288,12 @@
 		event.preventDefault();
 		if (creating || (mode === 'group' && splitLoading)) return;
 
+		// A reset can happen during eligibility, creation or link preparation.
+		// A reopened form owns its own busy state, even if the same room is selected.
+		const submittedForm = formGeneration;
+		const isCurrent = conversations.currentUntilReset();
+		const interrupted = () => submittedForm !== formGeneration || !isCurrent();
+
 		membersError = '';
 		submitError = '';
 
@@ -306,12 +323,14 @@
 					[recipientDid],
 					introText.trim() || undefined
 				);
+				if (interrupted() || !created) return;
 				creating = false;
 				closeWithReset(dialogEl, 'created');
 				showToast({ message: `Sent a message request to ${recipientName}`, tone: 'success' });
 				onCreated?.(created.id);
 				return;
 			} catch (err) {
+				if (interrupted()) return;
 				creating = false;
 				console.error('[catmos] create direct conversation failed', err);
 				submitError = describeCreateConversationError(err, 'direct').message;
@@ -330,6 +349,7 @@
 			// Compute authoritative Smart Split plan if members are selected
 			const plan =
 				groupMembers.length > 0 ? await resolveSmartSplitPlan($auth.user?.did, groupMembers) : null;
+			if (interrupted()) return;
 
 			const directDids = plan ? plan.direct.map((c) => c.did) : [];
 			const scopedCandidates = plan ? plan.scopedLink : [];
@@ -350,6 +370,7 @@
 			const effectiveTitle = title || generateAutoGroupTitle(eligibleMembers);
 
 			const created = await conversations.createGroup(effectiveTitle, directDids, trimmedDesc);
+			if (interrupted() || !created) return;
 
 			// Case 1: Solo creation (0 direct, 0 scoped) -> auto-mint default open invite link + in-thread banner
 			if (directDids.length === 0 && scopedDids.length === 0) {
@@ -362,9 +383,11 @@
 						previewDescription: trimmedDesc ?? null,
 						inviterHandle: inviterHandle ?? null
 					});
+					if (interrupted()) return;
 					inviteLinksUi.setSoloBanner(created.id, effectiveTitle, openLink);
 					linkCreated = Boolean(openLink.inviteUrl);
 				} catch (linkErr) {
+					if (interrupted()) return;
 					console.warn('[catmos] auto-mint solo invite link warning:', linkErr);
 				}
 				creating = false;
@@ -394,6 +417,7 @@
 						inviterHandle: inviterHandle ?? null
 					})
 					.catch(() => null);
+				if (interrupted()) return;
 				creating = false;
 				if (!scopedLink?.inviteUrl) {
 					closeWithReset(dialogEl, 'created');
@@ -422,6 +446,7 @@
 			showToast({ message: `Created group "${effectiveTitle}"`, tone: 'success' });
 			onCreated?.(created.id);
 		} catch (err) {
+			if (interrupted()) return;
 			creating = false;
 			console.error('[catmos] create group failed', err);
 			submitError = describeCreateConversationError(err, 'group').message;
@@ -774,6 +799,8 @@
 <style>
 	.new-convo-dialog {
 		inline-size: min(33rem, calc(100vw - 2rem));
+		/* Keep the header above the form during the native exit transition. */
+		flex-direction: column;
 	}
 
 	.dialog-header {
