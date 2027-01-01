@@ -868,6 +868,108 @@ describe('Atmosphere Groups Workspaces & #channels (W1-6)', () => {
 			assert.equal(get(liveMessages).polite, 'Enabled channels for ATProtoDrive Team');
 		});
 
+		it('turns the group membership check on before every path that creates a channel', async (t) => {
+			const ws = makeSampleWorkspace();
+			const env = installTestWorker({
+				createWorkspace: async () => ws,
+				enableChannelsForGroup: async () => ws,
+				createChannel: async () => ({
+					...ws.channels[0],
+					rkey: 'newchannelrkey',
+					conversationId: 'ws-convo-new-channel',
+					name: 'releases'
+				})
+			});
+			t.after(env.cleanup);
+			workspaces.setAccount({
+				did: 'did:plc:alice1234567890123456789',
+				handle: 'alice.bsky.social'
+			});
+
+			const creations: Array<[string, () => Promise<unknown>]> = [
+				[
+					'createWorkspace',
+					() =>
+						workspaces.createWorkspace({
+							displayName: 'Design Systems',
+							handleOrSlug: 'design-systems',
+							admissionToken: 'founder-jwt-123'
+						})
+				],
+				[
+					'enableChannelsForGroup',
+					() => workspaces.enableChannelsForGroup(makeUnenabledGroup({ viewerIsAdmin: true }))
+				],
+				[
+					'createChannel',
+					() => workspaces.createChannel({ groupDid: ws.groupDid, name: 'releases' })
+				]
+			];
+			for (const [method, create] of creations) {
+				env.calls.length = 0;
+				await create();
+				const relevant = env.calls.filter(
+					(c) => c.method === 'setOd1cEnforcementEnabled' || c.method === method
+				);
+				assert.deepEqual(
+					relevant.map((c) => c.method),
+					['setOd1cEnforcementEnabled', method]
+				);
+				assert.deepEqual(relevant[0].args, [true]);
+			}
+		});
+
+		it('creates nothing when the group membership check cannot be turned on', async (t) => {
+			const ws = makeSampleWorkspace();
+			const env = installTestWorker({
+				setOd1cEnforcementEnabled: async () => {
+					throw new Error('membership check storage unavailable');
+				}
+			});
+			t.after(env.cleanup);
+			workspaces.setAccount({
+				did: 'did:plc:alice1234567890123456789',
+				handle: 'alice.bsky.social'
+			});
+			workspaces.seedState({
+				optedIn: true,
+				workspaces: [ws],
+				selectedWorkspaceDid: ws.groupDid
+			});
+
+			let admissionFetches = 0;
+			const mockFetch = (async () => {
+				admissionFetches += 1;
+				return new Response('{}', { status: 200 });
+			}) as typeof fetch;
+			const refusal = /membership check storage unavailable/;
+			await assert.rejects(
+				() =>
+					workspaces.createWorkspace({
+						displayName: 'Design Systems',
+						handleOrSlug: 'design-systems',
+						fetchFn: mockFetch
+					}),
+				refusal
+			);
+			await assert.rejects(
+				() => workspaces.enableChannelsForGroup(makeUnenabledGroup({ viewerIsAdmin: true })),
+				refusal
+			);
+			await assert.rejects(
+				() => workspaces.createChannel({ groupDid: ws.groupDid, name: 'releases' }),
+				refusal
+			);
+
+			assert.equal(admissionFetches, 0);
+			const created = env.calls.filter((c) =>
+				['createWorkspace', 'enableChannelsForGroup', 'createChannel'].includes(c.method)
+			);
+			assert.deepEqual(created, []);
+			assert.equal(get(workspaces).workspaces.length, 1);
+			assert.equal(get(workspaces).workspaces[0].channels.length, ws.channels.length);
+		});
+
 		it('walks channels with Alt+Up/Down while skipping collapsed categories and returns null in DMs mode', async (t) => {
 			const ws = makeSampleWorkspace();
 			const env = installTestWorker();

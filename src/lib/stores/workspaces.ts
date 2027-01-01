@@ -209,6 +209,17 @@ function createWorkspacesStore() {
 		return { actorDid: state.accountDid, groupSession: state.activeGroupSession };
 	}
 
+	/**
+	 * Turn on the group membership check for this account.
+	 *
+	 * The library registers a channel's group with the delivery service only while this setting is on, and
+	 * the service can't check membership for a channel without that registration. So every path that creates
+	 * a channel awaits this first and stops if it throws. The library stores the setting per account.
+	 */
+	async function requireMembershipCheck(): Promise<void> {
+		await api.setOd1cEnforcementEnabled(true);
+	}
+
 	function upsertWorkspaceInState(summary: WorkspaceSummary, selectAfter = false): void {
 		update((s) => {
 			const idx = s.workspaces.findIndex((w) => w.groupDid === summary.groupDid);
@@ -608,6 +619,7 @@ function createWorkspacesStore() {
 				throw new Error('Enter a workspace handle.');
 			}
 
+			await requireMembershipCheck();
 			let admissionToken = params.admissionToken?.trim() || null;
 			if (!admissionToken && !isByoHost(hostOrigin)) {
 				const admission = await api.requestWorkspaceAdmission({
@@ -657,6 +669,7 @@ function createWorkspacesStore() {
 			if (!group.viewerIsAdmin) {
 				throw new Error('Ask a group admin to enable channels for this group.');
 			}
+			await requireMembershipCheck();
 			const summary = await api.enableChannelsForGroup({
 				groupDid: group.groupDid,
 				hostOrigin: group.hostOrigin,
@@ -910,6 +923,7 @@ function createWorkspacesStore() {
 				resolvedMode === 'rollingDays' ? clampChannelRollingDays(params.rollingDays) : null;
 
 			const nextOrder = ws.channels.reduce((max, c) => Math.max(max, c.order), 0) + 100;
+			await requireMembershipCheck();
 			const created = await api.createChannel({
 				groupDid: ws.groupDid,
 				hostOrigin: ws.hostOrigin,
