@@ -2999,6 +2999,21 @@ impl DesktopMlsManager {
             .map_err(|e| e.to_string())
     }
 
+    /// Record the visible read point locally. The SDK coalesces pending mailbox updates
+    /// in the same transaction and publishes them on the next archive flush.
+    pub(crate) fn mark_conversation_read(
+        &self,
+        did: &str,
+        conversation_id: &str,
+        through_seq: i64,
+    ) -> Result<(), String> {
+        let actor_did = self.effective_mls_actor_did(did)?;
+        self.open_or_get_client(&actor_did)?
+            .mark_conversation_read(conversation_id, through_seq)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub fn advance_read_state(
         &self,
         did: &str,
@@ -5638,6 +5653,7 @@ mod tests {
         state: Mutex<LiveMockState>,
         delete_fault: AtomicBool,
         pending_approval: AtomicBool,
+        http_requests: AtomicUsize,
     }
 
     impl FaultableLiveTransport {
@@ -5651,6 +5667,7 @@ mod tests {
                 state: Mutex::new(LiveMockState::default()),
                 delete_fault: AtomicBool::new(false),
                 pending_approval: AtomicBool::new(false),
+                http_requests: AtomicUsize::new(0),
             })
         }
 
@@ -5681,6 +5698,7 @@ mod tests {
             &self,
             request: PlatformHttpRequest,
         ) -> Result<PlatformHttpResponse, MLSError> {
+            self.http_requests.fetch_add(1, Ordering::SeqCst);
             if let Some(did) = request.url.strip_prefix("https://plc.directory/") {
                 return Self::ok_json(self.archive_auth.did_document(did, LIVE_PDS_URL)?);
             }
@@ -6245,6 +6263,108 @@ mod tests {
             .expect("delete_account_data succeeds once remote delete succeeds");
         assert!(!mgr.is_opted_in(did));
         assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn opening_a_chat_marks_read_locally_and_coalesces_mailbox_writes() {
+        use crate::service::{DesktopEngine, SystemBrowserOpener};
+        use catbird_mls::payload_types::MLSMessagePayload;
+        use catbird_mls::storage::{ConversationRow, MessageRow};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let did = "did:plc:catmosreadstateaaaaaaaaa";
+        let cid = "01900000-0000-7000-8000-0000000000aa";
+        let transport = FaultableLiveTransport::new(did);
+        let mgr = Arc::new(live_manager(tmp.path(), &transport));
+        assert!(
+            mgr.enable_and_enroll(did, None)
+                .expect("enroll")
+                .backup_enabled
+        );
+        let client = mgr.open_or_get_client(did).unwrap();
+        let engine = DesktopEngine::new_with_manager_for_testing(
+            tmp.path().to_path_buf(),
+            Arc::new(SystemBrowserOpener),
+            mgr.clone(),
+            did.to_string(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pending = || {
+            client
+                .db()
+                .read_tx(|tx| tx.list_pending_ops_by_kind("native_read_state_advance"))
+                .unwrap()
+        };
+        let unread = || {
+            client
+                .db()
+                .read_tx(|tx| Ok(tx.get_conversation(cid)?.unwrap().unread_count))
+                .unwrap()
+        };
+
+        transport.http_requests.store(0, Ordering::SeqCst);
+        for seq in 1..=2 {
+            client
+                .db()
+                .write_tx(|tx| {
+                    tx.upsert_conversation(&ConversationRow {
+                        conversation_id: cid.to_owned(),
+                        group_id: vec![1, 2, 3, 4],
+                        generation: 1,
+                        epoch: 1,
+                        last_seq: seq,
+                        sequencer_did: LIVE_DS_DID.to_owned(),
+                        space_uri: None,
+                        title: None,
+                        unread_count: 1,
+                        updated_at_ms: 1_763_120_000_000 + seq,
+                    })?;
+                    tx.insert_message(&MessageRow {
+                        message_id: format!("msg-{seq}"),
+                        conversation_id: cid.to_owned(),
+                        group_id: vec![1, 2, 3, 4],
+                        seq,
+                        epoch: 1,
+                        sender_did: "did:plc:catmospeerbbbbbbbbbbbbbb".to_owned(),
+                        sender_device_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+                        plaintext_json: serde_json::to_string(&MLSMessagePayload::text("hello"))
+                            .unwrap(),
+                        created_at_ms: 1_763_120_000_000 + seq,
+                        is_own: false,
+                    })?;
+                    Ok(())
+                })
+                .unwrap();
+            rt.block_on(engine.get_messages(cid.to_owned(), None, Some(false)))
+                .unwrap();
+            rt.block_on(engine.get_messages(cid.to_owned(), Some(seq.to_string()), None))
+                .unwrap();
+            assert_eq!(unread(), 1, "previews and older pages must not mark read");
+
+            let page = rt
+                .block_on(engine.get_messages(cid.to_owned(), None, None))
+                .unwrap();
+            assert_eq!(page.last().unwrap().sequence_number, seq as u64);
+            assert_eq!(unread(), 0);
+        }
+        assert_eq!(
+            transport.http_requests.load(Ordering::SeqCst),
+            0,
+            "loading local rows must not wait on the mailbox"
+        );
+        assert_eq!(pending().len(), 1);
+        mgr.flush_labyrinth_queue(did).expect("publish read state");
+        assert!(pending().is_empty());
+        assert_eq!(
+            mgr.get_read_state(did, cid)
+                .unwrap()
+                .unwrap()
+                .read_through_seq,
+            2
+        );
     }
 
     #[test]
