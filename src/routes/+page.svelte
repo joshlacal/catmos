@@ -399,6 +399,7 @@
 		const account = get(auth).user?.did;
 		const isCurrentGlobal = () =>
 			mounted && globalSubscription === request && get(auth).user?.did === account;
+		const discoverLocal = conversations.createLocalDiscovery(isCurrentGlobal);
 
 		try {
 			await api.subscribeAllEvents(
@@ -407,6 +408,7 @@
 					const incoming = msg as Message;
 					const convoId = incoming.conversationId;
 					if (!convoId) return;
+					discoverLocal(convoId);
 					const selectedId = get(conversations).selectedId;
 					const isSelected = selectedId === convoId;
 					const isCached = get(messages).byConversation.has(convoId);
@@ -453,13 +455,20 @@
 					} else if (e?.type === 'typing') {
 						messages.applyTyping(e.data as TypingEvent);
 					} else if (e?.type === 'inviteLinksUpdated') {
-						api.emitInviteLinksUpdated(e.data as InviteLinksUpdatedEvent);
+						const update = e.data as InviteLinksUpdatedEvent;
+						if (update?.conversationId) discoverLocal(update.conversationId);
+						api.emitInviteLinksUpdated(update);
 					} else if (e?.type === 'joinRequestsUpdated') {
 						api.emitJoinRequestsUpdated(e.data as JoinRequestsUpdatedEvent);
 					} else if (e?.type === 'messagesChanged') {
 						const changedId =
 							typeof e.conversationId === 'string' && e.conversationId ? e.conversationId : null;
-						refreshRequestConsent({ conversationId: changedId, throttle: true });
+						// Discovery already includes local request consent for a new room.
+						if (!changedId || !discoverLocal(changedId)) {
+							refreshRequestConsent({ conversationId: changedId, throttle: true });
+						}
+						// A wildcard poll may accept a Welcome without receiving a first message.
+						if (!changedId) discoverLocal();
 						if (changedId) {
 							const lastMsgAt = lastOnMessageAtByConvo.get(changedId) ?? 0;
 							const justRefreshed = Date.now() - lastMsgAt < 100;
@@ -506,6 +515,7 @@
 							return;
 						}
 						connection.setConnected();
+						discoverLocal();
 					} else if (
 						normalized.type === 'closed' ||
 						normalized.type === 'error' ||

@@ -239,6 +239,48 @@ function createConversationsStore() {
 			if (revision !== requestRevision || accountRevision !== loadRevision) return;
 			update((s) => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
 		},
+		// A ticket or live event can commit a new room after the initial list returned.
+		// Read the worker's visible rows only. Never create a room from an event hint.
+		createLocalDiscovery(isCurrent: () => boolean) {
+			let busy = false;
+			let pending = false;
+			return (id?: string) => {
+				if (!isCurrent()) return false;
+				if (id && currentState.items.some((c) => c.id === id && !c.awaitingLeaf)) return false;
+				pending = true;
+				if (busy) return true;
+				busy = true;
+				queueMicrotask(async () => {
+					try {
+						while (pending && isCurrent()) {
+							pending = false;
+							const revision = backgroundSyncRevision;
+							const rows = await api.getConversations(false);
+							if (!isCurrent() || revision !== backgroundSyncRevision) continue;
+							const known = new Set(
+								currentState.items.filter((c) => !c.awaitingLeaf).map((c) => c.id)
+							);
+							const arrivals = normalizeConversations(rows).filter(
+								(c) => !c.awaitingLeaf && !known.has(c.id)
+							);
+							if (!arrivals.length) continue;
+							// A slower startup response must not remove a room that just arrived.
+							backgroundSyncRevision += 1;
+							const added = new Set(arrivals.map((c) => c.id));
+							update((s) => ({
+								...s,
+								items: sortByRecent([...s.items.filter((c) => !added.has(c.id)), ...arrivals])
+							}));
+						}
+					} catch {
+						console.warn('[catmos] Local conversation discovery failed');
+					} finally {
+						busy = false;
+					}
+				});
+				return true;
+			};
+		},
 		select(id: string | null) {
 			update((s) => ({ ...s, selectedId: id }));
 		},
