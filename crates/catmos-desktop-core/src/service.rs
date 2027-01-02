@@ -452,29 +452,30 @@ impl DesktopEngine {
         Ok((self.auth()?, did))
     }
 
+    async fn stop_worker(worker: Option<tokio::task::JoinHandle<()>>) {
+        if let Some(handle) = worker {
+            handle.abort();
+            // Join the timer loop. A blocking operation it already dispatched may finish.
+            let _ = handle.await;
+        }
+    }
+
     async fn start_kp_monitor(&self, did: String) {
         let mut guard = self.kp_monitor.lock().await;
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
+        Self::stop_worker(guard.take()).await;
         *guard = Some(spawn_archive_monitor(self.mls_manager.clone(), did));
     }
 
     async fn start_sync_loop(&self, did: String) {
         let mut guard = self.sync_loop.lock().await;
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
+        Self::stop_worker(guard.take()).await;
         *guard = Some(spawn_unified_sync_loop(self.mls_manager.clone(), did));
     }
 
     async fn stop_background_tasks_and_subscriptions(&self) {
-        if let Some(handle) = self.kp_monitor.lock().await.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.sync_loop.lock().await.take() {
-            handle.abort();
-        }
+        let backup = self.kp_monitor.lock().await.take();
+        let sync = self.sync_loop.lock().await.take();
+        tokio::join!(Self::stop_worker(backup), Self::stop_worker(sync));
         if let Some(controller) = self.realtime_controller.lock().await.take() {
             controller.stop();
         }
@@ -488,11 +489,20 @@ impl DesktopEngine {
     }
 
     pub(crate) async fn bind_chat_session(&self, auth: &Arc<DesktopAuth>, signed_in: &SignedIn) {
+        // A fresh account has no workers to replace the previous account's timers.
+        // Stop those timers and subscriptions before rebinding their shared transport.
+        let is_group = signed_in.approving_member_did.is_some();
+        if is_group
+            || self
+                .current_did()
+                .is_some_and(|previous| previous != signed_in.did)
+        {
+            self.stop_background_tasks_and_subscriptions().await;
+        }
         self.set_session_did(signed_in.did.clone());
         // A group token must never back the chat transport. The UI will request
         // the approving member's own saved session or prompt them to sign in.
-        if signed_in.approving_member_did.is_some() {
-            self.stop_background_tasks_and_subscriptions().await;
+        if is_group {
             self.mls_manager.set_account_did(None);
             self.mls_manager.set_account_auth(None);
             return;
