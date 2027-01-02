@@ -125,6 +125,23 @@ function createConversationsStore() {
 	let loadRevision = 0;
 	let backgroundSyncRevision = 0;
 	let requestRevision = 0;
+	let discoveryRevision = 0;
+
+	// A consent refresh can finish between a list's local request and room reads.
+	// Reapply it only to overlapping reads, then discard the snapshot.
+	type PendingList = { requests?: Awaited<ReturnType<typeof api.listDirectRequests>> };
+	const pendingLists = new Set<PendingList>();
+	async function readList(sync: boolean, apply: (items: Conversation[]) => void) {
+		const pending: PendingList = {};
+		pendingLists.add(pending);
+		try {
+			const items = await api.getConversations(sync);
+			apply(pending.requests ? api.projectDirectRequests(items, pending.requests) : items);
+		} finally {
+			pendingLists.delete(pending);
+		}
+	}
+
 	let currentState: ConversationsStore = {
 		items: [],
 		selectedId: null,
@@ -172,6 +189,20 @@ function createConversationsStore() {
 		return sortByRecent(items);
 	}
 
+	function addDiscoveredRows(rows: Conversation[]) {
+		const known = new Set(currentState.items.filter((c) => !c.awaitingLeaf).map((c) => c.id));
+		const arrivals = normalizeConversations(rows).filter(
+			(c) => !c.awaitingLeaf && !known.has(c.id)
+		);
+		if (!arrivals.length) return;
+		discoveryRevision += 1;
+		const added = new Set(arrivals.map((c) => c.id));
+		update((s) => ({
+			...s,
+			items: sortByRecent([...s.items.filter((c) => !added.has(c.id)), ...arrivals])
+		}));
+	}
+
 	return {
 		subscribe,
 		findDirectConversation(targetDid: string): string | null {
@@ -197,33 +228,31 @@ function createConversationsStore() {
 						: (options.backgroundSync ?? true);
 			const revision = ++loadRevision;
 			const bgRevision = ++backgroundSyncRevision;
+			const currentList = () => revision === loadRevision && bgRevision === backgroundSyncRevision;
+			const beforeLoad = discoveryRevision;
 			update((s) => ({ ...s, loading: true, error: null }));
 			try {
-				if (forceSync) {
-					const raw = await api.getConversations(true);
+				await readList(forceSync, (raw) => {
 					if (revision !== loadRevision) return;
+					if (!currentList() || beforeLoad !== discoveryRevision) {
+						update((s) => ({ ...s, loading: false }));
+						return;
+					}
 					const items = normalizeConversations(raw);
 					update((s) => ({ ...s, items, loading: false, error: null }));
-					return;
-				}
-				const rawLocal = await api.getConversations(false);
-				if (revision !== loadRevision) return;
-				const localItems = normalizeConversations(rawLocal);
-				update((s) => ({ ...s, items: localItems, loading: false, error: null }));
+				});
 
-				if (backgroundSync && !api.isTauri) {
-					void api
-						.getConversations(true)
-						.then((rawSynced) => {
-							if (revision !== loadRevision || bgRevision !== backgroundSyncRevision) return;
-							const syncedItems = normalizeConversations(rawSynced);
-							update((s) => ({ ...s, items: syncedItems, error: null }));
-						})
-						.catch((err) => {
-							if (revision !== loadRevision || bgRevision !== backgroundSyncRevision) return;
-							console.warn('[catmos] Background conversation sync failed:', err);
-						});
-				}
+				if (revision !== loadRevision || forceSync || !backgroundSync || api.isTauri) return;
+				// A fresh background pass can update rooms discovered during the local read.
+				const beforeSync = discoveryRevision;
+				void readList(true, (raw) => {
+					if (!currentList() || beforeSync !== discoveryRevision) return;
+					const items = normalizeConversations(raw);
+					update((s) => ({ ...s, items, error: null }));
+				}).catch((err) => {
+					if (!currentList() || beforeSync !== discoveryRevision) return;
+					console.warn('[catmos] Background conversation sync failed:', err);
+				});
 			} catch (err) {
 				if (revision !== loadRevision) return;
 				// Tauri rejects with a bare string; a scope refusal must not show its scope list.
@@ -234,46 +263,37 @@ function createConversationsStore() {
 		async refreshDirectRequests() {
 			const revision = ++requestRevision;
 			const accountRevision = loadRevision;
-			backgroundSyncRevision += 1;
 			const rows = await api.listDirectRequests();
 			if (revision !== requestRevision || accountRevision !== loadRevision) return;
+			for (const pending of pendingLists) pending.requests = rows;
 			update((s) => ({ ...s, items: api.projectDirectRequests(s.items, rows) }));
 		},
 		// A ticket or live event can commit a new room after the initial list returned.
 		// Read the worker's visible rows only. Never create a room from an event hint.
 		createLocalDiscovery(isCurrent: () => boolean) {
 			let busy = false;
-			let pending = false;
+			let pending: number | undefined;
 			return (id?: string) => {
 				if (!isCurrent()) return false;
 				if (id && currentState.items.some((c) => c.id === id && !c.awaitingLeaf)) return false;
-				pending = true;
+				pending = backgroundSyncRevision;
 				if (busy) return true;
 				busy = true;
 				queueMicrotask(async () => {
 					try {
-						while (pending && isCurrent()) {
-							pending = false;
-							const revision = backgroundSyncRevision;
-							const rows = await api.getConversations(false);
-							if (!isCurrent() || revision !== backgroundSyncRevision) continue;
-							const known = new Set(
-								currentState.items.filter((c) => !c.awaitingLeaf).map((c) => c.id)
-							);
-							const arrivals = normalizeConversations(rows).filter(
-								(c) => !c.awaitingLeaf && !known.has(c.id)
-							);
-							if (!arrivals.length) continue;
-							// A slower startup response must not remove a room that just arrived.
-							backgroundSyncRevision += 1;
-							const added = new Set(arrivals.map((c) => c.id));
-							update((s) => ({
-								...s,
-								items: sortByRecent([...s.items.filter((c) => !added.has(c.id)), ...arrivals])
-							}));
+						while (pending !== undefined && isCurrent()) {
+							const revision = pending;
+							pending = undefined;
+							if (revision !== backgroundSyncRevision) continue;
+							try {
+								await readList(false, (rows) => {
+									if (!isCurrent() || revision !== backgroundSyncRevision) return;
+									addDiscoveredRows(rows);
+								});
+							} catch {
+								console.warn('[catmos] Local conversation discovery failed');
+							}
 						}
-					} catch {
-						console.warn('[catmos] Local conversation discovery failed');
 					} finally {
 						busy = false;
 					}
@@ -369,6 +389,7 @@ function createConversationsStore() {
 		async leaveConversation(id: string) {
 			backgroundSyncRevision += 1;
 			await api.leaveConversation(id);
+			backgroundSyncRevision += 1;
 			update((s) => ({
 				...s,
 				items: s.items.filter((c) => c.id !== id),
@@ -376,6 +397,7 @@ function createConversationsStore() {
 			}));
 		},
 		reset() {
+			pendingLists.clear();
 			loadRevision += 1;
 			backgroundSyncRevision += 1;
 			reconcileGeneration += 1;
