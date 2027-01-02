@@ -59,7 +59,11 @@ fn main() {
 
     let engine = {
         let _guard = tokio_runtime.enter();
-        DesktopEngine::new(data_dir, Arc::new(SystemBrowserOpener))
+        if demo_config.is_some() {
+            DesktopEngine::new_isolated(data_dir)
+        } else {
+            DesktopEngine::new(data_dir, Arc::new(SystemBrowserOpener))
+        }
     };
 
     let app = gpui_platform::application().with_assets(CatmosAssets);

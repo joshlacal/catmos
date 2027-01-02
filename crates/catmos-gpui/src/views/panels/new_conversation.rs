@@ -23,7 +23,7 @@ use crate::runtime;
 use crate::state::AppStores;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
-use crate::state::ui::ToastKind;
+use crate::state::ui::{ActiveModal, ToastKind, WorkspaceModalTab};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::ChatImageCache;
 use crate::views::panels::{
@@ -1038,7 +1038,8 @@ impl Render for NewConversationDialog {
                         div()
                             .flex()
                             .flex_row()
-                            .justify_end()
+                            .items_center()
+                            .justify_between()
                             .gap(theme.space_2())
                             .px(theme.space_5())
                             .py(theme.space_3())
@@ -1047,64 +1048,98 @@ impl Render for NewConversationDialog {
                             .border_color(hairline)
                             .child(
                                 div()
-                                    .id("new-convo-cancel")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_h(min_h)
-                                    .px(theme.space_4())
-                                    .rounded(theme.radius_md())
-                                    .bg(theme.floating_pill_bg())
-                                    .border_1()
-                                    .border_color(hairline)
-                                    .text_size(theme.font_size_body())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.close(cx);
-                                    }))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("new-convo-submit")
+                                    .id("new-convo-open-workspaces")
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_center()
                                     .gap(px(6.0))
                                     .min_h(min_h)
-                                    .px(theme.space_4())
-                                    .rounded(theme.radius_md())
-                                    .bg(theme.bubble_outgoing_gradient())
-                                    .shadow(theme.floating_shadow())
-                                    .text_color(c.on_accent)
-                                    .text_size(theme.font_size_body())
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.accent_text)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(c.accent_hover))
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.submit(cx);
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                        AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                            ui.open_modal(
+                                                ActiveModal::WorkspaceModal(
+                                                    WorkspaceModalTab::Create,
+                                                ),
+                                                cx,
+                                            );
+                                        });
                                     }))
-                                    .child(catmos_icon(
-                                        if self.creating {
-                                            CatmosIcon::RefreshCw
-                                        } else if self.mode == CreationMode::Direct {
-                                            CatmosIcon::Send
-                                        } else {
-                                            CatmosIcon::Users
-                                        },
-                                        15.0,
-                                        c.on_accent,
-                                    ))
-                                    .child(if self.creating {
-                                        "Creating…"
-                                    } else if self.mode == CreationMode::Direct {
-                                        "Start chat"
-                                    } else {
-                                        "Create group"
-                                    }),
+                                    .child(catmos_icon(CatmosIcon::Layers, 14.0, c.accent_text))
+                                    .child("Workspaces & #channels…"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(theme.space_2())
+                                    .child(
+                                        div()
+                                            .id("new-convo-cancel")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_h(min_h)
+                                            .px(theme.space_4())
+                                            .rounded(theme.radius_md())
+                                            .bg(theme.floating_pill_bg())
+                                            .border_1()
+                                            .border_color(hairline)
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.close(cx);
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("new-convo-submit")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .min_h(min_h)
+                                            .px(theme.space_4())
+                                            .rounded(theme.radius_md())
+                                            .bg(theme.bubble_outgoing_gradient())
+                                            .shadow(theme.floating_shadow())
+                                            .text_color(c.on_accent)
+                                            .text_size(theme.font_size_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(c.accent_hover))
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.submit(cx);
+                                            }))
+                                            .child(catmos_icon(
+                                                if self.creating {
+                                                    CatmosIcon::RefreshCw
+                                                } else if self.mode == CreationMode::Direct {
+                                                    CatmosIcon::Send
+                                                } else {
+                                                    CatmosIcon::Users
+                                                },
+                                                15.0,
+                                                c.on_accent,
+                                            ))
+                                            .child(if self.creating {
+                                                "Creating…"
+                                            } else if self.mode == CreationMode::Direct {
+                                                "Start chat"
+                                            } else {
+                                                "Create group"
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -1114,15 +1149,8 @@ impl Render for NewConversationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn new_conversation_dialog_gates_opt_in_status_and_validates_group_mode(
@@ -1130,7 +1158,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
 
         cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1145,6 +1173,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -1252,6 +1281,9 @@ mod tests {
                             unread_count: 0,
                             is_group: false,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         }],
                         cx,
                     );

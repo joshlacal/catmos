@@ -54,11 +54,11 @@ impl HandleLookup for DemoHandleLookup {
     }
 }
 
-fn desktop_auth(store: SessionStore, plc: &FakePlc, cab: &url::Url) -> Arc<DesktopAuth> {
+fn desktop_auth(store: SessionStore, plc: &url::Url, cab: &url::Url) -> Arc<DesktopAuth> {
     let transport: SharedTransport =
         Arc::new(ReqwestTransport::with_dns(NoDns).expect("transport"));
     let options = IdentityOptions {
-        plc_directory: plc.origin().clone(),
+        plc_directory: plc.clone(),
         handle_strategy: HandleStrategy::Custom {
             lookup: Arc::new(DemoHandleLookup),
             fallback_to_direct: false,
@@ -94,6 +94,91 @@ fn desktop_auth(store: SessionStore, plc: &FakePlc, cab: &url::Url) -> Arc<Deskt
     )
 }
 
+impl DesktopAuth {
+    // Mark the account as active through bind_chat_session without storing any credentials.
+    pub(crate) fn for_worker_test(did: &str) -> (Arc<Self>, super::SignedIn) {
+        let store = SessionStore::new(Arc::new(MemorySecretStore::new()), "worker").unwrap();
+        let local = "http://127.0.0.1:1".parse().unwrap();
+        let signed_in = super::SignedIn {
+            did: did.into(),
+            handle: "fixture.test".into(),
+            pds: "https://pds.catmos.test".into(),
+            granted_scopes: vec![],
+            approving_member_did: None,
+        };
+        (desktop_auth(store, &local, &local), signed_in)
+    }
+}
+
+#[tokio::test]
+async fn restoring_a_group_session_preserves_its_approving_member() {
+    let member = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    let record: petrel::oauth::SessionRecord = serde_json::from_value(serde_json::json!({
+        "account": {
+            "did": DEMO_DID, "handle": DEMO_HANDLE, "pds": "https://pds.example.test",
+            "authorization_server": {"issuer": "https://as.example.test"},
+        },
+        "session": {
+            "did": DEMO_DID, "member": member, "scope": "atproto",
+            "access_token": "fixture", "refresh_token": "fixture",
+            "created_at": 1000, "expires_in": 900
+        },
+        "dpop_key_id": "key-fixture", "dpop_jkt": "thumbprint-fixture"
+    }))
+    .unwrap();
+    let store = SessionStore::new(Arc::new(MemorySecretStore::new()), "desktop-group").unwrap();
+    store.save_session(&record).await.unwrap();
+    store.save_current_did(&record.account.did).await.unwrap();
+    let local = "http://127.0.0.1:1".parse().unwrap();
+    let auth = desktop_auth(store, &local, &local);
+    let signed_in = auth.restore().await.unwrap().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(crate::mls::DesktopMlsManager::new_for_testing(
+        tmp.path().to_owned(),
+        true,
+    ));
+    let engine = crate::service::DesktopEngine::new_with_manager_for_testing(
+        tmp.path().to_owned(),
+        Arc::new(crate::service::SystemBrowserOpener),
+        mgr.clone(),
+        DEMO_DID.into(),
+    );
+    let personal = super::SignedIn {
+        did: member.into(),
+        approving_member_did: None,
+        ..signed_in.clone()
+    };
+    mgr.set_opted_in(member, true).unwrap();
+    engine.bind_chat_session(&auth, &personal).await;
+    assert_eq!(mgr.transport().pds_endpoint(), personal.pds);
+    assert_eq!(
+        mgr.open_attempts(),
+        0,
+        "restoring a session must not wait for MLS sync"
+    );
+
+    engine.bind_chat_session(&auth, &signed_in).await;
+    assert_eq!(mgr.transport().pds_endpoint(), "");
+    assert_eq!(
+        mgr.open_attempts(),
+        0,
+        "the group must not open its own MLS state"
+    );
+    let response: crate::types::AuthResponse = signed_in.into();
+    assert_eq!(response.did, DEMO_DID);
+    assert_eq!(response.approving_member_did.as_deref(), Some(member));
+    assert!(auth.stored_session_for(member).await.unwrap().is_none());
+    assert_eq!(
+        auth.stored_session_for(DEMO_DID)
+            .await
+            .unwrap()
+            .unwrap()
+            .approving_member_did
+            .as_deref(),
+        Some(member)
+    );
+}
+
 #[tokio::test]
 async fn desktop_sign_in_through_a_client_assertion_backend() {
     let Some(bins) = ServerBins::from_env() else {
@@ -114,7 +199,7 @@ async fn desktop_sign_in_through_a_client_assertion_backend() {
 
     let store =
         SessionStore::new(Arc::new(MemorySecretStore::new()), "catmos-desktop-e2e").unwrap();
-    let auth = desktop_auth(store.clone(), &plc, cab.origin());
+    let auth = desktop_auth(store.clone(), plc.origin(), cab.origin());
     assert!(auth.restore().await.unwrap().is_none());
 
     // Sign in. The listener port rides in `state`, as the hosted callback
@@ -131,6 +216,7 @@ async fn desktop_sign_in_through_a_client_assertion_backend() {
     );
     let signed_in = auth.finish_login(&query).await.unwrap();
     assert_eq!(signed_in.did, DEMO_DID);
+    assert_eq!(signed_in.approving_member_did, None);
     assert_eq!(signed_in.handle, DEMO_HANDLE);
     assert_eq!(
         signed_in.pds,
@@ -164,7 +250,7 @@ async fn desktop_sign_in_through_a_client_assertion_backend() {
     assert!(missing.status >= 400, "status {}", missing.status);
 
     // After a restart the stored session is found without the network.
-    let restarted = desktop_auth(store, &plc, cab.origin());
+    let restarted = desktop_auth(store, plc.origin(), cab.origin());
     let restored = restarted.restore().await.unwrap().expect("stored session");
     assert_eq!(restored.did, DEMO_DID);
     let after_restart = SessionSigner::new(Arc::clone(&restarted), restored.did.clone())
@@ -177,4 +263,71 @@ async fn desktop_sign_in_through_a_client_assertion_backend() {
     restarted.logout(DEMO_DID).await.unwrap();
     assert!(restarted.restore().await.unwrap().is_none());
     assert!(restarted.pds_client(DEMO_DID).is_err());
+}
+
+#[tokio::test]
+async fn binding_an_unenrolled_account_stops_the_previous_workers() {
+    let previous = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    let next = "did:plc:cccccccccccccccccccccccc";
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = Arc::new(crate::DesktopMlsManager::new_for_testing(
+        tmp.path().to_owned(),
+        true,
+    ));
+    manager.set_opted_in(previous, true).unwrap();
+    assert!(!manager.is_opted_in(next));
+    let engine = crate::DesktopEngine::new_with_manager_for_testing(
+        tmp.path().to_owned(),
+        Arc::new(crate::SystemBrowserOpener),
+        manager.clone(),
+        previous.into(),
+    );
+    let (auth, previous_session) = DesktopAuth::for_worker_test(previous);
+    engine.bind_chat_session(&auth, &previous_session).await;
+    let old_backup = engine
+        .kp_monitor
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .abort_handle();
+    let old_sync = engine
+        .sync_loop
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .abort_handle();
+    assert!(!old_backup.is_finished());
+    assert!(!old_sync.is_finished());
+
+    // Before either initial timer, the new account has no local chat opt-in.
+    // A subsequent login must not leave the old account's timers running.
+    let next_session = super::SignedIn {
+        did: next.into(),
+        handle: "next.test".into(),
+        ..previous_session
+    };
+    engine.bind_chat_session(&auth, &next_session).await;
+    assert_eq!(engine.current_did().as_deref(), Some(next));
+    let backup = engine.kp_monitor.lock().await.as_ref().map(|t| t.id());
+    let sync = engine.sync_loop.lock().await.as_ref().map(|t| t.id());
+    let backup_active = backup == Some(old_backup.id()) && !old_backup.is_finished();
+    let sync_active = sync == Some(old_sync.id()) && !old_sync.is_finished();
+    let opens = manager.open_attempts();
+    println!("workers retained_backup={backup_active} retained_sync={sync_active} opens={opens}");
+    // Stop any retained work before asserting, even if this regression fires.
+    for slot in [&engine.kp_monitor, &engine.sync_loop] {
+        if let Some(task) = slot.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    assert_eq!(opens, 0);
+    assert!(
+        backup.is_none() && sync.is_none(),
+        "previous account workers still installed"
+    );
+    tokio::task::yield_now().await;
+    assert!(old_backup.is_finished() && old_sync.is_finished());
 }

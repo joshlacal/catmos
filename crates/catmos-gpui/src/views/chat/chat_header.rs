@@ -3,6 +3,7 @@
 //! non-admin history sync/reindex guidance.
 
 use catbird_mls::client::normalize_account_did;
+use catmos_desktop_core::{ChannelPostPolicy, MemberRole, WorkspaceBindingStatus};
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
@@ -14,6 +15,12 @@ use crate::runtime;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
+use crate::state::workspaces::{
+    D1BadgeTone, format_channel_auth_outage_banner, format_d1_verification_summary,
+    is_role_gated_channel, reconcile_channel_drift, refresh_channel_archive_and_auth_state,
+    refresh_channel_auth_outage, refresh_channel_notification_mode,
+    refresh_channel_verification_progress, refresh_workspaces,
+};
 use crate::state::{AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
@@ -602,12 +609,36 @@ impl Render for QuarantineBanner {
     }
 }
 
+/// Says in plain words how a channel differs from the group it belongs to.
+pub(crate) fn roster_drift_summary(
+    members_to_remove: usize,
+    role_updates: usize,
+    replace_link: bool,
+) -> String {
+    let mut parts = Vec::new();
+    match members_to_remove {
+        0 => {}
+        1 => parts.push("1 person here has left the group".to_string()),
+        n => parts.push(format!("{n} people here have left the group")),
+    }
+    match role_updates {
+        0 => {}
+        1 => parts.push("1 role is out of date".to_string()),
+        n => parts.push(format!("{n} roles are out of date")),
+    }
+    if replace_link {
+        parts.push("the invite link needs replacing".to_string());
+    }
+    parts.join(" · ")
+}
+
 /// Top header bar for the active conversation plus embedded [`QuarantineBanner`].
 pub struct ChatHeaderView {
     media_cache: ChatImageCache,
     quarantine_banner: Entity<QuarantineBanner>,
     loaded_role_for: Option<String>,
     caller_is_admin: bool,
+    caller_is_moderator: bool,
     _role_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -630,6 +661,7 @@ impl ChatHeaderView {
         });
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
         let quarantine_sub = cx.observe(&stores.quarantine, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
         let auth_sub = cx.observe(&stores.auth, |this, _, cx| {
             this.loaded_role_for = None;
@@ -642,8 +674,16 @@ impl ChatHeaderView {
             quarantine_banner,
             loaded_role_for: None,
             caller_is_admin: false,
+            caller_is_moderator: false,
             _role_task: None,
-            _subscriptions: vec![convos_sub, profiles_sub, quarantine_sub, ui_sub, auth_sub],
+            _subscriptions: vec![
+                convos_sub,
+                profiles_sub,
+                quarantine_sub,
+                workspaces_sub,
+                ui_sub,
+                auth_sub,
+            ],
         };
         view.sync_selected_conversation(cx);
         view
@@ -658,6 +698,11 @@ impl ChatHeaderView {
         self.quarantine_banner.update(cx, |banner, cx| {
             banner.set_caller_is_admin(is_admin, cx);
         });
+        cx.notify();
+    }
+
+    pub fn set_caller_is_moderator_for_test(&mut self, is_mod: bool, cx: &mut Context<Self>) {
+        self.caller_is_moderator = is_mod;
         cx.notify();
     }
 
@@ -677,6 +722,7 @@ impl ChatHeaderView {
         let Some(convo) = selected else {
             self.loaded_role_for = None;
             self.caller_is_admin = false;
+            self.caller_is_moderator = false;
             self._role_task = None;
             self.quarantine_banner.update(cx, |banner, cx| {
                 banner.set_conversation(String::new(), false, cx);
@@ -690,15 +736,35 @@ impl ChatHeaderView {
         self.loaded_role_for = Some(convo.id.clone());
 
         // 1:1 DMs allow manual reset; group conversations fail closed until roster verifies admin.
-        let default_admin = !convo.is_group;
+        let ws_role = stores
+            .workspaces
+            .read(cx)
+            .workspace_for_conversation(&convo.id)
+            .map(|(ws, _)| ws.viewer_mls_role);
+        let default_admin = !convo.is_group || ws_role == Some(MemberRole::Admin);
+        let default_mod = ws_role == Some(MemberRole::Moderator);
         self.caller_is_admin = default_admin;
+        self.caller_is_moderator = default_mod;
         self.quarantine_banner.update(cx, |banner, cx| {
             banner.set_conversation(convo.id.clone(), default_admin, cx);
         });
 
-        if !convo.is_group {
+        if !convo.is_group || crate::demo::DemoMode::is_active(cx) {
             self._role_task = None;
             return;
+        }
+
+        if convo.conversation_kind.as_deref() == Some("channel")
+            || convo.workspace_binding.is_some()
+            || stores
+                .workspaces
+                .read(cx)
+                .workspace_for_conversation(&convo.id)
+                .is_some()
+        {
+            refresh_channel_verification_progress(convo.id.clone(), true, cx);
+            refresh_channel_notification_mode(convo.id.clone(), cx);
+            refresh_channel_archive_and_auth_state(convo.id.clone(), cx);
         }
 
         let Some(own_did) = stores.auth.read(cx).current_did().map(normalize_did) else {
@@ -712,8 +778,12 @@ impl ChatHeaderView {
                 let is_admin = members.iter().any(|m| {
                     normalize_did(&m.did) == own_did && m.role.eq_ignore_ascii_case("admin")
                 });
+                let is_mod = members.iter().any(|m| {
+                    normalize_did(&m.did) == own_did && m.role.eq_ignore_ascii_case("moderator")
+                });
                 let _ = this.update(cx, |view, cx| {
                     view.caller_is_admin = is_admin;
+                    view.caller_is_moderator = is_mod;
                     view.quarantine_banner.update(cx, |banner, cx| {
                         banner.set_caller_is_admin(is_admin, cx);
                     });
@@ -809,7 +879,51 @@ impl Render for ChatHeaderView {
         };
 
         let own_did = stores.auth.read(cx).current_did();
-        let title = resolve_conversation_title(&convo, cx);
+        let ws_channel_ctx = {
+            let ws_store = stores.workspaces.read(cx);
+            let matched = ws_store
+                .workspace_for_conversation(&convo.id)
+                .map(|(ws, ch)| (ws.clone(), ch.clone()));
+            let binding_status = ws_store.effective_binding_status(&convo.id);
+            let drift_report = ws_store.drift_report_for(&convo.id).cloned();
+            let reconciling =
+                ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
+            let d1_progress = ws_store.verification_progress_for(&convo.id).cloned();
+            let d1_quarantined = ws_store.d1_quarantined_count_for(&convo.id);
+            let auth_outage = ws_store.auth_outage_for(&convo.id).cloned();
+            (
+                matched,
+                binding_status,
+                drift_report,
+                reconciling,
+                d1_progress,
+                d1_quarantined,
+                auth_outage,
+            )
+        };
+        let (
+            ws_channel_pair,
+            binding_status,
+            drift_report,
+            is_reconciling,
+            d1_progress,
+            d1_quarantined,
+            auth_outage,
+        ) = ws_channel_ctx;
+        let post_policy = ws_channel_pair
+            .as_ref()
+            .map(|(_, ch)| ch.post_policy)
+            .or(convo.post_policy);
+        let channel_archived = ws_channel_pair.as_ref().is_some_and(|(_, ch)| ch.archived);
+        let is_channel = ws_channel_pair.is_some()
+            || convo.conversation_kind.as_deref() == Some("channel")
+            || convo.workspace_binding.is_some();
+
+        let title = if let Some((_, ref ch)) = ws_channel_pair {
+            format!("#{}", ch.name)
+        } else {
+            resolve_conversation_title(&convo, cx)
+        };
         let peer = dm_peer_did(&convo, own_did);
         let peer_profile = peer.and_then(|did| stores.profiles.read(cx).get(did).cloned());
         let has_quarantine = stores.quarantine.read(cx).get(&convo.id).is_some();
@@ -822,7 +936,12 @@ impl Render for ChatHeaderView {
             cx,
         );
 
-        let subtitle = if convo.is_group {
+        let subtitle = if let Some((ref ws, ref ch)) = ws_channel_pair {
+            match ch.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(topic) => format!("{} · {topic}", ws.display_name),
+                None => format!("{} · {} members", ws.display_name, convo.members.len()),
+            }
+        } else if convo.is_group {
             let count = convo.members.len();
             if count == 1 {
                 "1 member".to_string()
@@ -848,6 +967,324 @@ impl Render for ChatHeaderView {
             },
         );
         let seed = peer.unwrap_or(&convo.id);
+
+        // Non-blocking workspace status banners (HostUnreachable / ChannelUnlinked / Unverified / Drift).
+        let status_banner: Option<gpui::AnyElement> = match binding_status {
+            Some(WorkspaceBindingStatus::HostUnreachable { reason }) => Some(
+                div()
+                    .id("workspace-banner-host-unreachable")
+                    .debug_selector(|| "workspace-banner-host-unreachable".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space_3())
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_b_1()
+                    .border_color(with_alpha(c.warning, 0.35))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(catmos_icon(CatmosIcon::WifiOff, 14.0, c.warning))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child("Workspace host unreachable"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .text_color(c.text_secondary)
+                                    .truncate()
+                                    .child(reason),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-banner-retry-host")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .on_click(|_ev, _w, cx| refresh_workspaces(cx))
+                            .child("Retry"),
+                    )
+                    .into_any_element(),
+            ),
+            Some(WorkspaceBindingStatus::ChannelUnlinked) => Some(
+                div()
+                    .id("workspace-banner-channel-unlinked")
+                    .debug_selector(|| "workspace-banner-channel-unlinked".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_b_1()
+                    .border_color(with_alpha(c.warning, 0.35))
+                    .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.warning))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .child("Channel unlinked"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.text_secondary)
+                            .child("Removed from the workspace directory; existing encrypted chat stays readable."),
+                    )
+                    .into_any_element(),
+            ),
+            Some(WorkspaceBindingStatus::UnverifiedWorkspaceBinding { reason }) => Some(
+                div()
+                    .id("workspace-banner-unverified-binding")
+                    .debug_selector(|| "workspace-banner-unverified-binding".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(c.danger_bg)
+                    .border_b_1()
+                    .border_color(with_alpha(c.danger, 0.35))
+                    .child(catmos_icon(CatmosIcon::ShieldAlert, 14.0, c.danger))
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.danger)
+                            .child("Unverified workspace binding"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.text_secondary)
+                            .truncate()
+                            .child(reason),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
+        // Non-blocking Policy B stale-allow outage banner (`Task W4-2`, Review Focus #4).
+        // Never activates on 429 Retry-After (`active == false`); messages keep sending during grace.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let outage_banner: Option<gpui::AnyElement> = auth_outage
+            .as_ref()
+            .and_then(|outage| format_channel_auth_outage_banner(outage, now_ms))
+            .map(|(headline, detail)| {
+                let cid_retry = convo.id.clone();
+                div()
+                    .id("workspace-banner-auth-outage")
+                    .debug_selector(|| "workspace-banner-auth-outage".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space_3())
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_b_1()
+                    .border_color(with_alpha(c.warning, 0.38))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(catmos_icon(CatmosIcon::WifiOff, 14.0, c.warning))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.text_primary)
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(c.text_secondary)
+                                            .truncate()
+                                            .child(detail),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-banner-auth-outage-retry")
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .on_click(move |_ev, _w, cx| {
+                                refresh_channel_auth_outage(cid_retry.clone(), cx);
+                                refresh_workspaces(cx);
+                            })
+                            .child("Check host"),
+                    )
+                    .into_any_element()
+            });
+
+        let caller_can_reconcile = match ws_channel_pair.as_ref() {
+            Some((ws, _)) => matches!(
+                ws.viewer_mls_role,
+                MemberRole::Admin | MemberRole::Moderator
+            ),
+            None => self.caller_is_admin || self.caller_is_moderator,
+        };
+        let drift_banner: Option<gpui::AnyElement> = if caller_can_reconcile
+            && let Some(report) = drift_report
+            && (!report.members_to_remove.is_empty()
+                || !report.role_updates.is_empty()
+                || report.invite_link_rotation_needed)
+        {
+            let summary = roster_drift_summary(
+                report.members_to_remove.len(),
+                report.role_updates.len(),
+                report.invite_link_rotation_needed,
+            );
+            let replaces_link = report.invite_link_rotation_needed;
+            let ws_info = ws_channel_pair.as_ref().map(|(ws, ch)| {
+                (
+                    ws.group_did.clone(),
+                    ws.host_origin.clone(),
+                    ws.host_did.clone(),
+                    ch.space_uri.clone(),
+                    ch.rkey.clone(),
+                    ch.conversation_id.clone(),
+                )
+            });
+            Some(
+                div()
+                    .id("workspace-banner-roster-drift")
+                    .debug_selector(|| "workspace-banner-roster-drift".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space_3())
+                    .w_full()
+                    .px(theme.space_4())
+                    .py(px(7.0))
+                    .bg(with_alpha(c.accent, 0.12))
+                    .border_b_1()
+                    .border_color(with_alpha(c.accent, 0.35))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(catmos_icon(CatmosIcon::ShieldAlert, 14.0, c.accent_text))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
+                                    .truncate()
+                                    .child(summary),
+                            ),
+                    )
+                    .when_some(ws_info, |el, (gd, ho, hd, su, rk, cid)| {
+                        el.child(
+                            div()
+                                .id("workspace-banner-reconcile-btn")
+                                .debug_selector(|| "workspace-banner-reconcile-btn".into())
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(theme.radius_sm())
+                                .bg(c.accent)
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.on_accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(c.accent_hover))
+                                .on_click(move |_ev, _w, cx| {
+                                    reconcile_channel_drift(
+                                        gd.clone(),
+                                        ho.clone(),
+                                        hd.clone(),
+                                        su.clone(),
+                                        rk.clone(),
+                                        cid.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(if is_reconciling {
+                                    "Updating…"
+                                } else if replaces_link {
+                                    "Update and replace link"
+                                } else {
+                                    "Update channel"
+                                }),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let post_policy_badge: Option<(&'static str, CatmosIcon)> = match post_policy {
+            Some(ChannelPostPolicy::AdminsOnly) => Some(("Admins only", CatmosIcon::Megaphone)),
+            Some(ChannelPostPolicy::ModeratorsAndAdmins) => {
+                Some(("Mods & admins", CatmosIcon::Megaphone))
+            }
+            _ => None,
+        };
+
+        let channel_leading_icon = ws_channel_pair.as_ref().map(|(_, ch)| {
+            if ch.archived {
+                CatmosIcon::Archive
+            } else if is_role_gated_channel(ch) {
+                CatmosIcon::Lock
+            } else if ch.post_policy != ChannelPostPolicy::AllMembers {
+                CatmosIcon::Megaphone
+            } else {
+                CatmosIcon::Hash
+            }
+        });
 
         div()
             .id(SharedString::from(format!("chat-header-{}", convo.id)))
@@ -925,13 +1362,28 @@ impl Render for ChatHeaderView {
                             .gap(if compact_header { px(6.0) } else { px(10.0) })
                             .min_w_0()
                             .when(!compact_header || sidebar_open, |el| {
-                                el.child(render_avatar_badge(
-                                    avatar_img,
-                                    &title,
-                                    seed,
-                                    if compact_header { 30.0 } else { 36.0 },
-                                    &theme,
-                                ))
+                                if let Some(ch_icon) = channel_leading_icon {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(if compact_header { px(30.0) } else { px(36.0) })
+                                            .h(if compact_header { px(30.0) } else { px(36.0) })
+                                            .rounded(theme.radius_md())
+                                            .flex_shrink_0()
+                                            .bg(c.accent_soft)
+                                            .child(catmos_icon(ch_icon, 17.0, c.accent_text)),
+                                    )
+                                } else {
+                                    el.child(render_avatar_badge(
+                                        avatar_img,
+                                        &title,
+                                        seed,
+                                        if compact_header { 30.0 } else { 36.0 },
+                                        &theme,
+                                    ))
+                                }
                             })
                             .child(
                                 div()
@@ -941,14 +1393,65 @@ impl Render for ChatHeaderView {
                                     .gap(px(1.0))
                                     .child(
                                         div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(16.0))
-                                            .line_height(px(20.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text_primary)
-                                            .child(title),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(16.0))
+                                                    .line_height(px(20.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child(title),
+                                            )
+                                            .when_some(
+                                                post_policy_badge,
+                                                |el, (badge_lbl, icon)| {
+                                                    el.child(
+                                                        div()
+                                                            .id("chat-header-post-policy-badge")
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(with_alpha(c.warning, 0.16))
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(c.warning)
+                                                            .child(catmos_icon(
+                                                                icon, 11.0, c.warning,
+                                                            ))
+                                                            .child(badge_lbl),
+                                                    )
+                                                },
+                                            )
+                                            .when(channel_archived && is_channel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("chat-header-archived-badge")
+                                                        .debug_selector(|| {
+                                                            "chat-header-archived-badge".into()
+                                                        })
+                                                        .flex_shrink_0()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(theme.hover_surface())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(c.text_secondary)
+                                                        .child("Archived"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -983,27 +1486,79 @@ impl Render for ChatHeaderView {
                             })
                             .flex_shrink_0()
                             .when(!crate::demo::DemoMode::is_active(cx), |el| {
-                                el.child(
-                                    div()
-                                        .id("chat-header-e2ee-badge")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(if compact_header { px(6.) } else { px(10.) })
-                                        .py(px(4.0))
-                                        .rounded_full()
-                                        .bg(shield_bg)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c.encryption_shield)
-                                        .child(catmos_icon(
+                                if is_channel && let Some(ref progress) = d1_progress {
+                                    let (tone, short_label, detail_tip) =
+                                        format_d1_verification_summary(progress, d1_quarantined);
+                                    let (badge_icon, badge_fg, badge_bg) = match tone {
+                                        D1BadgeTone::Verified => (
                                             CatmosIcon::ShieldCheck,
-                                            13.0,
                                             c.encryption_shield,
-                                        ))
-                                        .when(!compact_header, |el| el.child("Encrypted")),
-                                )
+                                            shield_bg,
+                                        ),
+                                        D1BadgeTone::Pending => (
+                                            CatmosIcon::RefreshCw,
+                                            c.accent_text,
+                                            with_alpha(c.accent, 0.14),
+                                        ),
+                                        D1BadgeTone::Warning => (
+                                            CatmosIcon::ShieldAlert,
+                                            c.warning,
+                                            with_alpha(c.warning, 0.16),
+                                        ),
+                                    };
+                                    el.child(
+                                        div()
+                                            .id("chat-header-d1-verification-badge")
+                                            .debug_selector(|| {
+                                                "chat-header-d1-verification-badge".into()
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(if compact_header { px(6.) } else { px(10.) })
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .bg(badge_bg)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(badge_fg)
+                                            .cursor_pointer()
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    detail_tip.clone(),
+                                                )
+                                                .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.toggle_inspector(cx);
+                                            }))
+                                            .child(catmos_icon(badge_icon, 13.0, badge_fg))
+                                            .when(!compact_header, |el| el.child(short_label)),
+                                    )
+                                } else {
+                                    el.child(
+                                        div()
+                                            .id("chat-header-e2ee-badge")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(if compact_header { px(6.) } else { px(10.) })
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .bg(shield_bg)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.encryption_shield)
+                                            .child(catmos_icon(
+                                                CatmosIcon::ShieldCheck,
+                                                13.0,
+                                                c.encryption_shield,
+                                            ))
+                                            .when(!compact_header, |el| el.child("Encrypted")),
+                                    )
+                                }
                             })
                             .child(
                                 div()
@@ -1077,6 +1632,9 @@ impl Render for ChatHeaderView {
                             ),
                     ),
             )
+            .when_some(status_banner, |el, banner| el.child(banner))
+            .when_some(outage_banner, |el, banner| el.child(banner))
+            .when_some(drift_banner, |el, banner| el.child(banner))
             .when(has_quarantine, |el| {
                 el.child(self.quarantine_banner.clone())
             })
@@ -1087,24 +1645,29 @@ impl Render for ChatHeaderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_drift_summary_uses_plain_words() {
+        assert_eq!(
+            roster_drift_summary(1, 0, true),
+            "1 person here has left the group · the invite link needs replacing"
+        );
+        assert_eq!(
+            roster_drift_summary(2, 3, false),
+            "2 people here have left the group · 3 roles are out of date"
+        );
+    }
+
     use catmos_desktop_core::{
-        BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, QuarantineStateView,
+        Conversation, DesktopEngine, DesktopPreferences, QuarantineStateView,
     };
     use gpui::{TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn quarantine_banner_gates_reset_confirm_flow_by_admin_role(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1128,6 +1691,9 @@ mod tests {
                         unread_count: 0,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -1180,5 +1746,211 @@ mod tests {
             assert!(!stores.ui.read(cx).sidebar_open);
         });
         visual_cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    async fn chat_header_renders_non_blocking_d1_verification_badge_states(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "ch-d1".to_string(),
+                        group_id: "g-d1".to_string(),
+                        display_name: "#engineering".to_string(),
+                        description: None,
+                        members: vec!["did:plc:alice0000000000000000000".to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: None,
+                        post_policy: None,
+                    }],
+                    cx,
+                );
+                c.select(Some("ch-d1".to_string()), cx);
+            });
+            stores
+        });
+
+        let (_header, visual_cx) = cx.add_window_view(ChatHeaderView::new);
+
+        for progress in [
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 4,
+                pending_leaves: 8,
+                failed_leaves: 0,
+                fully_verified: false,
+                quarantined_leaf_identities: vec![],
+            },
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 12,
+                pending_leaves: 0,
+                failed_leaves: 0,
+                fully_verified: true,
+                quarantined_leaf_identities: vec![],
+            },
+            catmos_desktop_core::ChannelVerificationProgress {
+                conversation_id: "ch-d1".to_string(),
+                total_leaves: 12,
+                verified_leaves: 10,
+                pending_leaves: 1,
+                failed_leaves: 1,
+                fully_verified: false,
+                quarantined_leaf_identities: vec!["did:plc:bad#dev1".to_string()],
+            },
+        ] {
+            visual_cx.update(|_window, cx| {
+                stores.workspaces.update(cx, |ws, cx| {
+                    ws.set_channel_verification_progress("ch-d1".to_string(), progress, cx);
+                });
+            });
+            visual_cx.refresh().unwrap();
+            assert!(
+                visual_cx
+                    .debug_bounds("chat-header-d1-verification-badge")
+                    .is_some(),
+                "D-1 verification badge must render in channel header"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn chat_header_renders_non_blocking_policy_b_outage_banner_only_when_active(
+        cx: &mut TestAppContext,
+    ) {
+        use catmos_desktop_core::ChannelAuthOutageState;
+
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
+
+        let stores = cx.update(|cx| {
+            crate::runtime::init(cx);
+            gpui_kit::init(cx);
+            CatbirdTheme::init(cx, &DesktopPreferences::default(), WindowAppearance::Light);
+            let stores = AppStores::install(cx, engine);
+            stores.conversations.update(cx, |c, cx| {
+                c.set_conversations(
+                    vec![Conversation {
+                        id: "ch-outage".to_string(),
+                        group_id: "g-outage".to_string(),
+                        display_name: "#ops".to_string(),
+                        description: None,
+                        members: vec!["did:plc:alice0000000000000000000".to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: None,
+                        post_policy: None,
+                    }],
+                    cx,
+                );
+                c.select(Some("ch-outage".to_string()), cx);
+            });
+            stores
+        });
+
+        let (_header, visual_cx) = cx.add_window_view(ChatHeaderView::new);
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "outage banner must stay hidden when no outage is active"
+        );
+
+        // Policy B Review Focus #4 invariant: 429 RateLimitExceeded sets retry_after_seconds
+        // with active == false and MUST NEVER display the stale-allow outage banner.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState {
+                        active: false,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: None,
+                        stale_grace_expires_at: None,
+                        retry_after_seconds: Some(45),
+                        message: Some("rate limited".to_string()),
+                    },
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "429 Retry-After (active=false) must NOT render Policy B stale-allow banner"
+        );
+
+        // Active Policy B stale-allow grace renders the non-blocking banner.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState {
+                        active: true,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: Some(
+                            "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default"
+                                .to_string(),
+                        ),
+                        stale_grace_expires_at: Some(
+                            chrono::Utc::now().timestamp_millis() + 720_000,
+                        ),
+                        retry_after_seconds: None,
+                        message: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_some(),
+            "active Policy B stale-allow outage must render non-blocking banner in ChatHeaderView"
+        );
+
+        // Clearing outage hides the banner cleanly.
+        visual_cx.update(|_window, cx| {
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_auth_outage(
+                    "ch-outage".to_string(),
+                    ChannelAuthOutageState::default(),
+                    cx,
+                );
+            });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("workspace-banner-auth-outage")
+                .is_none(),
+            "clearing outage must hide the Policy B stale-allow banner"
+        );
     }
 }

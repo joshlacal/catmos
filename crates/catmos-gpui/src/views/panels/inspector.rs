@@ -8,7 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use catmos_desktop_core::{Conversation, GroupMember, QuarantineStateView, SearchResult};
+use catmos_desktop_core::{
+    ChannelNotificationMode, ChannelPostPolicy, ChannelScrollbackSource, Conversation, GroupMember,
+    MemberRole, PaginatedRosterPage, QuarantineStateView, SearchResult, WorkspaceBinding,
+    WorkspaceBindingStatus, is_snapshot_changed_error,
+};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -23,7 +27,16 @@ use crate::state::AppStores;
 use crate::state::conversations::refresh_conversations;
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
-use crate::state::ui::ToastKind;
+use crate::state::ui::{ToastKind, WORKSPACE_RAIL_WIDTH};
+use crate::state::workspaces::{
+    D1BadgeTone, flush_channel_archive_and_keyring, format_channel_auth_outage_banner,
+    format_d1_verification_summary, format_history_visibility_label,
+    format_scrollback_source_summary, is_byo_workspace_host, load_channel_scrollback_page,
+    reconcile_channel_drift, refresh_channel_archive_and_auth_state,
+    refresh_channel_notification_mode, refresh_channel_verification_progress,
+    register_channel_workspace_binding, restore_channel_keyring, set_od1c_enforcement,
+    strip_channel_invite_secret_action, update_channel_notification_mode, workspace_host_label,
+};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{ChatImageCache, render_avatar_badge as chat_avatar};
 use crate::views::panels::{
@@ -47,8 +60,16 @@ impl MemberList {
         role.trim().eq_ignore_ascii_case("admin")
     }
 
+    /// Returns `true` when `role` represents a verified moderator role.
+    pub fn is_moderator_role(role: &str) -> bool {
+        matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "moderator" | "mod"
+        )
+    }
+
     /// Folds multi-device DID entries (e.g., `did:plc:abc#dev1`) into one row per account DID,
-    /// retaining `"admin"` if any leaf for that account holds the admin role.
+    /// retaining the highest verified privilege (`"admin" > "moderator" > "member"`).
     pub fn fold_members_by_account(members: Vec<GroupMember>) -> Vec<GroupMember> {
         let mut by_did: HashMap<String, GroupMember> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
@@ -62,6 +83,10 @@ impl MemberList {
             if let Some(existing) = by_did.get_mut(&key) {
                 if Self::is_admin_role(&member.role) {
                     existing.role = "admin".to_string();
+                } else if Self::is_moderator_role(&member.role)
+                    && !Self::is_admin_role(&existing.role)
+                {
+                    existing.role = "moderator".to_string();
                 }
                 if existing.handle.trim().is_empty() && !member.handle.trim().is_empty() {
                     existing.handle = member.handle;
@@ -75,14 +100,24 @@ impl MemberList {
             }
         }
 
+        let role_rank = |role: &str| -> u8 {
+            if Self::is_admin_role(role) {
+                2
+            } else if Self::is_moderator_role(role) {
+                1
+            } else {
+                0
+            }
+        };
+
         let mut folded: Vec<GroupMember> = order
             .into_iter()
             .filter_map(|k| by_did.remove(&k))
             .collect();
         folded.sort_by(|a, b| {
-            let a_admin = Self::is_admin_role(&a.role);
-            let b_admin = Self::is_admin_role(&b.role);
-            b_admin.cmp(&a_admin).then_with(|| a.did.cmp(&b.did))
+            role_rank(&b.role)
+                .cmp(&role_rank(&a.role))
+                .then_with(|| a.did.cmp(&b.did))
         });
         folded
     }
@@ -103,6 +138,16 @@ impl MemberList {
         members
             .iter()
             .any(|m| is_same_account_did(&m.did, caller) && Self::is_admin_role(&m.role))
+    }
+
+    /// Returns `true` if `caller_did` appears in `members` with a verified moderator role.
+    pub fn is_user_moderator(members: &[GroupMember], caller_did: Option<&str>) -> bool {
+        let Some(caller) = caller_did else {
+            return false;
+        };
+        members
+            .iter()
+            .any(|m| is_same_account_did(&m.did, caller) && Self::is_moderator_role(&m.role))
     }
 
     /// Validates whether `caller_did` may promote `target_did` to admin.
@@ -221,6 +266,146 @@ struct ReportTarget {
     name: String,
 }
 
+/// Maximum automatic restarts when `getConversationRoster` returns HTTP `409 SnapshotChanged`.
+pub const MAX_INSPECTOR_ROSTER_SNAPSHOT_RESTARTS: u32 = 5;
+
+/// Default page size requested from `blue.catbird.chat.getConversationRoster` (`Spec §6.4 #1`).
+pub const INSPECTOR_ROSTER_PAGE_SIZE: u32 = 50;
+
+/// Error raised when a paginated roster page cannot be merged into the current snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaginatedRosterError {
+    /// Server snapshot `rosterVersion` changed mid-pagination; caller must restart from page 1.
+    SnapshotChanged,
+}
+
+/// Snapshot-committed cursor pagination state for the channel Member Drawer (`Spec §6.4 #1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaginatedRosterState {
+    pub is_paginated: bool,
+    pub roster_version: Option<i64>,
+    pub total_member_count: Option<u32>,
+    pub total_leaf_count: Option<u32>,
+    pub next_cursor: Option<String>,
+    pub loading_more: bool,
+    pub snapshot_restarts: u32,
+    pub snapshot_restarted_notice: bool,
+    pub leaf_counts_by_did: HashMap<String, u32>,
+    pub dormant_leaf_counts_by_did: HashMap<String, u32>,
+    pub total_dormant_leaves: u32,
+}
+
+impl PaginatedRosterState {
+    pub fn reset(&mut self) {
+        self.is_paginated = false;
+        self.roster_version = None;
+        self.total_member_count = None;
+        self.total_leaf_count = None;
+        self.next_cursor = None;
+        self.loading_more = false;
+        self.snapshot_restarts = 0;
+        self.snapshot_restarted_notice = false;
+        self.leaf_counts_by_did.clear();
+        self.dormant_leaf_counts_by_did.clear();
+        self.total_dormant_leaves = 0;
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.next_cursor.is_some()
+    }
+
+    pub fn dormant_count_for(&self, did: &str) -> u32 {
+        let key = normalize_did(did);
+        self.dormant_leaf_counts_by_did
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn leaf_count_for(&self, did: &str) -> Option<u32> {
+        let key = normalize_did(did);
+        self.leaf_counts_by_did.get(&key).copied()
+    }
+
+    /// Record a `409 SnapshotChanged` restart and clear stale snapshot cursor/version state.
+    pub fn record_snapshot_restart(&mut self) {
+        self.snapshot_restarts = self.snapshot_restarts.saturating_add(1);
+        self.snapshot_restarted_notice = true;
+        self.roster_version = None;
+        self.next_cursor = None;
+        self.loading_more = false;
+        self.leaf_counts_by_did.clear();
+        self.dormant_leaf_counts_by_did.clear();
+        self.total_dormant_leaves = 0;
+    }
+
+    /// Merge one [`PaginatedRosterPage`] into `members`, preserving snapshot consistency (`rosterVersion`)
+    /// and extracting per-DID device & 60-day dormant-leaf badges (`Spec §6.4 #1–#2`).
+    pub fn apply_page(
+        &mut self,
+        page: PaginatedRosterPage,
+        append: bool,
+        members: &mut Vec<GroupMember>,
+    ) -> Result<(), PaginatedRosterError> {
+        if append {
+            if let Some(prev_version) = self.roster_version
+                && page.roster_version != prev_version
+            {
+                return Err(PaginatedRosterError::SnapshotChanged);
+            }
+        } else {
+            members.clear();
+            self.leaf_counts_by_did.clear();
+            self.dormant_leaf_counts_by_did.clear();
+            self.total_dormant_leaves = 0;
+            self.roster_version = Some(page.roster_version);
+        }
+
+        let mut incoming: Vec<GroupMember> = if append {
+            std::mem::take(members)
+        } else {
+            Vec::with_capacity(page.participants.len())
+        };
+
+        for p in &page.participants {
+            let key = normalize_did(&p.user_did);
+            if !key.is_empty() && p.leaf_count > 0 {
+                let entry = self.leaf_counts_by_did.entry(key).or_insert(0);
+                *entry = (*entry).max(p.leaf_count);
+            }
+            incoming.push(GroupMember {
+                did: p.user_did.clone(),
+                handle: String::new(),
+                display_name: None,
+                role: p.role.clone(),
+            });
+        }
+
+        let mut seen_dormant_leaves: HashSet<(String, String)> = HashSet::new();
+        for leaf in &page.leaves {
+            let key = normalize_did(&leaf.user_did);
+            if key.is_empty() {
+                continue;
+            }
+            if (leaf.is_dormant || leaf.device_status.eq_ignore_ascii_case("dormant"))
+                && seen_dormant_leaves.insert((key.clone(), leaf.device_id.clone()))
+            {
+                *self.dormant_leaf_counts_by_did.entry(key).or_insert(0) += 1;
+                self.total_dormant_leaves = self.total_dormant_leaves.saturating_add(1);
+            }
+        }
+
+        *members = MemberList::fold_members_by_account(incoming);
+        self.is_paginated = true;
+        self.roster_version = Some(page.roster_version);
+        self.total_member_count = Some(page.member_count.max(members.len() as u32));
+        self.total_leaf_count = Some(page.leaf_count.max(page.leaves.len() as u32));
+        self.next_cursor = page.next_cursor.filter(|c| !c.trim().is_empty());
+        self.loading_more = false;
+        Ok(())
+    }
+}
+
 /// Right-hand Conversation Inspector panel for DM and Group conversations.
 pub struct ConversationInspectorView {
     auto_load: bool,
@@ -228,6 +413,7 @@ pub struct ConversationInspectorView {
     members: Vec<GroupMember>,
     members_loading: bool,
     members_error: Option<String>,
+    roster_pagination: PaginatedRosterState,
     load_members_seq: u64,
     processing_did: Option<String>,
     action_error: Option<String>,
@@ -301,6 +487,7 @@ impl ConversationInspectorView {
         let quarantine_sub = cx.observe(&stores.quarantine, |_, _, cx| cx.notify());
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
         let ui_sub = cx.observe(&stores.ui, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
 
         let add_input_sub = cx.subscribe_in(
             &add_search_input,
@@ -342,6 +529,7 @@ impl ConversationInspectorView {
             members: Vec::new(),
             members_loading: false,
             members_error: None,
+            roster_pagination: PaginatedRosterState::default(),
             load_members_seq: 0,
             processing_did: None,
             action_error: None,
@@ -377,6 +565,7 @@ impl ConversationInspectorView {
                 quarantine_sub,
                 prefs_sub,
                 ui_sub,
+                workspaces_sub,
                 add_input_sub,
                 name_input_sub,
                 report_input_sub,
@@ -411,6 +600,7 @@ impl ConversationInspectorView {
             self.members.clear();
             self.members_loading = false;
             self.members_error = None;
+            self.roster_pagination.reset();
             return;
         };
 
@@ -423,6 +613,10 @@ impl ConversationInspectorView {
             .cloned();
         if let Some(convo) = convo {
             let allow_fetch = self.auto_load && !crate::demo::DemoMode::is_active(cx);
+            let is_channel = AppStores::global(cx)
+                .workspaces
+                .read(cx)
+                .is_channel_conversation(&convo);
             if allow_fetch && !convo.members.is_empty() {
                 fetch_profiles_if_missing(convo.members.clone(), cx);
             }
@@ -432,6 +626,11 @@ impl ConversationInspectorView {
             {
                 fetch_profiles_if_missing(q.suspected_dids, cx);
             }
+            if allow_fetch && is_channel {
+                refresh_channel_verification_progress(cid.clone(), true, cx);
+                refresh_channel_notification_mode(cid.clone(), cx);
+                refresh_channel_archive_and_auth_state(cid.clone(), cx);
+            }
             if convo.is_group {
                 if allow_fetch {
                     self.reload_members(cid, cx);
@@ -439,6 +638,7 @@ impl ConversationInspectorView {
                     self.load_members_seq = self.load_members_seq.wrapping_add(1);
                     self.members_loading = false;
                     self.members_error = None;
+                    self.roster_pagination.reset();
                     if crate::demo::DemoMode::is_active(cx) && self.members.is_empty() {
                         self.members = MemberList::fold_members_by_account(
                             crate::demo::DemoConfig::sample_group_members(),
@@ -450,12 +650,31 @@ impl ConversationInspectorView {
                 self.members.clear();
                 self.members_loading = false;
                 self.members_error = None;
+                self.roster_pagination.reset();
             }
         }
     }
 
-    /// Fetches verified member roles from `DesktopEngine::get_group_members`.
+    /// Fetches verified member roles — using cursor-paginated `getConversationRoster` with
+    /// automatic `409 SnapshotChanged` restarts on workspace `#channels`, or `get_group_members`
+    /// on standard private MLS groups.
     pub fn reload_members(&mut self, conversation_id: String, cx: &mut Context<Self>) {
+        let is_channel = self
+            .current_conversation(cx)
+            .filter(|c| c.id == conversation_id)
+            .is_some_and(|c| {
+                AppStores::global(cx)
+                    .workspaces
+                    .read(cx)
+                    .is_channel_conversation(&c)
+            });
+
+        self.roster_pagination.reset();
+        if is_channel {
+            self.load_channel_roster_page(conversation_id, None, None, 0, cx);
+            return;
+        }
+
         self.load_members_seq = self.load_members_seq.wrapping_add(1);
         let seq = self.load_members_seq;
         self.members_loading = true;
@@ -501,12 +720,186 @@ impl ConversationInspectorView {
         .detach();
     }
 
+    /// Loads one snapshot-committed page from `blue.catbird.chat.getConversationRoster`,
+    /// automatically restarting from page 1 on HTTP `409 SnapshotChanged` (`Spec §6.4 #1`).
+    fn load_channel_roster_page(
+        &mut self,
+        conversation_id: String,
+        cursor: Option<String>,
+        roster_version: Option<i64>,
+        restart_attempt: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let append = cursor.is_some();
+        self.load_members_seq = self.load_members_seq.wrapping_add(1);
+        let seq = self.load_members_seq;
+        if append {
+            self.roster_pagination.loading_more = true;
+        } else {
+            self.members_loading = true;
+        }
+        self.members_error = None;
+        cx.notify();
+
+        let engine = AppStores::global(cx).engine.clone();
+        let cid_for_task = conversation_id.clone();
+        let cursor_for_task = cursor.clone();
+        let task = runtime::spawn(cx, async move {
+            engine
+                .get_conversation_roster_page(
+                    cid_for_task,
+                    cursor_for_task,
+                    Some(INSPECTOR_ROSTER_PAGE_SIZE),
+                    roster_version,
+                )
+                .await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_members_seq != seq
+                    || view.active_conversation_id.as_deref() != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                view.members_loading = false;
+                view.roster_pagination.loading_more = false;
+                match outcome {
+                    Ok(Ok(page)) => {
+                        let new_dids: Vec<String> = page
+                            .participants
+                            .iter()
+                            .map(|p| normalize_did(&p.user_did))
+                            .filter(|d| !d.is_empty())
+                            .collect();
+                        match view
+                            .roster_pagination
+                            .apply_page(page, append, &mut view.members)
+                        {
+                            Ok(()) => {
+                                view.members_error = None;
+                                if !new_dids.is_empty() {
+                                    fetch_profiles_if_missing(new_dids, cx);
+                                }
+                            }
+                            Err(PaginatedRosterError::SnapshotChanged) => {
+                                if restart_attempt < MAX_INSPECTOR_ROSTER_SNAPSHOT_RESTARTS {
+                                    view.roster_pagination.record_snapshot_restart();
+                                    view.status_notice = Some(
+                                        "Channel roster updated — refreshed from page 1."
+                                            .to_string(),
+                                    );
+                                    view.load_channel_roster_page(
+                                        conversation_id,
+                                        None,
+                                        None,
+                                        restart_attempt + 1,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                view.members_error = Some(
+                                    "Channel roster changed repeatedly while loading. Try again."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(Err(err)) if is_snapshot_changed_error(&err) => {
+                        if restart_attempt < MAX_INSPECTOR_ROSTER_SNAPSHOT_RESTARTS {
+                            view.roster_pagination.record_snapshot_restart();
+                            view.status_notice =
+                                Some("Channel roster updated — refreshed from page 1.".to_string());
+                            view.load_channel_roster_page(
+                                conversation_id,
+                                None,
+                                None,
+                                restart_attempt + 1,
+                                cx,
+                            );
+                            return;
+                        }
+                        view.members_error = Some(err);
+                    }
+                    Ok(Err(err)) => {
+                        view.members_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        view.members_error =
+                            Some(format!("Failed to load channel roster: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads the next cursor page of channel members using the pinned `rosterVersion`.
+    pub fn load_more_members(&mut self, cx: &mut Context<Self>) {
+        if self.members_loading || self.roster_pagination.loading_more {
+            return;
+        }
+        let Some(cid) = self.active_conversation_id.clone() else {
+            return;
+        };
+        let Some(next_cursor) = self.roster_pagination.next_cursor.clone() else {
+            return;
+        };
+        let pinned_version = self.roster_pagination.roster_version;
+        self.load_channel_roster_page(cid, Some(next_cursor), pinned_version, 0, cx);
+    }
+
+    /// Applies a [`PaginatedRosterPage`] directly in headless tests, mirroring the exact
+    /// pagination & `409 SnapshotChanged` restart state machine.
+    pub fn apply_roster_page_for_test(
+        &mut self,
+        page: PaginatedRosterPage,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), PaginatedRosterError> {
+        self.load_members_seq = self.load_members_seq.wrapping_add(1);
+        self.members_loading = false;
+        self.members_error = None;
+        let res = self
+            .roster_pagination
+            .apply_page(page, append, &mut self.members);
+        if res == Err(PaginatedRosterError::SnapshotChanged) {
+            self.roster_pagination.record_snapshot_restart();
+            self.members.clear();
+            self.status_notice =
+                Some("Channel roster updated — refreshed from page 1.".to_string());
+        }
+        cx.notify();
+        res
+    }
+
+    /// Simulates a `409 SnapshotChanged` response from `getConversationRoster` in headless tests.
+    pub fn handle_snapshot_changed_for_test(&mut self, err: &str, cx: &mut Context<Self>) -> bool {
+        if is_snapshot_changed_error(err) {
+            self.roster_pagination.record_snapshot_restart();
+            self.members.clear();
+            self.status_notice =
+                Some("Channel roster updated — refreshed from page 1.".to_string());
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn roster_pagination(&self) -> &PaginatedRosterState {
+        &self.roster_pagination
+    }
+
     /// Populates verified group members directly in headless tests.
     pub fn set_members_for_test(&mut self, members: Vec<GroupMember>, cx: &mut Context<Self>) {
         self.load_members_seq = self.load_members_seq.wrapping_add(1);
         self.members = MemberList::fold_members_by_account(members);
         self.members_loading = false;
         self.members_error = None;
+        self.roster_pagination.reset();
         cx.notify();
     }
 
@@ -2063,9 +2456,12 @@ impl ConversationInspectorView {
             .overflow_hidden()
             .children(self.members.iter().enumerate().map(|(idx, member)| {
                 let is_admin = MemberList::is_admin_role(&member.role);
+                let is_moderator = !is_admin && MemberList::is_moderator_role(&member.role);
                 let is_self = my_did
                     .as_deref()
                     .is_some_and(|me| is_same_account_did(me, &member.did));
+                let dormant_count = self.roster_pagination.dormant_count_for(&member.did);
+                let leaf_count = self.roster_pagination.leaf_count_for(&member.did);
                 let display_name = self.member_display_name(member, cx);
                 let handle = self.member_handle_label(member, cx);
                 let did = member.did.clone();
@@ -2308,6 +2704,28 @@ impl ConversationInspectorView {
                                                         .child("Admin"),
                                                 )
                                             })
+                                            .when(is_moderator, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(with_alpha(c.encryption_shield, 0.14))
+                                                        .text_color(c.encryption_shield)
+                                                        .text_size(theme.font_size_caption())
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(catmos_icon(
+                                                            CatmosIcon::ShieldCheck,
+                                                            10.0,
+                                                            c.encryption_shield,
+                                                        ))
+                                                        .child("Moderator"),
+                                                )
+                                            })
                                             .when(is_self, |el| {
                                                 el.child(
                                                     div()
@@ -2318,6 +2736,40 @@ impl ConversationInspectorView {
                                                         .text_color(c.text_secondary)
                                                         .text_size(theme.font_size_caption())
                                                         .child("You"),
+                                                )
+                                            })
+                                            .when(dormant_count > 0, |el| {
+                                                let badge_id =
+                                                    format!("member-dormant-badge-{idx}");
+                                                let badge_text = if dormant_count == 1 {
+                                                    "Dormant".to_string()
+                                                } else {
+                                                    format!("{dormant_count} dormant")
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(badge_id.clone()))
+                                                        .debug_selector(move || badge_id.clone())
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(with_alpha(c.warning, 0.16))
+                                                        .text_color(c.warning)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(badge_text),
+                                                )
+                                            })
+                                            .when_some(leaf_count.filter(|&n| n > 1), |el, n| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(hover_bg)
+                                                        .text_color(c.text_secondary)
+                                                        .text_size(px(10.0))
+                                                        .child(format!("{n} devices")),
                                                 )
                                             }),
                                     )
@@ -2387,7 +2839,10 @@ impl Render for ConversationInspectorView {
         let inspector_width = AppStores::global(cx)
             .ui
             .read(cx)
-            .chat_layout(window.viewport_size().width.into(), true)
+            .chat_layout(
+                (f32::from(window.viewport_size().width) - WORKSPACE_RAIL_WIDTH).max(400.0),
+                true,
+            )
             .inspector;
 
         let Some(convo) = self.current_conversation(cx) else {
@@ -2427,11 +2882,32 @@ impl Render for ConversationInspectorView {
         } else {
             convo.group_id.clone()
         };
-        let member_count = if convo.is_group && !self.members.is_empty() {
+        let member_count = if let Some(total) = self.roster_pagination.total_member_count {
+            total as usize
+        } else if convo.is_group && !self.members.is_empty() {
             self.members.len()
         } else {
             convo.members.len()
         };
+        let is_channel_convo = stores.workspaces.read(cx).is_channel_conversation(&convo);
+        let d1_progress = stores
+            .workspaces
+            .read(cx)
+            .verification_progress_for(&convo.id)
+            .cloned();
+        let d1_quarantined = stores
+            .workspaces
+            .read(cx)
+            .d1_quarantined_count_for(&convo.id);
+        let d1_verifying = stores.workspaces.read(cx).is_verifying_d1(&convo.id);
+        let channel_notify_mode = stores
+            .workspaces
+            .read(cx)
+            .effective_notification_mode(&convo.id, member_count as u64);
+        let channel_notify_updating = stores
+            .workspaces
+            .read(cx)
+            .is_updating_notification_mode(&convo.id);
         let dm_peer = self.other_dm_did(&convo, cx);
         let dm_handle = dm_peer.as_deref().and_then(|peer| {
             stores.profiles.read(cx).get(peer).and_then(|p| {
@@ -3088,6 +3564,87 @@ impl Render for ConversationInspectorView {
                 c.text_secondary
             };
 
+            if is_channel_convo && let Some(ref progress) = d1_progress {
+                let (tone, short_label, detail_label) =
+                    format_d1_verification_summary(progress, d1_quarantined);
+                let (icon, accent_fg) = match tone {
+                    D1BadgeTone::Verified => (CatmosIcon::ShieldCheck, c.encryption_shield),
+                    D1BadgeTone::Pending => (CatmosIcon::RefreshCw, c.accent_text),
+                    D1BadgeTone::Warning => (CatmosIcon::ShieldAlert, c.warning),
+                };
+                let cid_for_d1 = convo.id.clone();
+                let has_pending = progress.pending_leaves > 0;
+                security_card = security_card.child(
+                    div()
+                        .id("inspector-d1-verification-status")
+                        .debug_selector(|| "inspector-d1-verification-status".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_2())
+                        .px(theme.space_3())
+                        .py(theme.space_2())
+                        .border_t_1()
+                        .border_color(hairline)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent_fg)
+                                        .child(catmos_icon(icon, 12.0, accent_fg))
+                                        .child(short_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(c.text_secondary)
+                                        .child(detail_label),
+                                ),
+                        )
+                        .when(has_pending, |el| {
+                            el.child(
+                                div()
+                                    .id("inspector-d1-advance-btn")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.floating_pill_bg())
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_ev, _w, cx| {
+                                        refresh_channel_verification_progress(
+                                            cid_for_d1.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    })
+                                    .child(if d1_verifying {
+                                        "Verifying…"
+                                    } else {
+                                        "Verify"
+                                    }),
+                            )
+                        }),
+                );
+            }
+
             security_card = security_card
                 .child(
                     div()
@@ -3183,8 +3740,923 @@ impl Render for ConversationInspectorView {
         }
         scroll_body = scroll_body.child(security_card);
 
+        // Workspace Channel binding, policies, and GroupRosterReconciler drift card
+        let ws_channel_info = {
+            let ws_store = stores.workspaces.read(cx);
+            let channel_match = ws_store
+                .workspace_for_conversation(&convo.id)
+                .map(|(ws, ch)| {
+                    let can_manage = matches!(
+                        ws.viewer_mls_role,
+                        MemberRole::Admin | MemberRole::Moderator
+                    );
+                    (
+                        ws.display_name.clone(),
+                        ws.handle.clone(),
+                        ws.group_did.clone(),
+                        ws.host_origin.clone(),
+                        ws.host_did.clone(),
+                        can_manage,
+                        ch.clone(),
+                    )
+                });
+            let binding_status = ws_store.effective_binding_status(&convo.id);
+            let drift = ws_store.drift_report_for(&convo.id).cloned();
+            let reconciling =
+                ws_store.reconciling_conversation_id.as_deref() == Some(convo.id.as_str());
+            let era_state = ws_store.era_state_for(&convo.id).cloned();
+            let history_visibility = ws_store.effective_history_visibility(&convo.id);
+            let scrollback_status = ws_store.scrollback_status_for(&convo.id).cloned();
+            let scrollback_loading = ws_store.is_loading_scrollback(&convo.id);
+            let archive_flushing = ws_store.is_flushing_archive(&convo.id);
+            let last_flush_report = ws_store.last_archive_flush_report_for(&convo.id).cloned();
+            let od1c_enabled = ws_store.od1c_enforcement_enabled;
+            let od1c_updating = ws_store.updating_od1c_for.as_deref() == Some(convo.id.as_str());
+            let auth_outage = ws_store.auth_outage_for(&convo.id).cloned();
+            (
+                channel_match,
+                binding_status,
+                drift,
+                reconciling,
+                era_state,
+                history_visibility,
+                scrollback_status,
+                scrollback_loading,
+                archive_flushing,
+                last_flush_report,
+                od1c_enabled,
+                od1c_updating,
+                auth_outage,
+            )
+        };
+        if ws_channel_info.0.is_some() || convo.workspace_binding.is_some() {
+            let (
+                channel_match,
+                binding_status,
+                drift,
+                reconciling,
+                era_state,
+                history_visibility,
+                scrollback_status,
+                scrollback_loading,
+                archive_flushing,
+                last_flush_report,
+                od1c_enabled,
+                od1c_updating,
+                auth_outage,
+            ) = ws_channel_info;
+            let (ws_name, ws_handle, group_did, host_origin, host_did, can_manage_ws, channel_dto) =
+                if let Some((name, handle, gdid, origin, hdid, manage, ch)) = channel_match {
+                    (name, Some(handle), gdid, origin, hdid, manage, Some(ch))
+                } else {
+                    let b = convo.workspace_binding.as_ref().expect("checked");
+                    (
+                        short_did(&b.group_did),
+                        None,
+                        b.group_did.clone(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        None,
+                    )
+                };
+            let is_byo = !host_origin.is_empty() && is_byo_workspace_host(&host_origin);
+            let post_policy = channel_dto
+                .as_ref()
+                .map(|ch| ch.post_policy)
+                .or(convo.post_policy)
+                .or_else(|| convo.workspace_binding.as_ref().map(|b| b.post_policy))
+                .unwrap_or(ChannelPostPolicy::AllMembers);
+            let post_policy_label = match post_policy {
+                ChannelPostPolicy::AllMembers => "All members can post",
+                ChannelPostPolicy::ModeratorsAndAdmins => "Moderators & admins only",
+                ChannelPostPolicy::AdminsOnly => "Admins only",
+            };
+            let history_label = Some(format_history_visibility_label(history_visibility));
+            let (status_label, status_color) = match binding_status {
+                Some(WorkspaceBindingStatus::Verified) => {
+                    ("Verified two-way binding", c.encryption_shield)
+                }
+                Some(WorkspaceBindingStatus::HostUnreachable { .. }) => {
+                    ("Workspace host unreachable", c.warning)
+                }
+                Some(WorkspaceBindingStatus::ChannelUnlinked) => ("Channel unlinked", c.warning),
+                Some(WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }) | None => {
+                    ("Binding pending verification", c.text_secondary)
+                }
+            };
+            let can_reconcile = can_manage_ws
+                || is_admin
+                || MemberList::is_user_moderator(&self.members, stores.auth.read(cx).current_did());
+
+            let mut ws_card = div()
+                .id("inspector-workspace-channel-card")
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_2())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(CatmosIcon::Layers, 14.0, c.accent_text))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("Workspace channel"),
+                                ),
+                        )
+                        .when(is_byo, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(with_alpha(c.accent, 0.14))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.accent_text)
+                                    .child(catmos_icon(CatmosIcon::Globe, 10.0, c.accent_text))
+                                    .child("BYO host"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(theme.font_size_caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_primary)
+                                .child(ws_name),
+                        )
+                        .when_some(ws_handle, |el, handle| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!(
+                                        "@{} · {}",
+                                        handle,
+                                        workspace_host_label(&host_origin)
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_color)
+                                .child(catmos_icon(CatmosIcon::ShieldCheck, 12.0, status_color))
+                                .child(status_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c.text_secondary)
+                                .child(format!("Posting: {post_policy_label}")),
+                        )
+                        .when_some(history_label, |el, h| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!("History: {h}")),
+                            )
+                        }),
+                );
+
+            if let Some(report) = drift
+                && (!report.members_to_remove.is_empty()
+                    || !report.role_updates.is_empty()
+                    || report.invite_link_rotation_needed)
+            {
+                let cid_for_reconcile = convo.id.clone();
+                let gdid_for_reconcile = group_did.clone();
+                let origin_for_reconcile = host_origin.clone();
+                let hdid_for_reconcile = host_did.clone();
+                let space_uri_for_reconcile = channel_dto
+                    .as_ref()
+                    .map(|ch| ch.space_uri.clone())
+                    .or_else(|| {
+                        convo
+                            .workspace_binding
+                            .as_ref()
+                            .map(|b| b.channel_space_uri.clone())
+                    })
+                    .unwrap_or_default();
+                let rkey_for_reconcile = channel_dto
+                    .as_ref()
+                    .map(|ch| ch.rkey.clone())
+                    .or_else(|| {
+                        convo
+                            .workspace_binding
+                            .as_ref()
+                            .map(|b| b.channel_rkey.clone())
+                    })
+                    .unwrap_or_default();
+                ws_card = ws_card.child(
+                    div()
+                        .id("inspector-roster-drift-card")
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_2())
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(with_alpha(c.warning, 0.12))
+                        .border_1()
+                        .border_color(with_alpha(c.warning, 0.34))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.warning)
+                                .child(catmos_icon(CatmosIcon::AlertTriangle, 12.0, c.warning))
+                                .child(crate::views::chat::chat_header::roster_drift_summary(
+                                    report.members_to_remove.len(),
+                                    report.role_updates.len(),
+                                    report.invite_link_rotation_needed,
+                                )),
+                        )
+                        .when(can_reconcile, |el| {
+                            el.child(
+                                div()
+                                    .id("inspector-reconcile-drift-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .min_h(min_h)
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                        if !reconciling && !origin_for_reconcile.is_empty() {
+                                            reconcile_channel_drift(
+                                                gdid_for_reconcile.clone(),
+                                                origin_for_reconcile.clone(),
+                                                hdid_for_reconcile.clone(),
+                                                space_uri_for_reconcile.clone(),
+                                                rkey_for_reconcile.clone(),
+                                                cid_for_reconcile.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(catmos_icon(CatmosIcon::RefreshCw, 12.0, c.on_accent))
+                                    .child(if reconciling {
+                                        "Updating…"
+                                    } else if report.invite_link_rotation_needed {
+                                        "Update and replace link"
+                                    } else {
+                                        "Update channel"
+                                    }),
+                            )
+                        }),
+                );
+            }
+
+            scroll_body = scroll_body.child(ws_card);
+
+            // Wave 3: Partridge v2 Archive Scrollback Source, Era State & History Visibility Settings
+            let cid_load_archive = convo.id.clone();
+            let cid_flush_archive = convo.id.clone();
+            let cid_restore_keyring = convo.id.clone();
+            let mut archive_card = div()
+                .id("inspector-channel-archive-card")
+                .debug_selector(|| "inspector-channel-archive-card".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(CatmosIcon::Archive, 14.0, c.accent_text))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("Channel archive & history"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inspector-history-visibility")
+                        .debug_selector(|| "inspector-history-visibility".into())
+                        .text_size(px(11.0))
+                        .text_color(c.text_secondary)
+                        // Members decide what to share with later joiners from this
+                        // setting, so it cannot change once the channel exists.
+                        .child(format!(
+                            "History: {}. Set when the channel was created.",
+                            format_history_visibility_label(history_visibility)
+                        )),
+                );
+
+            if let Some(ref era) = era_state {
+                archive_card = archive_card.child(
+                    div()
+                        .id("inspector-channel-era-state")
+                        .debug_selector(|| "inspector-channel-era-state".into())
+                        .text_size(px(11.0))
+                        .text_color(if era.era_archive_unavailable {
+                            c.warning
+                        } else {
+                            c.text_secondary
+                        })
+                        .child(format!(
+                            "Partridge v2 · Era {} (epoch {}, {} known era{}{})",
+                            era.era_id,
+                            era.opening_epoch,
+                            era.known_era_count,
+                            if era.known_era_count == 1 { "" } else { "s" },
+                            if era.era_archive_unavailable {
+                                " · unavailable"
+                            } else {
+                                ""
+                            }
+                        )),
+                );
+            }
+
+            if let Some(ref sb) = scrollback_status {
+                let (source_label, source_tip) = format_scrollback_source_summary(sb.source);
+                let (badge_fg, badge_bg) = match sb.source {
+                    ChannelScrollbackSource::ArchiveIndexer => {
+                        (c.encryption_shield, with_alpha(c.encryption_shield, 0.14))
+                    }
+                    ChannelScrollbackSource::IndexerWithShardFallback => {
+                        (c.warning, with_alpha(c.warning, 0.15))
+                    }
+                    ChannelScrollbackSource::PerEraOwnerShards => {
+                        (c.accent_text, with_alpha(c.accent, 0.14))
+                    }
+                };
+                archive_card = archive_card.child(
+                    div()
+                        .id("inspector-scrollback-source-badge")
+                        .debug_selector(|| "inspector-scrollback-source-badge".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(badge_bg)
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(source_tip).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(format!("Scrollback source: {source_label}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c.text_secondary)
+                                .child(format!(
+                                    "{} verified · {} rejected · {} witness-recovered",
+                                    sb.last_loaded_count,
+                                    sb.rejected_item_count,
+                                    sb.witness_recovered_count
+                                )),
+                        )
+                        .when_some(sb.fallback_reason.clone(), |el, reason| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(c.warning)
+                                    .child(format!("Fallback: {reason}")),
+                            )
+                        }),
+                );
+            }
+
+            if let Some(ref report) = last_flush_report {
+                archive_card = archive_card.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c.text_secondary)
+                        .child(format!(
+                            "Last flush: era {} · {} items · {} shard / {} indexer batches",
+                            report.era_id,
+                            report.items_archived,
+                            report.batches_written_to_shard,
+                            report.batches_pushed_to_indexer
+                        )),
+                );
+            }
+
+            archive_card = archive_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("inspector-load-scrollback-btn")
+                            .debug_selector(|| "inspector-load-scrollback-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                let before = AppStores::global(cx)
+                                    .messages
+                                    .read(cx)
+                                    .messages_for(&cid_load_archive)
+                                    .first()
+                                    .map(|m| m.sequence_number)
+                                    .filter(|seq| *seq > 0);
+                                load_channel_scrollback_page(cid_load_archive.clone(), before, cx);
+                            })
+                            .child(if scrollback_loading {
+                                "Loading…"
+                            } else {
+                                "Load Archive"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-flush-archive-btn")
+                            .debug_selector(|| "inspector-flush-archive-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                flush_channel_archive_and_keyring(
+                                    cid_flush_archive.clone(),
+                                    true,
+                                    cx,
+                                );
+                            })
+                            .child(if archive_flushing {
+                                "Flushing…"
+                            } else {
+                                "Flush Archive"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-restore-keyring-btn")
+                            .debug_selector(|| "inspector-restore-keyring-btn".into())
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_ev, _w, cx| {
+                                restore_channel_keyring(cid_restore_keyring.clone(), cx);
+                            })
+                            .child("Restore Keyring"),
+                    ),
+            );
+            scroll_body = scroll_body.child(archive_card);
+
+            // Wave 4: OD-1C Delegation-Token Enforcement, Binding Registration & Stale-Allow Status
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let outage_summary = auth_outage
+                .as_ref()
+                .and_then(|o| format_channel_auth_outage_banner(o, now_ms));
+            let has_legacy_secret = channel_dto
+                .as_ref()
+                .is_some_and(|ch| ch.invite_secret.is_some());
+            let binding_for_action = convo.workspace_binding.clone().or_else(|| {
+                channel_dto.as_ref().map(|ch| WorkspaceBinding {
+                    group_did: group_did.clone(),
+                    channel_space_uri: ch.space_uri.clone(),
+                    channel_rkey: ch.rkey.clone(),
+                    channel_mode: ch.channel_mode.clone(),
+                    history_policy: ch.history_policy,
+                    post_policy: ch.post_policy,
+                    predecessor_conversation_id: None,
+                    history_rolling_days: ch.rolling_days,
+                })
+            });
+            let cid_bind = convo.id.clone();
+            let cid_strip = convo.id.clone();
+            let strip_args = channel_dto.as_ref().map(|ch| {
+                (
+                    group_did.clone(),
+                    host_origin.clone(),
+                    host_did.clone(),
+                    ch.space_uri.clone(),
+                    ch.rkey.clone(),
+                )
+            });
+
+            let mut od1c_card = div()
+                .id("inspector-od1c-card")
+                .debug_selector(|| "inspector-od1c-card".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2())
+                .p(theme.space_3())
+                .rounded_xl()
+                .bg(theme.frosted_card_bg())
+                .border_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(catmos_icon(
+                                    CatmosIcon::ShieldCheck,
+                                    14.0,
+                                    if od1c_enabled {
+                                        c.encryption_shield
+                                    } else {
+                                        c.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child("OD-1C Delegation Auth"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-od1c-toggle")
+                                .debug_selector(|| "inspector-od1c-toggle".into())
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(theme.radius_pill())
+                                .bg(if od1c_enabled {
+                                    with_alpha(c.encryption_shield, 0.16)
+                                } else {
+                                    theme.floating_pill_bg()
+                                })
+                                .border_1()
+                                .border_color(if od1c_enabled {
+                                    with_alpha(c.encryption_shield, 0.4)
+                                } else {
+                                    hairline
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if od1c_enabled {
+                                    c.encryption_shield
+                                } else {
+                                    c.text_secondary
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_ev, _w, cx| {
+                                    set_od1c_enforcement(!od1c_enabled, cx);
+                                })
+                                .child(if od1c_enabled { "Enabled" } else { "Off (OD-1A)" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c.text_secondary)
+                        .child(if od1c_enabled {
+                            "Single-use ATProto Space delegation tokens enforce channel membership; static inviteSecret is stripped."
+                        } else {
+                            "Enable OD-1C to require server-verified Space delegation tokens and strip static inviteSecret."
+                        }),
+                );
+
+            if let Some((headline, detail)) = outage_summary {
+                od1c_card = od1c_card.child(
+                    div()
+                        .id("inspector-od1c-outage-notice")
+                        .debug_selector(|| "inspector-od1c-outage-notice".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(theme.space_2())
+                        .rounded(theme.radius_sm())
+                        .bg(with_alpha(c.warning, 0.14))
+                        .border_1()
+                        .border_color(with_alpha(c.warning, 0.35))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.warning)
+                                .child(headline),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c.text_secondary)
+                                .child(detail),
+                        ),
+                );
+            }
+
+            if can_reconcile && (binding_for_action.is_some() || has_legacy_secret) {
+                od1c_card = od1c_card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .when_some(binding_for_action, |el, binding| {
+                            el.child(
+                                div()
+                                    .id("inspector-od1c-set-binding")
+                                    .debug_selector(|| "inspector-od1c-set-binding".into())
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.floating_pill_bg())
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_ev, _w, cx| {
+                                        if !od1c_updating {
+                                            register_channel_workspace_binding(
+                                                cid_bind.clone(),
+                                                binding.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .child(if od1c_updating {
+                                        "Updating…"
+                                    } else {
+                                        "Register Binding"
+                                    }),
+                            )
+                        })
+                        .when(has_legacy_secret, |el| {
+                            el.when_some(strip_args, |el, (gd, ho, hd, sp, rk)| {
+                                el.child(
+                                    div()
+                                        .id("inspector-od1c-strip-secret")
+                                        .debug_selector(|| "inspector-od1c-strip-secret".into())
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(with_alpha(c.warning, 0.16))
+                                        .border_1()
+                                        .border_color(with_alpha(c.warning, 0.35))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.warning)
+                                        .cursor_pointer()
+                                        .on_click(move |_ev, _w, cx| {
+                                            if !od1c_updating && !ho.is_empty() {
+                                                strip_channel_invite_secret_action(
+                                                    gd.clone(),
+                                                    ho.clone(),
+                                                    hd.clone(),
+                                                    sp.clone(),
+                                                    rk.clone(),
+                                                    cid_strip.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                        .child("Strip inviteSecret"),
+                                )
+                            })
+                        }),
+                );
+            }
+            scroll_body = scroll_body.child(od1c_card);
+        }
+
+        // Per-channel notification mode picker (`all | mentions | muted`, default `mentions` >50 members)
+        if is_channel_convo {
+            let notify_hint = if member_count > 50 {
+                "Default for >50 members: Mentions (no server mention hints)."
+            } else {
+                match channel_notify_mode {
+                    ChannelNotificationMode::All => "Notify on all messages in this channel.",
+                    ChannelNotificationMode::Mentions => {
+                        "Suppress background wakes; highlight @mentions in-app."
+                    }
+                    ChannelNotificationMode::Muted => "Mute all notifications for this channel.",
+                }
+            };
+            let cid_all = convo.id.clone();
+            let cid_mentions = convo.id.clone();
+            let cid_muted = convo.id.clone();
+            let options = [
+                (
+                    "inspector-channel-notify-all",
+                    "All",
+                    ChannelNotificationMode::All,
+                    cid_all,
+                ),
+                (
+                    "inspector-channel-notify-mentions",
+                    "Mentions",
+                    ChannelNotificationMode::Mentions,
+                    cid_mentions,
+                ),
+                (
+                    "inspector-channel-notify-muted",
+                    "Muted",
+                    ChannelNotificationMode::Muted,
+                    cid_muted,
+                ),
+            ];
+
+            scroll_body =
+                scroll_body.child(
+                    div()
+                        .id("inspector-channel-notify-picker")
+                        .debug_selector(|| "inspector-channel-notify-picker".into())
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_2())
+                        .p(theme.space_3())
+                        .rounded_xl()
+                        .bg(theme.frosted_card_bg())
+                        .border_1()
+                        .border_color(hairline)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(catmos_icon(
+                                            if channel_notify_mode == ChannelNotificationMode::Muted
+                                            {
+                                                CatmosIcon::BellOff
+                                            } else {
+                                                CatmosIcon::Bell
+                                            },
+                                            14.0,
+                                            c.accent_text,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_size_caption())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c.text_primary)
+                                                .child("Channel notifications"),
+                                        ),
+                                )
+                                .when(channel_notify_updating, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(c.text_secondary)
+                                            .child("Saving…"),
+                                    )
+                                }),
+                        )
+                        .child(div().flex().flex_row().gap(px(6.0)).children(
+                            options.into_iter().map(|(id, label, mode, cid)| {
+                                let active = channel_notify_mode == mode;
+                                div()
+                                    .id(id)
+                                    .debug_selector(move || id.to_string())
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_h(px(34.0))
+                                    .px(theme.space_2())
+                                    .rounded(theme.radius_sm())
+                                    .border_1()
+                                    .border_color(if active {
+                                        with_alpha(c.accent, 0.45)
+                                    } else {
+                                        hairline
+                                    })
+                                    .bg(if active {
+                                        active_glass
+                                    } else {
+                                        theme.floating_pill_bg()
+                                    })
+                                    .text_size(theme.font_size_caption())
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        c.accent_text
+                                    } else {
+                                        c.text_primary
+                                    })
+                                    .cursor_pointer()
+                                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                                    .on_click(move |_ev, _w, cx| {
+                                        update_channel_notification_mode(cid.clone(), mode, cx);
+                                    })
+                                    .child(label)
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c.text_secondary)
+                                .child(notify_hint),
+                        ),
+                );
+        }
+
         // Members section (Groups)
         if convo.is_group {
+            let dormant_total = self.roster_pagination.total_dormant_leaves;
             let mut members_section = div().flex().flex_col().gap(theme.space_2()).child(
                 div()
                     .flex()
@@ -3204,10 +4676,56 @@ impl Render for ConversationInspectorView {
                                     .text_size(theme.font_size_caption())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_secondary)
-                                    .child(format!("Members ({member_count})")),
+                                    .child(
+                                        if self.roster_pagination.is_paginated
+                                            && self.members.len() < member_count
+                                        {
+                                            format!(
+                                                "Members ({} of {member_count})",
+                                                self.members.len()
+                                            )
+                                        } else {
+                                            format!("Members ({member_count})")
+                                        },
+                                    ),
                             ),
-                    ),
+                    )
+                    .when(dormant_total > 0, |el| {
+                        el.child(
+                            div()
+                                .id("inspector-dormant-summary-chip")
+                                .debug_selector(|| "inspector-dormant-summary-chip".into())
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(theme.radius_pill())
+                                .bg(with_alpha(c.warning, 0.14))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.warning)
+                                .child(format!("{dormant_total} dormant")),
+                        )
+                    }),
             );
+
+            if self.roster_pagination.snapshot_restarted_notice {
+                members_section = members_section.child(
+                    div()
+                        .id("inspector-roster-snapshot-restarted")
+                        .debug_selector(|| "inspector-roster-snapshot-restarted".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(theme.space_3())
+                        .py(px(6.0))
+                        .rounded(theme.radius_sm())
+                        .bg(with_alpha(c.accent, 0.12))
+                        .text_size(px(11.0))
+                        .text_color(c.accent_text)
+                        .child(catmos_icon(CatmosIcon::RefreshCw, 12.0, c.accent_text))
+                        .child("Roster changed while paging — refreshed from page 1"),
+                );
+            }
 
             if self.add_members_open {
                 members_section = members_section.child(self.render_add_members_picker(cx));
@@ -3269,6 +4787,44 @@ impl Render for ConversationInspectorView {
                 );
             } else {
                 members_section = members_section.child(self.render_member_rows(window, cx));
+                if self.roster_pagination.has_more() {
+                    let loading_more = self.roster_pagination.loading_more;
+                    let load_more_label = if loading_more {
+                        "Loading more members…".to_string()
+                    } else {
+                        format!(
+                            "Load more members ({} of {member_count})",
+                            self.members.len()
+                        )
+                    };
+                    members_section = members_section.child(
+                        div()
+                            .id("inspector-members-load-more")
+                            .debug_selector(|| "inspector-members-load-more".into())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_h(min_h)
+                            .px(theme.space_3())
+                            .rounded(theme.radius_sm())
+                            .bg(theme.floating_pill_bg())
+                            .border_1()
+                            .border_color(hairline)
+                            .text_size(theme.font_size_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.accent_text)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.load_more_members(cx);
+                            }))
+                            .child(catmos_icon(CatmosIcon::ChevronDown, 13.0, c.accent_text))
+                            .child(load_more_label),
+                    );
+                }
             }
 
             scroll_body = scroll_body.child(members_section);
@@ -3359,20 +4915,13 @@ impl Render for ConversationInspectorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{TestAppContext, WindowAppearance};
     use std::sync::Arc;
 
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     fn seed_inspector_stores(cx: &mut TestAppContext) -> Arc<DesktopEngine> {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
         let engine_clone = Arc::clone(&engine);
         cx.update(|cx| {
             crate::runtime::init(cx);
@@ -3387,6 +4936,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -3407,6 +4957,9 @@ mod tests {
                         unread_count: 0,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -3632,6 +5185,9 @@ mod tests {
                             unread_count: 0,
                             is_group: false,
                             avatar_data_url: None,
+                            conversation_kind: None,
+                            workspace_binding: None,
+                            post_policy: None,
                         }],
                         cx,
                     );
@@ -3665,5 +5221,408 @@ mod tests {
             ));
         });
         cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    async fn inspector_paginated_member_drawer_snapshot_restart_dormant_d1_and_push_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use catmos_desktop_core::{
+            ChannelRosterLeaf, ChannelRosterParticipant, ChannelVerificationProgress,
+        };
+
+        cx.executor().allow_parking();
+        let _engine = seed_inspector_stores(cx);
+
+        let alice = "did:plc:alice0000000000000000001";
+        let bob = "did:plc:bob000000000000000000002";
+        let carol = "did:plc:carol0000000000000000003";
+
+        // Seed a channel conversation (>50 members so default push mode is Mentions).
+        cx.update(|cx| {
+            let stores = AppStores::global(cx).clone();
+            stores.conversations.update(cx, |convos, cx| {
+                convos.set_conversations(
+                    vec![Conversation {
+                        id: "convo-channel-w2".to_string(),
+                        group_id: "channel-grp-w2".to_string(),
+                        display_name: "#engineering".to_string(),
+                        description: Some("Large scaling channel".to_string()),
+                        members: vec![alice.to_string(), bob.to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: None,
+                        post_policy: None,
+                    }],
+                    cx,
+                );
+                convos.select(Some("convo-channel-w2".to_string()), cx);
+            });
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_channel_verification_progress(
+                    "convo-channel-w2".to_string(),
+                    ChannelVerificationProgress {
+                        conversation_id: "convo-channel-w2".to_string(),
+                        total_leaves: 64,
+                        verified_leaves: 12,
+                        pending_leaves: 52,
+                        failed_leaves: 0,
+                        fully_verified: false,
+                        quarantined_leaf_identities: vec![],
+                    },
+                    cx,
+                );
+            });
+        });
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            ConversationInspectorView::new_with_auto_load(window, cx, false)
+        });
+
+        // 1. Page 1 of getConversationRoster: 2 participants + 1 dormant leaf + cursor="p2".
+        let page1 = PaginatedRosterPage {
+            conversation_id: "convo-channel-w2".to_string(),
+            roster_version: 10,
+            roster_hash: vec![0xaa; 32],
+            member_count: 64,
+            leaf_count: 80,
+            participants: vec![
+                ChannelRosterParticipant {
+                    user_did: alice.to_string(),
+                    role: "admin".to_string(),
+                    status: "active".to_string(),
+                    leaf_count: 1,
+                    invitation_transition_id: None,
+                    invited_by_did: None,
+                    invited_by_device_id: None,
+                },
+                ChannelRosterParticipant {
+                    user_did: bob.to_string(),
+                    role: "moderator".to_string(),
+                    status: "active".to_string(),
+                    leaf_count: 2,
+                    invitation_transition_id: None,
+                    invited_by_did: None,
+                    invited_by_device_id: None,
+                },
+            ],
+            leaves: vec![
+                ChannelRosterLeaf {
+                    user_did: alice.to_string(),
+                    device_id: "dev-alice-1".to_string(),
+                    leaf_origin: "member".to_string(),
+                    key_id: "kid-a".to_string(),
+                    device_status: "active".to_string(),
+                    is_dormant: false,
+                },
+                ChannelRosterLeaf {
+                    user_did: bob.to_string(),
+                    device_id: "dev-bob-old".to_string(),
+                    leaf_origin: "member".to_string(),
+                    key_id: "kid-b-old".to_string(),
+                    device_status: "dormant".to_string(),
+                    is_dormant: true,
+                },
+            ],
+            next_cursor: Some("p2".to_string()),
+        };
+
+        view.update_in(visual_cx, |inspector, _window, cx| {
+            inspector
+                .apply_roster_page_for_test(page1, false, cx)
+                .expect("apply page 1");
+            assert_eq!(inspector.members().len(), 2);
+            assert!(inspector.roster_pagination().has_more());
+            assert_eq!(inspector.roster_pagination().roster_version, Some(10));
+            assert_eq!(inspector.roster_pagination().total_member_count, Some(64));
+            assert_eq!(inspector.roster_pagination().dormant_count_for(bob), 1);
+            assert_eq!(inspector.roster_pagination().total_dormant_leaves, 1);
+
+            // >50 members => effective notification mode defaults to Mentions.
+            assert_eq!(
+                AppStores::global(cx)
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode("convo-channel-w2", 64),
+                ChannelNotificationMode::Mentions
+            );
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-d1-verification-status")
+                .is_some(),
+            "D-1 verification row must render in security card"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-channel-notify-picker")
+                .is_some(),
+            "per-channel notification mode picker must render"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-members-load-more")
+                .is_some(),
+            "Load more button must render while next_cursor is present"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-dormant-summary-chip")
+                .is_some(),
+            "dormant summary chip must render when dormant leaves exist"
+        );
+
+        // 2. Append Page 2 on same rosterVersion=10 -> accumulates Carol and clears next_cursor.
+        let page2 = PaginatedRosterPage {
+            conversation_id: "convo-channel-w2".to_string(),
+            roster_version: 10,
+            roster_hash: vec![0xaa; 32],
+            member_count: 64,
+            leaf_count: 80,
+            participants: vec![ChannelRosterParticipant {
+                user_did: carol.to_string(),
+                role: "member".to_string(),
+                status: "active".to_string(),
+                leaf_count: 1,
+                invitation_transition_id: None,
+                invited_by_did: None,
+                invited_by_device_id: None,
+            }],
+            leaves: vec![],
+            next_cursor: None,
+        };
+        view.update_in(visual_cx, |inspector, _window, cx| {
+            inspector
+                .apply_roster_page_for_test(page2, true, cx)
+                .expect("apply page 2");
+            assert_eq!(inspector.members().len(), 3);
+            assert!(!inspector.roster_pagination().has_more());
+        });
+        visual_cx.refresh().unwrap();
+
+        // 3. HTTP 409 SnapshotChanged restarts pagination cleanly from page 1!
+        view.update_in(visual_cx, |inspector, _window, cx| {
+            assert!(inspector.handle_snapshot_changed_for_test(
+                "catbird-error:retry:Invalid state: SnapshotChanged",
+                cx
+            ));
+            assert_eq!(inspector.roster_pagination().snapshot_restarts, 1);
+            assert!(inspector.roster_pagination().snapshot_restarted_notice);
+            assert!(inspector.roster_pagination().roster_version.is_none());
+            assert!(inspector.members().is_empty());
+
+            // Without an enrolled account there is no server confirmation. Keep the
+            // previous channel mode and the local mute preference in agreement.
+            update_channel_notification_mode(
+                "convo-channel-w2".into(),
+                ChannelNotificationMode::Muted,
+                cx,
+            );
+            assert_eq!(
+                AppStores::global(cx)
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode("convo-channel-w2", 64),
+                ChannelNotificationMode::Mentions
+            );
+            assert!(
+                !AppStores::global(cx)
+                    .prefs
+                    .read(cx)
+                    .is_muted("convo-channel-w2")
+            );
+
+            // The offline demo applies a selection immediately, as a confirmed update does.
+            cx.set_global(crate::demo::DemoMode(true));
+            update_channel_notification_mode(
+                "convo-channel-w2".to_string(),
+                ChannelNotificationMode::Muted,
+                cx,
+            );
+            assert_eq!(
+                AppStores::global(cx)
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode("convo-channel-w2", 64),
+                ChannelNotificationMode::Muted
+            );
+            assert!(
+                AppStores::global(cx)
+                    .prefs
+                    .read(cx)
+                    .is_muted("convo-channel-w2")
+            );
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-roster-snapshot-restarted")
+                .is_some(),
+            "SnapshotChanged restart banner must render"
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_renders_wave3_archive_visibility_scrollback_source_and_wave4_od1c_controls(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::state::workspaces::ChannelScrollbackStatus;
+        use catmos_desktop_core::{
+            ChannelAuthOutageState, ChannelEraStateDto, ChannelHistoryPolicy,
+            ChannelHistoryVisibilityDto, WorkspaceBinding,
+        };
+
+        cx.executor().allow_parking();
+        let _engine = seed_inspector_stores(cx);
+        let alice = "did:plc:alice0000000000000000001";
+
+        cx.update(|cx| {
+            let stores = AppStores::global(cx).clone();
+            stores.conversations.update(cx, |convos, cx| {
+                convos.set_conversations(
+                    vec![Conversation {
+                        id: "convo-channel-w34".to_string(),
+                        group_id: "channel-grp-w34".to_string(),
+                        display_name: "#archive-ops".to_string(),
+                        description: Some("Wave 3+4 inspector channel".to_string()),
+                        members: vec![alice.to_string()],
+                        last_message: None,
+                        last_message_at: None,
+                        unread_count: 0,
+                        is_group: true,
+                        avatar_data_url: None,
+                        conversation_kind: Some("channel".to_string()),
+                        workspace_binding: Some(WorkspaceBinding {
+                            group_did: "did:plc:grp000000000000000000001".to_string(),
+                            channel_space_uri: "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default".to_string(),
+                            channel_rkey: "3lcharchive01".to_string(),
+                            channel_mode: "mls".to_string(),
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            predecessor_conversation_id: None,
+                            history_rolling_days: Some(30),
+                        }),
+                        post_policy: Some(ChannelPostPolicy::AllMembers),
+                    }],
+                    cx,
+                );
+                convos.select(Some("convo-channel-w34".to_string()), cx);
+            });
+            stores.workspaces.update(cx, |ws, cx| {
+                ws.set_od1c_enforcement_enabled(true, cx);
+                ws.set_channel_era_state(
+                    "convo-channel-w34".to_string(),
+                    ChannelEraStateDto {
+                        conversation_id: "convo-channel-w34".to_string(),
+                        generation: 1,
+                        era_id: 2,
+                        opening_epoch: 18,
+                        history_visibility: ChannelHistoryVisibilityDto::RollingDays {
+                            rolling_days: 30,
+                        },
+                        known_era_count: 3,
+                        known_mode_a_epoch_count: 0,
+                        era_archive_unavailable: false,
+                    },
+                    cx,
+                );
+                ws.set_channel_scrollback_status(
+                    "convo-channel-w34".to_string(),
+                    ChannelScrollbackStatus {
+                        source: ChannelScrollbackSource::ArchiveIndexer,
+                        last_loaded_count: 25,
+                        rejected_item_count: 0,
+                        fallback_reason: None,
+                        recovered_era_links: 2,
+                        witness_recovered_count: 1,
+                        has_more: true,
+                        next_before_seq: Some(100),
+                    },
+                    cx,
+                );
+                ws.set_channel_auth_outage(
+                    "convo-channel-w34".to_string(),
+                    ChannelAuthOutageState {
+                        active: true,
+                        group_did: Some("did:plc:grp000000000000000000001".to_string()),
+                        channel_space_uri: Some(
+                            "at:space/did:plc:grp000000000000000000001/blue.catbird.chat.channels/default"
+                                .to_string(),
+                        ),
+                        stale_grace_expires_at: Some(chrono::Utc::now().timestamp_millis() + 600_000),
+                        retry_after_seconds: None,
+                        message: None,
+                    },
+                    cx,
+                );
+            });
+        });
+
+        let (_view, visual_cx) = cx.add_window_view(|window, cx| {
+            ConversationInspectorView::new_with_auto_load(window, cx, false)
+        });
+        visual_cx.refresh().unwrap();
+
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-channel-archive-card")
+                .is_some(),
+            "Wave 3 channel archive card must render in inspector"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-history-visibility")
+                .is_some(),
+            "Wave 3 historyVisibility picker must render"
+        );
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-scrollback-source-badge")
+                .is_some(),
+            "Wave 3 scrollback source indicator must render"
+        );
+        assert!(
+            visual_cx.debug_bounds("inspector-od1c-card").is_some(),
+            "Wave 4 OD-1C auth card must render"
+        );
+        assert!(
+            visual_cx.debug_bounds("inspector-od1c-toggle").is_some(),
+            "Wave 4 OD-1C toggle must render"
+        );
+
+        // Verify transparent shard fallback source state renders cleanly too.
+        visual_cx.update(|_window, cx| {
+            AppStores::global(cx)
+                .workspaces
+                .clone()
+                .update(cx, |ws, cx| {
+                    ws.set_channel_scrollback_status(
+                        "convo-channel-w34".to_string(),
+                        ChannelScrollbackStatus {
+                            source: ChannelScrollbackSource::IndexerWithShardFallback,
+                            last_loaded_count: 14,
+                            rejected_item_count: 1,
+                            fallback_reason: Some("seq gap at 88".to_string()),
+                            recovered_era_links: 1,
+                            witness_recovered_count: 2,
+                            has_more: false,
+                            next_before_seq: None,
+                        },
+                        cx,
+                    );
+                });
+        });
+        visual_cx.refresh().unwrap();
+        assert!(
+            visual_cx
+                .debug_bounds("inspector-scrollback-source-badge")
+                .is_some(),
+            "scrollback source badge must remain rendered after shard fallback"
+        );
     }
 }

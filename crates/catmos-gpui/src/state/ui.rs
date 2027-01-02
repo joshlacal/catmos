@@ -5,6 +5,8 @@ use gpui::Context;
 
 use crate::views::welcome::WelcomeStep;
 
+pub const WORKSPACE_RAIL_WIDTH: f32 = 60.0;
+
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 292.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 240.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
@@ -41,6 +43,14 @@ pub enum SettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceModalTab {
+    #[default]
+    Create,
+    EnableGroups,
+    Join,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveModal {
     #[default]
     None,
@@ -48,6 +58,8 @@ pub enum ActiveModal {
     CommandPalette,
     Settings(SettingsTab),
     BackupSettings,
+    WorkspaceModal(WorkspaceModalTab),
+    CreateChannel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

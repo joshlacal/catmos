@@ -18,8 +18,8 @@ use chrono::DateTime;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FollowMode, FontWeight, InteractiveElement,
     IntoElement, ListAlignment, ListScrollEvent, ListState, ObjectFit, ParentElement, Render,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, list,
-    prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div,
+    img, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::assets::{CatmosIcon, catmos_icon};
@@ -27,9 +27,9 @@ use crate::audio::{AudioPlayerController, PlaybackSnapshot};
 use crate::gif::{GifEmbedView, GifPlayerManager};
 use crate::platform::clipboard;
 use crate::runtime;
-use crate::state::messages::DEFAULT_MESSAGE_PAGE_SIZE;
+use crate::state::messages::{DEFAULT_MESSAGE_PAGE_SIZE, is_channel, local_page_has_more};
 use crate::state::profiles::fetch_profiles_if_missing;
-use crate::state::{AppStores, ToastKind};
+use crate::state::{ActiveModal, AppStores, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
     CachedChatImage, ChatImageCache, bgra_frame_to_render_image, format_date_separator_iso,
@@ -221,6 +221,8 @@ pub struct MessageListView {
     active_conversation_id: Option<String>,
     unread_divider_before_id: HashMap<String, String>,
     revealed_message: Option<String>,
+    /// Channel messages from locally blocked Bluesky accounts explicitly revealed by the user.
+    revealed_blocked_messages: HashSet<String>,
     reply_origin: Option<(String, bool)>,
     is_near_bottom: bool,
     new_messages_while_scrolled: u32,
@@ -269,6 +271,7 @@ impl MessageListView {
             cx.notify();
         });
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
         let mut account = stores.auth.read(cx).current_did().map(str::to_owned);
         let auth_sub = cx.observe(&stores.auth, move |this, auth, cx| {
             let current = auth.read(cx).current_did();
@@ -276,6 +279,7 @@ impl MessageListView {
                 account = current.map(str::to_owned);
                 this.find = None;
                 this.reply_origin = None;
+                this.revealed_blocked_messages.clear();
             }
             cx.notify();
         });
@@ -298,6 +302,7 @@ impl MessageListView {
             active_conversation_id: None,
             unread_divider_before_id: HashMap::new(),
             revealed_message: None,
+            revealed_blocked_messages: HashSet::new(),
             reply_origin: None,
             is_near_bottom: true,
             new_messages_while_scrolled: 0,
@@ -320,6 +325,7 @@ impl MessageListView {
                 msgs_sub,
                 typing_sub,
                 profiles_sub,
+                workspaces_sub,
                 auth_sub,
                 release_in_sub,
             ],
@@ -359,6 +365,17 @@ impl MessageListView {
 
     pub fn gif_view_count(&self) -> usize {
         self.gif_views.len()
+    }
+
+    pub fn is_blocked_message_revealed(&self, message_id: &str) -> bool {
+        self.revealed_blocked_messages.contains(message_id)
+    }
+
+    pub fn toggle_blocked_message_reveal(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.revealed_blocked_messages.remove(&message_id) {
+            self.revealed_blocked_messages.insert(message_id);
+        }
+        cx.notify();
     }
 
     /// Sets a synthetic unread divider before `message_id` (also useful in tests).
@@ -472,6 +489,8 @@ impl MessageListView {
 
     /// Requests the next older page using the oldest cached message's `sequence_number` cursor.
     pub fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        use crate::state::workspaces::{effective_mls_did, load_channel_scrollback_page};
+
         let Some(convo_id) = self.active_conversation_id.clone() else {
             return;
         };
@@ -481,14 +500,28 @@ impl MessageListView {
         {
             return;
         }
-        let Some(before_cursor) = msgs_store
+        let channel = is_channel(&convo_id, cx);
+        if channel {
+            if stores.workspaces.read(cx).is_loading_scrollback(&convo_id) {
+                return;
+            }
+            if let Some(cursor) = msgs_store.archive_cursor(&convo_id) {
+                load_channel_scrollback_page(convo_id, Some(cursor), cx);
+                return;
+            }
+        }
+        let Some(before_seq) = msgs_store
             .messages_for(&convo_id)
-            .first()
-            .filter(|m| m.sequence_number > 0)
-            .map(|m| m.sequence_number.to_string())
+            .iter()
+            .find(|m| m.sequence_number > 0)
+            .map(|m| m.sequence_number)
         else {
+            if channel {
+                load_channel_scrollback_page(convo_id, None, cx);
+            }
             return;
         };
+        let actor = effective_mls_did(cx);
 
         self.loading_older = true;
         cx.notify();
@@ -498,26 +531,44 @@ impl MessageListView {
         let cid_req = convo_id.clone();
         let task = runtime::spawn(cx, async move {
             engine
-                .get_messages(cid_req, Some(before_cursor), Some(false))
+                .get_messages(cid_req, Some(before_seq.to_string()), Some(false))
                 .await
         });
 
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if actor != effective_mls_did(cx)
+                    || view.active_conversation_id.as_ref() != Some(&convo_id)
+                {
+                    return;
+                }
                 view.loading_older = false;
                 match outcome {
                     Ok(Ok(older)) => {
-                        let has_more = older.len() >= DEFAULT_MESSAGE_PAGE_SIZE;
+                        let has_more = local_page_has_more(channel, older.len());
+                        let need_archive = channel && older.len() < DEFAULT_MESSAGE_PAGE_SIZE;
+                        let cursor = older
+                            .iter()
+                            .map(|m| m.sequence_number)
+                            .filter(|seq| *seq > 0)
+                            .min()
+                            .unwrap_or(before_seq);
+                        // Render local rows before requesting remote history. A failed
+                        // archive call leaves the pagination control available for retry.
                         messages_entity.update(cx, |store, cx| {
                             store.prepend_older_messages(&convo_id, older, has_more, cx);
                         });
+                        if need_archive {
+                            load_channel_scrollback_page(convo_id, Some(cursor), cx);
+                        }
                     }
                     Ok(Err(err)) => {
+                        let friendly = catmos_desktop_core::format_channel_error_for_display(&err);
                         let ui = AppStores::global(cx).ui.clone();
                         ui.update(cx, |u, cx| {
                             u.push_toast(
-                                format!("Could not load older messages: {err}"),
+                                format!("Could not load older messages: {friendly}"),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -605,7 +656,8 @@ impl MessageListView {
                         );
                     });
                     ui_entity.update(cx, |u, cx| {
-                        u.push_toast(format!("Reaction failed: {err}"), ToastKind::Error, cx);
+                        let friendly = catmos_desktop_core::format_channel_error_for_display(&err);
+                        u.push_toast(format!("Reaction failed: {friendly}"), ToastKind::Error, cx);
                     });
                 });
             }
@@ -1324,6 +1376,104 @@ impl MessageListView {
                             normalize_did(did) == normalize_did(&message.sender_did)
                         })
                     });
+
+                // Local Bluesky block collapsing for workspace `#channel` messages (`Spec §6.1`):
+                // zero pairwise `getRelationships` calls; renders a compact placeholder with
+                // `"Show hidden message"` reveal toggle.
+                let is_channel_convo = stores
+                    .conversations
+                    .read(cx)
+                    .selected()
+                    .is_some_and(|convo| stores.workspaces.read(cx).is_channel_conversation(convo));
+                let is_locally_blocked = !is_own
+                    && !matches!(message.message_type.as_str(), "event" | "system")
+                    && (message.collapsed_by_local_block
+                        || (is_channel_convo
+                            && stores
+                                .workspaces
+                                .read(cx)
+                                .is_locally_blocked(&message.sender_did)));
+                let is_revealed = self.revealed_blocked_messages.contains(&message.id);
+                if is_locally_blocked && !is_revealed {
+                    let msg_id_for_reveal = message.id.clone();
+                    let hover_bg = theme.hover_surface();
+                    let hairline = theme.hairline_subtle();
+                    let collapsed_id = format!("blocked-message-collapsed-{}", message.id);
+                    let reveal_id = format!("blocked-message-reveal-{}", message.id);
+                    return div()
+                        .id(SharedString::from(collapsed_id.clone()))
+                        .debug_selector(move || collapsed_id.clone())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_3())
+                        .w_full()
+                        .px(theme.space_4())
+                        .py(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(theme.space_3())
+                                .px(theme.space_3())
+                                .py(px(8.0))
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(catmos_icon(
+                                            CatmosIcon::EyeOff,
+                                            14.0,
+                                            c.text_secondary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_size_caption())
+                                                .text_color(c.text_secondary)
+                                                .child("Message from a blocked account"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(reveal_id.clone()))
+                                        .debug_selector(move || reveal_id.clone())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(theme.hover_surface())
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .text_size(theme.font_size_caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.toggle_blocked_message_reveal(
+                                                msg_id_for_reveal.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(catmos_icon(CatmosIcon::Eye, 12.0, c.text_primary))
+                                        .child("Show hidden message"),
+                                ),
+                        )
+                        .into_any_element();
+                }
                 let (_, show_avatar) =
                     super::message_bubble::sender_identity(is_own, is_group, cluster);
                 let sender_avatar = if show_avatar
@@ -1472,7 +1622,7 @@ impl MessageListView {
                     }),
                 };
 
-                render_message_bubble_row(
+                let bubble_el = render_message_bubble_row(
                     MessageBubbleRenderProps {
                         message: &message,
                         cluster,
@@ -1495,7 +1645,62 @@ impl MessageListView {
                         actions: &actions,
                     },
                     cx,
-                )
+                );
+                if is_locally_blocked && is_revealed {
+                    let msg_id_for_hide = message.id.clone();
+                    let hover_bg = theme.hover_surface();
+                    let revealed_id = format!("blocked-message-revealed-{}", message.id);
+                    let hide_id = format!("blocked-message-hide-{}", message.id);
+                    return div()
+                        .id(SharedString::from(revealed_id.clone()))
+                        .debug_selector(move || revealed_id.clone())
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(theme.space_4())
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(c.text_secondary)
+                                        .child(catmos_icon(CatmosIcon::Eye, 12.0, c.text_secondary))
+                                        .child("Blocked account (revealed)"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(hide_id.clone()))
+                                        .debug_selector(move || hide_id.clone())
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(theme.radius_xs())
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.toggle_blocked_message_reveal(
+                                                msg_id_for_hide.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Hide message"),
+                                ),
+                        )
+                        .child(bubble_el)
+                        .into_any_element();
+                }
+                bubble_el
             }
         }
     }
@@ -1696,6 +1901,12 @@ impl Render for MessageListView {
                 .get(cid)
                 .cloned()
         });
+        let history_locked = active_cid.is_some()
+            && AppStores::global(cx)
+                .enrollment
+                .read(cx)
+                .current
+                .history_locked();
         let typing_text = self.typing_indicator_text(cx);
         let anim_phase = self.typing_anim_phase as usize;
 
@@ -1730,7 +1941,11 @@ impl Render for MessageListView {
                 .p(theme.space_6())
                 .text_size(theme.font_size_body())
                 .text_color(c.text_secondary)
-                .child("No messages yet. Say hello — everything here is end-to-end encrypted.")
+                .child(if history_locked {
+                    "New messages will appear here."
+                } else {
+                    "No messages yet. Say hello — everything here is end-to-end encrypted."
+                })
                 .into_any_element()
         } else {
             list(
@@ -1821,6 +2036,49 @@ impl Render for MessageListView {
                         .text_color(c.danger)
                         .child(catmos_icon(CatmosIcon::AlertTriangle, 14.0, c.danger))
                         .child(div().flex_1().child(err)),
+                )
+            })
+            .when(history_locked, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "history-locked-notice".to_string())
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space_3())
+                        .px(theme.space_4())
+                        .bg(c.bg_container_high)
+                        .border_b_1()
+                        .border_color(hairline)
+                        .text_size(theme.font_size_caption())
+                        .text_color(c.text_secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .child("Earlier messages are locked on this computer."),
+                        )
+                        .child(
+                            div()
+                                .id("history-unlock")
+                                .role(gpui::Role::Button)
+                                .aria_label("Unlock earlier messages")
+                                .flex()
+                                .items_center()
+                                .min_h(min_h)
+                                .px(theme.space_3())
+                                .rounded_full()
+                                .text_color(c.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover_bg))
+                                .child("Unlock")
+                                .on_click(|_, _, cx| {
+                                    AppStores::global(cx).ui.clone().update(cx, |ui, cx| {
+                                        ui.open_modal(ActiveModal::BackupSettings, cx)
+                                    });
+                                }),
+                        ),
                 )
             })
             .child(body)
@@ -1948,18 +2206,11 @@ impl Render for MessageListView {
 mod tests {
     use super::*;
     use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, Conversation, DecodedAudio, DesktopEngine, DesktopPreferences,
-        ProfileView, TypingEvent,
+        AuthResponse, Conversation, DecodedAudio, DesktopEngine, DesktopPreferences, ProfileView,
+        TypingEvent,
     };
     use chrono::{Duration as ChronoDuration, Utc};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     fn make_message(id: &str, seq: u64, sender: &str, content: &str) -> Message {
         Message {
@@ -1979,6 +2230,7 @@ mod tests {
             embed: None,
             reaction: None,
             reactions: HashMap::new(),
+            collapsed_by_local_block: false,
         }
     }
 
@@ -2060,7 +2312,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -2077,6 +2329,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2108,6 +2361,9 @@ mod tests {
                         unread_count: 1,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -2316,7 +2572,7 @@ mod tests {
     async fn quote_navigation_preserves_find_on_miss_and_returns_by_id(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
         let history = |range: std::ops::Range<u64>| {
             range
                 .map(|seq| make_message(&format!("m-{seq}"), seq, "did:plc:alice", "Message"))
@@ -2401,7 +2657,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -2417,6 +2673,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2437,6 +2694,9 @@ mod tests {
                         unread_count: 0,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -2570,7 +2830,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let mut day1_a = make_message("d1-a", 1, "did:plc:alice0000000000000000000", "Day 1 a");
         day1_a.timestamp = "2026-12-21T12:00:00Z".to_string();
@@ -2612,6 +2872,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -2632,6 +2893,9 @@ mod tests {
                         unread_count: 0,
                         is_group: false,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );

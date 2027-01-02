@@ -30,7 +30,7 @@ keyring = { package = "keyring-core", version = "1.0.1" }
 open = "5"
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["query", "json", "rustls"] }
-rusqlite = { version = "0.41", default-features = false }
+rusqlite = { version = "0.43", default-features = false }
 rust_h264 = "0.6.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -49,15 +49,14 @@ yuv = "0.8.23"
 catbird_mls = { path = "../catbird-mls" }
 petrel = { path = "../Petrel/rust/petrel", features = ["file-store"] }
 petrel-core = { path = "../Petrel/rust/petrel-core" }
+petrel-crypto = { path = "../Petrel/rust/petrel-crypto" }
 petrel-api = { path = "../Petrel/rust/petrel-api", features = ["app_bsky", "com_atproto"] }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
 petrel-spaces = { path = "../Petrel/rust/petrel-spaces" }
 
 # Test / E2E sibling crates
-atproto-spaces = { path = "../catbird-atproto/atproto-spaces" }
 labyrinth = { path = "../labyrinth" }
 multibase = "0.9"
-p256 = { version = "0.13", features = ["ecdsa"] }
-p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 petrel-e2e = { path = "../Petrel/rust/petrel-e2e" }
 serde_ipld_dagcbor = "0.6"

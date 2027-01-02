@@ -5,8 +5,10 @@
 //! a typed [`DesktopEvent`] broadcast bus with zero Tauri or GPUI dependencies.
 
 pub mod auth;
+mod channel_send_hold;
 pub mod chat_payload;
 pub mod events;
+mod history_catch_up;
 pub mod media;
 pub mod media_gif;
 pub mod media_voice;
@@ -21,9 +23,28 @@ pub mod prefs;
 pub mod realtime;
 pub mod recovery;
 pub mod service;
+mod sync_gate;
 pub mod types;
 
 pub use catbird_mls;
+pub use catbird_mls::groups::lifecycle::MemberRole;
+pub use catbird_mls::{
+    CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE, CachedChannelArchiveToken, CategoryRecordDto,
+    ChannelArchiveFlushReport, ChannelArchiveIndexerConfig, ChannelAuthOutageState,
+    ChannelD1QuarantineRecord, ChannelDelegationErrorKind, ChannelDelegationLeaseRecord,
+    ChannelEraStateDto, ChannelHistoryPolicy, ChannelHistoryVisibilityDto, ChannelMessageRow,
+    ChannelNotificationMode, ChannelPostPolicy, ChannelReconciliationOutcome, ChannelRecordDto,
+    ChannelRosterLeaf, ChannelRosterParticipant, ChannelScrollbackPage, ChannelScrollbackSource,
+    ChannelVerificationProgress, CreateChannelInput, CreateWorkspaceInput,
+    DelegationRefreshSlotAcquisition, EnableChannelsInput, GroupRosterReconciler, JoinChannelInput,
+    JoinChannelOd1cInput, JoinedGroupWithoutChannels, MlsSessionRouting, PaginatedRosterPage,
+    PartridgeV2GoldenVectorReport, PostPolicyRejectionRecord, SPACES_UNSUPPORTED_BY_PDS_MESSAGE,
+    SessionIdentityContext, SetWorkspaceBindingResult, UpdateChannelCategoryInput,
+    VerifiedChannelArchiveMessage, WorkspaceBinding, WorkspaceBindingStatus, WorkspaceClient,
+    WorkspaceConfigDto, WorkspaceDriftReport, WorkspaceRoleUpdate, WorkspaceSummary,
+    is_legacy_pds_spaces_unsupported, strip_static_invite_secret_from_channel_record,
+    verify_partridge_v2_golden_vectors_json,
+};
 pub use chat_payload::ReactionRef;
 pub use events::{DesktopEvent, platform_change_kind};
 pub use media::{
@@ -44,7 +65,8 @@ pub use media_voice::{
 };
 pub use mls::{
     DesktopChangeObserver, DesktopKeyStore, DesktopMlsManager, DesktopTransport,
-    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary,
+    GroupMetadataSnapshot, LabyrinthArchiveRestoreSummary, format_channel_error_for_display,
+    is_snapshot_changed_error, is_spaces_unsupported_error,
 };
 pub use prefs::{DesktopPreferences, PrefsStore};
 pub use realtime::{
@@ -53,5 +75,6 @@ pub use realtime::{
 };
 pub use service::{
     BrowserOpener, DesktopEngine, DesktopResult, SystemBrowserOpener, resolve_data_dir,
+    resolve_workspace_admission_target_from, workspace_admission_target,
 };
 pub use types::*;

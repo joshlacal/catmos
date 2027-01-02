@@ -1917,6 +1917,7 @@ mod tests {
             embed: None,
             reaction: None,
             reactions: HashMap::new(),
+            collapsed_by_local_block: false,
         }
     }
 

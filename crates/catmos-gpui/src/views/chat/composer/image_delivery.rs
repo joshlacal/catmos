@@ -389,6 +389,7 @@ mod tests {
             embed: None,
             reaction: None,
             reactions: Default::default(),
+            collapsed_by_local_block: false,
         }
     }
 

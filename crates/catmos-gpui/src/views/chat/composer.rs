@@ -748,6 +748,39 @@ impl ComposerView {
         AppStores::global(cx).quarantine.read(cx).get(cid).is_some()
     }
 
+    /// Returns a human-readable reason if the active workspace `#channel` forbids the viewer
+    /// from posting (`archived` or `postPolicy != allMembers`).
+    pub fn channel_post_block_reason(&self, cx: &App) -> Option<&'static str> {
+        let cid = self.active_conversation_id.as_deref()?;
+        let stores = AppStores::global(cx);
+        let ws_store = stores.workspaces.read(cx);
+        let (ws, ch) = ws_store.workspace_for_conversation(cid)?;
+        if ch.archived {
+            return Some("This channel is archived and read-only.");
+        }
+        match ch.post_policy {
+            catmos_desktop_core::ChannelPostPolicy::AllMembers => None,
+            catmos_desktop_core::ChannelPostPolicy::ModeratorsAndAdmins => {
+                if matches!(
+                    ws.viewer_mls_role,
+                    catmos_desktop_core::MemberRole::Admin
+                        | catmos_desktop_core::MemberRole::Moderator
+                ) {
+                    None
+                } else {
+                    Some("Only workspace moderators and admins can post in this channel.")
+                }
+            }
+            catmos_desktop_core::ChannelPostPolicy::AdminsOnly => {
+                if ws.viewer_mls_role == catmos_desktop_core::MemberRole::Admin {
+                    None
+                } else {
+                    Some("Only workspace admins can post in this channel.")
+                }
+            }
+        }
+    }
+
     // Auth and preferences can transition in separate updates. Never load or
     // flush a caption until both stores agree on its owner.
     fn draft_account(cx: &App) -> Option<&str> {
@@ -766,7 +799,10 @@ impl ComposerView {
     }
 
     pub fn is_disabled(&self, cx: &App) -> bool {
-        !self.current_draft(cx) || self.is_quarantined(cx) || self.uploading_image()
+        !self.current_draft(cx)
+            || self.is_quarantined(cx)
+            || self.channel_post_block_reason(cx).is_some()
+            || self.uploading_image()
     }
 
     fn sync_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1411,15 +1447,18 @@ impl ComposerView {
                 view.sending = false;
                 match outcome {
                     Ok(Ok(msg)) => {
+                        let sent_cid = msg.conversation_id.clone();
                         convos_entity.update(cx, |c, cx| {
                             c.apply_incoming_message(&msg, true, cx);
                         });
                         messages_entity.update(cx, |m, cx| m.upsert_message(msg, cx));
+                        crate::state::workspaces::refresh_channel_auth_outage(sent_cid, cx);
                     }
                     Ok(Err(err)) => {
-                        view.error = Some(err.clone());
+                        let friendly = catmos_desktop_core::format_channel_error_for_display(&err);
+                        view.error = Some(friendly.clone());
                         ui_entity.update(cx, |u, cx| {
-                            u.push_toast(format!("Send failed: {err}"), ToastKind::Error, cx);
+                            u.push_toast(format!("Send failed: {friendly}"), ToastKind::Error, cx);
                         });
                     }
                     Err(join_err) => {
@@ -1628,6 +1667,33 @@ impl Render for ComposerView {
         if self.image_needs_review() && !disabled {
             root = root.child(self.image_review_notice(&theme, cx));
         }
+        // Channel read-only / postPolicy gating banner
+        if let Some(reason) = self.channel_post_block_reason(cx) {
+            root = root.child(
+                div()
+                    .id("composer-post-policy-banner")
+                    .mx_4()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space_2())
+                    .px(theme.space_3())
+                    .py(theme.space_2())
+                    .rounded_xl()
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_1()
+                    .border_color(with_alpha(c.warning, 0.35))
+                    .child(catmos_icon(CatmosIcon::Megaphone, 14.0, c.warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(theme.font_size_caption())
+                            .text_color(c.text_primary)
+                            .child(reason),
+                    ),
+            );
+        }
+
         // Inline error notice
         if let Some(err) = self.error.clone() {
             root = root.child(
@@ -2426,18 +2492,11 @@ mod tests {
     use super::*;
     use crate::audio::PcmWriterSession;
     use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, Conversation, DesktopEngine, DesktopPreferences, Message,
+        AuthResponse, Conversation, DesktopEngine, DesktopPreferences, Message,
     };
     use gpui::{EntityInputHandler, TestAppContext, WindowAppearance};
     use std::collections::HashMap;
     use std::io::Cursor;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     pub(super) fn sample_png() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 120, 220, 255]));
@@ -2459,13 +2518,16 @@ mod tests {
             unread_count: 0,
             is_group: false,
             avatar_data_url: None,
+            conversation_kind: None,
+            workspace_binding: None,
+            post_policy: None,
         }
     }
 
     pub(super) fn composer_fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, AppStores) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -2480,6 +2542,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -3218,6 +3281,7 @@ mod tests {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                     cx,
                 );
@@ -3328,7 +3392,7 @@ mod tests {
 
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let self_did = "did:plc:self00000000000000000000";
         let alice_did = "did:plc:alice0000000000000000000";
@@ -3355,6 +3419,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -3687,7 +3752,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let self_did = "did:plc:self00000000000000000000";
         let alice_did = "did:plc:alice0000000000000000000";
@@ -3697,6 +3762,7 @@ mod tests {
             display_name: Some("Self".to_string()),
             avatar: None,
             granted_scopes: vec![],
+            approving_member_did: None,
         };
 
         let stores = cx.update(|cx| {

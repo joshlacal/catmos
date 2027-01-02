@@ -7,14 +7,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use catbird_mls::client::{LabyrinthBackupStatus, RegisteredDeviceInfo};
+use catbird_mls::client::{
+    LabyrinthBackupStatus, RegisteredDeviceInfo, personal_mailbox_space_uri,
+};
 use catmos_desktop_core::{
-    AudioAttachment, AuthResponse, Conversation, GroupMember, ImageAttachment, Message,
-    ProfileView, QuarantineStateView, TypingEvent, WsConnectionStatus,
+    AudioAttachment, AuthResponse, CategoryRecordDto, ChannelHistoryPolicy, ChannelPostPolicy,
+    ChannelRecordDto, Conversation, GroupMember, ImageAttachment, JoinedGroupWithoutChannels,
+    MemberRole, Message, ProfileView, QuarantineStateView, TypingEvent, WorkspaceBinding,
+    WorkspaceBindingStatus, WorkspaceConfigDto, WorkspaceDiscoverySnapshot, WorkspaceDriftReport,
+    WorkspaceSummary, WsConnectionStatus,
 };
 use chrono::{Duration, Local, NaiveTime, TimeZone, Utc};
 use gpui::App;
 
+use crate::state::ui::WorkspaceModalTab;
 use crate::state::{
     ActiveModal, AppRoute, AppStores, ChatEnrollment, ChatEnrollmentState, SettingsTab,
 };
@@ -24,11 +30,15 @@ use crate::views::chat::media_cache::{
 };
 use crate::views::welcome::WelcomeStep;
 
+const DEMO_ACCOUNT_DID: &str = "did:plc:demo00000000000000000001";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoScreen {
     Auth,
     Welcome,
     Workspace,
+    Workspaces,
+    WorkspaceModal,
     Attachment,
     Inspector,
     CommandPalette,
@@ -42,6 +52,8 @@ impl DemoScreen {
             "auth" | "login" => Self::Auth,
             "attachment" => Self::Attachment,
             "welcome" | "onboarding" => Self::Welcome,
+            "workspaces" | "channels" => Self::Workspaces,
+            "workspace_modal" | "workspace-modal" => Self::WorkspaceModal,
             "inspector" | "members" => Self::Inspector,
             "command_palette" | "command-palette" | "palette" => Self::CommandPalette,
             "settings" => {
@@ -134,6 +146,7 @@ fn demo_text(
         embed: None,
         reaction: None,
         reactions: HashMap::new(),
+        collapsed_by_local_block: false,
     }
 }
 
@@ -179,7 +192,7 @@ impl DemoConfig {
     pub fn sample_group_members() -> Vec<GroupMember> {
         vec![
             GroupMember {
-                did: "did:plc:demo00000000000000000001".to_string(),
+                did: DEMO_ACCOUNT_DID.to_owned(),
                 handle: "josh.catbird.blue".to_string(),
                 display_name: Some("Josh".to_string()),
                 role: "admin".to_string(),
@@ -204,7 +217,7 @@ impl DemoConfig {
         LabyrinthBackupStatus {
             backup_enabled: true,
             archive_established: true,
-            mailbox_space_uri: "at://did:plc:demo00000000000000000001/space/mailbox".to_string(),
+            mailbox_space_uri: personal_mailbox_space_uri(DEMO_ACCOUNT_DID),
             has_recovery_code: true,
             has_passkey_prf: false,
             recovery_needs_attention: false,
@@ -279,7 +292,7 @@ impl DemoConfig {
             return;
         }
 
-        let own_did = "did:plc:demo00000000000000000001".to_string();
+        let own_did = DEMO_ACCOUNT_DID.to_owned();
         let alice_did = "did:plc:demo00000000000000000002".to_string();
         let bob_did = "did:plc:demo00000000000000000003".to_string();
 
@@ -291,6 +304,7 @@ impl DemoConfig {
                     display_name: Some("Josh".to_string()),
                     avatar: None,
                     granted_scopes: Vec::new(),
+                    approving_member_did: None,
                 },
                 cx,
             );
@@ -346,16 +360,19 @@ impl DemoConfig {
                 Some(WelcomeStep::Restore) => ChatEnrollmentState::NeedsRestore,
                 _ => ChatEnrollmentState::Active,
             };
+            // Shows the notice a linked device gets before its backup is unlocked.
+            let history_locked = std::env::var_os("CATMOS_GPUI_DEMO_HISTORY_LOCKED").is_some();
+            let mut backup_status = Self::sample_backup_status();
+            backup_status.archive_established = !history_locked;
             enrollment.set(
                 ChatEnrollment {
                     did: own_did.clone(),
                     state,
                     message: None,
                     missing_scopes: Vec::new(),
-                    first_device: state != ChatEnrollmentState::NeedsRestore,
+                    first_device: state != ChatEnrollmentState::NeedsRestore && !history_locked,
                     protected: self.welcome_step != Some(WelcomeStep::Protect),
-                    status: (state != ChatEnrollmentState::NeedsRestore)
-                        .then(Self::sample_backup_status),
+                    status: (state != ChatEnrollmentState::NeedsRestore).then_some(backup_status),
                 },
                 cx,
             );
@@ -391,6 +408,9 @@ impl DemoConfig {
                     "lounge",
                     include_bytes!("../assets/brand/bird-256.webp"),
                 ),
+                conversation_kind: None,
+                workspace_binding: None,
+                post_policy: None,
             },
             Conversation {
                 id: "demo-alice".to_string(),
@@ -403,6 +423,9 @@ impl DemoConfig {
                 unread_count: 2,
                 is_group: false,
                 avatar_data_url: None,
+                conversation_kind: None,
+                workspace_binding: None,
+                post_policy: None,
             },
             Conversation {
                 id: "demo-ops".to_string(),
@@ -415,6 +438,9 @@ impl DemoConfig {
                 unread_count: 5,
                 is_group: true,
                 avatar_data_url: None,
+                conversation_kind: None,
+                workspace_binding: None,
+                post_policy: None,
             },
         ];
         // Exercise a filled sidebar with both real image decodes and initial fallbacks.
@@ -515,6 +541,9 @@ impl DemoConfig {
                 unread_count: 0,
                 is_group,
                 avatar_data_url: if is_group { photo } else { None },
+                conversation_kind: None,
+                workspace_binding: None,
+                post_policy: None,
             });
             history.push(demo_text(
                 &id,
@@ -527,9 +556,507 @@ impl DemoConfig {
                 messages.set_messages(id, history, false, cx)
             });
         }
+        // Seed deterministic Atmosphere Group Workspaces & #channels for 3-column desktop QA.
+        let ws_core_did = "did:plc:catbirdcoreworkspaceaa".to_string();
+        let ws_tidder_did = "did:plc:tiddercommunityspaceaa".to_string();
+        let blocked_did = "did:plc:blockedaccountdemoxxxx".to_string();
+        let show_ws_unreads = matches!(
+            self.screen,
+            DemoScreen::Workspaces | DemoScreen::WorkspaceModal
+        );
+
+        let mk_binding =
+            |ws_did: &str,
+             ch_rkey: &str,
+             space_uri: &str,
+             history_policy: ChannelHistoryPolicy,
+             post_policy: ChannelPostPolicy| WorkspaceBinding {
+                group_did: ws_did.to_string(),
+                channel_space_uri: space_uri.to_string(),
+                channel_rkey: ch_rkey.to_string(),
+                channel_mode: "mls".to_string(),
+                history_policy,
+                post_policy,
+                predecessor_conversation_id: None,
+                history_rolling_days: None,
+            };
+
+        let ch_general_id = "ws-core-general".to_string();
+        let ch_announcements_id = "ws-core-announcements".to_string();
+        let ch_protocol_id = "ws-core-mls-protocol".to_string();
+        let ch_ci_id = "ws-core-ci-alerts".to_string();
+        let ch_mods_id = "ws-core-mods".to_string();
+        let ch_archived_id = "ws-core-q3-launch".to_string();
+        let ch_tidder_lobby_id = "ws-tidder-lobby".to_string();
+
+        let ws_core_default_space =
+            format!("at:space/{ws_core_did}/blue.catbird.chat.channels/default");
+        let ws_core_mods_space = format!("at:space/{ws_core_did}/blue.catbird.chat.channels/mods");
+        let ws_tidder_default_space =
+            format!("at:space/{ws_tidder_did}/blue.catbird.chat.channels/default");
+
+        rooms.extend([
+            Conversation {
+                id: ch_general_id.clone(),
+                group_id: "mls-ws-core-general".to_string(),
+                display_name: "general".to_string(),
+                description: Some("Team-wide updates and Architecture RFCs".to_string()),
+                members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
+                last_message: Some("@josh Workspace 3-column rail looks super sharp!".to_string()),
+                last_message_at: Some(iso_at(today_local, 10, 24)),
+                unread_count: if show_ws_unreads { 3 } else { 0 },
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchgeneral01",
+                    &ws_core_default_space,
+                    ChannelHistoryPolicy::Shared,
+                    ChannelPostPolicy::AllMembers,
+                )),
+                post_policy: Some(ChannelPostPolicy::AllMembers),
+            },
+            Conversation {
+                id: ch_announcements_id.clone(),
+                group_id: "mls-ws-core-announcements".to_string(),
+                display_name: "announcements".to_string(),
+                description: Some("Release trains & ship notes (Admins only)".to_string()),
+                members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
+                last_message: Some("Wave 1B desktop Workspaces shipped!".to_string()),
+                last_message_at: Some(iso_at(today_local, 9, 50)),
+                unread_count: if show_ws_unreads { 1 } else { 0 },
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchannounce1",
+                    &ws_core_default_space,
+                    ChannelHistoryPolicy::Shared,
+                    ChannelPostPolicy::AdminsOnly,
+                )),
+                post_policy: Some(ChannelPostPolicy::AdminsOnly),
+            },
+            Conversation {
+                id: ch_protocol_id.clone(),
+                group_id: "mls-ws-core-protocol".to_string(),
+                display_name: "mls-protocol".to_string(),
+                description: Some("OpenMLS 0x0010 & Partridge archive internals".to_string()),
+                members: vec![own_did.clone(), alice_did.clone()],
+                last_message: Some(
+                    "Two-way binding verification passed all invariants.".to_string(),
+                ),
+                last_message_at: Some(iso_at(today_local, 9, 30)),
+                unread_count: 0,
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchprotocol1",
+                    &ws_core_default_space,
+                    ChannelHistoryPolicy::Shared,
+                    ChannelPostPolicy::AllMembers,
+                )),
+                post_policy: Some(ChannelPostPolicy::AllMembers),
+            },
+            Conversation {
+                id: ch_ci_id.clone(),
+                group_id: "mls-ws-core-ci".to_string(),
+                display_name: "ci-alerts".to_string(),
+                description: Some("Automated build & test notifications".to_string()),
+                members: vec![own_did.clone(), bob_did.clone()],
+                last_message: Some("cargo clippy + test green on macOS arm64".to_string()),
+                last_message_at: Some(iso_at(today_local, 8, 15)),
+                unread_count: 0,
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchcialerts1",
+                    &ws_core_default_space,
+                    ChannelHistoryPolicy::FromJoin,
+                    ChannelPostPolicy::AllMembers,
+                )),
+                post_policy: Some(ChannelPostPolicy::AllMembers),
+            },
+            Conversation {
+                id: ch_mods_id.clone(),
+                group_id: "mls-ws-core-mods".to_string(),
+                display_name: "mods".to_string(),
+                description: Some("Role-gated moderation & roster triage".to_string()),
+                members: vec![own_did.clone(), alice_did.clone()],
+                last_message: Some("Reviewed pending join requests.".to_string()),
+                last_message_at: Some(iso_at(yesterday_local, 19, 10)),
+                unread_count: 0,
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchmodsroom1",
+                    &ws_core_mods_space,
+                    ChannelHistoryPolicy::FromJoin,
+                    ChannelPostPolicy::ModeratorsAndAdmins,
+                )),
+                post_policy: Some(ChannelPostPolicy::ModeratorsAndAdmins),
+            },
+            Conversation {
+                id: ch_archived_id.clone(),
+                group_id: "mls-ws-core-q3".to_string(),
+                display_name: "q3-launch".to_string(),
+                description: Some("Archived launch coordination channel".to_string()),
+                members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
+                last_message: Some("Wrapped up Q3 milestones.".to_string()),
+                last_message_at: Some(iso_at(yesterday_local, 14, 0)),
+                unread_count: 0,
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_core_did,
+                    "3lchq3launch1",
+                    &ws_core_default_space,
+                    ChannelHistoryPolicy::Shared,
+                    ChannelPostPolicy::AllMembers,
+                )),
+                post_policy: Some(ChannelPostPolicy::AllMembers),
+            },
+            Conversation {
+                id: ch_tidder_lobby_id.clone(),
+                group_id: "mls-ws-tidder-lobby".to_string(),
+                display_name: "lobby".to_string(),
+                description: Some("Tidder BYO Atmosphere Group community chat".to_string()),
+                members: vec![own_did.clone(), alice_did.clone(), bob_did.clone()],
+                last_message: Some("Welcome to the BYO-hosted workspace!".to_string()),
+                last_message_at: Some(iso_at(today_local, 10, 5)),
+                unread_count: if show_ws_unreads { 2 } else { 0 },
+                is_group: true,
+                avatar_data_url: None,
+                conversation_kind: Some("channel".to_string()),
+                workspace_binding: Some(mk_binding(
+                    &ws_tidder_did,
+                    "3lchtidder001",
+                    &ws_tidder_default_space,
+                    ChannelHistoryPolicy::Shared,
+                    ChannelPostPolicy::AllMembers,
+                )),
+                post_policy: Some(ChannelPostPolicy::AllMembers),
+            },
+        ]);
+
+        stores.prefs.update(cx, |prefs, cx| {
+            if !prefs.is_muted(&ch_ci_id) {
+                prefs.toggle_mute(&ch_ci_id, cx);
+            }
+        });
+
+        let demo_created_at = "2026-12-28T00:00:00.000Z".to_string();
+        let workspace_snapshot = WorkspaceDiscoverySnapshot {
+            workspaces: vec![
+                WorkspaceSummary {
+                    group_did: ws_core_did.clone(),
+                    host_origin: "https://groups.catbird.blue".to_string(),
+                    host_did: "did:web:groups.catbird.blue".to_string(),
+                    handle: "core.groups.catbird.blue".to_string(),
+                    display_name: "Catbird Core".to_string(),
+                    description: Some("Catbird protocol & cross-platform engineering".to_string()),
+                    member_count: 18,
+                    viewer_roles: vec!["admin".to_string()],
+                    viewer_mls_role: MemberRole::Admin,
+                    config: WorkspaceConfigDto {
+                        default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                        archive_indexer_did: None,
+                        default_channel_space: ws_core_default_space.clone(),
+                        default_channel_id: Some(ch_general_id.clone()),
+                        default_history_visibility: Some("shared".to_string()),
+                        created_at: demo_created_at.clone(),
+                    },
+                    categories: vec![
+                        CategoryRecordDto {
+                            rkey: "cat-general".to_string(),
+                            name: "General".to_string(),
+                            order: 100,
+                            collapsed_by_default: false,
+                            created_at: demo_created_at.clone(),
+                        },
+                        CategoryRecordDto {
+                            rkey: "cat-eng".to_string(),
+                            name: "Engineering".to_string(),
+                            order: 200,
+                            collapsed_by_default: false,
+                            created_at: demo_created_at.clone(),
+                        },
+                        CategoryRecordDto {
+                            rkey: "cat-staff".to_string(),
+                            name: "Staff".to_string(),
+                            order: 300,
+                            collapsed_by_default: false,
+                            created_at: demo_created_at.clone(),
+                        },
+                    ],
+                    channels: vec![
+                        ChannelRecordDto {
+                            rkey: "3lchgeneral01".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_general_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "general".to_string(),
+                            topic: Some("Team-wide updates and Architecture RFCs".to_string()),
+                            category_rkey: Some("cat-general".to_string()),
+                            order: 100,
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchannounce1".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_announcements_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "announcements".to_string(),
+                            topic: Some("Release trains & ship notes".to_string()),
+                            category_rkey: Some("cat-general".to_string()),
+                            order: 200,
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AdminsOnly,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchprotocol1".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_protocol_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "mls-protocol".to_string(),
+                            topic: Some("OpenMLS 0x0010 & Partridge archive internals".to_string()),
+                            category_rkey: Some("cat-eng".to_string()),
+                            order: 100,
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchdesign001".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: "ws-core-design-unjoined".to_string(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "design-systems".to_string(),
+                            topic: Some("Liquid Glass, tokens & GPUI parity".to_string()),
+                            category_rkey: Some("cat-eng".to_string()),
+                            order: 200,
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            invite_link_id: Some("demo-invite-design".to_string()),
+                            invite_secret: Some("demo-secret-design".to_string()),
+                            invite_mode: Some("open".to_string()),
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchcialerts1".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_ci_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "ci-alerts".to_string(),
+                            topic: Some("Automated build & test notifications".to_string()),
+                            category_rkey: Some("cat-eng".to_string()),
+                            order: 300,
+                            history_policy: ChannelHistoryPolicy::FromJoin,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchmodsroom1".to_string(),
+                            space_uri: ws_core_mods_space,
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_mods_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "mods".to_string(),
+                            topic: Some("Role-gated moderation & roster triage".to_string()),
+                            category_rkey: Some("cat-staff".to_string()),
+                            order: 100,
+                            history_policy: ChannelHistoryPolicy::FromJoin,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::ModeratorsAndAdmins,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: false,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                        ChannelRecordDto {
+                            rkey: "3lchq3launch1".to_string(),
+                            space_uri: ws_core_default_space.clone(),
+                            channel_mode: "mls".to_string(),
+                            conversation_id: ch_archived_id.clone(),
+                            sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                            name: "q3-launch".to_string(),
+                            topic: Some("Archived launch coordination channel".to_string()),
+                            category_rkey: Some("cat-staff".to_string()),
+                            order: 200,
+                            history_policy: ChannelHistoryPolicy::Shared,
+                            rolling_days: None,
+                            post_policy: ChannelPostPolicy::AllMembers,
+                            invite_link_id: None,
+                            invite_secret: None,
+                            invite_mode: None,
+                            archived: true,
+                            created_at: demo_created_at.clone(),
+                            binding_status: WorkspaceBindingStatus::Verified,
+                        },
+                    ],
+                },
+                WorkspaceSummary {
+                    group_did: ws_tidder_did.clone(),
+                    host_origin: "https://groups.tidder.online".to_string(),
+                    host_did: "did:web:groups.tidder.online".to_string(),
+                    handle: "tidder.groups.tidder.online".to_string(),
+                    display_name: "Tidder Community".to_string(),
+                    description: Some("BYO Atmosphere Group host".to_string()),
+                    member_count: 42,
+                    viewer_roles: vec!["moderator".to_string()],
+                    viewer_mls_role: MemberRole::Moderator,
+                    config: WorkspaceConfigDto {
+                        default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                        archive_indexer_did: None,
+                        default_channel_space: ws_tidder_default_space.clone(),
+                        default_channel_id: Some(ch_tidder_lobby_id.clone()),
+                        default_history_visibility: Some("shared".to_string()),
+                        created_at: demo_created_at.clone(),
+                    },
+                    categories: vec![CategoryRecordDto {
+                        rkey: "cat-community".to_string(),
+                        name: "Community".to_string(),
+                        order: 100,
+                        collapsed_by_default: false,
+                        created_at: demo_created_at.clone(),
+                    }],
+                    channels: vec![ChannelRecordDto {
+                        rkey: "3lchtidder001".to_string(),
+                        space_uri: ws_tidder_default_space,
+                        channel_mode: "mls".to_string(),
+                        conversation_id: ch_tidder_lobby_id.clone(),
+                        sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                        name: "lobby".to_string(),
+                        topic: Some("BYO host discussion".to_string()),
+                        category_rkey: Some("cat-community".to_string()),
+                        order: 100,
+                        history_policy: ChannelHistoryPolicy::Shared,
+                        rolling_days: None,
+                        post_policy: ChannelPostPolicy::AllMembers,
+                        invite_link_id: None,
+                        invite_secret: None,
+                        invite_mode: None,
+                        archived: false,
+                        created_at: demo_created_at,
+                        binding_status: WorkspaceBindingStatus::Verified,
+                    }],
+                },
+            ],
+            groups_without_channels: vec![
+                JoinedGroupWithoutChannels {
+                    group_did: "did:plc:designguildgroupaaaaaa".to_string(),
+                    host_origin: "https://groups.catbird.blue".to_string(),
+                    host_did: "did:web:groups.catbird.blue".to_string(),
+                    handle: "design.groups.catbird.blue".to_string(),
+                    display_name: "Design Guild".to_string(),
+                    description: Some("Brand tokens, icons & typography".to_string()),
+                    member_count: 9,
+                    viewer_roles: vec!["admin".to_string()],
+                    viewer_is_admin: true,
+                },
+                JoinedGroupWithoutChannels {
+                    group_did: "did:plc:bookclubgroupaaaaaaaaa".to_string(),
+                    host_origin: "https://groups.catbird.blue".to_string(),
+                    host_did: "did:web:groups.catbird.blue".to_string(),
+                    handle: "books.groups.catbird.blue".to_string(),
+                    display_name: "Sci-Fi Book Club".to_string(),
+                    description: Some("Monthly reading group".to_string()),
+                    member_count: 16,
+                    viewer_roles: vec!["member".to_string()],
+                    viewer_is_admin: false,
+                },
+            ],
+            unreachable_hosts: Vec::new(),
+        };
+
+        stores.workspaces.update(cx, |ws, cx| {
+            ws.apply_discovery(workspace_snapshot, cx);
+            ws.set_local_blocked_dids(vec![blocked_did.clone()], cx);
+            if show_ws_unreads {
+                ws.set_channel_mentions(ch_general_id.clone(), 1, cx);
+            }
+            ws.set_drift_report(
+                ch_general_id.clone(),
+                WorkspaceDriftReport {
+                    group_did: ws_core_did.clone(),
+                    conversation_id: ch_general_id.clone(),
+                    channel_space_uri: ws_core_default_space,
+                    channel_rkey: "3lchgeneral01".to_string(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                    members_to_remove: vec!["did:plc:departedmemberaaaaaaaa".to_string()],
+                    role_updates: Vec::new(),
+                    invite_link_rotation_needed: true,
+                    affected_unjoined_channels: Vec::new(),
+                },
+                cx,
+            );
+            if matches!(
+                self.screen,
+                DemoScreen::Workspaces | DemoScreen::WorkspaceModal
+            ) {
+                ws.select_workspace(ws_core_did.clone(), cx);
+            } else {
+                ws.select_direct_messages(cx);
+            }
+        });
+
+        let initial_convo = if matches!(
+            self.screen,
+            DemoScreen::Workspaces | DemoScreen::WorkspaceModal
+        ) {
+            ch_general_id.clone()
+        } else {
+            "demo-lounge".to_string()
+        };
+
         stores.conversations.update(cx, |convos, cx| {
             convos.set_conversations(rooms, cx);
-            convos.select(Some("demo-lounge".to_string()), cx);
+            convos.select(Some(initial_convo), cx);
             convos.set_connection_status(WsConnectionStatus::Connected, cx);
         });
 
@@ -552,6 +1079,88 @@ impl DemoConfig {
         let ts_today_voice = iso_at(today_local, 10, 18);
 
         stores.messages.update(cx, |msgs, cx| {
+            let mut blocked_msg = demo_text(
+                &ch_general_id,
+                &blocked_did,
+                "This channel message is from a locally blocked Bluesky account.",
+                iso_at(today_local, 10, 21),
+                3,
+            );
+            blocked_msg.collapsed_by_local_block = true;
+            let mut own_ws_msg = demo_text(
+                &ch_general_id,
+                &own_did,
+                "Shipped the 3-column Workspace Rail, collapsible #channels, and member list checks.",
+                iso_at(today_local, 10, 22),
+                4,
+            );
+            own_ws_msg.is_own = Some(true);
+            msgs.set_messages(
+                ch_general_id.clone(),
+                vec![
+                    demo_text(
+                        &ch_general_id,
+                        &alice_did,
+                        "Morning team! #general is now synced with our Atmosphere Group Space.",
+                        iso_at(today_local, 10, 15),
+                        1,
+                    ),
+                    demo_text(
+                        &ch_general_id,
+                        &bob_did,
+                        "Love that DMs stay in the top rail icon and #channels stay grouped under Catbird Core.",
+                        iso_at(today_local, 10, 18),
+                        2,
+                    ),
+                    blocked_msg,
+                    own_ws_msg,
+                    demo_text(
+                        &ch_general_id,
+                        &alice_did,
+                        "@josh Workspace 3-column rail looks super sharp!",
+                        iso_at(today_local, 10, 24),
+                        5,
+                    ),
+                ],
+                false,
+                cx,
+            );
+            msgs.set_messages(
+                ch_announcements_id.clone(),
+                vec![demo_text(
+                    &ch_announcements_id,
+                    &alice_did,
+                    "Wave 1B desktop Workspaces shipped! Only admins can post in #announcements.",
+                    iso_at(today_local, 9, 50),
+                    1,
+                )],
+                false,
+                cx,
+            );
+            msgs.set_messages(
+                ch_protocol_id.clone(),
+                vec![demo_text(
+                    &ch_protocol_id,
+                    &alice_did,
+                    "Two-way binding verification passed all invariants.",
+                    iso_at(today_local, 9, 30),
+                    1,
+                )],
+                false,
+                cx,
+            );
+            msgs.set_messages(
+                ch_tidder_lobby_id.clone(),
+                vec![demo_text(
+                    &ch_tidder_lobby_id,
+                    &bob_did,
+                    "Welcome to the BYO-hosted workspace!",
+                    iso_at(today_local, 10, 5),
+                    1,
+                )],
+                false,
+                cx,
+            );
             msgs.set_messages(
                 "demo-alice".into(),
                 vec![
@@ -588,6 +1197,7 @@ impl DemoConfig {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                     Message {
                         id: "demo-m0b".to_string(),
@@ -607,6 +1217,7 @@ impl DemoConfig {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                     Message {
                         id: "demo-m1".to_string(),
@@ -632,6 +1243,7 @@ impl DemoConfig {
                         })),
                         reaction: None,
                         reactions,
+                        collapsed_by_local_block: false,
                     },
                     Message {
                         id: "demo-m1b".to_string(),
@@ -650,6 +1262,7 @@ impl DemoConfig {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                     Message {
                         id: "demo-m2".to_string(),
@@ -668,6 +1281,7 @@ impl DemoConfig {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                     Message {
                         id: "demo-m3".to_string(),
@@ -700,6 +1314,7 @@ impl DemoConfig {
                         embed: None,
                         reaction: None,
                         reactions: HashMap::new(),
+                        collapsed_by_local_block: false,
                     },
                 ],
                 false,
@@ -737,11 +1352,20 @@ impl DemoConfig {
         stores.ui.update(cx, |ui, cx| match self.screen {
             DemoScreen::Auth => ui.set_route(AppRoute::Auth, cx),
             DemoScreen::Welcome => ui.open_welcome_step(self.welcome_step, cx),
-            DemoScreen::Workspace | DemoScreen::Attachment => {
+            DemoScreen::Workspace | DemoScreen::Workspaces | DemoScreen::Attachment => {
                 ui.set_route(AppRoute::Workspace, cx);
                 ui.sidebar_open = true;
                 ui.inspector_open = false;
                 ui.close_modal(cx);
+            }
+            DemoScreen::WorkspaceModal => {
+                ui.set_route(AppRoute::Workspace, cx);
+                ui.sidebar_open = true;
+                ui.inspector_open = false;
+                ui.open_modal(
+                    ActiveModal::WorkspaceModal(WorkspaceModalTab::EnableGroups),
+                    cx,
+                );
             }
             DemoScreen::Inspector => {
                 ui.set_route(AppRoute::Workspace, cx);
@@ -785,7 +1409,16 @@ impl gpui::Global for DemoTempDirGuard {}
 
 #[cfg(test)]
 mod tests {
-    use super::parse_window_size;
+    use super::{DemoConfig, parse_window_size};
+
+    #[test]
+    fn sample_backup_is_in_the_demo_accounts_personal_space() {
+        let owner = &DemoConfig::sample_group_members()[0].did;
+        assert_eq!(
+            DemoConfig::sample_backup_status().mailbox_space_uri,
+            format!("at:space/{owner}/blue.catbird.partridge.mailbox/self")
+        );
+    }
 
     #[test]
     fn demo_sizes_respect_the_window_minimum() {

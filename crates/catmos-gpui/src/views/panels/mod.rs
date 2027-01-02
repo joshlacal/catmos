@@ -5,6 +5,7 @@ pub mod command_palette;
 pub mod inspector;
 pub mod new_conversation;
 pub mod settings;
+pub mod workspace_modal;
 
 pub use backup as backup_settings;
 pub use backup::BackupSettingsView;
@@ -15,6 +16,7 @@ pub use command_palette::{
 pub use inspector::{ConversationInspectorView, MemberList};
 pub use new_conversation::{CreationMode, NewConversationDialog};
 pub use settings::{SettingsDialog, SettingsDialogView};
+pub use workspace_modal::{CreateChannelModalView, WorkspaceModalView};
 
 use catbird_mls::client::normalize_account_did;
 use gpui::{

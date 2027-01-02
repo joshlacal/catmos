@@ -33,11 +33,10 @@ pub use sidebar::{FollowProfile, SidebarView};
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use catmos_desktop_core::{
-        AudioAttachment, AuthResponse, BrowserOpener, Conversation, DesktopEngine,
-        DesktopPreferences, Message, QuarantineStateView, TypingEvent, WsConnectionStatus,
+        AudioAttachment, AuthResponse, Conversation, DesktopEngine, DesktopPreferences, Message,
+        QuarantineStateView, TypingEvent, WsConnectionStatus,
     };
     use chrono::{Duration as ChronoDuration, Utc};
     use gpui::{
@@ -49,13 +48,6 @@ mod tests {
     use crate::audio::AudioPlayerController;
     use crate::state::AppStores;
     use crate::theme::{AccentPalette, CatbirdTheme, ResolvedScheme, ThemeScheme};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     struct ChatCompositeHarness {
         sidebar: Entity<SidebarView>,
@@ -100,7 +92,7 @@ mod tests {
     async fn chat_views_render_across_light_dim_and_true_black_themes(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         cx.update(|cx| {
             crate::runtime::init(cx);
@@ -116,6 +108,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );
@@ -136,6 +129,9 @@ mod tests {
                         unread_count: 1,
                         is_group: true,
                         avatar_data_url: None,
+                        conversation_kind: None,
+                        workspace_binding: None,
+                        post_policy: None,
                     }],
                     cx,
                 );
@@ -168,6 +164,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-1".to_string(),
@@ -193,6 +190,7 @@ mod tests {
                             })),
                             reaction: None,
                             reactions,
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-2".to_string(),
@@ -211,6 +209,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-3".to_string(),
@@ -229,6 +228,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                         Message {
                             id: "m-voice".to_string(),
@@ -259,6 +259,7 @@ mod tests {
                             embed: None,
                             reaction: None,
                             reactions: HashMap::new(),
+                            collapsed_by_local_block: false,
                         },
                     ],
                     false,

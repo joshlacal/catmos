@@ -11,12 +11,38 @@ use crate::runtime;
 
 pub const DEFAULT_MESSAGE_PAGE_SIZE: usize = 50;
 
+pub(crate) fn is_channel(conversation_id: &str, cx: &App) -> bool {
+    let stores = AppStores::global(cx);
+    let workspaces = stores.workspaces.read(cx);
+    stores
+        .conversations
+        .read(cx)
+        .items
+        .iter()
+        .find(|c| c.id == conversation_id)
+        .map_or_else(
+            || {
+                workspaces
+                    .workspace_for_conversation(conversation_id)
+                    .is_some()
+            },
+            |c| workspaces.is_channel_conversation(c),
+        )
+}
+
+/// Exhausting the local cache says nothing about the channel archive.
+pub(crate) fn local_page_has_more(is_channel: bool, rows: usize) -> bool {
+    is_channel || rows >= DEFAULT_MESSAGE_PAGE_SIZE
+}
+
 /// Reactive GPUI entity caching messages keyed by conversation ID.
 #[derive(Debug, Default)]
 pub struct MessageStore {
     pub by_conversation: HashMap<String, Vec<Message>>,
     pub loading_conversations: HashSet<String>,
     pub has_more: HashMap<String, bool>,
+    // A filtered archive page can advance without adding a visible message.
+    archive_before: HashMap<String, u64>,
     pub error_by_conversation: HashMap<String, String>,
     pub reply_target_by_conversation: HashMap<String, Message>,
     pub highlight_message_id: Option<String>,
@@ -68,6 +94,7 @@ impl MessageStore {
         });
         self.loading_conversations.remove(&conversation_id);
         self.error_by_conversation.remove(&conversation_id);
+        self.archive_before.remove(&conversation_id);
         self.has_more.insert(conversation_id.clone(), has_more);
         self.by_conversation.insert(conversation_id, messages);
         cx.notify();
@@ -100,6 +127,27 @@ impl MessageStore {
         self.loading_conversations.remove(conversation_id);
         self.has_more.insert(conversation_id.to_string(), has_more);
         cx.notify();
+    }
+
+    pub(crate) fn archive_cursor(&self, conversation_id: &str) -> Option<u64> {
+        self.archive_before.get(conversation_id).copied()
+    }
+
+    pub(crate) fn prepend_archive_page(
+        &mut self,
+        conversation_id: &str,
+        older: Vec<Message>,
+        has_more: bool,
+        next_before_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cursor) = next_before_seq.filter(|s| has_more && *s > 0) {
+            self.archive_before
+                .insert(conversation_id.to_owned(), cursor);
+        } else {
+            self.archive_before.remove(conversation_id);
+        }
+        self.prepend_older_messages(conversation_id, older, has_more, cx);
     }
 
     pub fn upsert_message(&mut self, message: Message, cx: &mut Context<Self>) {
@@ -203,6 +251,7 @@ impl MessageStore {
         self.by_conversation.clear();
         self.loading_conversations.clear();
         self.has_more.clear();
+        self.archive_before.clear();
         self.error_by_conversation.clear();
         self.reply_target_by_conversation.clear();
         self.highlight_message_id = None;
@@ -231,8 +280,9 @@ pub fn load_conversation_messages(conversation_id: String, cx: &mut App) {
 
     cx.spawn(async move |cx| match task.await {
         Ok(Ok(messages)) => {
-            let has_more = messages.len() >= DEFAULT_MESSAGE_PAGE_SIZE;
             cx.update(|cx| {
+                let has_more =
+                    local_page_has_more(is_channel(&conversation_id, cx), messages.len());
                 messages_entity.update(cx, |store, cx| {
                     store.set_messages(conversation_id, messages, has_more, cx)
                 });
@@ -256,4 +306,36 @@ pub fn load_conversation_messages(conversation_id: String, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn short_channel_pages_can_continue_until_the_archive_ends(cx: &mut TestAppContext) {
+        for size in [0, 1, 49, 50] {
+            assert!(local_page_has_more(true, size));
+            assert_eq!(
+                local_page_has_more(false, size),
+                size == DEFAULT_MESSAGE_PAGE_SIZE
+            );
+        }
+
+        let messages = cx.new(|_| MessageStore::new());
+        messages.update(cx, |store, cx| {
+            store.set_messages("room".into(), vec![], local_page_has_more(true, 0), cx);
+            assert!(store.has_more("room"));
+            store.prepend_archive_page("room", vec![], true, Some(27), cx);
+            assert_eq!(store.archive_cursor("room"), Some(27));
+            assert!(store.has_more("room"));
+            store.prepend_archive_page("room", vec![], false, None, cx);
+            assert!(!store.has_more("room"));
+            assert_eq!(store.archive_cursor("room"), None);
+            store.prepend_archive_page("room", vec![], true, Some(20), cx);
+            store.set_messages("room".into(), vec![], true, cx);
+            assert_eq!(store.archive_cursor("room"), None);
+        });
+    }
 }

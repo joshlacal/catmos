@@ -1486,16 +1486,8 @@ impl Render for SettingsDialogView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences};
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences};
     use gpui::{OperatingSystem, TestAppContext, WindowAppearance};
-    use std::sync::Arc;
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     #[gpui::test]
     async fn settings_switches_theme_notifications_and_hides_tray_toggle_when_unavailable(
@@ -1503,7 +1495,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.keep(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.keep());
 
         cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1518,6 +1510,7 @@ mod tests {
                         display_name: Some("Alice".to_string()),
                         avatar: None,
                         granted_scopes: Vec::new(),
+                        approving_member_did: None,
                     },
                     cx,
                 );

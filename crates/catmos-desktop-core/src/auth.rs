@@ -72,6 +72,20 @@ pub(crate) struct SignedIn {
     pub handle: String,
     pub pds: String,
     pub granted_scopes: Vec<String>,
+    pub approving_member_did: Option<String>,
+}
+
+impl From<SignedIn> for crate::types::AuthResponse {
+    fn from(signed_in: SignedIn) -> Self {
+        Self {
+            did: signed_in.did,
+            handle: signed_in.handle,
+            display_name: None,
+            avatar: None,
+            granted_scopes: signed_in.granted_scopes,
+            approving_member_did: signed_in.approving_member_did,
+        }
+    }
 }
 
 /// Why a stored session could not be used.
@@ -300,7 +314,7 @@ impl DesktopAuth {
                 OAuthError::Cancelled => "Sign-in was cancelled".to_string(),
                 other => format!("Sign-in failed: {other}"),
             })?;
-        self.signed_in(&session.did, session.scope())
+        self.signed_in(&session)
             .await
             .map_err(|failure| failure.message().to_string())
     }
@@ -312,14 +326,33 @@ impl DesktopAuth {
             return Ok(None);
         };
         match self.client.session(&did).await {
-            Ok(Some(session)) => self.signed_in(&did, session.scope()).await.map(Some),
+            Ok(Some(session)) => self.signed_in(&session).await.map(Some),
             Ok(None) => Ok(None),
             Err(OAuthError::Store(error)) => Err(store_failure(error)),
             Err(error) => Err(AuthFailure::SignedOut(error.to_string())),
         }
     }
 
-    async fn signed_in(&self, did: &Did, scope: &str) -> Result<SignedIn, AuthFailure> {
+    /// Checks whether a specific `did` has a stored authenticated session on this
+    /// device (local storage only, no network calls). Used by `"Acting as @group via @member"`
+    /// to verify that `@member` is signed in before routing MLS operations to `@member`.
+    pub(crate) async fn stored_session_for(
+        &self,
+        did: &str,
+    ) -> Result<Option<SignedIn>, AuthFailure> {
+        let Ok(parsed) = parse_did(did) else {
+            return Ok(None);
+        };
+        match self.client.session(&parsed).await {
+            Ok(Some(session)) => self.signed_in(&session).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(OAuthError::Store(error)) => Err(store_failure(error)),
+            Err(error) => Err(AuthFailure::SignedOut(error.to_string())),
+        }
+    }
+
+    async fn signed_in(&self, session: &petrel::oauth::Session) -> Result<SignedIn, AuthFailure> {
+        let did = &session.did;
         let account = self
             .store
             .get_account(did)
@@ -339,7 +372,12 @@ impl DesktopAuth {
                 .handle
                 .map_or_else(|| did.as_str().to_string(), |handle| handle.to_string()),
             pds: account.pds.trim_end_matches('/').to_string(),
-            granted_scopes: scope.split_ascii_whitespace().map(str::to_string).collect(),
+            granted_scopes: session
+                .scope()
+                .split_ascii_whitespace()
+                .map(str::to_string)
+                .collect(),
+            approving_member_did: session.member().map(str::to_owned),
         })
     }
 

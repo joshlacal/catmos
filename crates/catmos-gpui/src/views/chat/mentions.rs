@@ -58,6 +58,33 @@ fn is_mention_trigger_boundary(ch: char) -> bool {
         )
 }
 
+/// Match the whole handle, allowing sentence punctuation but not an email or longer handle.
+pub(crate) fn mentions_handle(text: &str, handle: &str) -> bool {
+    let handle = handle.trim().trim_start_matches('@');
+    if handle.is_empty() {
+        return false;
+    }
+    text.match_indices('@').any(|(at, _)| {
+        let rest = &text[at + 1..];
+        if !text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(is_mention_trigger_boundary)
+            || !rest
+                .get(..handle.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(handle))
+        {
+            return false;
+        }
+        let mut suffix = rest[handle.len()..].chars();
+        let next = match suffix.next() {
+            Some('.') => suffix.next(),
+            next => next,
+        };
+        !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    })
+}
+
 fn snap_to_char_boundary(text: &str, mut byte_idx: usize) -> usize {
     if byte_idx >= text.len() {
         return text.len();
@@ -521,5 +548,27 @@ mod tests {
         assert_eq!(next, "🎉 (@alexei.social ) ok");
         assert_eq!(&next[..cursor], "🎉 (@alexei.social ");
         assert_eq!(&next[cursor..], ") ok");
+    }
+
+    #[test]
+    fn notifications_match_only_whole_mentions() {
+        for text in [
+            "@Alice.Test!",
+            "👋 (@alice.test)",
+            "hi @alice.test.",
+            "@ALICE.test",
+        ] {
+            assert!(mentions_handle(text, "alice.test"), "{text}");
+        }
+        for text in [
+            "mail@alice.test",
+            "@alice.test.evil",
+            "hi @alice.test-user",
+            "@alice.test2",
+            "@alice.té",
+        ] {
+            assert!(!mentions_handle(text, "@alice.test"), "{text}");
+        }
+        assert!(!mentions_handle("@", ""));
     }
 }

@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use catbird_mls::client::normalize_account_did;
-use catmos_desktop_core::{Conversation, WsConnectionStatus};
+use catmos_desktop_core::{
+    ChannelPostPolicy, ChannelRecordDto, Conversation, MemberRole, WorkspaceSummary,
+    WsConnectionStatus,
+};
 use gpui::{
     App, AppContext, BoxShadow, Context, Entity, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
@@ -20,9 +23,15 @@ use gpui_kit::component::input::{Input, InputState};
 use crate::assets::{CatmosIcon, catbird_brand_mark, catmos_icon};
 use crate::audio::AudioPlayerController;
 use crate::runtime;
+use crate::state::auth::begin_group_member_signin_flow;
 use crate::state::conversations::{extract_message_preview, refresh_conversations};
 use crate::state::messages::load_conversation_messages;
 use crate::state::profiles::fetch_profiles_if_missing;
+use crate::state::ui::WorkspaceModalTab;
+use crate::state::workspaces::{
+    GroupSessionChatState, is_byo_workspace_host, is_role_gated_channel, join_workspace_channel,
+    refresh_workspaces, select_channel_and_load, workspace_host_label,
+};
 use crate::state::{ActiveModal, AppStores, SettingsTab, ToastKind};
 use crate::theme::CatbirdTheme;
 use crate::views::chat::media_cache::{
@@ -108,6 +117,7 @@ pub struct SidebarView {
     follows_loaded_for_did: Option<String>,
     starting_dm_did: Option<String>,
     context_menu_convo_id: Option<String>,
+    workspace_menu_open: bool,
     on_select_conversation: Option<SelectConversationCallback>,
     _follows_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -125,6 +135,7 @@ impl SidebarView {
         });
         let prefs_sub = cx.observe(&stores.prefs, |_, _, cx| cx.notify());
         let profiles_sub = cx.observe(&stores.profiles, |_, _, cx| cx.notify());
+        let workspaces_sub = cx.observe(&stores.workspaces, |_, _, cx| cx.notify());
         let mut account = stores.auth.read(cx).current_did().map(str::to_owned);
         let auth_sub = cx.observe_in(&stores.auth, window, move |this, auth, window, cx| {
             let current = auth.read(cx).current_did();
@@ -174,9 +185,17 @@ impl SidebarView {
             follows_loaded_for_did: None,
             starting_dm_did: None,
             context_menu_convo_id: None,
+            workspace_menu_open: false,
             on_select_conversation: None,
             _follows_task: None,
-            _subscriptions: vec![convos_sub, prefs_sub, profiles_sub, auth_sub, search_sub],
+            _subscriptions: vec![
+                convos_sub,
+                prefs_sub,
+                profiles_sub,
+                workspaces_sub,
+                auth_sub,
+                search_sub,
+            ],
         };
         view.queue_member_profiles(cx);
         view.maybe_load_follows(cx);
@@ -340,6 +359,7 @@ impl SidebarView {
         let convos = stores.conversations.read(cx);
         let prefs = stores.prefs.read(cx);
         let profiles = stores.profiles.read(cx);
+        let workspaces = stores.workspaces.read(cx);
         let query = convos.filter_query.trim().to_ascii_lowercase();
 
         let mut unread_chats = 0;
@@ -347,6 +367,9 @@ impl SidebarView {
         let mut unpinned = Vec::new();
 
         for convo in &convos.items {
+            if workspaces.is_channel_conversation(convo) {
+                continue;
+            }
             if !query.is_empty() {
                 let title = resolve_conversation_title(convo, cx).to_ascii_lowercase();
                 let preview = convo
@@ -1263,10 +1286,1040 @@ impl SidebarView {
                     .child(label),
             )
     }
+
+    fn channel_leading_icon(channel: &ChannelRecordDto) -> CatmosIcon {
+        if channel.archived {
+            CatmosIcon::Archive
+        } else if is_role_gated_channel(channel) {
+            CatmosIcon::Lock
+        } else if channel.post_policy != ChannelPostPolicy::AllMembers {
+            CatmosIcon::Megaphone
+        } else {
+            CatmosIcon::Hash
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_workspace_channel_row(
+        &self,
+        ws: &WorkspaceSummary,
+        channel: &ChannelRecordDto,
+        is_selected: bool,
+        is_joined: bool,
+        unread: u32,
+        mentions: u32,
+        is_muted: bool,
+        notification_mode: catmos_desktop_core::ChannelNotificationMode,
+        is_joining: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let hover_bg = theme.hover_surface();
+        let active_glass = theme.active_row_glass();
+        let icon = Self::channel_leading_icon(channel);
+        let group_did = ws.group_did.clone();
+        let host_origin = ws.host_origin.clone();
+        let host_did = ws.host_did.clone();
+        let convo_id = channel.conversation_id.clone();
+        let channel_for_join = channel.clone();
+        let on_select = self.on_select_conversation.clone();
+
+        let text_color = if is_selected {
+            c.text_primary
+        } else if channel.archived || is_muted {
+            c.text_secondary
+        } else if unread > 0 || mentions > 0 {
+            c.text_primary
+        } else {
+            c.text_secondary
+        };
+        let icon_color = if is_selected {
+            c.accent_text
+        } else if channel.archived || is_muted {
+            c.text_secondary
+        } else if channel.post_policy != ChannelPostPolicy::AllMembers {
+            c.warning
+        } else {
+            c.text_secondary
+        };
+
+        let channel_debug_id = format!("sidebar-channel-{}", channel.conversation_id);
+        let mut row = div()
+            .id(SharedString::from(channel_debug_id.clone()))
+            .debug_selector(move || channel_debug_id.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .min_h(px(34.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(theme.radius_sm())
+            .when(is_selected, |el| el.bg(active_glass))
+            .when(!is_selected, move |el| el.hover(move |s| s.bg(hover_bg)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |_this, _ev, window, cx| {
+                if is_joined {
+                    select_channel_and_load(group_did.clone(), convo_id.clone(), cx);
+                    if let Some(cb) = on_select.clone() {
+                        cb(convo_id.clone(), window, cx);
+                    }
+                } else {
+                    join_workspace_channel(
+                        group_did.clone(),
+                        host_origin.clone(),
+                        host_did.clone(),
+                        channel_for_join.clone(),
+                        cx,
+                    );
+                }
+            }))
+            .child(catmos_icon(icon, 15.0, icon_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(theme.font_size_body())
+                    .font_weight(if is_selected || (unread > 0 && !is_muted) {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(text_color)
+                    .child(channel.name.clone()),
+            );
+
+        if is_muted || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted {
+            row = row.child(catmos_icon(CatmosIcon::BellOff, 12.0, c.text_secondary));
+        } else if notification_mode == catmos_desktop_core::ChannelNotificationMode::Mentions {
+            row = row.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(theme.radius_xs())
+                    .bg(theme.hover_surface())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_secondary)
+                    .child("@"),
+            );
+        }
+
+        if channel.archived {
+            row = row.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(theme.radius_xs())
+                    .bg(theme.hover_surface())
+                    .text_size(px(10.0))
+                    .text_color(c.text_secondary)
+                    .child("Archived"),
+            );
+        }
+
+        if !is_joined {
+            row = row.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(c.accent_soft)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.accent_text)
+                    .child(if is_joining { "Joining…" } else { "Join" }),
+            );
+        } else if mentions > 0 {
+            row = row.child(
+                div()
+                    .min_w(px(18.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(c.danger)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.on_accent)
+                    .child(format!("@{mentions}")),
+            );
+        } else if unread > 0
+            && !is_muted
+            && notification_mode == catmos_desktop_core::ChannelNotificationMode::All
+        {
+            row = row.child(
+                div()
+                    .min_w(px(18.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(c.accent)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.on_accent)
+                    .child(if unread > 99 {
+                        "99+".to_string()
+                    } else {
+                        unread.to_string()
+                    }),
+            );
+        }
+
+        row
+    }
+
+    fn render_workspace_sidebar(
+        &self,
+        group_did: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = CatbirdTheme::global(cx).clone();
+        let c = theme.colors;
+        let min_h = theme.min_hit_target();
+        let hairline = theme.hairline_subtle();
+        let hover_bg = theme.hover_surface();
+        let top_left_padding = if cfg!(target_os = "macos") {
+            px(28.0)
+        } else {
+            theme.space_3()
+        };
+
+        let stores = AppStores::global(cx).clone();
+        let selected_convo_id = stores.conversations.read(cx).selected_id.clone();
+        let joined_map: std::collections::HashMap<String, u32> = stores
+            .conversations
+            .read(cx)
+            .items
+            .iter()
+            .map(|cv| (cv.id.clone(), cv.unread_count))
+            .collect();
+        let (
+            ws_opt,
+            unenabled_group,
+            host_issue,
+            active_group_session,
+            group_session_chat_state,
+            joining_id,
+        ) = {
+            let ws_store = stores.workspaces.read(cx);
+            (
+                ws_store.workspace_by_did(group_did).cloned(),
+                ws_store.group_without_channels(group_did).cloned(),
+                ws_store.host_issue_for(group_did).cloned(),
+                ws_store.active_group_session.clone(),
+                ws_store.group_session_chat_state,
+                ws_store.joining_channel_id.clone(),
+            )
+        };
+        let auth_group_handle = stores
+            .auth
+            .read(cx)
+            .user
+            .as_ref()
+            .filter(|u| u.did == group_did)
+            .map(|u| u.handle.clone());
+
+        let Some(ws) = ws_opt else {
+            // Group selected via "Acting as @group via @member" while `@member` is not yet signed
+            // in on this device (or still verifying): keep Chat closed and prompt `@member`.
+            if let Some((ref g_did, ref m_did)) = active_group_session
+                && g_did == group_did
+                && group_session_chat_state != GroupSessionChatState::Ready
+            {
+                let title = unenabled_group
+                    .as_ref()
+                    .map(|g| g.display_name.clone())
+                    .or_else(|| auth_group_handle.clone().map(|h| format!("@{h}")))
+                    .unwrap_or_else(|| "Atmosphere Group".to_string());
+                let member_did_for_cta = m_did.clone();
+                let checking =
+                    group_session_chat_state == GroupSessionChatState::CheckingMemberSession;
+                return div()
+                    .id("sidebar-group-member-signin-prompt")
+                    .debug_selector(|| "sidebar-group-member-signin-prompt".into())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    .bg(theme.sidebar_glass_bg())
+                    .border_r_1()
+                    .border_color(hairline)
+                    .text_color(c.text_primary)
+                    .font_family(theme.primary_font_family())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(theme.chat_bar_height())
+                            .pl(top_left_padding)
+                            .pr(theme.space_3())
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(theme.space_4())
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_3())
+                            .child(
+                                div()
+                                    .p(theme.space_3())
+                                    .rounded(theme.radius_md())
+                                    .bg(theme.floating_pill_bg())
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space_2())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(catmos_icon(
+                                                CatmosIcon::Lock,
+                                                14.0,
+                                                c.accent_text,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.font_size_body())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(if checking {
+                                                        "Checking member session…"
+                                                    } else {
+                                                        "Sign in to open encrypted chat"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_size_caption())
+                                            .text_color(c.text_secondary)
+                                            .child(if checking {
+                                                format!(
+                                                    "Verifying personal encrypted chat session for {m_did}…"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Encrypted chat uses your personal account ({m_did}), never the group account. Sign in as {m_did} on this device to view #channels."
+                                                )
+                                            }),
+                                    )
+                                    .when(!checking, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sidebar-group-member-signin-cta")
+                                                .debug_selector(|| {
+                                                    "sidebar-group-member-signin-cta".into()
+                                                })
+                                                .mt(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .min_h(px(36.0))
+                                                .px(theme.space_3())
+                                                .rounded(theme.radius_sm())
+                                                .bg(c.accent)
+                                                .text_size(theme.font_size_caption())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c.on_accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |_this, _ev, _w, cx| {
+                                                        begin_group_member_signin_flow(
+                                                            member_did_for_cta.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Sign in as member"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.render_connection_footer(cx))
+                    .into_any_element();
+            }
+
+            // Group selected (e.g. via "Acting as @group via @member") before channels are enabled.
+            let title = unenabled_group
+                .as_ref()
+                .map(|g| g.display_name.clone())
+                .unwrap_or_else(|| "Atmosphere Group".to_string());
+            let is_admin = unenabled_group.as_ref().is_some_and(|g| g.viewer_is_admin);
+            return div()
+                .id("sidebar-workspace-unenabled")
+                .flex()
+                .flex_col()
+                .w_full()
+                .h_full()
+                .bg(theme.sidebar_glass_bg())
+                .border_r_1()
+                .border_color(hairline)
+                .text_color(c.text_primary)
+                .font_family(theme.primary_font_family())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(theme.chat_bar_height())
+                        .pl(top_left_padding)
+                        .pr(theme.space_3())
+                        .border_b_1()
+                        .border_color(hairline)
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .p(theme.space_4())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_3())
+                        .child(
+                            div()
+                                .p(theme.space_3())
+                                .rounded(theme.radius_md())
+                                .bg(theme.floating_pill_bg())
+                                .border_1()
+                                .border_color(hairline)
+                                .flex()
+                                .flex_col()
+                                .gap(theme.space_2())
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_body())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Channels aren’t enabled yet"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .text_color(c.text_secondary)
+                                        .child(if is_admin {
+                                            "Initialize encrypted #channels on this Atmosphere Group in 1 tap."
+                                        } else {
+                                            "Ask a workspace admin to enable Catbird encrypted channels for this group."
+                                        }),
+                                )
+                                .when(is_admin, |el| {
+                                    el.child(
+                                        div()
+                                            .id("sidebar-enable-channels-cta")
+                                            .mt(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_h(px(36.0))
+                                            .px(theme.space_3())
+                                            .rounded(theme.radius_sm())
+                                            .bg(c.accent)
+                                            .text_size(theme.font_size_caption())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                                let ui = AppStores::global(cx).ui.clone();
+                                                ui.update(cx, |u, cx| {
+                                                    u.open_modal(
+                                                        ActiveModal::WorkspaceModal(
+                                                            WorkspaceModalTab::EnableGroups,
+                                                        ),
+                                                        cx,
+                                                    );
+                                                });
+                                            }))
+                                            .child("Enable Channels"),
+                                    )
+                                }),
+                        ),
+                )
+                .child(self.render_connection_footer(cx))
+                .into_any_element();
+        };
+
+        let is_admin = ws.viewer_mls_role == MemberRole::Admin;
+        let is_byo = is_byo_workspace_host(&ws.host_origin);
+        let host_label = workspace_host_label(&ws.host_origin);
+        let handle_copy = ws.handle.clone();
+
+        let mut categories = ws.categories.clone();
+        categories.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+
+        let mut scroll_body = div()
+            .id("sidebar-workspace-channels-scroll")
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(10.0))
+            .py(theme.space_2());
+
+        if let Some((ref g_did, ref m_did)) = active_group_session
+            && g_did == &ws.group_did
+        {
+            let short_member = if m_did.len() > 20 {
+                format!("{}…", &m_did[..18])
+            } else {
+                m_did.clone()
+            };
+            scroll_body = scroll_body.child(
+                div()
+                    .id("sidebar-group-session-banner")
+                    .px(theme.space_2())
+                    .py(px(6.0))
+                    .mb(px(4.0))
+                    .rounded(theme.radius_sm())
+                    .bg(c.accent_soft)
+                    .border_1()
+                    .border_color(with_alpha(c.accent, 0.35))
+                    .text_size(px(11.0))
+                    .text_color(c.accent_text)
+                    .child(format!("Acting as @{} · MLS via {short_member}", ws.handle)),
+            );
+        }
+
+        if let Some(issue) = host_issue {
+            scroll_body = scroll_body.child(
+                div()
+                    .id("sidebar-workspace-host-unreachable")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(theme.space_2())
+                    .py(px(6.0))
+                    .mb(px(4.0))
+                    .rounded(theme.radius_sm())
+                    .bg(with_alpha(c.warning, 0.14))
+                    .border_1()
+                    .border_color(with_alpha(c.warning, 0.35))
+                    .child(catmos_icon(CatmosIcon::WifiOff, 13.0, c.warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .text_color(c.text_primary)
+                            .child(issue.message),
+                    ),
+            );
+        }
+
+        let mut categorized_ids: HashSet<String> = HashSet::new();
+        for cat in &categories {
+            let mut chs: Vec<&ChannelRecordDto> = ws
+                .channels
+                .iter()
+                .filter(|ch| ch.category_rkey.as_deref() == Some(cat.rkey.as_str()))
+                .collect();
+            chs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+            for ch in &chs {
+                categorized_ids.insert(ch.conversation_id.clone());
+            }
+
+            let collapsed = stores.workspaces.read(cx).is_category_collapsed(
+                &ws.group_did,
+                &cat.rkey,
+                cat.collapsed_by_default,
+            );
+            let group_did_for_toggle = ws.group_did.clone();
+            let cat_rkey_for_toggle = cat.rkey.clone();
+            let cat_default = cat.collapsed_by_default;
+
+            let cat_debug_id = format!("sidebar-category-header-{}", cat.rkey);
+            scroll_body = scroll_body.child(
+                div()
+                    .id(SharedString::from(cat_debug_id.clone()))
+                    .debug_selector(move || cat_debug_id.clone())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .pt(px(8.0))
+                    .pb(px(3.0))
+                    .rounded(theme.radius_xs())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                        let ws_entity = AppStores::global(cx).workspaces.clone();
+                        ws_entity.update(cx, |store, cx| {
+                            store.toggle_category_collapsed(
+                                &group_did_for_toggle,
+                                &cat_rkey_for_toggle,
+                                cat_default,
+                                cx,
+                            );
+                        });
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(catmos_icon(
+                                if collapsed {
+                                    CatmosIcon::ChevronRight
+                                } else {
+                                    CatmosIcon::ChevronDown
+                                },
+                                12.0,
+                                c.text_secondary,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(with_alpha(c.text_secondary, 0.9))
+                                    .child(cat.name.to_uppercase()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c.text_secondary)
+                            .child(chs.len().to_string()),
+                    ),
+            );
+
+            if !collapsed {
+                for ch in chs {
+                    let is_selected =
+                        selected_convo_id.as_deref() == Some(ch.conversation_id.as_str());
+                    let unread = joined_map.get(&ch.conversation_id).copied().unwrap_or(0);
+                    let is_joined = joined_map.contains_key(&ch.conversation_id);
+                    let notification_mode = stores
+                        .workspaces
+                        .read(cx)
+                        .effective_notification_mode(&ch.conversation_id, ws.member_count);
+                    let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id)
+                        || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted;
+                    let mentions = stores
+                        .workspaces
+                        .read(cx)
+                        .channel_mentions
+                        .get(&ch.conversation_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let is_joining = joining_id.as_deref() == Some(ch.conversation_id.as_str());
+                    scroll_body = scroll_body.child(self.render_workspace_channel_row(
+                        &ws,
+                        ch,
+                        is_selected,
+                        is_joined,
+                        unread,
+                        mentions,
+                        is_muted,
+                        notification_mode,
+                        is_joining,
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        // Uncategorized channels
+        let mut uncategorized: Vec<&ChannelRecordDto> = ws
+            .channels
+            .iter()
+            .filter(|ch| !categorized_ids.contains(&ch.conversation_id))
+            .collect();
+        uncategorized.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        if !uncategorized.is_empty() {
+            if !categories.is_empty() {
+                scroll_body = scroll_body.child(
+                    div()
+                        .px(px(6.0))
+                        .pt(px(8.0))
+                        .pb(px(3.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(with_alpha(c.text_secondary, 0.85))
+                        .child("CHANNELS"),
+                );
+            }
+            for ch in uncategorized {
+                let is_selected = selected_convo_id.as_deref() == Some(ch.conversation_id.as_str());
+                let unread = joined_map.get(&ch.conversation_id).copied().unwrap_or(0);
+                let is_joined = joined_map.contains_key(&ch.conversation_id);
+                let notification_mode = stores
+                    .workspaces
+                    .read(cx)
+                    .effective_notification_mode(&ch.conversation_id, ws.member_count);
+                let is_muted = stores.prefs.read(cx).is_muted(&ch.conversation_id)
+                    || notification_mode == catmos_desktop_core::ChannelNotificationMode::Muted;
+                let mentions = stores
+                    .workspaces
+                    .read(cx)
+                    .channel_mentions
+                    .get(&ch.conversation_id)
+                    .copied()
+                    .unwrap_or(0);
+                let is_joining = joining_id.as_deref() == Some(ch.conversation_id.as_str());
+                scroll_body = scroll_body.child(self.render_workspace_channel_row(
+                    &ws,
+                    ch,
+                    is_selected,
+                    is_joined,
+                    unread,
+                    mentions,
+                    is_muted,
+                    notification_mode,
+                    is_joining,
+                    cx,
+                ));
+            }
+        }
+
+        // Workspace header + optional menu dropdown.
+        let mut root = div()
+            .id("sidebar-root")
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .bg(theme.sidebar_glass_bg())
+            .border_r_1()
+            .border_color(hairline)
+            .text_color(c.text_primary)
+            .font_family(theme.primary_font_family())
+            .child(
+                div()
+                    .id("sidebar-workspace-header")
+                    .debug_selector(|| "sidebar-workspace-header".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(theme.chat_bar_height())
+                    .flex_shrink_0()
+                    .pl(top_left_padding)
+                    .pr(px(8.0))
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        div()
+                            .id("sidebar-workspace-header-drag")
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.text_primary)
+                                            .child(ws.display_name.clone()),
+                                    )
+                                    .when(is_byo, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sidebar-workspace-byo-badge")
+                                                .debug_selector(|| {
+                                                    "sidebar-workspace-byo-badge".into()
+                                                })
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(theme.radius_xs())
+                                                .bg(with_alpha(c.accent_text, 0.16))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c.accent_text)
+                                                .child(host_label),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.0))
+                                    .text_color(c.text_secondary)
+                                    .child(format!("@{} · {} members", ws.handle, ws.member_count)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .when(is_admin, |el| {
+                                el.child(
+                                    div()
+                                        .id("sidebar-workspace-new-channel")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                            let ui = AppStores::global(cx).ui.clone();
+                                            ui.update(cx, |u, cx| {
+                                                u.open_modal(ActiveModal::CreateChannel, cx);
+                                            });
+                                        }))
+                                        .child(catmos_icon(CatmosIcon::Plus, 15.0, c.text_primary)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("sidebar-workspace-menu-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(min_h)
+                                    .h(min_h)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.workspace_menu_open = !this.workspace_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded_full()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(catmos_icon(
+                                                CatmosIcon::MoreHorizontal,
+                                                16.0,
+                                                c.text_secondary,
+                                            )),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if self.workspace_menu_open {
+            root = root.child(
+                div()
+                    .id("sidebar-workspace-menu")
+                    .mx(px(10.0))
+                    .mt(px(6.0))
+                    .p(px(6.0))
+                    .rounded(theme.radius_md())
+                    .bg(c.bg_elevated)
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(theme.floating_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(is_admin, |el| {
+                        el.child(
+                            div()
+                                .id("ws-menu-create-channel")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(theme.radius_sm())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.workspace_menu_open = false;
+                                    let ui = AppStores::global(cx).ui.clone();
+                                    ui.update(cx, |u, cx| {
+                                        u.open_modal(ActiveModal::CreateChannel, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(catmos_icon(CatmosIcon::Hash, 14.0, c.accent_text))
+                                .child(
+                                    div()
+                                        .text_size(theme.font_size_caption())
+                                        .child("New Channel / Category"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ws-menu-roles-inspector")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.workspace_menu_open = false;
+                                let ui = AppStores::global(cx).ui.clone();
+                                ui.update(cx, |u, cx| {
+                                    u.inspector_open = true;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }))
+                            .child(catmos_icon(CatmosIcon::Users, 14.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .child("Roles & Channel Details"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ws-menu-copy-invite")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.workspace_menu_open = false;
+                                crate::platform::copy_text(cx, format!("@{handle_copy}"));
+                                let ui = AppStores::global(cx).ui.clone();
+                                ui.update(cx, |u, cx| {
+                                    u.push_toast(
+                                        format!("Copied workspace handle @{handle_copy}"),
+                                        ToastKind::Info,
+                                        cx,
+                                    );
+                                });
+                                cx.notify();
+                            }))
+                            .child(catmos_icon(CatmosIcon::Copy, 14.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .child("Copy Workspace Handle"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ws-menu-refresh")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.workspace_menu_open = false;
+                                refresh_workspaces(cx);
+                                cx.notify();
+                            }))
+                            .child(catmos_icon(CatmosIcon::RefreshCw, 14.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .child("Refresh Channels"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ws-menu-settings")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.workspace_menu_open = false;
+                                this.open_settings(cx);
+                                cx.notify();
+                            }))
+                            .child(catmos_icon(CatmosIcon::Settings, 14.0, c.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(theme.font_size_caption())
+                                    .child("Settings…"),
+                            ),
+                    ),
+            );
+        }
+
+        root.child(scroll_body)
+            .child(self.render_connection_footer(cx))
+            .into_any_element()
+    }
 }
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(group_did) = AppStores::global(cx)
+            .workspaces
+            .read(cx)
+            .selection
+            .group_did()
+            .map(ToOwned::to_owned)
+        {
+            return self.render_workspace_sidebar(&group_did, cx);
+        }
+
         let theme = CatbirdTheme::global(cx).clone();
         let c = theme.colors;
         let min_h = theme.min_hit_target();
@@ -1570,17 +2623,17 @@ impl Render for SidebarView {
             }
         }
 
-        // Reserve space for the traffic lights and both toolbar buttons.
-        // Keep the full app name even at the smallest sidebar width.
+        // Column 1 Workspace Rail (60px) sits to the left of the sidebar, so on macOS only
+        // a small left inset is needed to clear the right edge of the window traffic lights.
         let show_mark = !cfg!(target_os = "macos")
             || stores
                 .ui
                 .read(cx)
                 .chat_layout(window.viewport_size().width.into(), selected_id.is_some())
                 .sidebar
-                >= 268.0;
+                >= 248.0;
         let top_left_padding = if cfg!(target_os = "macos") {
-            px(84.0)
+            px(28.0)
         } else {
             theme.space_3()
         };
@@ -1807,23 +2860,15 @@ impl Render for SidebarView {
             })
             // Minimal translucent live connection status footer
             .child(self.render_connection_footer(cx))
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catmos_desktop_core::{
-        AuthResponse, BrowserOpener, DesktopEngine, DesktopPreferences, ProfileView,
-    };
+    use catmos_desktop_core::{AuthResponse, DesktopEngine, DesktopPreferences, ProfileView};
     use gpui::{TestAppContext, WindowAppearance};
-
-    struct NoopBrowser;
-    impl BrowserOpener for NoopBrowser {
-        fn open_url(&self, _url: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     fn sample_convo(
         id: &str,
@@ -1843,6 +2888,9 @@ mod tests {
             unread_count: unread,
             is_group: false,
             avatar_data_url: None,
+            conversation_kind: None,
+            workspace_binding: None,
+            post_policy: None,
         }
     }
 
@@ -1850,7 +2898,7 @@ mod tests {
     async fn sidebar_filters_pins_mutes_follows_and_connection_status(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let engine = DesktopEngine::new(tmp.path().to_path_buf(), Arc::new(NoopBrowser));
+        let engine = DesktopEngine::new_isolated(tmp.path().to_path_buf());
 
         let stores = cx.update(|cx| {
             crate::runtime::init(cx);
@@ -1865,6 +2913,7 @@ mod tests {
                         display_name: Some("Self".to_string()),
                         avatar: None,
                         granted_scopes: vec![],
+                        approving_member_did: None,
                     },
                     cx,
                 );

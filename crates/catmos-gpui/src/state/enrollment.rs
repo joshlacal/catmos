@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use catbird_mls::client::{
-    LabyrinthBackupStatus, REQUIRED_LABYRINTH_OAUTH_SCOPES, normalize_account_did,
+    LabyrinthBackupStatus, REQUIRED_LABYRINTH_OAUTH_SCOPES, SpacesEligibilityInput,
+    SpacesEligibilityStatus, SpacesUnavailableReason, evaluate_spaces_eligibility,
+    normalize_account_did,
 };
 use gpui::{App, Context};
 
@@ -53,6 +55,16 @@ impl ChatEnrollment {
         )
     }
 
+    /// Chat works here, but this device cannot open the backup that holds earlier messages.
+    pub fn history_locked(&self) -> bool {
+        self.is_usable()
+            && !self.first_device
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|st| st.backup_enabled && !st.archive_established)
+    }
+
     pub fn is_blocked(&self) -> bool {
         matches!(
             self.state,
@@ -70,15 +82,27 @@ impl ChatEnrollment {
 /// Returns any required Spaces/Labyrinth OAuth scopes missing from `granted`.
 /// When `granted` is empty (e.g., restored session where token introspection did
 /// not enumerate individual tokens), returns empty and lets the core scope gate decide.
-pub fn missing_required_scopes(granted: &[String]) -> Vec<String> {
+pub fn missing_required_scopes(account_did: &str, granted: &[String]) -> Vec<String> {
     if granted.is_empty() {
         return Vec::new();
     }
-    REQUIRED_LABYRINTH_OAUTH_SCOPES
-        .iter()
-        .filter(|req| !granted.iter().any(|g| g.trim() == **req))
-        .map(|s| (*s).to_string())
-        .collect()
+    // Servers return grants rewritten into a canonical form, so text equality
+    // refuses real sign-ins. Ask the same check `enroll_device` applies.
+    let status = evaluate_granted_scopes(account_did, granted);
+    match status.reason {
+        SpacesUnavailableReason::MissingOAuthScopes { missing_scopes } => missing_scopes,
+        _ => Vec::new(),
+    }
+}
+
+/// The library's verdict on a grant, on a server that supports encrypted chat.
+fn evaluate_granted_scopes(account_did: &str, granted: &[String]) -> SpacesEligibilityStatus {
+    evaluate_spaces_eligibility(&SpacesEligibilityInput {
+        account_did: account_did.to_string(),
+        pds_endpoint: String::new(),
+        pds_supports_spaces: true,
+        granted_oauth_scopes: granted.to_vec(),
+    })
 }
 
 /// Pure enrollment classification matching `classifyEnrollment` in `catmos/src/lib/wasm.ts`.
@@ -133,7 +157,12 @@ pub fn classify_labyrinth_status(
 /// or `Error`.
 pub fn classify_enrollment_error(account_did: &str, err: &str) -> ChatEnrollment {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("re-authentication is required to grant atproto spaces")
+    // Enrollment reports a missing permission only as text, so compare with the
+    // library's own sentence instead of a copy that goes stale when it is reworded.
+    let permission_notice = evaluate_granted_scopes(account_did, &[])
+        .user_message
+        .to_ascii_lowercase();
+    if lower.contains(&permission_notice)
         || lower.contains("missing required oauth scope")
         || lower.contains("insufficient_permissions")
     {
@@ -162,12 +191,27 @@ pub fn classify_enrollment_error(account_did: &str, err: &str) -> ChatEnrollment
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RefreshCause {
+    UserAction,
+    StatusChange,
+}
+
+impl RefreshCause {
+    fn needs_chat_sync(self, previous: &ChatEnrollment, next: &ChatEnrollment) -> bool {
+        next.is_usable()
+            && (self == Self::UserAction || previous.did != next.did || !previous.is_usable())
+    }
+}
+
 /// Reactive GPUI store holding the current account's Labyrinth enrollment state.
 #[derive(Debug, Default)]
 pub struct EnrollmentStore {
     pub current: ChatEnrollment,
     epoch: u64,
     in_flight_did: Option<String>,
+    refreshing: bool,
+    queued_refresh: Option<RefreshCause>,
     scopes_by_did: HashMap<String, Vec<String>>,
 }
 
@@ -194,6 +238,7 @@ impl EnrollmentStore {
         if self.in_flight_did.as_deref() == Some(did) {
             return None;
         }
+        self.invalidate_refreshes();
         self.in_flight_did = Some(did.to_string());
         if !scopes.is_empty() {
             self.scopes_by_did.insert(did.to_string(), scopes);
@@ -217,8 +262,32 @@ impl EnrollmentStore {
         self.scopes_by_did.get(did).cloned().unwrap_or_default()
     }
 
-    pub fn reset(&mut self, cx: &mut Context<Self>) {
+    fn invalidate_refreshes(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.refreshing = false;
+        self.queued_refresh = None;
+    }
+
+    // A single backup operation can generate several status events. Read the
+    // device inventory at most once more after a burst, keeping any user action.
+    fn begin_refresh(&mut self, cause: RefreshCause) -> bool {
+        if self.refreshing {
+            if self.queued_refresh != Some(RefreshCause::UserAction) {
+                self.queued_refresh = Some(cause);
+            }
+            return false;
+        }
+        self.refreshing = true;
+        true
+    }
+
+    fn finish_refresh(&mut self) -> Option<RefreshCause> {
+        self.refreshing = false;
+        self.queued_refresh.take()
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_refreshes();
         self.in_flight_did = None;
         self.current = ChatEnrollment::default();
         cx.notify();
@@ -238,6 +307,14 @@ async fn classify_from_engine(
         });
     };
 
+    classify_from_status(engine, account_did, status).await
+}
+
+async fn classify_from_status(
+    engine: &catmos_desktop_core::DesktopEngine,
+    account_did: &str,
+    status: LabyrinthBackupStatus,
+) -> Result<ChatEnrollment, String> {
     let pending_approval = engine
         .labyrinth_is_device_pending_approval(account_did.to_string())
         .await
@@ -256,7 +333,7 @@ async fn classify_from_engine(
     let mut has_local_conversations = false;
     if active_count > 1 && !status.archive_established && !pending_approval {
         has_local_conversations = engine
-            .get_conversations()
+            .get_local_conversations()
             .await
             .map(|convos| !convos.is_empty())
             .unwrap_or(false);
@@ -275,6 +352,7 @@ async fn classify_from_engine(
 fn publish_enrollment_outcome(
     account_did: &str,
     flight_epoch: u64,
+    cause: RefreshCause,
     outcome: ChatEnrollment,
     cx: &mut App,
 ) {
@@ -284,7 +362,9 @@ fn publish_enrollment_outcome(
         return;
     }
 
-    let usable = outcome.is_usable();
+    // A status event while chat remains usable must not re-subscribe and run
+    // a full conversation sync plus workspace discovery.
+    let sync_chat = cause.needs_chat_sync(&stores.enrollment.read(cx).current, &outcome);
     let needs_welcome_gate =
         outcome.state == ChatEnrollmentState::NeedsRestore || outcome.is_blocked();
 
@@ -297,13 +377,15 @@ fn publish_enrollment_outcome(
         stores
             .ui
             .update(cx, |ui, cx| ui.set_route(AppRoute::Welcome, cx));
-    } else if usable {
+    } else if sync_chat {
         let engine = stores.engine.clone();
         runtime::spawn(cx, async move {
             let _ = engine.subscribe_all_events().await;
         })
         .detach();
         refresh_conversations(cx);
+        super::workspaces::refresh_workspaces(cx);
+        super::workspaces::refresh_local_blocked_dids(cx);
     }
 }
 
@@ -335,9 +417,9 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
 
     let task = runtime::spawn(cx, async move {
         // Fast path: already enrolled on this desktop install.
-        if let Ok(Some(_existing)) = engine.labyrinth_status(did_for_task.clone()).await {
+        if let Ok(Some(status)) = engine.labyrinth_status(did_for_task.clone()).await {
             let _ = engine.prefs().set_welcome_completed(&did_for_task, true);
-            return classify_from_engine(&engine, &did_for_task).await;
+            return classify_from_status(&engine, &did_for_task, status).await;
         }
 
         // Check PDS Spaces support before enrolling.
@@ -354,7 +436,7 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
             Err(err) => return Err(err),
         }
 
-        let missing = missing_required_scopes(&scopes_for_task);
+        let missing = missing_required_scopes(&did_for_task, &scopes_for_task);
         if !missing.is_empty() {
             return Ok(ChatEnrollment {
                 did: did_for_task,
@@ -382,6 +464,14 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
+            if enrollment_entity.read(cx).epoch() != flight_epoch {
+                return;
+            }
+            if super::workspaces::effective_mls_did(cx).as_deref() != Some(did_for_finish.as_str())
+            {
+                enrollment_entity.update(cx, |store, _| store.finish_flight(&did_for_finish));
+                return;
+            }
             let outcome = match result {
                 Ok(Ok(enrollment)) => {
                     if enrollment.is_usable()
@@ -405,7 +495,13 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
                     )
                 }
             };
-            publish_enrollment_outcome(&did_for_finish, flight_epoch, outcome, cx);
+            publish_enrollment_outcome(
+                &did_for_finish,
+                flight_epoch,
+                RefreshCause::UserAction,
+                outcome,
+                cx,
+            );
         });
     })
     .detach();
@@ -413,6 +509,16 @@ pub fn ensure_chat_enrolled(did: String, granted_scopes: Vec<String>, cx: &mut A
 
 /// Re-classifies an already-enrolled account (after restore, recovery code, or approval).
 pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
+    refresh_enrollment(did, RefreshCause::UserAction, cx);
+}
+
+pub(super) fn refresh_after_status_change(cx: &mut App) {
+    if let Some(did) = super::workspaces::effective_mls_did(cx) {
+        refresh_enrollment(did, RefreshCause::StatusChange, cx);
+    }
+}
+
+fn refresh_enrollment(did: String, cause: RefreshCause, cx: &mut App) {
     let account_did = normalize_account_did(&did).unwrap_or(did);
     let stores = AppStores::global(cx).clone();
     let (already_enrolled, scopes, epoch) = {
@@ -425,6 +531,12 @@ pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
         ensure_chat_enrolled(account_did, scopes, cx);
         return;
     }
+    if !stores
+        .enrollment
+        .update(cx, |store, _| store.begin_refresh(cause))
+    {
+        return;
+    }
 
     let engine = stores.engine.clone();
     let did_for_task = account_did.clone();
@@ -435,6 +547,15 @@ pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
+            if stores.enrollment.read(cx).epoch() != epoch {
+                return;
+            }
+            let pending = stores
+                .enrollment
+                .update(cx, |store, _| store.finish_refresh());
+            if super::workspaces::effective_mls_did(cx).as_deref() != Some(account_did.as_str()) {
+                return;
+            }
             let outcome = match result {
                 Ok(Ok(enrollment)) => enrollment,
                 Ok(Err(err)) => classify_enrollment_error(&account_did, &err),
@@ -443,7 +564,10 @@ pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
                     &format!("Enrollment refresh failed: {join_err}"),
                 ),
             };
-            publish_enrollment_outcome(&account_did, epoch, outcome, cx);
+            publish_enrollment_outcome(&account_did, epoch, cause, outcome, cx);
+            if let Some(cause) = pending {
+                refresh_enrollment(account_did, cause, cx);
+            }
         });
     })
     .detach();
@@ -452,6 +576,19 @@ pub fn refresh_chat_enrollment(did: String, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_can_chat_still_reports_locked_history() {
+        let classify = |established, devices| {
+            let status = sample_status(established, false);
+            classify_labyrinth_status("did:plc:test", status, false, devices, true, false)
+        };
+        let locked = classify(false, 2);
+        assert!(locked.is_usable());
+        assert!(locked.history_locked());
+        assert!(!classify(true, 2).history_locked());
+        assert!(!classify(false, 1).history_locked());
+    }
 
     fn sample_status(archive_established: bool, has_recovery_code: bool) -> LabyrinthBackupStatus {
         LabyrinthBackupStatus {
@@ -471,6 +608,54 @@ mod tests {
             directory_publication_retry_count: 0,
             directory_publication_error: None,
         }
+    }
+
+    #[test]
+    fn status_bursts_recheck_once_and_keep_requested_sync() {
+        use RefreshCause::*;
+        let mut store = EnrollmentStore::new();
+        assert!(store.begin_refresh(StatusChange));
+        for _ in 0..12 {
+            assert!(!store.begin_refresh(StatusChange));
+        }
+        assert_eq!(store.finish_refresh(), Some(StatusChange));
+        assert!(store.begin_refresh(StatusChange));
+        assert!(!store.begin_refresh(UserAction));
+        assert!(!store.begin_refresh(StatusChange));
+        assert_eq!(store.finish_refresh(), Some(UserAction));
+        assert!(store.begin_refresh(UserAction));
+        assert!(!store.begin_refresh(StatusChange));
+        let previous_epoch = store.epoch();
+        store.invalidate_refreshes();
+        assert_ne!(previous_epoch, store.epoch());
+        assert!(store.begin_refresh(StatusChange));
+        assert_eq!(store.finish_refresh(), None);
+    }
+
+    #[test]
+    fn unchanged_backup_event_does_not_trigger_another_chat_sync() {
+        use RefreshCause::*;
+        let active = classify_labyrinth_status(
+            "did:plc:alice",
+            sample_status(true, true),
+            false,
+            1,
+            false,
+            false,
+        );
+        let pending = classify_labyrinth_status(
+            "did:plc:alice",
+            sample_status(true, true),
+            true,
+            1,
+            false,
+            false,
+        );
+        assert!(!StatusChange.needs_chat_sync(&active, &active));
+        assert!(UserAction.needs_chat_sync(&active, &active));
+        assert!(StatusChange.needs_chat_sync(&pending, &active));
+        assert!(!StatusChange.needs_chat_sync(&active, &pending));
+        assert!(!UserAction.needs_chat_sync(&active, &pending));
     }
 
     #[test]
@@ -510,11 +695,54 @@ mod tests {
         assert_eq!(pending.state, ChatEnrollmentState::NeedsRestore);
     }
 
+    /// The grant as authorization servers return it: the account's own
+    /// authority spelled out and form-encoded, default actions left out.
+    fn canonical_grant(authority: &str) -> Vec<String> {
+        REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|scope| match scope.split_once('?') {
+                Some((family, query)) if family.starts_with("space:") => {
+                    let mut pairs: Vec<&str> = query
+                        .split('&')
+                        .filter(|pair| !pair.starts_with("action="))
+                        .collect();
+                    if !pairs.iter().any(|pair| pair.starts_with("authority=")) {
+                        pairs.insert(0, authority);
+                    }
+                    format!("{family}?{}", pairs.join("&"))
+                }
+                _ => (*scope).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canonical_grant_from_the_server_is_not_reported_missing() {
+        let granted = canonical_grant("authority=did%3Aplc%3Aalice");
+        assert_eq!(
+            missing_required_scopes("did:plc:alice", &granted),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn grants_that_do_not_cover_chat_are_still_reported_missing() {
+        let other_account = canonical_grant("authority=did%3Aplc%3Abob");
+        assert_eq!(
+            missing_required_scopes("did:plc:alice", &other_account).len(),
+            1
+        );
+        assert!(!missing_required_scopes("did:plc:alice", &["atproto".to_string()]).is_empty());
+    }
+
     #[test]
     fn classify_enrollment_error_detects_missing_spaces_scopes() {
         let err = classify_enrollment_error(
             "did:plc:alice",
-            "Re-authentication is required to grant ATProto Spaces backup permissions",
+            &catbird_mls::MLSError::insufficient_permissions(
+                evaluate_granted_scopes("did:plc:alice", &["atproto".to_string()]).user_message,
+            )
+            .to_string(),
         );
         assert_eq!(err.state, ChatEnrollmentState::BlockedScopes);
         assert!(!err.missing_scopes.is_empty());

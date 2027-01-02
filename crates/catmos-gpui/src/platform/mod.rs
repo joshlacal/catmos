@@ -22,10 +22,10 @@ pub use lifecycle::{
     should_show_tray_residency_setting, sync_lifecycle_with_preferences,
 };
 pub use menus::{
-    AboutCatmos, CloseWindow, FindInChat, HideApp, MinimizeWindow, NewConversation,
-    OpenCommandPalette, OpenSettings, QuitApp, ShortcutEntry, ToggleInspector, ToggleSidebar,
-    ToggleUnreadChats, build_app_menus, build_key_bindings_for_os, install_menus,
-    shortcut_cheatsheet,
+    AboutCatmos, CloseWindow, FindInChat, HideApp, MinimizeWindow, NewConversation, NextChannel,
+    OpenCommandPalette, OpenSettings, OpenWorkspaceModal, PreviousChannel, QuitApp, ShortcutEntry,
+    ToggleInspector, ToggleSidebar, ToggleUnreadChats, build_app_menus, build_key_bindings_for_os,
+    build_navigation_key_bindings, install_menus, shortcut_cheatsheet,
 };
 pub use notifications::{
     DEFAULT_OPEN_ACTION_ID, HIDDEN_PREVIEW_BODY, NotificationRouter, OptionalWindow,
