@@ -28,6 +28,8 @@ import {
 import { isSameAccountDid } from './did.ts';
 
 export const MAX_LIVE_EVENT_FRAME_BYTES = 1_572_864;
+// Match the WASM decoder's bound on a single Petrel subscription frame.
+const MAX_LIVE_BINARY_FRAME_BYTES = 64 * 1024;
 export const MAX_LIVE_EVENT_QUEUE_FRAMES = 256;
 export const MAX_LIVE_EVENT_QUEUE_BYTES = 16 * 1024 * 1024;
 /**
@@ -930,8 +932,11 @@ async function syncMessages(client: wasm.WasmMlsClient, conversationId?: string,
 	}
 }
 
-async function ingestAndNotify(client: wasm.WasmMlsClient, eventJson: string) {
-	const outcome = plain(await client.ingestLiveEvent(eventJson));
+function notifyLiveResult(
+	client: wasm.WasmMlsClient,
+	result: Awaited<ReturnType<wasm.WasmMlsClient['ingestLiveEvent']>>
+) {
+	const outcome = plain(result);
 	if (Number(outcome?.applied) > 0) {
 		notifyStorageChanges(
 			client,
@@ -1256,7 +1261,8 @@ const api = {
 		await wasmReady;
 		if (!unifiedClient || !hasLiveAuth()) return null;
 		if (typeof unifiedClient.ingestLiveEvent !== 'function') return null;
-		return ingestAndNotify(unifiedClient, eventJson);
+		const client = unifiedClient;
+		return notifyLiveResult(client, await client.ingestLiveEvent(eventJson));
 	},
 	sendMessage: async (convoId: string, content: string) => {
 		await wasmReady;
@@ -1520,7 +1526,14 @@ const api = {
 		let ws: WebSocket | null = null;
 		let wsOpen = false;
 		let disconnectReported = false;
-		const pendingFrames: Array<{ raw: string; bytes: number }> = [];
+		const dynStreamClient = client as unknown as {
+			prepareSubscriptionTicket?: () => Promise<unknown>;
+			ingestLiveEvent?: (raw: string) => Promise<unknown>;
+			ingestLiveEventFrame?: (
+				frame: Uint8Array
+			) => ReturnType<wasm.WasmMlsClient['ingestLiveEvent']>;
+		};
+		const pendingFrames: Array<{ raw: string | ArrayBuffer; bytes: number }> = [];
 		let queuedBytes = 0;
 		let drainingWs = false;
 
@@ -1554,6 +1567,40 @@ const api = {
 				});
 		};
 
+		const closeSocket = (socket: WebSocket, overflow = false) => {
+			if (overflow) {
+				try {
+					socket.close(1008, 'Live event buffer exceeded');
+					return;
+				} catch {
+					// Browser WebSocket implementations disallow 1008 from script.
+				}
+			}
+			try {
+				socket.close();
+			} catch {
+				// The detached socket can no longer enqueue frames.
+			}
+		};
+
+		const stopLiveStream = (failure?: 'overflow' | 'stream') => {
+			if (closed || unifiedClient !== client) return;
+			const socket = ws;
+			ws = null;
+			wsOpen = false;
+			pendingFrames.length = 0;
+			queuedBytes = 0;
+			if (socket) closeSocket(socket, failure === 'overflow');
+			triggerCatchupSync();
+			// An older SDK cannot gain a decoder by renewing the ticket. Stay on polling.
+			if (failure) {
+				reportDisconnect(
+					'disconnected',
+					failure === 'overflow' ? 'Live event buffer exceeded' : 'Live event stream interrupted'
+				);
+			}
+		};
+
 		const drainLiveFrames = async () => {
 			if (drainingWs) return;
 			drainingWs = true;
@@ -1562,8 +1609,13 @@ const api = {
 					const next = pendingFrames.shift()!;
 					queuedBytes = Math.max(0, queuedBytes - next.bytes);
 					try {
-						const outcome = await ingestAndNotify(client, next.raw);
-						if (closed || unifiedClient !== client || !outcome) continue;
+						const result =
+							typeof next.raw === 'string'
+								? await client.ingestLiveEvent(next.raw)
+								: await dynStreamClient.ingestLiveEventFrame?.(new Uint8Array(next.raw));
+						if (closed || unifiedClient !== client) continue;
+						const outcome = notifyLiveResult(client, result);
+						if (!outcome) continue;
 						const evType = String(outcome.eventType ?? '');
 						const evCid =
 							typeof outcome.conversationId === 'string' ? outcome.conversationId : null;
@@ -1614,7 +1666,17 @@ const api = {
 							});
 						}
 					} catch (err) {
-						console.warn('[catmos] live event ingest failed; scheduling catch-up sync:', err);
+						if (closed || unifiedClient !== client) continue;
+						if (
+							typeof next.raw !== 'string' &&
+							typeof err === 'object' &&
+							err !== null &&
+							Object.getOwnPropertyDescriptor(err, 'code')?.value === 'SubscriptionStreamError'
+						) {
+							stopLiveStream('stream');
+							return;
+						}
+						console.warn('[catmos] live event ingest failed; scheduling catch-up sync');
 						triggerCatchupSync();
 					}
 				}
@@ -1683,10 +1745,6 @@ const api = {
 
 		// Connect live `subscribeEvents` WebSocket (`WP-1` 0-RTT inline push) when available,
 		// keeping the periodic delta sync below as a resilient fallback during outages.
-		const dynStreamClient = unifiedClient as unknown as {
-			prepareSubscriptionTicket?: () => Promise<unknown>;
-			ingestLiveEvent?: (raw: string) => Promise<unknown>;
-		};
 		const canLiveStream =
 			typeof WebSocket !== 'undefined' &&
 			hasLiveAuth() &&
@@ -1714,6 +1772,8 @@ const api = {
 							url.searchParams.set('cursor', ticketObj.eventCursor);
 						}
 						socket = new WebSocket(url.toString());
+						// Keep binary and text in delivery order without an asynchronous Blob conversion.
+						socket.binaryType = 'arraybuffer';
 					} catch (err) {
 						reportDisconnect(
 							'error',
@@ -1742,31 +1802,25 @@ const api = {
 						reportDisconnect('disconnected', reason);
 					};
 					socket.onmessage = (ev) => {
-						if (closed || ws !== socket || typeof ev.data !== 'string') return;
-						const rawFrame = ev.data;
-						// Quick upper-bound check before exact UTF-8 byte scan (`max 4 bytes/UTF-16 code unit`).
-						const frameBytes =
-							rawFrame.length > MAX_LIVE_EVENT_FRAME_BYTES
+						if (closed || ws !== socket || unifiedClient !== client) return;
+						const rawFrame: unknown = ev.data;
+						if (typeof rawFrame !== 'string' && !(rawFrame instanceof ArrayBuffer)) return;
+						const binary = typeof rawFrame !== 'string';
+						if (binary && typeof dynStreamClient.ingestLiveEventFrame !== 'function') {
+							stopLiveStream();
+							return;
+						}
+						const frameBytes = binary
+							? rawFrame.byteLength
+							: rawFrame.length > MAX_LIVE_EVENT_FRAME_BYTES
 								? rawFrame.length
 								: utf8ByteLength(rawFrame);
 						if (
-							frameBytes > MAX_LIVE_EVENT_FRAME_BYTES ||
+							frameBytes > (binary ? MAX_LIVE_BINARY_FRAME_BYTES : MAX_LIVE_EVENT_FRAME_BYTES) ||
 							pendingFrames.length >= MAX_LIVE_EVENT_QUEUE_FRAMES ||
 							queuedBytes + frameBytes > MAX_LIVE_EVENT_QUEUE_BYTES
 						) {
-							pendingFrames.length = 0;
-							queuedBytes = 0;
-							wsOpen = false;
-							if (ws === socket) {
-								ws = null;
-							}
-							try {
-								socket.close(1008, 'Live event buffer exceeded');
-							} catch {
-								// Ignore WebSocket close error
-							}
-							triggerCatchupSync();
-							reportDisconnect('disconnected', 'Live event buffer exceeded');
+							stopLiveStream('overflow');
 							return;
 						}
 						pendingFrames.push({ raw: rawFrame, bytes: frameBytes });
@@ -1837,11 +1891,7 @@ const api = {
 					socket.onerror = null;
 					socket.onclose = null;
 					socket.onmessage = null;
-					try {
-						socket.close();
-					} catch {
-						// Ignore WebSocket close error
-					}
+					closeSocket(socket);
 				}
 			}
 		});
