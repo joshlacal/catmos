@@ -5,6 +5,7 @@
 //! a typed [`DesktopEvent`] broadcast bus with zero Tauri or GPUI dependencies.
 
 pub mod auth;
+mod channel_send_hold;
 pub mod chat_payload;
 pub mod events;
 mod history_catch_up;

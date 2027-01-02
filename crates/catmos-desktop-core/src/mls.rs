@@ -53,6 +53,7 @@ use petrel_spaces::{SigningKeyPair, did_document_url, sign_credential_request_mi
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 
+use crate::channel_send_hold::LastCleanCheck;
 use crate::events::DesktopEvent;
 use crate::history_catch_up::{HISTORY_LOCKED_MESSAGE, HistoryCatchUp, HistoryPass};
 use crate::native_keyring::KeyringAccess;
@@ -1439,6 +1440,8 @@ pub struct DesktopMlsManager {
     pre_reset_metadata: Mutex<HashMap<(String, String), GroupMetadataSnapshot>>,
     open_attempts: AtomicUsize,
     sync_gates: Mutex<HashMap<String, Arc<SyncGate>>>,
+    /// Keyed by `(did, conversation_id)`.
+    clean_member_checks: Mutex<HashMap<(String, String), LastCleanCheck>>,
     #[cfg(test)]
     live_test_transport: Option<LiveTestTransportOverride>,
 }
@@ -1567,6 +1570,7 @@ impl DesktopMlsManager {
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             sync_gates: Mutex::new(HashMap::new()),
+            clean_member_checks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1585,6 +1589,7 @@ impl DesktopMlsManager {
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             sync_gates: Mutex::new(HashMap::new()),
+            clean_member_checks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1607,6 +1612,7 @@ impl DesktopMlsManager {
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             sync_gates: Mutex::new(HashMap::new()),
+            clean_member_checks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             live_test_transport: None,
         }
@@ -1631,6 +1637,7 @@ impl DesktopMlsManager {
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             sync_gates: Mutex::new(HashMap::new()),
+            clean_member_checks: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -1660,6 +1667,7 @@ impl DesktopMlsManager {
             pre_reset_metadata: Mutex::new(HashMap::new()),
             open_attempts: AtomicUsize::new(0),
             sync_gates: Mutex::new(HashMap::new()),
+            clean_member_checks: Mutex::new(HashMap::new()),
             live_test_transport: Some((
                 catbird_mls::client::traits::in_memory_public_reads(transport),
                 pds_endpoint.into(),
@@ -2795,6 +2803,7 @@ impl DesktopMlsManager {
         plaintext: Vec<u8>,
         mime_type: String,
     ) -> Result<UploadedConversationAttachment, String> {
+        self.require_no_departed_members(did, conversation_id)?;
         let client = self.open_or_get_client(did)?;
         client
             .upload_conversation_attachment(conversation_id, plaintext, mime_type)
@@ -3281,6 +3290,7 @@ impl DesktopMlsManager {
         conversation_id: &str,
         content: &str,
     ) -> Result<catbird_mls::storage::MessageRow, String> {
+        self.require_no_departed_members(did, conversation_id)?;
         let client = self.open_or_get_client(did)?;
         let message_id = uuid::Uuid::new_v4().hyphenated().to_string();
         let row = client
@@ -3629,7 +3639,7 @@ impl DesktopMlsManager {
 
     /// The caller's own role from the verified roster, falling back to the group's
     /// stored metadata while no roster row exists yet.
-    fn verified_caller_role(
+    pub(crate) fn verified_caller_role(
         &self,
         client: &CatbirdMlsClient,
         did: &str,
@@ -4168,7 +4178,16 @@ impl DesktopMlsManager {
     // Atmosphere Group Workspaces & Encrypted `#channels` (`catbird_mls::WorkspaceClient`)
     // ─────────────────────────────────────────────────────────────────────────
 
-    fn open_workspace_client(
+    pub(crate) fn last_clean_check(&self, did: &str, conversation_id: &str) -> LastCleanCheck {
+        self.clean_member_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((did.to_owned(), conversation_id.to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn open_workspace_client(
         &self,
         did: &str,
     ) -> Result<(Arc<CatbirdMlsClient>, WorkspaceClient), String> {
@@ -7599,6 +7618,236 @@ mod workspace_tests {
         assert_eq!(extracted.group_did, "did:plc:ws0000000000000000001");
     }
 
+    /// Answers what enrolling `alice` asks her server and the delivery service.
+    fn enrollment_resp(alice: &str, req: &PlatformHttpRequest) -> PlatformHttpResponse {
+        let url = &req.url;
+        if url.contains("com.atproto.space.getSpace")
+            || url.contains("com.atproto.space.createSpace")
+        {
+            return json_resp(
+                200,
+                serde_json::json!({
+                    "uri": format!("at:space/{alice}/blue.catbird.partridge.mailbox/self")
+                }),
+            );
+        }
+        if url.contains("com.atproto.repo.createRecord")
+            || url.contains("com.atproto.repo.putRecord")
+        {
+            return json_resp(
+                200,
+                serde_json::json!({
+                    "uri": format!("at://{alice}/blue.catbird.chat.device/self"),
+                    "cid": "bafydev1"
+                }),
+            );
+        }
+        if url.contains("com.atproto.repo.listRecords") {
+            return json_resp(200, serde_json::json!({ "records": [] }));
+        }
+        if url.contains("blue.catbird.chat.enrollDevice") {
+            let body: serde_json::Value =
+                serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let b = &body["signedRequest"]["body"];
+            let dev = b["deviceId"].as_str().unwrap_or_default().to_string();
+            let pk_raw = catbird_mls::client::chat_wire::json_bytes(&b["signaturePublicKey"])
+                .unwrap_or_default();
+            let key_id = catbird_mls::canonical_transport::derive_key_id(&pk_raw);
+            let pk = if b["signaturePublicKey"].is_string() {
+                serde_json::json!({ "$bytes": b["signaturePublicKey"] })
+            } else {
+                b["signaturePublicKey"].clone()
+            };
+            return json_resp(
+                200,
+                serde_json::json!({
+                    "authGeneration": 1,
+                    "device": {
+                        "deviceId": dev,
+                        "keyId": key_id,
+                        "signaturePublicKey": pk,
+                        "authGeneration": 1,
+                        "status": "active",
+                        "createdAt": "2026-12-28T00:00:00.000Z",
+                        "updatedAt": "2026-12-28T00:00:00.000Z",
+                        "availablePackageCount": 2,
+                        "reservedPackageCount": 0
+                    }
+                }),
+            );
+        }
+        if url.contains("blue.catbird.chat.publishDirectRequestKeys")
+            || url.contains("blue.catbird.chat.replenishKeyPackages")
+        {
+            return json_resp(200, serde_json::json!({ "accepted": true }));
+        }
+        json_resp(404, serde_json::json!({ "error": "NotFound" }))
+    }
+
+    #[test]
+    fn channel_sends_are_held_while_a_departed_member_can_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice = "did:plc:holdaliceaaaaaaaaaaaaaaa";
+        let group = "did:plc:holdgroupaaaaaaaaaaaaaaa";
+        let host_origin = "https://groups.catbird.blue";
+        let channel = "01900000-0000-7000-8000-000000000301";
+        let private_group = "01900000-0000-7000-8000-000000000302";
+        let space = format!("at:space/{group}/blue.catbird.chat.channels/default");
+
+        // What the workspace host answers for its member list. None is an outage.
+        let members: Arc<StdMutex<Option<Vec<&str>>>> = Arc::new(StdMutex::new(None));
+        let members_ref = Arc::clone(&members);
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let host_calls_ref = Arc::clone(&host_calls);
+        let space_ref = space.clone();
+        let tx = Arc::new(MockWorkspaceTransport {
+            handler: Box::new(move |req| {
+                let url = &req.url;
+                if url.contains("getServiceAuth") {
+                    return Ok(json_resp(200, serde_json::json!({ "token": "h.p.s" })));
+                }
+                if url.contains("plc.directory/") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "id": group,
+                            "service": [{
+                                "id": "#atproto_pds",
+                                "type": "AtprotoPersonalDataServer",
+                                "serviceEndpoint": host_origin
+                            }]
+                        }),
+                    ));
+                }
+                if url.contains("org.atgrp.internal.listMembers") {
+                    host_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    let Some(dids) = members_ref.lock().unwrap().clone() else {
+                        return Ok(json_resp(503, serde_json::json!({ "error": "Down" })));
+                    };
+                    let members: Vec<_> = dids
+                        .iter()
+                        .map(|did| {
+                            serde_json::json!({
+                                "actor": { "did": did },
+                                "roles": [{ "role": "admin" }]
+                            })
+                        })
+                        .collect();
+                    return Ok(json_resp(200, serde_json::json!({ "members": members })));
+                }
+                if url.contains("org.atgrp.internal.getGroup?") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                                                   "group": { "did": group,
+                        "handle": "hold.groups.catbird.blue", "viewer": { "member": true, "actions": [] } },
+                                                   "spaces": [{
+                                                       "uri": space_ref,
+                                                       "spaceType": "blue.catbird.chat.channels",
+                                                       "policy": {
+                                                           "$type": "org.atgrp.policy",
+                                                           "grants": [{ "role": "admin", "read": true }]
+                                                       }
+                                                   }]
+                                               }),
+                    ));
+                }
+                if url.contains("listSpaceRecords") && url.contains("blue.catbird.chat.channel") {
+                    return Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "records": [{
+                                "uri": format!("at://{group}/blue.catbird.chat.channel/general"),
+                                "cid": "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                                "repo": group,
+                                "createdAt": "2026-12-28T00:00:00.000Z",
+                                "value": {
+                                    "$type": "blue.catbird.chat.channel",
+                                    "channelMode": "mls",
+                                    "conversationId": channel,
+                                    "sequencerDid": "did:web:chat.catbird.blue",
+                                    "name": "general",
+                                    "order": 100,
+                                    "historyVisibility": { "$type": "blue.catbird.chat.channel#historyShared" },
+                                    "postPolicy": "allMembers",
+                                    "archived": false,
+                                    "createdAt": "2026-12-28T00:00:00.000Z"
+                                }
+                            }]
+                        }),
+                    ));
+                }
+                if url.contains("listSpaceRecords") || url.contains("listRecords") {
+                    return Ok(json_resp(200, serde_json::json!({ "records": [] })));
+                }
+                Ok(enrollment_resp(alice, req))
+            }),
+        });
+        let mgr = DesktopMlsManager::new_offline_with_transport_for_testing(
+            tmp.path().to_path_buf(),
+            tx,
+            "https://pds.example.test",
+            "https://chat.catbird.blue",
+            "did:web:chat.catbird.blue",
+        );
+        mgr.enable_and_enroll(alice, None).expect("enroll alice");
+        let client = mgr.open_or_get_client(alice).expect("client");
+        for cid in [channel, private_group] {
+            client
+                .create_group(cid, "did:web:chat.catbird.blue", vec![], None, None)
+                .expect("create group");
+        }
+        let binding = serde_json::json!({
+            "groupDid": group,
+            "channelSpaceUri": space,
+            "channelRkey": "general",
+            "channelMode": "mls",
+            "historyPolicy": "shared",
+            "postPolicy": "allMembers",
+        });
+        client
+            .db()
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &format!("channel_workspace_binding:{channel}"),
+                    &binding.to_string(),
+                    1,
+                )
+            })
+            .expect("link channel to workspace");
+
+        mgr.send_message(alice, private_group, "hi")
+            .expect("a private group is never held");
+        assert_eq!(host_calls.load(Ordering::SeqCst), 0);
+
+        let message_count = || {
+            client
+                .list_messages(channel, None, 50)
+                .expect("messages")
+                .len()
+        };
+        let before = message_count();
+        let outage = mgr.send_message(alice, channel, "hi").unwrap_err();
+        assert!(outage.contains("couldn’t check"), "{outage}");
+
+        *members.lock().unwrap() = Some(vec!["did:plc:someoneelseaaaaaaaaaaaaa"]);
+        let departed = mgr.send_message(alice, channel, "hi").unwrap_err();
+        assert!(
+            departed.contains("no longer in this workspace"),
+            "{departed}"
+        );
+        let upload = mgr
+            .upload_conversation_attachment(alice, channel, vec![1], "image/png".into())
+            .unwrap_err();
+        assert!(upload.contains("no longer in this workspace"), "{upload}");
+        assert_eq!(message_count(), before, "nothing may be sent while held");
+
+        *members.lock().unwrap() = Some(vec![alice]);
+        mgr.send_message(alice, channel, "hi")
+            .expect("clean channel");
+        assert_eq!(message_count(), before + 1);
+    }
+
     #[test]
     fn workspace_discovery_categories_and_join_workspace_wire_through_manager() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -7803,68 +8052,7 @@ mod workspace_tests {
                     joins_ref.lock().unwrap().push(body);
                     return Ok(json_resp(200, serde_json::json!({ "status": "admitted" })));
                 }
-                if url.contains("com.atproto.space.getSpace")
-                    || url.contains("com.atproto.space.createSpace")
-                {
-                    return Ok(json_resp(
-                        200,
-                        serde_json::json!({
-                            "uri": format!("at:space/{alice}/blue.catbird.partridge.mailbox/self")
-                        }),
-                    ));
-                }
-                if url.contains("com.atproto.repo.createRecord")
-                    || url.contains("com.atproto.repo.putRecord")
-                {
-                    return Ok(json_resp(
-                        200,
-                        serde_json::json!({
-                            "uri": format!("at://{alice}/blue.catbird.chat.device/self"),
-                            "cid": "bafydev1"
-                        }),
-                    ));
-                }
-                if url.contains("com.atproto.repo.listRecords") {
-                    return Ok(json_resp(200, serde_json::json!({ "records": [] })));
-                }
-                if url.contains("blue.catbird.chat.enrollDevice") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
-                    let b = &body["signedRequest"]["body"];
-                    let dev = b["deviceId"].as_str().unwrap_or_default().to_string();
-                    let pk_raw =
-                        catbird_mls::client::chat_wire::json_bytes(&b["signaturePublicKey"])
-                            .unwrap_or_default();
-                    let key_id = catbird_mls::canonical_transport::derive_key_id(&pk_raw);
-                    let pk = if b["signaturePublicKey"].is_string() {
-                        serde_json::json!({ "$bytes": b["signaturePublicKey"] })
-                    } else {
-                        b["signaturePublicKey"].clone()
-                    };
-                    return Ok(json_resp(
-                        200,
-                        serde_json::json!({
-                            "authGeneration": 1,
-                            "device": {
-                                "deviceId": dev,
-                                "keyId": key_id,
-                                "signaturePublicKey": pk,
-                                "authGeneration": 1,
-                                "status": "active",
-                                "createdAt": "2026-12-28T00:00:00.000Z",
-                                "updatedAt": "2026-12-28T00:00:00.000Z",
-                                "availablePackageCount": 2,
-                                "reservedPackageCount": 0
-                            }
-                        }),
-                    ));
-                }
-                if url.contains("blue.catbird.chat.publishDirectRequestKeys")
-                    || url.contains("blue.catbird.chat.replenishKeyPackages")
-                {
-                    return Ok(json_resp(200, serde_json::json!({ "accepted": true })));
-                }
-                Ok(json_resp(404, serde_json::json!({ "error": "NotFound" })))
+                Ok(enrollment_resp(alice, req))
             }),
         });
 

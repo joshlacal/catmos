@@ -656,7 +656,8 @@ impl MessageListView {
                         );
                     });
                     ui_entity.update(cx, |u, cx| {
-                        u.push_toast(format!("Reaction failed: {err}"), ToastKind::Error, cx);
+                        let friendly = catmos_desktop_core::format_channel_error_for_display(&err);
+                        u.push_toast(format!("Reaction failed: {friendly}"), ToastKind::Error, cx);
                     });
                 });
             }
