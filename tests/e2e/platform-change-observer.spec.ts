@@ -38,6 +38,94 @@ async function bootOfflineInbox(page: Page): Promise<{
 }
 
 test.describe('Browser platform-change observer worker binding', () => {
+	test('shows rooms committed after startup without reloading the active chat or syncing again', async ({
+		page
+	}) => {
+		const { pageErrors, consoleErrors } = await bootOfflineInbox(page);
+		const title = page.locator('.chat-header .chat-title');
+		await expect(title).toHaveText('Core Engineering');
+		type Probe = { arrive: (via: 'ticket' | 'event' | 'poll') => void; networkLists: () => number };
+		await page.evaluate(async () => {
+			const load = <T>(path: string): Promise<T> => import(/* @vite-ignore */ path);
+			const api = await load<typeof import('../../src/lib/wasm.ts')>('/src/lib/wasm.ts');
+			const fixtures = await load<typeof import('../../src/lib/dev/fixtures.ts')>(
+				'/src/lib/dev/fixtures.ts'
+			);
+			const { auth } =
+				await load<typeof import('../../src/lib/stores/auth.ts')>('/src/lib/stores/auth.ts');
+			const { setChatEnrollment } = await load<typeof import('../../src/lib/stores/enrollment.ts')>(
+				'/src/lib/stores/enrollment.ts'
+			);
+			const { setWelcomeDone } =
+				await load<typeof import('../../src/lib/onboarding.ts')>('/src/lib/onboarding.ts');
+			const data = fixtures.createDemoDataset();
+			const fake = fixtures.createDemoWorkerFactory(data)();
+			const registered = Promise.withResolvers<void>();
+			const listed = Promise.withResolvers<void>();
+			let networkLists = 0;
+			type Callback = (value: unknown) => void;
+			Object.assign(fake.worker, {
+				subscribe: async (id: string, _message: Callback, event: Callback, status: Callback) => {
+					if (id !== '*') throw new Error('Unexpected room subscription');
+					status('connecting');
+					const probe: Probe = {
+						networkLists: () => networkLists,
+						arrive(via) {
+							const conversationId = crypto.randomUUID();
+							data.conversations.push({
+								id: conversationId,
+								displayName: 'New group via ' + via,
+								isGroup: true,
+								members: [],
+								unreadCount: 0,
+								lastMessageAt: new Date().toISOString()
+							});
+							if (via === 'ticket') status('connected');
+							else if (via === 'poll') event({ type: 'messagesChanged' });
+							else event({ type: 'inviteLinksUpdated', data: { conversationId } });
+						}
+					};
+					Object.assign(window, { roomProbe: probe });
+					registered.resolve();
+				},
+				listConversations: async (sync = true) => {
+					const rows = data.conversations.map((c) => ({ ...c }));
+					if (sync) {
+						networkLists++;
+						listed.resolve();
+					}
+					return rows;
+				}
+			});
+			api.__setWorkerFactoryForTests(() => fake);
+			await api.initWasm(data.user.did);
+			setWelcomeDone(data.user.did, true);
+			// The demo short-circuits subscription startup. Exercise the normal page effect
+			// with the same offline user and deterministic worker results.
+			delete document.documentElement.dataset.catmosDemo;
+			setChatEnrollment({ did: data.user.did, state: 'active' });
+			auth.setUser({ ...data.user });
+			await Promise.all([registered.promise, listed.promise]);
+		});
+		for (const via of ['ticket', 'event', 'poll'] as const) {
+			await page.evaluate(
+				(via) => (window as unknown as { roomProbe: Probe }).roomProbe.arrive(via),
+				via
+			);
+			await expect(
+				page.locator('#sidebar').getByText('New group via ' + via, { exact: true })
+			).toBeVisible();
+			await expect(title).toHaveText('Core Engineering');
+		}
+		expect(
+			await page.evaluate(() =>
+				(window as unknown as { roomProbe: Probe }).roomProbe.networkLists()
+			)
+		).toBe(1);
+		expect(pageErrors).toEqual([]);
+		expect(consoleErrors).toEqual([]);
+	});
+
 	test('ignores delayed callbacks from a replaced worker and shows one dismissible notice for the current worker', async ({
 		page
 	}) => {
